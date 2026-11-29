@@ -14,10 +14,22 @@ ctx refs parse_ref --path src/ctx/commands
 
 The search finds the definition in `src/ctx/refs.py`. The definition includes a
 snapshot and separate commands to retrieve the captured body or check the
-current source. The references list paths and line numbers. Check the engine
-in the header. A current SCIP index can resolve symbol identity. The textual
-fallback also matches names in comments, strings and unrelated scopes.
-[Code search and index coverage](CODE-SEARCH.md)
+current source. `ctx refs` automatically tries a current SCIP index, then an
+installed language server (LSP), then Jedi/textual fallback — check the engine
+in the header.
+
+When a language server is installed on `PATH`, use `ctx lsp` directly for hover
+types, fresh diagnostics, and sealed cross-file renames or code actions instead
+of spending multiple turns hunting and editing call sites manually:
+
+```bash
+ctx lsp hover src/example.py:4:7
+ctx lsp diagnostics src/example.py:1:1
+ctx lsp rename src/example.py:4:7 --new-name better_name --out rename-plan.json
+ctx edit preview rename-plan.json && ctx edit apply rename-plan.json
+```
+
+[Language servers (LSP)](LSP.md) · [Code search and index coverage](CODE-SEARCH.md).
 
 Choose the starting point that matches what you know.
 
@@ -104,9 +116,27 @@ CLI can intercept supported calls before execution but cannot replace an
 arbitrary connector response after it returns. Check the host's capabilities
 before relying on interception. [Host capabilities](HOST-CAPABILITIES.md)
 
+## Delay context compaction in long sessions
+
+Before a long debugging or refactor session fills the context window:
+
+```bash
+ctx prune --preview                   # inspect unused MCP servers and skills
+ctx wrap claude --surface auto -- …   # shorten unused skill listings
+ctx checkpoint                        # freeze a clean task boundary
+```
+
+Capturing noisy test runs and logs on disk prevents bulky output from sitting
+in the transcript across turns. When window fullness climbs anyway, opt-in
+epoch-latched rescue (`--rescue-pct` on the Claude proxy) persists older
+oversized tool results to disk and replaces them with exact handles in one
+frozen epoch — freeing runway before lossy host compaction triggers, without
+discarding the originals. [Lossless rescue](LOSSLESS-RESCUE.md) ·
+[Capability surface](CAPABILITY-SURFACE.md).
+
 ## Measure exploration cost
 
 Compare the same tasks, model, and acceptance checks with and without
 Straitjacket. Record task pass rate, tool calls, repeated reads, wall time, and
 provider-reported usage or cost per accepted task. A shorter result helps when
-the agent can still find the evidence required to finish.
+the agent can still find the details required to finish.

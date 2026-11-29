@@ -1,9 +1,12 @@
 # Getting started
 
-Install `ctx`, run a command in your repository, and open the evidence it
-returns. You can do this from a terminal before connecting a coding agent.
-For cross-harness work, see [ACP setup](ACP.md) and [worker routing](ROUTING.md).
-For Gemini 4 model selection, see [native Antigravity sessions](NATIVE-AGY-SESSIONS.md).
+Install `ctx` as a context sidecar for your coding agent: capture noisy command
+output on disk without lossy compression, query language servers (LSP) to spend
+fewer turns navigating and refactoring code, and keep your session transcript
+lean to delay compaction. Every `ctx` command also works directly from a
+terminal before you connect a coding agent. For cross-harness delegation, see
+[ACP setup](ACP.md) and [worker routing](ROUTING.md). For Gemini 4 model
+selection, see [native Antigravity sessions](NATIVE-AGY-SESSIONS.md).
 
 ## Requirements
 
@@ -277,6 +280,38 @@ windows, or `ctx search repo:<file> PATTERN`.
 
 `ctx q` has bounded stage counts and no recursion or unbounded loops. This keeps execution cost predictable.
 
+## Cut turns with LSP
+
+When a language server is installed on `PATH` (such as Pyright,
+`typescript-language-server`, `gopls`, or `rust-analyzer`), `ctx` reuses one
+per-workspace server over a local Unix socket to answer semantic queries and
+plan safe cross-file edits without burning grep-read-edit turns:
+
+```bash
+ctx lsp hover src/example.py:4:7
+ctx lsp refs repo:src/example.py:Example.method
+ctx lsp diagnostics src/example.py:1:1
+ctx lsp rename src/example.py:4:7 --new-name better_name --out rename-plan.json
+ctx edit preview rename-plan.json && ctx edit apply rename-plan.json
+```
+
+`ctx refs` automatically tries LSP after SCIP and before Jedi/textual fallback.
+See [Language servers (LSP)](LSP.md) for the 14+ supported languages and
+freshness checks.
+
+## Delay context compaction
+
+Keep your active context window lean across long sessions:
+
+- Capture noisy runs through `ctx run` or host hooks so raw output stays on disk
+  instead of repeating across later turns.
+- Run `ctx prune` (or `ctx wrap claude --surface auto`) to defer unused MCP
+  servers and skill descriptions that otherwise pad every turn
+  ([Capability surface](CAPABILITY-SURFACE.md)).
+- Use `ctx checkpoint` at task boundaries and opt-in `--rescue-pct` on the
+  Claude proxy to offload aging oversized tool results in frozen lossless epochs
+  before host compaction hits ([Lossless rescue](LOSSLESS-RESCUE.md)).
+
 ## Ephemeral host session
 
 Run Claude Code under the harness without changing persistent configuration:
@@ -319,6 +354,8 @@ It is not a complete process sandbox. Child processes launched through
 
 ## Next
 
+- [Language servers (LSP)](LSP.md)
+- [Lossless rescue](LOSSLESS-RESCUE.md)
 - [CLI guide](CLI.md)
 - [Configuration](CONFIGURATION.md)
 - [Core concepts](CONCEPTS.md)

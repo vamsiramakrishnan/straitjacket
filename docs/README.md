@@ -1,16 +1,19 @@
 # Straitjacket documentation
 
-Straitjacket stores captured output locally and gives coding agents a short
-result with addresses they can follow. Workers can share those addresses
-across harnesses. Start with a terminal command or connect your existing host.
+Straitjacket is a context sidecar for coding agents. It cuts wasteful token
+spend, reduces turns with LSP and symbol navigation, and delays context
+compaction — without lossy compression. Raw command outputs stay intact on disk
+while your existing agent works from compact digests and exact retrieval
+handles. Start from a terminal command or connect your host.
 
 | What you want to do | Guide |
 |---|---|
-| Install `ctx` and capture a test run | [Getting started](GETTING-STARTED.md) |
-| Delegate a step to another harness | [Harness collaboration](HARNESS-COLLABORATION.md), [ACP setup](ACP.md), [Worker routing](ROUTING.md) |
-| Manage the skills and tools offered to a session | [Capability surface](CAPABILITY-SURFACE.md) |
-| Reuse a stable prompt prefix and measure cache usage | [Query-aware selection](QUERY-AWARE-SELECTION.md), [How it works](HOW-IT-WORKS.md) |
-| Find definitions, references, or source ranges | [Investigation workflows](USE-CASES.md), [Code search](CODE-SEARCH.md) |
+| Install `ctx`, capture a noisy run, and connect your agent | [Getting started](GETTING-STARTED.md), [How it works](HOW-IT-WORKS.md) |
+| Reduce turns with reused language servers (hover, refs, diagnostics, rename) | [Language servers (LSP)](LSP.md), [Code search](CODE-SEARCH.md), [Investigation workflows](USE-CASES.md) |
+| Delay context compaction and trim unused skills/MCP schemas | [Lossless rescue](LOSSLESS-RESCUE.md), [Capability surface](CAPABILITY-SURFACE.md) |
+| Keep prompt prefixes stable and measure session token usage | [Query-aware selection](QUERY-AWARE-SELECTION.md), [How it works](HOW-IT-WORKS.md) |
+| Understand why lossless sidecar capture beats truncation and summarization | [Why straitjacket](WHY-STRAITJACKET.md), [Comparisons](COMPARISONS.md) |
+| Delegate steps across coding harnesses over ACP | [Harness collaboration](HARNESS-COLLABORATION.md), [ACP setup](ACP.md), [Worker routing](ROUTING.md) |
 | Select a Gemini 4 model in Antigravity | [Native sessions and model IDs](NATIVE-AGY-SESSIONS.md) |
 
 [Project README](../README.md) · [CLI](CLI.md) · [Configuration](CONFIGURATION.md) · [Troubleshooting](TROUBLESHOOTING.md)
@@ -20,7 +23,7 @@ across harnesses. Start with a terminal command or connect your existing host.
 | Need | Read |
 |---|---|
 | Assess the next harness improvements | [Harness Playbook application](HARNESS-PLAYBOOK.md) |
-| Understand the product decision | [Why straitjacket](WHY-STRAITJACKET.md) |
+| Understand why Straitjacket avoids lossy compression | [Why straitjacket](WHY-STRAITJACKET.md) |
 | Configure budgets, storage, or redaction | [Configuration](CONFIGURATION.md) |
 | Compare host enforcement | [Host capabilities](HOST-CAPABILITIES.md) |
 | Handle a large paste, a large file, an image or a video | [Pastes and media](PASTES-AND-MEDIA.md) |

@@ -3,8 +3,9 @@
 Straitjacket starts each worker as a subprocess and speaks Agent Client
 Protocol v1 over stdio. The adapter opens a session in the assigned checkout,
 selects a model and runs the task. The harness supplies authentication and
-model access. Straitjacket supplies the task, bounded evidence tools, peer
-messages and cancellation.
+model access. Straitjacket supplies the task, bounded retrieval and edit tools,
+peer messages, and cancellation — passing compact handles and checkpoints
+instead of forwarding full conversation transcripts.
 
 ## Configure two workers
 

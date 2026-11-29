@@ -1,9 +1,21 @@
 # Language servers and safe edits
 
-ctx uses installed language servers for definitions, references, hover, diagnostics,
-rename and code actions. No model or GPU service is called. `ctx refs` automatically
-tries LSP after the SCIP index and before the Jedi/textual fallback. Direct
-`ctx lsp` commands disclose missing servers and failures.
+Reduce exploratory and refactor turns by letting `ctx` query your installed
+language servers for definitions, references, hover types, fresh diagnostics,
+cross-file renames, and code actions — instead of running multi-turn grep,
+whole-file read, and manual search-and-replace loops. No model or GPU service is
+called.
+
+In a controlled 9-file Python refactor replay
+([receipt](../evals/lsp-edit-comparison-2026-10-29.md)), LSP semantic rename cut
+scripted tool calls from 14 to 7 and saved 18.7% tool-result tokens (4,295 →
+3,491) plus 589 argument tokens compared with discovery/read/explicit edits,
+while leaving 3 unrelated same-name files untouched. (Live agent turn counts and
+billing require separate measurement.)
+
+`ctx refs` automatically tries LSP after the SCIP index and before the
+Jedi/textual fallback. Direct `ctx lsp` commands disclose missing servers and
+failures explicitly:
 
 ```sh
 ctx lsp hover src/example.py:4:7

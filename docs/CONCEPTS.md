@@ -1,7 +1,8 @@
 # Core concepts
 
-Straitjacket separates stored evidence from the bounded view an agent receives.
-This reference defines the addresses, budgets, and receipts used by the CLI.
+Straitjacket is a context sidecar that separates **stored raw output** from the
+**lean active context** shown to a coding agent — without lossy compression.
+This reference defines the handles, budgets, and receipts used by the CLI.
 Start with [Getting started](GETTING-STARTED.md) for a runnable workflow.
 
 ## Quick glossary
@@ -11,17 +12,17 @@ Scan this first; the sections below explain each term in depth.
 | Term | In one sentence |
 |---|---|
 | **Coding harness** | The application that owns the agent's model calls, tool loop, session, authentication, and permissions: Claude Code, Codex, Antigravity, and other supported agents. |
-| **Sidecar** | Straitjacket's role alongside that harness: capture tool evidence, return bounded views, retrieve omitted detail, and optionally verify edits; a daemon or container is not required. |
+| **Sidecar** | Straitjacket's role alongside that harness: capture noisy output on disk without lossy compression, return compact views with exact handles, run reused LSP queries to cut turns, and delay context compaction; no daemon or container is required. |
 | **Artifact** | An immutable stored result — command output, a file snapshot, a query result — the durable source a view is rendered from. |
 | **Handle** | A stable reference to an artifact or a region of one, e.g. `run:ba3d1020ee8f#stdout`. |
 | **Span** | An exact range inside an artifact: lines, bytes, a failure block, a symbol body. |
 | **Anchor** | A short content digest carried inside a `repo:` line address (`--lines 40:52@07407f1c`) so re-resolving it verifies, follows the content if it moved, or refuses — instead of silently returning whatever now sits at those coordinates. |
 | **Digest** | The small, deterministic, bounded rendering of an artifact that the model actually sees. |
-| **Profile** | The parser that knows a command family's shape (pytest, logs, JSON…) and extracts typed evidence from it. |
+| **Profile** | The parser that knows a command family's shape (pytest, logs, JSON…) and extracts structured facts from it. |
 | **Evidence contract** | The declaration of what a command family must preserve (REQUIRED / ELASTIC / RETRIEVABLE). |
 | **Delivery plan** | The resolved decision about how an artifact is shown right now, given the contract, budget, and pressure. |
 | **Coverage receipt** | The digest's honest account of what it kept, what it omitted, and how to retrieve the rest. |
-| **The four gates** | Birth, Entry, Residence, Emission — the four moments in a byte's life where the harness can act. |
+| **The four gates** | Birth, Entry, Residence, Emission — the four moments in a byte's life where the sidecar can act. |
 | **Capture ladder** | The choice of the least-powerful verb that fits the work: native read → `run` → `--shell` → `seq` → `eval`, with `q` alongside. |
 | **Reflex vs. policy epoch** | A within-session adjustment (fast loop) versus a reviewed, committed config change (slow loop). |
 | **Task ledger** | The append-only, per-task record harnesses collaborate over: claims, handbacks, steward decisions, verdicts, inbox addresses. Harnesses never address each other; they read and append here, and a killed run resumes from it. |
@@ -30,24 +31,31 @@ Scan this first; the sections below explain each term in depth.
 | **Prewalk** | Opt-in: a frontier model on a mutation node plans, makes one validated edit, then hands the same node off to the cheapest cheaper model installed — a success, not a failure, so it bypasses the steward's recovery policy for its own deterministic `handoff_cheap` decision ([PREWALK.md](PREWALK.md)). |
 | **Determinism** | The same local inputs and policy produce the same digest bytes, so a repeated read can preserve a shared prompt prefix. |
 
-## The central distinction: evidence versus context
+## The central distinction: stored output versus active context
 
-A command may produce megabytes of useful evidence. The model does not need all of those bytes resident in every later prompt.
+A command may produce megabytes of output that matter later. The model does not
+need all of those bytes resident in every turn — nor should a tool throw them
+away with lossy truncation or summarization.
 
-straitjacket therefore separates:
+Straitjacket therefore separates:
 
-- **Evidence** — the complete captured record of an operation.
-- **Context** — the bounded view currently shown to the model.
-- **Address** — a stable reference that reconnects the bounded view to exact evidence.
+- **Stored artifact (complete record)** — the full captured bytes kept on disk.
+- **Active context (lean view)** — the compact, deterministic digest currently in the prompt.
+- **Handle (exact link)** — a stable address that pulls back any omitted region verbatim on demand.
 
-For frozen evidence (`run:`, `blob:`, `snapshot:`) stability is free: the bytes cannot change. For a `repo:` address into a file the agent is editing, it is not — a line number is a position, not an identity — so those addresses carry a content [anchor](ANCHORS.md) that makes the reconnection verifiable.
+For frozen outputs (`run:`, `blob:`, `snapshot:`) stability is free: the bytes
+cannot change. For a `repo:` address into a file the agent is editing, it is
+not — a line number is a position, not an identity — so those addresses carry a
+content [anchor](ANCHORS.md) that makes reconnection verifiable.
 
-The store preserves evidence. The delivery layer decides what enters context. Addresses keep omission reversible.
+The local store keeps the complete record. The digest layer keeps prompts small
+and delays compaction. Handles guarantee omission stays reversible without lossy
+compression.
 
 ```text
-complete evidence ≠ active context
+stored output ≠ active context
 
-active context + addresses → complete evidence on demand
+active context + handles → exact original bytes on demand
 ```
 
 ## Artifact

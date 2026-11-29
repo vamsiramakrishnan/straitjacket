@@ -1,10 +1,10 @@
 ---
 title: Straitjacket documentation
-description: Capture tool output once, retrieve the relevant lines, and pass evidence between coding harnesses.
+description: A context sidecar for coding agents. Cut wasteful token spend, reduce turns with LSP, and delay context compaction — without lossy compression.
 template: splash
 hero:
-  title: Share evidence across harnesses
-  tagline: Capture command output once. Give the next coding agent a short digest and an address for the lines it needs.
+  title: A context sidecar for coding agents
+  tagline: Cut wasteful token spend, reduce turns with LSP, and delay context compaction — without lossy compression.
   actions:
     - text: Install the CLI
       link: /straitjacket/start/getting-started/
@@ -14,11 +14,12 @@ import '../../styles/landing.css';
 import { Icon } from '@astrojs/starlight/components';
 
 export const guides = [
-  ['Delegate to another harness', 'Route a task over ACP and pass a checkpoint to the next worker.', 'guides/harness-collaboration'],
-  ['Find a symbol and its callers', 'Go from a name to a definition, references, and source lines.', 'guides/code-search'],
-  ['Reuse a prompt prefix', 'Keep fixed input ahead of changing evidence. Measure what the provider caches.', 'guides/query-aware-selection'],
-  ['Choose skills and tools', 'Inspect the skill listings and tool schemas a worker sees.', 'design/capability-surface'],
-  ['Select a Gemini model', 'Run Hydrogen, Neon, Carbon, or Argon in Antigravity.', 'guides/native-agy-sessions'],
+  ['Reduce turns with LSP', 'Use reused language servers for hover, references, fresh diagnostics, and sealed cross-file renames.', 'guides/lsp'],
+  ['Delay context compaction', 'Keep active transcripts lean and offload aging tool results into frozen lossless epochs.', 'design/lossless-rescue'],
+  ['Trim unused skills and tools', 'Inspect per-turn token overhead and defer unused MCP servers or skill descriptions.', 'design/capability-surface'],
+  ['Find a symbol and its callers', 'Go from a task or symbol name straight to definitions, references, and anchored lines.', 'guides/code-search'],
+  ['Reuse a prompt prefix', 'Keep fixed reference text ahead of changing queries and measure cache reads and writes.', 'guides/query-aware-selection'],
+  ['Delegate across harnesses', 'Route steps over ACP and hand workers compact checkpoints instead of full transcripts.', 'guides/harness-collaboration'],
 ];
 
 <div class="sj-directory">
@@ -37,13 +38,13 @@ export const guides = [
   </nav>
   <div class="sj-notes">
     <section aria-labelledby="what-the-benchmarks-tell-you">
-      <h2 id="what-the-benchmarks-tell-you">What reaches the prompt</h2>
+      <h2 id="what-the-benchmarks-tell-you">Lean context without lossy compression</h2>
       <dl class="sj-counts">
         <div><dt>Raw log tokens</dt><dd>302,628</dd></div>
         <div><dt>Digest tokens</dt><dd>531</dd></div>
       </dl>
-      <p>Both counts come from the same 20,001-line log. The digest identifies the fallback at line 14,238 and includes a retrieval address.</p>
-      <p>On three small coding tasks, both agents finished all three and the wrapped agent cost more.</p>
+      <p>Both counts come from the same 20,001-line log. The digest preserves the quiet fallback at line 14,238 and leaves every omitted line recoverable verbatim by handle.</p>
+      <p>On three small coding tasks, both agents finished all three and the wrapped agent cost more — small, already-bounded outputs are often cheaper natively.</p>
       <a class="sj-text-link" href="https://github.com/vamsiramakrishnan/straitjacket/blob/main/evals/agentbench/RESULTS.md">Read the benchmark results</a>
     </section>
     <section aria-labelledby="supported-harnesses">

@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "ctx-harness"
 dynamic = ["version"]
-description = "straitjacket: context and evidence sidecar for coding agents. Keep your harness; add bounded output, retrieval, and edit verification."
+description = "straitjacket: a context sidecar for coding agents — cut wasteful token spend, reduce turns with LSP, and delay context compaction without lossy compression."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
 authors = [{ name = "straitjacket contributors" }]
-keywords = ["antigravity", "context", "agent", "harness", "mcp"]
+keywords = ["context", "sidecar", "lsp", "agent", "harness", "mcp", "antigravity"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
