@@ -537,6 +537,21 @@ def test_shsplit_parameter_expansion_quotes_and_nested_braces() -> None:
     segs_dq = split_segments('echo "${a:-"}"}";cat .env')
     assert segs_dq == ['echo "${a:-"}"}"', "cat .env"]
 
+    # Bare literal `{` inside `${...}` must NOT require a second `}` (Bash closes at first `}`).
+    assert split_segments("echo ${x:-{}; rm -rf /tmp/example; echo }") == [
+        "echo ${x:-{}",
+        "rm -rf /tmp/example",
+        "echo",
+    ]
+
+    # Inside double-quoted `"${...}"`, single quotes do NOT suppress command substitution or `}`.
+    assert split_segments('echo "${x:-\'$(rm -rf /tmp/example)\'}"') is None
+    assert split_segments('echo "${x:-\'`rm -rf /tmp/example`\'}"') is None
+    assert split_segments('echo "${x:-\'}\'}"; cat .env') == [
+        'echo "${x:-\'}\'}"',
+        "cat .env",
+    ]
+
     # Command substitution inside parameter expansion must fail closed (None -> ask).
     assert split_segments('echo ${a:-"$(cat .env)"}') is None
     assert split_segments("echo ${a:-`cat .env`}") is None
