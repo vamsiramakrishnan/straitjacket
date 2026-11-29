@@ -67,15 +67,18 @@ def _match_close(s: str, i: int) -> int:
     raise _Unsplittable("paren")
 
 
-def _match_brace(s: str, i: int) -> int:
+def _match_brace(s: str, i: int, *, in_dquote: bool = False, depth: int = 0) -> int:
     """Index of the ``}`` closing the ``{`` at ``s[i]`` in ``${...}``.
 
-    Tracks quotes, backslash escapes, and nested braces so quoted ``}`` inside
-    parameter expansions (e.g. ``${a:-"}"};cat .env``) cannot prematurely close
-    the expansion and smuggle trailing commands. Rejects embedded command
-    substitutions (``$(`` or backticks) anywhere inside the expansion.
+    Tracks quotes, backslash escapes, and nested ``${...}`` expansions (never
+    bare literal ``{``) while preserving outer double-quote context: inside
+    ``"${...}"``, single quotes do not suppress command substitutions or closing
+    braces in Bash. Rejects embedded command substitutions (``$(`` or backticks)
+    anywhere they could execute.
     """
-    depth = 0
+    if depth > MAX_DEPTH:
+        raise _Unsplittable("parameter")
+    i += 1  # step past the opening `{` of `${`
     n = len(s)
     while i < n:
         c = s[i]
@@ -84,7 +87,7 @@ def _match_brace(s: str, i: int) -> int:
                 raise _Unsplittable("parameter")
             i += 2
             continue
-        if c == "'":
+        if c == "'" and not in_dquote:
             j = s.find("'", i + 1)
             if j < 0:
                 raise _Unsplittable("parameter")
@@ -104,7 +107,7 @@ def _match_brace(s: str, i: int) -> int:
                 if s.startswith("$(", j) or dc == "`":
                     raise _Unsplittable("parameter")
                 if s.startswith("${", j):
-                    j = _match_brace(s, j + 1) + 1
+                    j = _match_brace(s, j + 1, in_dquote=True, depth=depth + 1) + 1
                     continue
                 j += 1
             else:
@@ -113,12 +116,11 @@ def _match_brace(s: str, i: int) -> int:
             continue
         if s.startswith("$(", i) or c == "`":
             raise _Unsplittable("parameter")
-        if c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                return i
+        if s.startswith("${", i):
+            i = _match_brace(s, i + 1, in_dquote=in_dquote, depth=depth + 1) + 1
+            continue
+        if c == "}":
+            return i
         i += 1
     raise _Unsplittable("parameter")
 
@@ -138,7 +140,7 @@ def _end_dquote(s: str, i: int) -> int:
             j = _match_close(s, j + 1) + 1
             continue
         if s.startswith("${", j):
-            j = _match_brace(s, j + 1) + 1
+            j = _match_brace(s, j + 1, in_dquote=True) + 1
             continue
         if c == "`":
             k = s.find("`", j + 1)
@@ -222,7 +224,7 @@ class _Splitter:
                         k = close + 1
                         continue
                     if body.startswith("${", k):
-                        close = _match_brace(body, k + 1)
+                        close = _match_brace(body, k + 1, in_dquote=True)
                         kept.append(body[k:close + 1])
                         k = close + 1
                         continue
