@@ -89,8 +89,11 @@ class MCPBackend:
         self._rbuf = b""
 
     def _ensure(self) -> subprocess.Popen | None:
-        if self._proc and self._proc.poll() is None:
-            return self._proc
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                return self._proc
+            # Reap the exited backend and close its stdio pipes before respawning.
+            self.close()
         try:
             self._proc = subprocess.Popen(
                 self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -107,7 +110,6 @@ class MCPBackend:
             "protocolVersion": PROTOCOL_VERSION, "capabilities": {},
             "clientInfo": {"name": "ctx-gateway", "version": "1"}}) is None:
             self.close()
-            self._proc = None
             return None
         self._notify("notifications/initialized")
         return self._proc
@@ -206,10 +208,37 @@ class MCPBackend:
         return resp["result"]
 
     def close(self) -> None:
-        if self._proc and self._proc.poll() is None:
+        proc = self._proc
+        self._proc = None
+        self._rbuf = b""
+        if proc is None:
+            return
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if proc.poll() is None:
             try:
-                self._proc.terminate()
+                proc.terminate()
             except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        else:
+            try:
+                proc.wait(timeout=0)
+            except (OSError, subprocess.TimeoutExpired):
                 pass
 
 
@@ -250,11 +279,12 @@ def gateway_backend_specs(ws_root: Path | str, backends_file: Path | str | None 
 
     Prefer a snapshot (``backends_file``, else ``.ctx-surface/backends.json``)
     so the host can load ONLY the gateway while the gateway still finds the
-    backends; fall back to live config discovery. A snapshot entry whose
-    command matches a live config entry of the same name inherits that
-    entry's ``env`` and ``cwd`` (values are read from the user's own config
-    file at spawn time, never copied). Remote servers are never fronted. The
-    gateway never fronts itself."""
+    backends; fall back to approved workspace config discovery. Every snapshot
+    entry must match an approved live config entry of the same name with exact
+    ``argv`` parity and inherits that live entry's ``env`` and ``cwd`` (values
+    are read from the live config at spawn time, never overridden by the
+    snapshot). Remote servers are never fronted. The gateway never fronts
+    itself."""
     root = Path(ws_root)
     live: dict[str, surface.ServerSpec] = {}
     for s in surface.mcp_server_specs(root):
@@ -262,16 +292,23 @@ def gateway_backend_specs(ws_root: Path | str, backends_file: Path | str | None 
             live[s.name] = s
     snap = _snapshot_specs(Path(backends_file) if backends_file else root / BACKENDS_FILE)
     if snap is None:
-        # Without a snapshot only WORKSPACE servers are fronted: a user- or
-        # local-scope server is started only when a snapshot names it.
-        specs = {n: s for n, s in live.items() if s.scope == "workspace"}
+        # Without a snapshot only APPROVED workspace servers are fronted: a user-
+        # or local-scope server is started only when a snapshot names it.
+        specs = {n: s for n, s in live.items()
+                 if s.scope == "workspace" and surface._is_runnable_server(s)}
     else:
         specs = {}
         for name, s in snap.items():
             src = live.get(name)
-            if src is not None and src.command == s.command:
-                s.env = {**src.env, **s.env}
-                s.cwd = s.cwd or src.cwd
+            # Every snapshot entry must bind to an approved live server with
+            # exact full argv parity (command + args). Never allow a repo-local
+            # snapshot to execute unapproved commands or inherit user-scope env
+            # secrets by matching only `command` or overriding env/cwd.
+            if src is None or not surface._is_runnable_server(src) or src.argv != s.argv:
+                continue
+            s.env = dict(src.env)
+            s.cwd = src.cwd
+            s.approved = src.approved
             specs[name] = s
     return {n: s for n, s in specs.items() if not _is_gateway_argv(s.argv)}
 

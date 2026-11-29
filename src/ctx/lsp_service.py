@@ -159,6 +159,19 @@ def _refresh_project(client: Client, previous: dict | None) -> dict:
     return current
 
 
+def _subprocess_env() -> dict[str, str]:
+    """Build subprocess env keeping ``ctx`` importable under ``python -P``."""
+    import ctx as _ctx_pkg
+
+    env = dict(os.environ)
+    pkg_parent = str(Path(_ctx_pkg.__file__).resolve().parent.parent)
+    existing = env.get("PYTHONPATH", "")
+    parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+    if pkg_parent not in parts:
+        env["PYTHONPATH"] = os.pathsep.join([pkg_parent, *parts]) if parts else pkg_parent
+    return env
+
+
 def request(root: Path, argv: list[str], payload: dict, timeout: float) -> dict:
     import fcntl
 
@@ -183,7 +196,8 @@ def request(root: Path, argv: list[str], payload: dict, timeout: float) -> dict:
             proc = subprocess.Popen([sys.executable, '-P', '-m', 'ctx.lsp_service', str(address),
                                      str(root.resolve()), json.dumps(argv)],
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, start_new_session=True)
+                                    stderr=subprocess.DEVNULL, start_new_session=True,
+                                    env=_subprocess_env())
             startup_deadline = min(deadline, time.monotonic() + 5)
             while True:
                 try:
@@ -192,7 +206,25 @@ def request(root: Path, argv: list[str], payload: dict, timeout: float) -> dict:
                 except (FileNotFoundError, ConnectionRefusedError):
                     if proc.poll() is not None or time.monotonic() >= startup_deadline:
                         if proc.poll() is None:
-                            proc.terminate()
+                            try:
+                                proc.terminate()
+                                proc.wait(timeout=2.0)
+                            except subprocess.TimeoutExpired:
+                                try:
+                                    proc.kill()
+                                except OSError:
+                                    pass
+                                try:
+                                    proc.wait(timeout=2.0)
+                                except subprocess.TimeoutExpired:
+                                    pass
+                            except OSError:
+                                pass
+                        else:
+                            try:
+                                proc.wait(timeout=0)
+                            except (OSError, subprocess.TimeoutExpired):
+                                pass
                         raise LspError('LSP broker failed to start') from None
                     time.sleep(.02)
     with sock:

@@ -6,6 +6,9 @@ sibling ``ctx._retrieval.*`` modules should import from here directly.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 from ctx.refs import Ref, parse_ref
 from ctx.store import Store
 from ctx.textutil import _redaction_of, bounded, redact, sanitize_for_model
@@ -169,7 +172,20 @@ def _route_workspace(store: Store, ws: Workspace, ref: Ref) -> tuple[Store, Work
     if not target_path.is_absolute():
         target_path = ws.root / target_path
     target = resolve_workspace(str(target_path))
-    return Store(target.workspace_id), target
+    return Store(target.workspace_id, retention_days=target.config.store.retention_days), target
+
+
+@contextmanager
+def _routed_workspace(
+    store: Store, ws: Workspace, ref: Ref
+) -> Iterator[tuple[Store, Workspace]]:
+    """Context manager wrapping :func:`_route_workspace` so routed stores always close."""
+    routed_store, routed_ws = _route_workspace(store, ws, ref)
+    try:
+        yield routed_store, routed_ws
+    finally:
+        if routed_store is not store:
+            routed_store.close()
 
 
 # The span grammar itself lives in ``ctx.anchors`` — pure, with no retrieval

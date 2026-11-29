@@ -32,7 +32,8 @@ def test_first_turn_carries_the_pack_and_falls_back_without_it(state_home, repo)
     ws = make_ws(repo)
     store = make_store(ws)
     prompt, info = _first_turn(ws, store, "extend the add function in calc.py to handle floats", pack=True, budget=800)
-    assert prompt.startswith("extend the add function in calc.py to handle floats") and "<context-pack>" in prompt
+    assert "<task>\nextend the add function in calc.py to handle floats\n</task>" in prompt
+    assert "<context-pack>" in prompt and "</context-pack>" in prompt
     assert info and info["files"] == ["calc.py"] and info["tokens"] > 0
     prompt, info = _first_turn(ws, store, "extend the add function in calc.py to handle floats", pack=False, budget=800)
     assert prompt == "extend the add function in calc.py to handle floats" and info is None

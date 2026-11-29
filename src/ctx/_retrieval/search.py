@@ -14,7 +14,7 @@ from ctx.store import Store, canonical_json
 from ctx.textutil import fmt_int, short_id
 from ctx.workspace import Workspace
 
-from .common import RetrievalError, _emit, _parse, _route_workspace
+from .common import RetrievalError, _emit, _parse, _routed_workspace
 from .rg_engine import RgMatch, _rg_available, _rg_repo_search
 from .targets import SearchTarget, _resolve_repo_targets, _resolve_run_targets, _stream_text
 from .telemetry import record_telemetry
@@ -347,243 +347,245 @@ def search(
 ) -> str:
     """Multi-pattern bounded search with deterministic ordering by
     (target, coordinate, pattern index) and explicit coverage reporting."""
+    from ctx.textutil import redaction_scope
+
     if not patterns:
         raise RetrievalError("at least one pattern is required")
     ref = _parse(ref_text)
-    store, ws = _route_workspace(store, ws, ref)
-    # `or` reads an explicit 0 as unset, and a negative cap reached
-    # `matches[:cap]` as a SUFFIX slice -- widening the output from the
-    # argument whose job is to narrow it. Both spellings of the bounds defect
-    # in one line: bounds.explicit answers "was it given", bounds.count
-    # answers "is it a sane count".
-    cap = bounds.count(bounds.explicit(max_matches, ws.config.budgets.max_matches))
+    with _routed_workspace(store, ws, ref) as (store, ws), redaction_scope(ws.config.redaction):
+        # `or` reads an explicit 0 as unset, and a negative cap reached
+        # `matches[:cap]` as a SUFFIX slice -- widening the output from the
+        # argument whose job is to narrow it. Both spellings of the bounds defect
+        # in one line: bounds.explicit answers "was it given", bounds.count
+        # answers "is it a sane count".
+        cap = bounds.count(bounds.explicit(max_matches, ws.config.budgets.max_matches))
 
-    # -------- the query language: filters ride in the pattern list
-    # (docs/CODE-SEARCH.md). Only repo searches have paths, languages,
-    # symbols and history to filter on; a run:/blob: search keeps every
-    # token as a pattern.
-    from ctx import searchq
+        # -------- the query language: filters ride in the pattern list
+        # (docs/CODE-SEARCH.md). Only repo searches have paths, languages,
+        # symbols and history to filter on; a run:/blob: search keeps every
+        # token as a pattern.
+        from ctx import searchq
 
-    query = None
-    if ref.kind == "repo":
-        try:
-            query = searchq.parse(list(patterns))
-        except searchq.QueryError as e:
-            raise RetrievalError(str(e)) from e
-        patterns = list(query.patterns)
-        if query.kind != "code":
-            return _search_history(store, ws, ref, ref_text, query, cap=cap)
-        if not patterns and not query.syms:
-            raise RetrievalError("at least one pattern is required (filters alone select nothing)")
-
-    # MULTILINE keeps ^/$ line-anchored now that matching runs whole-text.
-    flags = re.MULTILINE
-    if query is not None and query.case is False:
-        flags |= re.IGNORECASE
-    try:
-        rxs = [
-            re.compile(re.escape(p) if fixed else p, flags)
-            for p in patterns
-        ]
-    except re.error as e:
-        raise RetrievalError(f"invalid pattern: {e}") from e
-
-    # -------- repo searches: the text index narrows the corpus first
-    # (candidates from trigrams, verified below against the live bytes), then
-    # ripgrep when installed, then the Python engine. A pattern with no
-    # literal run of three bytes has no trigrams and skips the index.
-    index_targets = None
-    if ref.kind == "repo" and query is not None:
-        index_targets = _index_candidates(
-            store, ws, ref, query, rxs, fixed=fixed, mode_all=mode_all, glob=glob, scope=scope
-        )
-        if index_targets is not None and not patterns:
-            # sym:Name alone: the answer is the definition sites themselves.
-            return _render_symbol_sites(store, ws, ref, ref_text, query, index_targets, cap=cap)
-
-    if index_targets is None and ref.kind == "repo" and _rg_available() and not (
-        query is not None and query.has_filters
-    ):
-        if scope:
-            scoped = ws.config.scopes.get(scope)
-            if not scoped:
-                raise RetrievalError(
-                    f"unknown scope {scope!r}; configured: {sorted(ws.config.scopes) or 'none'}"
-                )
-            roots = list(scoped)
-        else:
-            roots = [ref.path] if ref.path else []
-        for r in roots:
-            ws.confine(r, must_exist=True)  # workspace confinement still applies
-        rg_result = _rg_repo_search(
-            ws, roots, patterns, rxs, fixed=fixed, glob=glob
-        )
-        if rg_result is not None:
-            return _render_rg_search(
-                store, ws, ref, ref_text, patterns, rg_result,
-                mode_all=mode_all, context=context, cap=cap, rxs=rxs,
-            )
-        # else: fall through to the Python engine
-
-    skipped_binary = 0
-    engine_note = ""
-    oversized: list[str] = []
-    if index_targets is not None:
-        targets, considered, skipped_binary, engine_note, oversized = index_targets
-    elif ref.kind == "run":
-        targets, skipped_binary = _resolve_run_targets(store, ref, glob=glob)
-        considered = len(targets) + skipped_binary
-    elif ref.kind == "blob":
-        blob_id = store.resolve_id(ref.id or "", kinds=("blob",))
-        targets = [
-            SearchTarget(
-                label=f"blob:{short_id(blob_id)}", text=_stream_text(store, blob_id)
-            )
-        ]
-        considered = 1
-    elif ref.kind == "repo":
-        targets, considered, skipped_binary = _resolve_repo_targets(
-            store, ws, ref, glob=glob, scope=scope,
-            keep=(lambda rel: searchq.keep_path(rel, query)) if query is not None and query.has_filters else None,
-        )
-    else:
-        raise RetrievalError(f"cannot search reference kind {ref.kind!r}")
-
-    matches: list[SearchHit] = []
-    scanned_lines = 0
-    for target in targets:
-        scanned_lines += target.n_lines
-        if mode_all and not all(rx.search(target.text) for rx in rxs):
-            continue
-        # C-speed scan: finditer per pattern over the whole text; dedup to one
-        # record per line via the line-start offset. The LEFTMOST match on
-        # the line wins (rg submatch parity; ties break on pattern index),
-        # and its span rides the hit as 1-based [col_a, col_b) columns.
-        # Line numbers are resolved later, only for shown matches.
-        per_line: dict[int, tuple[int, int, int]] = {}  # start → (pi, a, b)
-        text = target.text
-        for pi, rx in enumerate(rxs):
-            # ``finditer`` yields matches in ascending start order, so the
-            # enclosing line start only ever moves forward: advance a cursor
-            # by one forward memchr per line actually crossed. The previous
-            # form asked ``text.rfind("\n", 0, m.start())`` per match, an
-            # O(offset) backward rescan each time — quadratic exactly when a
-            # file has few newlines to stop the scan. Measured on a 3.2 MB
-            # newline-free minified bundle (67,369 matches): 2811 ms in this
-            # loop before, 8 ms after. See tests/test_search_perf.py.
-            line_start = 0
-            next_nl = text.find("\n")
-            for m in rx.finditer(text):
-                start = m.start()
-                while next_nl != -1 and next_nl < start:
-                    line_start = next_nl + 1
-                    next_nl = text.find("\n", line_start)
-                prev = per_line.get(line_start)
-                if prev is None or (start, pi) < (prev[1], prev[0]):
-                    per_line[line_start] = (pi, start, m.end())
-        for line_start, (pi, a, b) in per_line.items():
-            matches.append(
-                SearchHit(
-                    target.label,
-                    line_start,
-                    pi,
-                    col_a=a - line_start + 1,
-                    col_b=b - line_start + 1,
-                )
-            )
-
-    matches.sort(key=lambda m: (m.target, m.line_start, m.pattern_index))
-    shown = matches[:cap]
-
-    by_label = {t.label: t for t in targets}
-    line_nos = _line_numbers(shown, by_label)
-    rows: list[RenderRow] = []
-    for hit in shown:
-        t = by_label[hit.target]
-        before, text_line, after = _hit_window(t, hit.line_start, context, ws.config.redaction)
-        rows.append(
-            RenderRow(
-                target=hit.target,
-                line_no=line_nos[(hit.target, hit.line_start)],
-                col_a=hit.col_a,
-                col_b=hit.col_b,
-                text=text_line,
-                before=before,
-                after=after,
-                contextual=bool(context),
-            )
-        )
-
-    capped = [t for t in targets if getattr(t, "capture", None) is not None]
-    if capped:
-        rows = [_capped_row(r, by_label[r.target].capture)
-                if getattr(by_label.get(r.target), "capture", None) is not None else r
-                for r in rows]
-    total = len(matches)
-    direct_note = ""
-    scanned_targets = len(targets)
-    telemetry_bytes = sum(len(t.text) for t in targets)
-    if oversized and considered <= DIRECT_SCAN_MAX_FILES:
-        # A file named on its own (or a small set): scanned directly, its
-        # real matches merged into the same rows, ordered and capped as one.
-        cut_short: list[str] = []
-        scanned_direct = 0
-        for rel in oversized:
-            if _sniff_binary(ws, rel):
-                skipped_binary += 1  # as the in-memory engines count it
-                continue
+        query = None
+        if ref.kind == "repo":
             try:
-                d_rows, d_total, d_lines, d_read, d_size = _scan_direct(
-                    ws, rel, rxs, mode_all=mode_all, context=context, cap=cap)
-            except OSError:
+                query = searchq.parse(list(patterns))
+            except searchq.QueryError as e:
+                raise RetrievalError(str(e)) from e
+            patterns = list(query.patterns)
+            if query.kind != "code":
+                return _search_history(store, ws, ref, ref_text, query, cap=cap)
+            if not patterns and not query.syms:
+                raise RetrievalError("at least one pattern is required (filters alone select nothing)")
+
+        # MULTILINE keeps ^/$ line-anchored now that matching runs whole-text.
+        flags = re.MULTILINE
+        if query is not None and query.case is False:
+            flags |= re.IGNORECASE
+        try:
+            rxs = [
+                re.compile(re.escape(p) if fixed else p, flags)
+                for p in patterns
+            ]
+        except re.error as e:
+            raise RetrievalError(f"invalid pattern: {e}") from e
+
+        # -------- repo searches: the text index narrows the corpus first
+        # (candidates from trigrams, verified below against the live bytes), then
+        # ripgrep when installed, then the Python engine. A pattern with no
+        # literal run of three bytes has no trigrams and skips the index.
+        index_targets = None
+        if ref.kind == "repo" and query is not None:
+            index_targets = _index_candidates(
+                store, ws, ref, query, rxs, fixed=fixed, mode_all=mode_all, glob=glob, scope=scope
+            )
+            if index_targets is not None and not patterns:
+                # sym:Name alone: the answer is the definition sites themselves.
+                return _render_symbol_sites(store, ws, ref, ref_text, query, index_targets, cap=cap)
+
+        if index_targets is None and ref.kind == "repo" and _rg_available() and not (
+            query is not None and query.has_filters
+        ):
+            if scope:
+                scoped = ws.config.scopes.get(scope)
+                if not scoped:
+                    raise RetrievalError(
+                        f"unknown scope {scope!r}; configured: {sorted(ws.config.scopes) or 'none'}"
+                    )
+                roots = list(scoped)
+            else:
+                roots = [ref.path] if ref.path else []
+            for r in roots:
+                ws.confine(r, must_exist=True)  # workspace confinement still applies
+            rg_result = _rg_repo_search(
+                ws, roots, patterns, rxs, fixed=fixed, glob=glob
+            )
+            if rg_result is not None:
+                return _render_rg_search(
+                    store, ws, ref, ref_text, patterns, rg_result,
+                    mode_all=mode_all, context=context, cap=cap, rxs=rxs,
+                )
+            # else: fall through to the Python engine
+
+        skipped_binary = 0
+        engine_note = ""
+        oversized: list[str] = []
+        if index_targets is not None:
+            targets, considered, skipped_binary, engine_note, oversized = index_targets
+        elif ref.kind == "run":
+            targets, skipped_binary = _resolve_run_targets(store, ref, glob=glob)
+            considered = len(targets) + skipped_binary
+        elif ref.kind == "blob":
+            blob_id = store.resolve_id(ref.id or "", kinds=("blob",))
+            targets = [
+                SearchTarget(
+                    label=f"blob:{short_id(blob_id)}", text=_stream_text(store, blob_id)
+                )
+            ]
+            considered = 1
+        elif ref.kind == "repo":
+            targets, considered, skipped_binary = _resolve_repo_targets(
+                store, ws, ref, glob=glob, scope=scope,
+                keep=(lambda rel: searchq.keep_path(rel, query)) if query is not None and query.has_filters else None,
+            )
+        else:
+            raise RetrievalError(f"cannot search reference kind {ref.kind!r}")
+
+        matches: list[SearchHit] = []
+        scanned_lines = 0
+        for target in targets:
+            scanned_lines += target.n_lines
+            if mode_all and not all(rx.search(target.text) for rx in rxs):
                 continue
-            rows.extend(d_rows)
-            total += d_total
-            scanned_lines += d_lines
-            scanned_targets += 1
-            scanned_direct += 1
-            telemetry_bytes += d_read
-            if d_read < d_size:
-                cut_short.append(f"{rel} (first {fmt_int(d_read)} of {fmt_int(d_size)} bytes)")
-        rows.sort(key=lambda r: (r.target, r.line_no))
-        del rows[cap:]
-        direct_note = ((f" · {scanned_direct} over the 1 MiB index limit scanned directly"
-                        if scanned_direct else "")
-                       + (f"; stopped early: {', '.join(cut_short)}" if cut_short else ""))
-    elif oversized:
-        names = ", ".join(oversized[:5]) + (f", … {len(oversized) - 5} more"
-                                            if len(oversized) > 5 else "")
-        direct_note = (f"\n  {len(oversized)} files over the 1 MiB index limit were not "
-                       f"searched: {names} (name one to search it: "
-                       "ctx search repo:<file> PATTERN)")
-    if engine_note:
-        scanned = (
-            f"  scanned: {fmt_int(scanned_targets)} of {fmt_int(considered)} targets · "
-            f"{fmt_int(scanned_lines)} lines · {engine_note}"
-            + (f" · {skipped_binary} binary skipped" if skipped_binary else "") + direct_note
+            # C-speed scan: finditer per pattern over the whole text; dedup to one
+            # record per line via the line-start offset. The LEFTMOST match on
+            # the line wins (rg submatch parity; ties break on pattern index),
+            # and its span rides the hit as 1-based [col_a, col_b) columns.
+            # Line numbers are resolved later, only for shown matches.
+            per_line: dict[int, tuple[int, int, int]] = {}  # start → (pi, a, b)
+            text = target.text
+            for pi, rx in enumerate(rxs):
+                # ``finditer`` yields matches in ascending start order, so the
+                # enclosing line start only ever moves forward: advance a cursor
+                # by one forward memchr per line actually crossed. The previous
+                # form asked ``text.rfind("\n", 0, m.start())`` per match, an
+                # O(offset) backward rescan each time — quadratic exactly when a
+                # file has few newlines to stop the scan. Measured on a 3.2 MB
+                # newline-free minified bundle (67,369 matches): 2811 ms in this
+                # loop before, 8 ms after. See tests/test_search_perf.py.
+                line_start = 0
+                next_nl = text.find("\n")
+                for m in rx.finditer(text):
+                    start = m.start()
+                    while next_nl != -1 and next_nl < start:
+                        line_start = next_nl + 1
+                        next_nl = text.find("\n", line_start)
+                    prev = per_line.get(line_start)
+                    if prev is None or (start, pi) < (prev[1], prev[0]):
+                        per_line[line_start] = (pi, start, m.end())
+            for line_start, (pi, a, b) in per_line.items():
+                matches.append(
+                    SearchHit(
+                        target.label,
+                        line_start,
+                        pi,
+                        col_a=a - line_start + 1,
+                        col_b=b - line_start + 1,
+                    )
+                )
+
+        matches.sort(key=lambda m: (m.target, m.line_start, m.pattern_index))
+        shown = matches[:cap]
+
+        by_label = {t.label: t for t in targets}
+        line_nos = _line_numbers(shown, by_label)
+        rows: list[RenderRow] = []
+        for hit in shown:
+            t = by_label[hit.target]
+            before, text_line, after = _hit_window(t, hit.line_start, context, ws.config.redaction)
+            rows.append(
+                RenderRow(
+                    target=hit.target,
+                    line_no=line_nos[(hit.target, hit.line_start)],
+                    col_a=hit.col_a,
+                    col_b=hit.col_b,
+                    text=text_line,
+                    before=before,
+                    after=after,
+                    contextual=bool(context),
+                )
+            )
+
+        capped = [t for t in targets if getattr(t, "capture", None) is not None]
+        if capped:
+            rows = [_capped_row(r, by_label[r.target].capture)
+                    if getattr(by_label.get(r.target), "capture", None) is not None else r
+                    for r in rows]
+        total = len(matches)
+        direct_note = ""
+        scanned_targets = len(targets)
+        telemetry_bytes = sum(len(t.text) for t in targets)
+        if oversized and considered <= DIRECT_SCAN_MAX_FILES:
+            # A file named on its own (or a small set): scanned directly, its
+            # real matches merged into the same rows, ordered and capped as one.
+            cut_short: list[str] = []
+            scanned_direct = 0
+            for rel in oversized:
+                if _sniff_binary(ws, rel):
+                    skipped_binary += 1  # as the in-memory engines count it
+                    continue
+                try:
+                    d_rows, d_total, d_lines, d_read, d_size = _scan_direct(
+                        ws, rel, rxs, mode_all=mode_all, context=context, cap=cap)
+                except OSError:
+                    continue
+                rows.extend(d_rows)
+                total += d_total
+                scanned_lines += d_lines
+                scanned_targets += 1
+                scanned_direct += 1
+                telemetry_bytes += d_read
+                if d_read < d_size:
+                    cut_short.append(f"{rel} (first {fmt_int(d_read)} of {fmt_int(d_size)} bytes)")
+            rows.sort(key=lambda r: (r.target, r.line_no))
+            del rows[cap:]
+            direct_note = ((f" · {scanned_direct} over the 1 MiB index limit scanned directly"
+                            if scanned_direct else "")
+                           + (f"; stopped early: {', '.join(cut_short)}" if cut_short else ""))
+        elif oversized:
+            names = ", ".join(oversized[:5]) + (f", … {len(oversized) - 5} more"
+                                                if len(oversized) > 5 else "")
+            direct_note = (f"\n  {len(oversized)} files over the 1 MiB index limit were not "
+                           f"searched: {names} (name one to search it: "
+                           "ctx search repo:<file> PATTERN)")
+        if engine_note:
+            scanned = (
+                f"  scanned: {fmt_int(scanned_targets)} of {fmt_int(considered)} targets · "
+                f"{fmt_int(scanned_lines)} lines · {engine_note}"
+                + (f" · {skipped_binary} binary skipped" if skipped_binary else "") + direct_note
+            )
+        else:
+            scanned = (
+                f"  scanned: {fmt_int(considered)} targets · {fmt_int(scanned_lines)} lines"
+                + (f" · {skipped_binary} binary skipped" if skipped_binary else "")
+            )
+        for t in capped:
+            cm = t.capture
+            scanned += (f"\n  capped: {t.label} searched {fmt_int(cm.head_bytes + cm.tail_bytes)} "
+                        f"stored of {fmt_int(cm.total_bytes)} bytes; not stored or searched: "
+                        f"{cm.gap_text()}; line numbers are the original stream's")
+        return _render_search(
+            store, ws, ref, ref_text, patterns, rows,
+            mode_all=mode_all,
+            total=total,
+            scanned=scanned,
+            cap=cap,
+            # Snapshot-on-read for repo evidence (SPEC §6.3) — only repo targets
+            # have a workspace file to pin.
+            snapshots=ref.kind == "repo",
+            telemetry_bytes=telemetry_bytes,
+            filters=query.describe() if query is not None else "",
         )
-    else:
-        scanned = (
-            f"  scanned: {fmt_int(considered)} targets · {fmt_int(scanned_lines)} lines"
-            + (f" · {skipped_binary} binary skipped" if skipped_binary else "")
-        )
-    for t in capped:
-        cm = t.capture
-        scanned += (f"\n  capped: {t.label} searched {fmt_int(cm.head_bytes + cm.tail_bytes)} "
-                    f"stored of {fmt_int(cm.total_bytes)} bytes; not stored or searched: "
-                    f"{cm.gap_text()}; line numbers are the original stream's")
-    return _render_search(
-        store, ws, ref, ref_text, patterns, rows,
-        mode_all=mode_all,
-        total=total,
-        scanned=scanned,
-        cap=cap,
-        # Snapshot-on-read for repo evidence (SPEC §6.3) — only repo targets
-        # have a workspace file to pin.
-        snapshots=ref.kind == "repo",
-        telemetry_bytes=telemetry_bytes,
-        filters=query.describe() if query is not None else "",
-    )
 
 
 def _index_candidates(

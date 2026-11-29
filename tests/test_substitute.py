@@ -206,9 +206,13 @@ def test_native_grep_capped_not_denied_when_off(tmp_path):
 
 def test_wrap_removes_native_search_by_default(tmp_path):
     from ctx.wrap import _with_collapse_tool_removal
-    # default posture → Grep/Glob removed from the surface, no config needed
+    # default posture → Grep/Glob removed as a single comma-joined arg so variadic
+    # --disallowedTools never swallows a positional prompt
     out = _with_collapse_tool_removal(["-p", "do it"], tmp_path)
-    assert out[:3] == ["--disallowedTools", "Grep", "Glob"]
+    assert out[:2] == ["--disallowedTools", "Grep,Glob"]
+    assert _with_collapse_tool_removal(["--disallowedTools=Bash", "-p", "x"], tmp_path) == [
+        "--disallowedTools=Bash", "-p", "x"
+    ]
     # break-glass off → untouched
     (tmp_path / "ctx.toml").write_text(
         'version = 1\n[guard]\ncollapse = false\n', encoding="utf-8")

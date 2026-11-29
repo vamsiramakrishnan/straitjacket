@@ -506,7 +506,10 @@ def mcp_server_specs(ws_root: Path | str, *, user_scope: bool = True,
             servers = _toml_doc(cpath).get("mcp_servers")
             if isinstance(servers, dict):
                 raw += [(n, c, "codex", "user", str(cpath)) for n, c in servers.items()]
-    approval = claude_project_approval(root, e) if user_scope else None
+    # Always resolve project approval status (even when user_scope=False) so
+    # callers that spawn servers never treat unchecked workspace configs as
+    # approved.
+    approval = claude_project_approval(root, e)
     out: list[ServerSpec] = []
     # Precedence is per HOST: a Cursor `remote1` must not hide Claude's.
     seen: set[tuple[str, str]] = set()
@@ -1472,16 +1475,32 @@ def host_basis(host: str, env: dict[str, str] | None = None) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------- MCP probe
+def _is_runnable_server(spec: ServerSpec) -> bool:
+    """True when a stdio MCP server is approved for execution.
+
+    User- and local-scope servers come from the operator's own config files and
+    are runnable unless explicitly disabled. Workspace-scoped servers (such as
+    ``.mcp.json``, ``.cursor/mcp.json``, ``.codex/config.toml``, and
+    ``.agents/plugins/*/mcp_config.json``) come from the repository and must be
+    explicitly approved (``spec.approved is True``) before ctx will spawn them.
+    """
+    if spec.transport != "stdio":
+        return False
+    if spec.scope == "workspace":
+        return spec.approved is True
+    return spec.approved is not False
+
+
 def _mcp_server_commands(ws_root: Path | str, *, user_scope: bool = False
                          ) -> dict[str, list[str]]:
-    """Map server name → argv for every stdio server in the WORKSPACE's host
-    configs. This feeds paths that spawn servers (probe, gateway) and paths
+    """Map server name → argv for every approved stdio server in the WORKSPACE's
+    host configs. This feeds paths that spawn servers (probe, gateway) and paths
     that write server definitions into the workspace (compile, prune,
     install-gateway), so user/local-scope servers are included only when a
-    caller asks explicitly: knowing a server exists never, by itself, starts
-    or copies it. Remote (url) servers have no argv. Fail-open."""
+    caller asks explicitly, and workspace servers must be explicitly approved.
+    Remote (url) servers have no argv. Fail-open."""
     return {s.name: s.argv for s in mcp_server_specs(ws_root, user_scope=user_scope)
-            if s.transport == "stdio"}
+            if _is_runnable_server(s)}
 
 
 def servers_not_included(ws_root: Path | str) -> list[dict[str, str]]:
@@ -1639,7 +1658,7 @@ def probe_surface(ws_root: Path | str, *, timeout: float = 8.0,
     dirty = False
     specs: dict[str, ServerSpec] = {}
     for s in mcp_server_specs(ws_root, user_scope=explicit):
-        if s.transport == "stdio" and s.name not in specs:
+        if _is_runnable_server(s) and s.name not in specs:
             specs[s.name] = s
     entries = sorted((n, s.argv) for n, s in specs.items())
     now = time.time()

@@ -22,6 +22,8 @@ def ws(tmp_path):
     (root / ".claude" / "skills" / "reader").mkdir(parents=True)
     (root / ".claude" / "skills" / "reader" / "SKILL.md").write_text(
         "# Reader\nRead and search files locally.\n", encoding="utf-8")
+    (root / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enableAllProjectMcpServers": True}), encoding="utf-8")
     return root
 
 

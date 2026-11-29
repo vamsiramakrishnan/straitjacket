@@ -78,7 +78,7 @@ def _pytest_failures(text: str) -> dict[str, int] | None:
 
 def _fail_blocks(text: str) -> list[tuple[str, int]]:
     blocks: list[tuple[str, int]] = []
-    for i, ln in enumerate(text.splitlines(), start=1):
+    for i, ln in enumerate(index_lines(text), start=1):
         m = _FAIL_HEADER_RE.match(ln.strip())
         if m:
             blocks.append((m.group("nodeid").strip(), i))
@@ -238,7 +238,7 @@ def run_diff(store: Store, ws: Workspace, ref_a_text: str, ref_b_text: str) -> s
                 {ln for _n, ln in blocks}
                 | set((fails_b or {}).values())
                 | {
-                    i for i, ln in enumerate(text_b.splitlines(), start=1)
+                    i for i, ln in enumerate(index_lines(text_b), start=1)
                     if _BANNER_RE.match(ln.strip())
                 }
             )
@@ -262,8 +262,8 @@ def run_diff(store: Store, ws: Workspace, ref_a_text: str, ref_b_text: str) -> s
                 out.append(f"    … +{fmt_int(len(resolved) - _TOP)} more")
 
     # ---- template delta (bounded mining over both stdouts)
-    lines_a = text_a.splitlines()[:_MINE_CAP] if text_a else []
-    lines_b = text_b.splitlines()[:_MINE_CAP] if text_b else []
+    lines_a = index_lines(text_a)[:_MINE_CAP] if text_a else []
+    lines_b = index_lines(text_b)[:_MINE_CAP] if text_b else []
     # Multi-line secrets are located by block BEFORE lines are templated.
     from ctx.textutil import in_line_ranges, private_key_line_ranges
 
