@@ -240,19 +240,21 @@ def test_a_redirected_home_is_not_trusted(world, monkeypatch):
 
 
 # ------------------------------------------------------------------ items 5, 6
-@pytest.mark.parametrize("layer", ["user", "project", "local"])
-def test_claude_code_allow_layers_withdraw_the_outside_ask(world, layer):
+def test_claude_code_allow_layers_withdraw_the_outside_ask(world):
     rule = json.dumps({"permissions": {"allow": ["Bash(cat:*)"]}})
-    if layer == "user":
-        (world["cfg"] / "settings.json").write_text(rule)
-    else:
-        (world["ws"] / ".claude").mkdir()
-        name = "settings.json" if layer == "project" else "settings.local.json"
+    # Untrusted repo-local project/local layers must NOT withdraw outside-read asks.
+    (world["ws"] / ".claude").mkdir()
+    for name in ("settings.json", "settings.local.json"):
         (world["ws"] / ".claude" / name).write_text(rule)
+        assert _kind("claude-code", _run(world, "claude-code", "cat /etc/passwd")) == "ask"
+        (world["ws"] / ".claude" / name).unlink()
+    # Trusted user-layer allow rules withdraw outside-read asks (never secrets or devices).
+    (world["cfg"] / "settings.json").write_text(rule)
     assert _kind("claude-code", _run(world, "claude-code", "cat /etc/passwd")) == "pass"
     assert _kind("claude-code", _run(world, "claude-code", "cat /etc/passwd /etc/hosts")) == "pass"
     assert _kind("claude-code", _run(world, "claude-code", "cat /etc/passwd | head -3")) == "pass"
     assert _kind("claude-code", _run(world, "claude-code", "cat .env")) == "ask"
+    assert _kind("claude-code", _run(world, "claude-code", "cat /dev/zero")) == "ask"
     assert _kind("claude-code", _run(world, "claude-code", "tail /etc/passwd")) == "ask"
 
 

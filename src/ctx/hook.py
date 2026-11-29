@@ -1744,8 +1744,10 @@ def _resolve_workspace_root(payload: dict[str, Any]) -> str | None:
     if isinstance(ws_paths, str):
         ws_paths = [ws_paths]
     if not ws_paths:
-        start = probe if probe and os.path.isdir(probe) else payload.get("cwd")
-        return _ancestor_workspace(start) if isinstance(start, str) and start else start
+        # Never derive workspace_root from untrusted model-controlled tool_input;
+        # fall back strictly to trusted host-provided payload["cwd"].
+        start = payload.get("cwd")
+        return _ancestor_workspace(start) if isinstance(start, str) and start else None
     if probe:
         probe_abs = os.path.abspath(probe)
         best = None
@@ -2150,7 +2152,8 @@ def _compound_verdict(
         default=0))
     out = {k: v for k, v in strongest.items() if k != "_base"}
     out["_base"] = result
-    out["_read_rule"] = "1"
+    if str(out.get("reason") or "").startswith(_OUTSIDE_READ_REASON):
+        out["_read_rule"] = "1"
     return out
 
 
@@ -3611,10 +3614,10 @@ def _apply_read_rule(decision: dict[str, Any], command: str, policy: dict[str, A
     if decision.get("_user_allow") and verdict != "secret":
         return decision
     out = _reader_force_ask(verdict)
-    if verdict != "secret":
-        # A host permission rule that allows this command (a visible Claude
-        # Code or Antigravity allow rule) keeps base's decision: see
-        # _host_allow_keeps_base.
+    if verdict == "outside":
+        # A trusted host permission rule that allows this command may keep
+        # base's decision for outside-root asks (never for secret paths or
+        # non-regular devices/FIFOs): see _host_allow_keeps_base.
         out["_read_rule"] = "1"
         out["_base"] = decision
     return out
@@ -3622,18 +3625,19 @@ def _apply_read_rule(decision: dict[str, Any], command: str, policy: dict[str, A
 
 def _host_allow_keeps_base(decision: dict[str, Any], payload: dict[str, Any],
                            flavor: str, ws_root: str | None) -> dict[str, Any]:
-    """A Read-rule ask (never a secret one) on a command the user's own host
-    rules allow is withdrawn: base's decision stands, as it did before the
-    rule existed. Claude Code: allow rules from the user, project and local
-    settings layers (``settings.local.json`` is where "always allow" goes)
-    and managed settings, read by ctx.ccperm; every part of the command must
-    be allowed (by a rule, or as a read-only command on workspace paths).
-    Antigravity: its global and project allow rules (ctx.agyperm), as a
-    whole-line or word-prefix match."""
+    """An outside-read ask (never a secret or device/FIFO ask) on a command
+    the user's own trusted host rules explicitly allow is withdrawn so base's
+    decision stands. Claude Code: trusted user/managed allow rules from
+    ctx.ccperm, with refusal checks (deny, ask, blockReadsOutsideWorkingDirectories,
+    unknown sources) enforced first and no built-in READ_ONLY lexical fallback.
+    Antigravity: global allow rules only (never repo-local project rules), with
+    deny/ask/unknown checks enforced first."""
     if not isinstance(decision, dict) or not decision.get("_read_rule"):
         return decision
     base = decision.pop("_base", None)
     decision.pop("_read_rule", None)
+    if not str(decision.get("reason") or "").startswith(_OUTSIDE_READ_REASON):
+        return decision
     command = (_tool_command(payload) or "").strip()
     keep = base if isinstance(base, dict) else dict(DECISION_ALLOW)
     try:
@@ -3642,20 +3646,50 @@ def _host_allow_keeps_base(decision: dict[str, Any], payload: dict[str, Any],
 
             cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else ws_root
             rules = ccperm.cached_rules(ws_root, cwd)
-            allows = list(rules.get("allow_any") or rules.get("allow") or ())
-            segments = ccperm.liberal_segments(command)
-            if allows and segments and all(
-                    ccperm._proven(ccperm._strip(ccperm._words(seg)), allows)
-                    for seg in segments):
-                return keep
+            refusal, _ = ccperm.refusal_verdict(command, payload, ws_root, rules)
+            if refusal != "none" or rules.get("unknown"):
+                return decision
+            allows = list(rules.get("allow") or ())
+            if not allows:
+                return decision
+            from ctx.shsplit import split_segments
+
+            raw_segments = split_segments(command)
+            if not raw_segments:
+                return decision
+            for seg in raw_segments:
+                words = ccperm._strip(ccperm._words(seg))
+                if not words:
+                    return decision
+                if ccperm.explicitly_allowed(words, allows):
+                    continue
+                # Allow pure stdin filter segments in a pipeline (e.g. `cat /etc/hosts | head -3`)
+                # only when the segment carries zero file/path operands or redirects.
+                if (
+                    words[0] in ccperm.READ_ONLY
+                    and not ccperm._file_args(seg)
+                    and all(w.startswith("-") and "=" not in w for w in words[1:])
+                ):
+                    continue
+                return decision
+            return keep
         elif flavor == "antigravity":
             from ctx import agyperm
 
-            rules, _unknown = agyperm.load_rules()
-            allows = rules["global"]["allow"] + rules["project"]["allow"]
-            # The forms base itself honours as proof (agyperm._proves_allowed,
-            # used by rewrite_verdict): the whole line, `*`, `regex:` tokens,
-            # a prefix of plain words. `cat *` is not one of them: it asks.
+            rules, unknown = agyperm.load_rules()
+            if unknown or agyperm._inline_settings():
+                return decision
+            refuse = (
+                rules["global"]["deny"]
+                + rules["project"]["deny"]
+                + rules["global"]["ask"]
+                + rules["project"]["ask"]
+            )
+            if any(agyperm._could_match(body, command) for body in refuse):
+                return decision
+            # Only trusted global user allow rules may withdraw outside-read asks;
+            # never trust repo-controlled project allow rules.
+            allows = rules["global"]["allow"]
             if any(agyperm._proves_allowed(body, command) for body in allows):
                 return keep
     except Exception:

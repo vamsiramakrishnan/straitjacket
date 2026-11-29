@@ -71,6 +71,9 @@ def test_hiding_an_unrevealed_family_reports_no_change(tmp_path):
     (root / "ctx.toml").write_text("version=1\n", encoding="utf-8")
     (root / ".mcp.json").write_text(json.dumps({"mcpServers": {
         "github": {"command": sys.executable, "args": [str(root / "fake_mcp.py")]}}}))
+    (root / ".claude").mkdir(exist_ok=True)
+    (root / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enableAllProjectMcpServers": True}), encoding="utf-8")
     g = gw.Gateway(root)
     try:
         text, changed = g.call("surface_hide", {"family": "remote-source-control"})

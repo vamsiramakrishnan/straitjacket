@@ -58,6 +58,19 @@ def _event(root: Path, state: dict, kind: str, **data) -> None:
             _write(root / "state.json", state)
 
 
+def _subprocess_env() -> dict[str, str]:
+    """Build subprocess env keeping ``ctx`` importable under ``python -P``."""
+    import ctx as _ctx_pkg
+
+    env = dict(os.environ)
+    pkg_parent = str(Path(_ctx_pkg.__file__).resolve().parent.parent)
+    existing = env.get("PYTHONPATH", "")
+    parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+    if pkg_parent not in parts:
+        env["PYTHONPATH"] = os.pathsep.join([pkg_parent, *parts]) if parts else pkg_parent
+    return env
+
+
 def launch(workspace: Path, task_id: str, prompt: str, *, model: str,
            mode: str = "plan", conversation: str = "", timeout: float = 300,
            session_root: Path | None = None) -> dict:
@@ -78,7 +91,7 @@ def launch(workspace: Path, task_id: str, prompt: str, *, model: str,
         with (root / "supervisor.log").open("ab") as log:
             supervisor = subprocess.Popen([sys.executable, "-P", "-m", "ctx.collab_sessions", str(root)],
                              cwd=workspace, stdin=subprocess.DEVNULL, stdout=log,
-                             stderr=log, start_new_session=True)
+                             stderr=log, start_new_session=True, env=_subprocess_env())
             (root / "supervisor.pid").write_text(str(supervisor.pid))
     except OSError as exc:
         state.update(status="failed", error=str(exc))
@@ -100,7 +113,9 @@ def result_status(result: dict | None, returncode: int) -> str:
         return "failed"
     if not result or result.get("denied_actions") or result.get("is_error"):
         return "blocked"
-    response = result.get("response", result.get("result", ""))
+    response = result.get("response")
+    if response is None:
+        response = result.get("result")
     return "completed" if response and result.get("status", "SUCCESS") == "SUCCESS" else "blocked"
 
 
@@ -120,12 +135,19 @@ def recover(root: Path) -> dict:
                     continue
                 if isinstance(row, dict) and _native_result(row):
                     result = _native_result(row)
-        if result and result.get("conversation_id") == state.get("conversation_id"):
-            _write(root / "result.json", result)
-            (root / "response.md").write_text(result.get("response", ""))
-            state.update(status=result_status(result, 0), usage=result.get("usage", {}))
-            if state["status"] == "completed":
-                _event(root, state, "reconciled", status=state["status"])
+        if result:
+            native_id = result.get("conversation_id") or result.get("session_id")
+            if native_id and not state.get("conversation_id"):
+                state["conversation_id"] = native_id
+            if native_id == state.get("conversation_id"):
+                _write(root / "result.json", result)
+                resp_text = result.get("response")
+                if resp_text is None:
+                    resp_text = result.get("result")
+                (root / "response.md").write_text("" if resp_text is None else str(resp_text))
+                state.update(status=result_status(result, 0), usage=result.get("usage", {}))
+                if state["status"] == "completed":
+                    _event(root, state, "reconciled", status=state["status"])
         return state
 
 
@@ -196,11 +218,18 @@ def worker(root: Path) -> None:
                             native = _native_result(row)
                             if native is not None:
                                 native_id = native.get("conversation_id") or native.get("session_id")
+                                if native_id and not state.get("conversation_id"):
+                                    if request["conversation"] and native_id != request["conversation"]:
+                                        raise ValueError("agy resumed a different conversation")
+                                    state["conversation_id"] = native_id
                                 if native_id != state.get("conversation_id"):
                                     raise ValueError("result belongs to a different conversation")
                                 result = native
                                 _write(root / "result.json", native)
-                                (root / "response.md").write_text(native.get("response", native.get("result", "")))
+                                resp_text = native.get("response")
+                                if resp_text is None:
+                                    resp_text = native.get("result")
+                                (root / "response.md").write_text("" if resp_text is None else str(resp_text))
                             step = row.get("step_update", {})
                             update = (row.get("event", row.get("type")), step.get("step_index"), step.get("state"))
                             if native or update != last_update:

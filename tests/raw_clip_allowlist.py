@@ -44,8 +44,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("digest/moreprofs.py", "ctx.stdout.text[:4000]"): "detection probe, never rendered",
     ("digest/pytestprof.py", "text[:4000]"): "detection probe, never rendered",
     ("rundiff.py", "text[:4000]"): "detection probe, never rendered",
-    ("rundiff.py", "text_a.splitlines()[:_MINE_CAP]"): "list of lines to mine (count cap)",
-    ("rundiff.py", "text_b.splitlines()[:_MINE_CAP]"): "list of lines to mine (count cap)",
     ("jobs.py", "head_text.splitlines()[:head]"): "list of lines; each is clipped by _clip (clip_redacting)",
     ("commands/view.py", "out[:_MAX_NEXT]"): "list of next-commands (count cap)",
     ("commands/view.py", "raw[:SUBS_EXCERPT_LINES]"): "list of lines (count cap); each through clean_text (clip_redacting)",

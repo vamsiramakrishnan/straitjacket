@@ -22,7 +22,7 @@ from .common import (
     _parse,
     _peek_blob,
     _read_bytes_range,
-    _route_workspace,
+    _routed_workspace,
     blob_reader,
     edge_masked_bytes,
 )
@@ -298,11 +298,8 @@ def _edge_masked_lines(data: bytes, all_lines: list[str], a: int, b: int, policy
 
 def get(store: Store, ws: Workspace, ref_text: str, selector: "Selector") -> str:
     """Exact bounded slice; see :func:`_get`. Range edges and clips honour
-    the workspace's redaction policy."""
-    from ctx.textutil import redaction_scope
-
-    with redaction_scope(ws.config.redaction):
-        return _get(store, ws, ref_text, selector)
+    the target workspace's redaction policy."""
+    return _get(store, ws, ref_text, selector)
 
 
 def _get(
@@ -313,8 +310,21 @@ def _get(
 ) -> str:
     """Exact bounded slice with provenance. Oversized requests return a
     bounded preview plus continuation coordinates (never silent flooding)."""
+    from ctx.textutil import redaction_scope
+
     ref = _parse(ref_text)
-    store, ws = _route_workspace(store, ws, ref)
+    with _routed_workspace(store, ws, ref) as (routed_store, routed_ws):
+        with redaction_scope(routed_ws.config.redaction):
+            return _get_routed(routed_store, routed_ws, ref, ref_text, selector)
+
+
+def _get_routed(
+    store: Store,
+    ws: Workspace,
+    ref: Any,
+    ref_text: str,
+    selector: Selector,
+) -> str:
     budget = ws.config.budgets
     eff_rtok = _effective_result_tokens(ws, budget)
 

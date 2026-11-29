@@ -77,8 +77,10 @@ import json
 import os
 import re
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable
+import tempfile
+from typing import Any, Iterable, Iterator
 
 from ctx.sessiondir import session_reads_path
 from ctx.taskledger import INBOX_NOTE_CHARS, LedgerError, check_address
@@ -275,6 +277,30 @@ def _sanitize_note(note: str | None) -> str:
     return clip_redacting(flat, INBOX_NOTE_CHARS)
 
 
+@contextmanager
+def _relay_lock(path: Path) -> Iterator[None]:
+    """Acquire an exclusive advisory lock on a stable sidecar lock file.
+
+    Locking ``relay.jsonl`` directly races with compaction's ``os.replace``: a
+    waiting writer would wake on the unlinked old inode and silently lose its
+    append. Locking a never-replaced ``relay.jsonl.lock`` sidecar serializes
+    appends and compactions against the live directory entry.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        try:
+            import fcntl
+
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except ImportError:
+            pass
+        yield
+    finally:
+        os.close(lock_fd)
+
+
 def append(workspace_root: Path | str, row: dict[str, Any]) -> dict[str, Any]:
     """Validate and append one row under an exclusive lock.
 
@@ -287,27 +313,21 @@ def append(workspace_root: Path | str, row: dict[str, Any]) -> dict[str, Any]:
     stored = dict(row)
     stored.setdefault("ts", time.time())
     path = relay_path(workspace_root)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = (json.dumps(stored, sort_keys=True) + "\n").encode("utf-8")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
-    try:
+    with _relay_lock(path):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        except ImportError:
-            pass
-        size = os.lseek(fd, 0, os.SEEK_END)
-        if size > 0:
-            os.lseek(fd, size - 1, os.SEEK_SET)
-            if os.read(fd, 1) != b"\n":
-                payload = b"\n" + payload
-        os.lseek(fd, 0, os.SEEK_END)
-        written = 0
-        while written < len(payload):
-            written += os.write(fd, payload[written:])
-    finally:
-        os.close(fd)
+            size = os.lseek(fd, 0, os.SEEK_END)
+            if size > 0:
+                os.lseek(fd, size - 1, os.SEEK_SET)
+                if os.read(fd, 1) != b"\n":
+                    payload = b"\n" + payload
+            os.lseek(fd, 0, os.SEEK_END)
+            written = 0
+            while written < len(payload):
+                written += os.write(fd, payload[written:])
+        finally:
+            os.close(fd)
     return stored
 
 
@@ -748,23 +768,13 @@ def gc(workspace_root: Path | str, *, keep_seconds: float = 7 * 24 * 3600) -> in
 
     A delivered or expired signal is history the store already holds through
     its ref; the relay is a queue, not an archive. Returns the number of rows
-    dropped. Rewrite-in-place under the same lock, so a concurrent append
-    cannot be lost.
+    dropped. Rewrite-in-place under the same sidecar lock, so a concurrent
+    append cannot be lost.
     """
     now = time.time()
     path = relay_path(workspace_root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        try:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        except ImportError:
-            pass
+    with _relay_lock(path):
         return _compact_locked(workspace_root, path, now, keep_seconds)
-    finally:
-        os.close(fd)
 
 
 def _compact_locked(
@@ -799,9 +809,27 @@ def _compact_locked(
     dropped = len(rows) - len(keep)
     if not dropped:
         return 0
-    tmp = path.with_suffix(".jsonl.tmp")
-    tmp.write_text(
-        "".join(json.dumps(r, sort_keys=True) + "\n" for r in keep), encoding="utf-8"
-    )
-    os.replace(tmp, path)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write("".join(json.dumps(r, sort_keys=True) + "\n" for r in keep))
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     return dropped

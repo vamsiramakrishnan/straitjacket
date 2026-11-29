@@ -275,9 +275,30 @@ class PersistentWorktree:
         return hashlib.sha256(head + patch + bytes(extra)).hexdigest()
 
     def capture(self, targets):
-        names = self.git("diff", "--name-only", "-z", "HEAD")
-        changed = tuple(p.decode("utf-8") for p in names.split(b"\0") if p)
+        from ctx.sessiondir import LEDGER_DIR_NAME
+
+        names = self.git("diff", "--name-only", "-z", "HEAD", "--", ".", ":(exclude)" + LEDGER_DIR_NAME)
+        tracked = [p.decode("utf-8") for p in names.split(b"\0") if p]
+        untracked_raw = self.git("ls-files", "--others", "--exclude-standard", "-z")
+        untracked: list[str] = []
+        for raw in untracked_raw.split(b"\0"):
+            if not raw:
+                continue
+            rel = raw.decode("utf-8")
+            if rel == LEDGER_DIR_NAME or rel.startswith(LEDGER_DIR_NAME + "/"):
+                continue
+            path = self.path / rel
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > self.output_bytes:
+                raise WorktreeIsolationError("unsupported untracked worktree entry")
+            untracked.append(rel)
+        changed = tuple(dict.fromkeys([*tracked, *untracked]))
         if not all("." in targets or _path_allowed(p, tuple(targets)) for p in changed):
             raise WorktreeIsolationError("patch changes files outside the declared targets")
-        data = self.git("diff", "--binary", "--full-index", "HEAD")
+        if untracked:
+            self.git("add", "-N", "--", *untracked)
+        try:
+            data = self.git("diff", "--binary", "--full-index", "HEAD", "--", ".", ":(exclude)" + LEDGER_DIR_NAME)
+        finally:
+            if untracked:
+                self.git("reset", "-q", "--", *untracked)
         return WorktreePatch(data, changed)

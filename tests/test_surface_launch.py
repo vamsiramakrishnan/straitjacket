@@ -247,6 +247,7 @@ def gw_ws(ws, monkeypatch):
     (ws / ".mcp.json").write_text(json.dumps({"mcpServers": {
         "files": {"command": sys.executable, "args": [str(fake)],
                   "env": {"FS_TOKEN": "${MY_SECRET}"}, "cwd": str(sub)}}}))
+    _approve(ws)
     monkeypatch.setenv("MY_SECRET", SECRET)
     monkeypatch.setenv("EXPECT", SECRET)
     return ws

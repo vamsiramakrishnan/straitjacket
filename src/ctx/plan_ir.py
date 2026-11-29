@@ -196,6 +196,13 @@ def parse_plan(text_or_doc: str | dict[str, Any]) -> EvidencePlan:
         if not isinstance(args, dict):
             raise PlanError(f"plan.steps[{i}].args must be an object")
         cap = raw.get("cap")
+        parsed_cap: int | None = None
+        if cap is not None:
+            if isinstance(cap, bool) or not isinstance(cap, int):
+                raise PlanError(
+                    f"plan.steps[{i}].cap must be an integer, got {type(cap).__name__}"
+                )
+            parsed_cap = cap
         steps.append(
             PlanStep(
                 id=str(raw.get("id") or ""),
@@ -204,7 +211,7 @@ def parse_plan(text_or_doc: str | dict[str, Any]) -> EvidencePlan:
                 input=(str(raw["input"]) if raw.get("input") is not None else None),
                 after=tuple(str(a) for a in after),
                 foreach=(str(raw["foreach"]) if raw.get("foreach") is not None else None),
-                cap=(int(cap) if cap is not None else None),
+                cap=parsed_cap,
                 when=(str(raw["when"]) if raw.get("when") is not None else None),
                 on_error=str(raw.get("on_error") or "skip_dependents"),
                 on_missing=(
@@ -215,8 +222,20 @@ def parse_plan(text_or_doc: str | dict[str, Any]) -> EvidencePlan:
     emit = doc.get("emit") or {}
     if not isinstance(emit, dict):
         raise PlanError("plan.emit must be an object")
-    rank_by = emit.get("rank_by") or list(DEFAULT_RANK_BY)
-    sections = emit.get("sections") or list(DEFAULT_SECTIONS)
+    raw_rank_by = emit.get("rank_by")
+    if raw_rank_by is None:
+        rank_by = list(DEFAULT_RANK_BY)
+    elif not isinstance(raw_rank_by, list) or not all(isinstance(k, str) for k in raw_rank_by):
+        raise PlanError("plan.emit.rank_by must be a list of strings")
+    else:
+        rank_by = raw_rank_by or list(DEFAULT_RANK_BY)
+    raw_sections = emit.get("sections")
+    if raw_sections is None:
+        sections = list(DEFAULT_SECTIONS)
+    elif not isinstance(raw_sections, list) or not all(isinstance(s, str) for s in raw_sections):
+        raise PlanError("plan.emit.sections must be a list of strings")
+    else:
+        sections = raw_sections or list(DEFAULT_SECTIONS)
     raw_requires = objective.get("requires") or []
     requires: tuple[dict[str, Any], ...] = ()
     if isinstance(raw_requires, list):

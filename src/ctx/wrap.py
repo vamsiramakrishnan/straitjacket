@@ -187,9 +187,12 @@ def _with_collapse_tool_removal(agent_args: list[str], workspace_root: Path) -> 
     tools so search is forced onto the doors the harness controls — Bash grep
     (transparently substituted) or the ctx verbs (already collapsed). No-op
     unless collapse is enabled, or if the caller already set --disallowedTools."""
-    if "--disallowedTools" in agent_args or not _collapse_enabled(workspace_root):
+    if (
+        any(a == "--disallowedTools" or a.startswith("--disallowedTools=") for a in agent_args)
+        or not _collapse_enabled(workspace_root)
+    ):
         return agent_args
-    return ["--disallowedTools", *_NATIVE_SEARCH_TOOLS, *agent_args]
+    return ["--disallowedTools", ",".join(_NATIVE_SEARCH_TOOLS), *agent_args]
 
 
 #: The tool surface of a headless coding run. Measured on this host: the

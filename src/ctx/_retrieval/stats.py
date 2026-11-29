@@ -14,7 +14,7 @@ from ctx.textutil import (
 )
 from ctx.workspace import Workspace
 
-from .common import RetrievalError, _emit, _parse, _route_workspace
+from .common import RetrievalError, _emit, _parse, _routed_workspace
 
 _LANG_BY_EXT = {
     ".py": "python", ".ts": "typescript", ".tsx": "typescript", ".js": "javascript",
@@ -112,8 +112,17 @@ def _stats_outline(store: Store, ws: Workspace, rel: str) -> str:
 
 
 def stats(store: Store, ws: Workspace, ref_text: str, *, scope: str | None = None) -> str:
+    from ctx.textutil import redaction_scope
+
     ref = _parse(ref_text)
-    store, ws = _route_workspace(store, ws, ref)
+    with _routed_workspace(store, ws, ref) as (routed_store, routed_ws):
+        with redaction_scope(routed_ws.config.redaction):
+            return _stats_routed(routed_store, routed_ws, ref, scope=scope)
+
+
+def _stats_routed(
+    store: Store, ws: Workspace, ref, *, scope: str | None = None
+) -> str:
     budget = ws.config.budgets
     out: list[str] = []
 

@@ -28,6 +28,7 @@ REQUIRED_FILES = {
     "ctx/data/native-hooks/omp.mjs",
     "ctx/data/native-hooks/opencode.mjs",
     "ctx/data/native-hooks/dsh.mjs",
+    "ctx/_prompt_safety.py",
     "ctx/acp.py",
     "ctx/containers.py",
     "ctx/deliverables.py",

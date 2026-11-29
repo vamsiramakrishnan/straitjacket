@@ -6,6 +6,69 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-11-28 (PyPI release)
+
+Install this release with `python -m pip install 'ctx-harness==0.6.1'`.
+Python version ordering places the previously published 0.44.0 above 0.6.1.
+
+- **Security — workspace MCP approval & gateway snapshot hardening** (`ctx.surface`,
+  `ctx.surface_gateway`): `mcp_server_specs()` now always resolves project
+  approval status even when `user_scope=False`; `probe_surface()`,
+  `_mcp_server_commands()`, and `gateway_backend_specs()` refuse to execute
+  unapproved workspace-scoped `stdio` MCP servers (`.mcp.json`,
+  `.cursor/mcp.json`, `.codex/config.toml`, `.agents/plugins/*/mcp_config.json`,
+  or explicitly disabled project entries). Gateway snapshot entries in
+  `.ctx-surface/backends.json` now require exact full-`argv` parity with an
+  approved live server before inheriting live `env` / `cwd` and ignore
+  snapshot-injected `env` / `cwd` overrides.
+- **Security — prompt-injection boundary isolation** (`ctx._prompt_safety`,
+  `ctx.digest.decision_client`, `ctx.orchestrator`, `ctx.agent`, `ctx.collab`):
+  untrusted commands, intents, candidate excerpts, worker
+  tasks/goals/checkpoints/inbox notes/continuations, coordinator task inputs,
+  collab handoff goals/steps, and `<context-pack>` payloads are redaction-safely
+  bounded, delimiter-escaped against tag breakout, wrapped in explicit
+  untrusted-data tags, and followed by Sandwich Defense instruction trailers.
+  `DecisionClient.score()` also validates response keys strictly against the
+  allowlisted candidate IDs.
+- **Security — shell guard & workspace-root hardening** (`ctx.shsplit`,
+  `ctx.hook`, `ctx.ccperm`): `${...}` parameter expansion scanning is now
+  quote-, escape-, and brace-nesting-aware (rejecting embedded command
+  substitutions and preventing quoted `}` from smuggling trailing commands).
+  `_resolve_workspace_root()` no longer falls back to model-controlled
+  `tool_input` paths when `workspacePaths` is absent. `_host_allow_keeps_base()`
+  never withdraws device/FIFO (`_NOT_FILE_READ_REASON`) prompts, enforces
+  refusal/deny/ask/`blockReadsOutsideWorkingDirectories` checks first, drops the
+  built-in `READ_ONLY` lexical fallback, and trusts only user/managed (Claude
+  Code) and global (Antigravity) allow rules rather than repo-committed project
+  rules.
+- **Reliability — subprocess, worktree, collab & SQLite lifecycle**
+  (`ctx.surface_gateway`, `ctx.lsp_service`, `ctx.lsp`, `ctx._retrieval`,
+  `ctx.worktree_isolation`, `ctx.collab_sessions`, `ctx.wrap`, `ctx.rundiff`):
+  `MCPBackend.close()` and `lsp_service.request()` startup-timeout cleanup now
+  close stdio pipes, wait after `SIGTERM`, escalate to `SIGKILL` + reap on
+  timeout, and clear abandoned handles. `lsp_service.request()` and
+  `collab_sessions.launch()` propagate the imported `ctx` package root in
+  `PYTHONPATH` alongside `-P` so runfiles/non-site-packages layouts resolve
+  cleanly. `lsp.symbol_position()` and cross-workspace `_routed_workspace()`
+  always close `Store` handles in `finally`, with `_routed_workspace()` passing
+  the target workspace's `retention_days` and entering
+  `redaction_scope(target.config.redaction)`. `PersistentWorktree.capture()`
+  now validates, confines, and includes newly created untracked files in
+  captured diffs. `collab_sessions.worker()` and `recover()` record nested
+  result `conversation_id`s and coalesce JSON `null` responses safely.
+  `wrap._with_collapse_tool_removal()` passes comma-joined
+  `--disallowedTools Grep,Glob` and detects `--disallowedTools=`.
+  `rundiff` now indexes streams with strict newline `index_lines()` so bare `\r`
+  or Unicode line breaks never desynchronize failure spans or multi-line
+  private-key redaction ranges.
+- **Reliability — lock-safe relay compaction & strict plan parsing** (`ctx.relay`,
+  `ctx.plan_ir`): `relay.append()` and `relay.gc()` now serialize on a stable
+  sidecar lock file (`relay.jsonl.lock`) and compact via unique `NamedTemporaryFile`
+  + `fsync` + `os.replace`, preventing lost appends across inode replacement.
+  `plan_ir.parse_plan()` strictly validates `cap` (rejecting booleans, floats,
+  and non-integers) and `emit.rank_by` / `emit.sections` (requiring lists of
+  strings) with `PlanError`.
+
 ## [0.6.0] - 2026-11-28 (PyPI release)
 
 Install this release with `python -m pip install 'ctx-harness==0.6.0'`.

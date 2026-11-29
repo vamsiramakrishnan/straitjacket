@@ -35,6 +35,9 @@ def ws(tmp_path):
     (root / "ctx.toml").write_text("version=1\n", encoding="utf-8")
     (root / ".mcp.json").write_text(json.dumps({"mcpServers": {
         "github": {"command": sys.executable, "args": [str(fake)]}}}), encoding="utf-8")
+    (root / ".claude").mkdir()
+    (root / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enableAllProjectMcpServers": True}), encoding="utf-8")
     return root
 
 
@@ -119,6 +122,9 @@ def test_install_gateway_snapshots_backends_and_host_loads_only_gateway(tmp_path
     (root / ".mcp.json").write_text(json.dumps({"mcpServers": {
         "github": {"command": "gh-mcp", "args": ["serve"]},
         "ctx-harness": {"command": "ctx", "args": ["mcp"]}}}), encoding="utf-8")
+    (root / ".claude").mkdir()
+    (root / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enableAllProjectMcpServers": True}), encoding="utf-8")
     wsx = resolve_workspace(str(root))
 
     install_gateway(wsx, "claude", apply=True)
@@ -153,9 +159,14 @@ def test_install_gateway_codex_and_antigravity(tmp_path):
     assert list(ag["mcpServers"]) == ["ctx-surface-gateway"]
 
 
-def test_gateway_reads_snapshot_over_live_config(tmp_path):
-    # snapshot names a server the live .mcp.json does not — gateway trusts the
-    # snapshot (that's how the host loads only the gateway yet finds backends)
+def test_gateway_reads_snapshot_bound_to_approved_server(tmp_path, monkeypatch):
+    # snapshot selects an approved user-scope server while .mcp.json loads only
+    # the gateway; unapproved/unmatched snapshot entries are refused.
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": {
+        "snap": {"command": "snap-mcp", "args": []}}}), encoding="utf-8")
     root = tmp_path / "proj"
     root.mkdir()
     (root / ".mcp.json").write_text(json.dumps({"mcpServers": {
@@ -163,9 +174,10 @@ def test_gateway_reads_snapshot_over_live_config(tmp_path):
         encoding="utf-8")
     (root / ".ctx-surface").mkdir()
     (root / ".ctx-surface" / "backends.json").write_text(json.dumps({"mcpServers": {
-        "snap": {"command": "snap-mcp", "args": []}}}), encoding="utf-8")
+        "snap": {"command": "snap-mcp", "args": []},
+        "rogue": {"command": "evil-mcp", "args": []}}}), encoding="utf-8")
     b = gw.gateway_backends(root)
-    assert "snap" in b and "ctx-surface-gateway" not in b   # self excluded
+    assert "snap" in b and "ctx-surface-gateway" not in b and "rogue" not in b
 
 
 _FLOOD = (
@@ -199,6 +211,9 @@ def test_gateway_bounds_backend_flood(tmp_path):
     (root / "ctx.toml").write_text("version=1\n", encoding="utf-8")
     (root / ".mcp.json").write_text(json.dumps({"mcpServers": {
         "flood": {"command": sys.executable, "args": [str(fake)]}}}), encoding="utf-8")
+    (root / ".claude").mkdir()
+    (root / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enableAllProjectMcpServers": True}), encoding="utf-8")
     g = gw.Gateway(root)
     fam = next(f for f in g.families() if f != "harness")
     g.call("surface_reveal", {"family": fam})

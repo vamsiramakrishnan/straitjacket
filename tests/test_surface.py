@@ -230,6 +230,9 @@ def test_probe_surface_expands_servers_to_tools(tmp_path):
     argv = _fake_mcp_server(tmp_path)
     (root / ".mcp.json").write_text(json.dumps({"mcpServers": {
         "fake": {"command": argv[0], "args": [argv[1]]}}}), encoding="utf-8")
+    (root / ".claude").mkdir()
+    (root / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enableAllProjectMcpServers": True}), encoding="utf-8")
     probed = surface.probe_surface(root, timeout=15)
     ids = {p.id for p in probed}
     assert "mcp.fake.delete_branch" in ids

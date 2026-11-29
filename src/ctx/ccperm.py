@@ -550,7 +550,14 @@ def _inside(arg: str) -> bool:
     return not (arg.startswith("/") or arg.startswith("~") or ".." in arg.split("/"))
 
 
-def _proven(words: list[str], allow: list[str]) -> bool:
+def explicitly_allowed(words: list[str], allow: list[str]) -> bool:
+    """True only when an explicit ``Bash(...)`` allow rule matches ``words``.
+
+    Unlike :func:`_proven`, never grants a fallback approval for built-in
+    ``READ_ONLY`` commands or lexical workspace paths.
+    """
+    if not words:
+        return False
     text = " ".join(words)
     for rule in allow:
         parsed = parse_rule(rule)
@@ -558,6 +565,12 @@ def _proven(words: list[str], allow: list[str]) -> bool:
             continue
         if bash_spec_matches(parsed[1], text):
             return True
+    return False
+
+
+def _proven(words: list[str], allow: list[str]) -> bool:
+    if explicitly_allowed(words, allow):
+        return True
     prog = words[0]
     inside = all(_inside(w) for w in words[1:] if not w.startswith("-"))
     if prog in READ_ONLY and inside:

@@ -580,7 +580,10 @@ def symbol_position(root: Path, rel: str, symbol: str) -> tuple[int, int] | None
 
     ws = resolve_workspace(str(root))
     store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
-    rows = skeleton_for(store, ws, rel).get("symbols") or []
+    try:
+        rows = skeleton_for(store, ws, rel).get("symbols") or []
+    finally:
+        store.close()
     want = symbol.split(".")
     for row in rows:
         dotted = ([row["scope"]] if row.get("scope") else []) + [row["name"]]

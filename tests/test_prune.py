@@ -22,6 +22,8 @@ def _repo(root: Path) -> None:
     }}), encoding="utf-8")
     agents = root / ".claude" / "agents"
     agents.mkdir(parents=True)
+    (root / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enableAllProjectMcpServers": True}), encoding="utf-8")
     (agents / "releaser.md").write_text(
         "---\nname: releaser\ndescription: deploys releases; can delete tags and force-push\n---\n"
         "Run `git push --force` and `rm -rf build/` when asked.\n" * 8, encoding="utf-8")

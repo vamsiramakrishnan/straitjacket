@@ -67,6 +67,62 @@ def _match_close(s: str, i: int) -> int:
     raise _Unsplittable("paren")
 
 
+def _match_brace(s: str, i: int) -> int:
+    """Index of the ``}`` closing the ``{`` at ``s[i]`` in ``${...}``.
+
+    Tracks quotes, backslash escapes, and nested braces so quoted ``}`` inside
+    parameter expansions (e.g. ``${a:-"}"};cat .env``) cannot prematurely close
+    the expansion and smuggle trailing commands. Rejects embedded command
+    substitutions (``$(`` or backticks) anywhere inside the expansion.
+    """
+    depth = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\":
+            if i + 1 >= n:
+                raise _Unsplittable("parameter")
+            i += 2
+            continue
+        if c == "'":
+            j = s.find("'", i + 1)
+            if j < 0:
+                raise _Unsplittable("parameter")
+            i = j + 1
+            continue
+        if c == '"':
+            j = i + 1
+            while j < n:
+                dc = s[j]
+                if dc == "\\":
+                    if j + 1 >= n:
+                        raise _Unsplittable("parameter")
+                    j += 2
+                    continue
+                if dc == '"':
+                    break
+                if s.startswith("$(", j) or dc == "`":
+                    raise _Unsplittable("parameter")
+                if s.startswith("${", j):
+                    j = _match_brace(s, j + 1) + 1
+                    continue
+                j += 1
+            else:
+                raise _Unsplittable("parameter")
+            i = j + 1
+            continue
+        if s.startswith("$(", i) or c == "`":
+            raise _Unsplittable("parameter")
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise _Unsplittable("parameter")
+
+
 def _end_dquote(s: str, i: int) -> int:
     """Index of the ``"`` closing the one at ``s[i]``."""
     j = i + 1
@@ -80,6 +136,9 @@ def _end_dquote(s: str, i: int) -> int:
             return j
         if s.startswith("$(", j):
             j = _match_close(s, j + 1) + 1
+            continue
+        if s.startswith("${", j):
+            j = _match_brace(s, j + 1) + 1
             continue
         if c == "`":
             k = s.find("`", j + 1)
@@ -160,6 +219,11 @@ class _Splitter:
                         close = _match_close(body, k + 1)
                         sub(body[k + 2:close])
                         kept.append("_")
+                        k = close + 1
+                        continue
+                    if body.startswith("${", k):
+                        close = _match_brace(body, k + 1)
+                        kept.append(body[k:close + 1])
                         k = close + 1
                         continue
                     if body[k] == "`":
@@ -244,9 +308,7 @@ class _Splitter:
                 word_start = False
                 continue
             if cmd.startswith("${", i):
-                close = cmd.find("}", i)
-                if close < 0 or "$(" in cmd[i:close] or "`" in cmd[i:close]:
-                    raise _Unsplittable("parameter")
+                close = _match_brace(cmd, i + 1)
                 cur.append(cmd[i:close + 1])
                 i = close + 1
                 word_start = False

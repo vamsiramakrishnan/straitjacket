@@ -91,6 +91,7 @@ def test_automatic_probe_passes_no_configured_env(ws, tmp_path):
     marker = tmp_path / "ws-started"
     (ws / ".mcp.json").write_text(json.dumps({"mcpServers": {"w": {
         "command": sys.executable, "args": [str(script), str(marker)], "env": {"X": "secret"}}}}))
+    _approve(ws)
     surface.preflight(ws, max_static_tokens=1)
     assert marker.read_text() == "started X=\n"
 
@@ -101,6 +102,7 @@ def test_failed_probe_is_remembered_by_automatic_callers(ws, tmp_path):
     count = tmp_path / "count"
     (ws / ".mcp.json").write_text(json.dumps({"mcpServers": {"bad": {
         "command": sys.executable, "args": [str(script), str(count)]}}}))
+    _approve(ws)
     surface.preflight(ws, max_static_tokens=1)
     surface.preflight(ws, max_static_tokens=1)
     assert count.read_text().count("x") == 1
@@ -318,6 +320,7 @@ def test_dotted_server_name_reveals_and_routes(ws, tmp_path):
     script.write_text(_DOT_MCP)
     (ws / ".mcp.json").write_text(json.dumps({"mcpServers": {"my.srv": {
         "command": sys.executable, "args": [str(script)]}}}))
+    _approve(ws)
     g = gw.Gateway(ws, persist=False)
     res, changed = g.call("surface_reveal", {"target": "mcp__my.srv__tool_1"})
     assert changed and "mcp__my.srv__tool_1" in res["content"][0]["text"]
@@ -331,6 +334,7 @@ def test_query_answers_from_probe_cache_without_starting_backends(ws, tmp_path):
     argv = [sys.executable, "-c", f"open({str(marker)!r},'w').write('x')"]
     (ws / ".mcp.json").write_text(json.dumps({"mcpServers": {"cold": {
         "command": argv[0], "args": argv[1:]}}}))
+    _approve(ws)
     (ws / ".ctx-surface").mkdir()
     (ws / ".ctx-surface" / "probe-cache.json").write_text(json.dumps({"cold": {
         "key": surface._probe_cache_key(argv),
