@@ -101,8 +101,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("task_context.py", "value[:MAX_QUERY]"): "stored focus query (ranking input), never rendered",
     ("task_context.py", "prompt[:MAX_QUERY]"): "stored focus query, never rendered",
     ("task_context.py", 'str(payload.get("prompt", ""))[:MAX_QUERY]'): "stored focus query, never rendered",
-    ("store.py", "manifest_id[:MIN_ID_DISPLAY]"): "object id",
-    ("store.py", "blob_hash[:MIN_ID_DISPLAY]"): "object id",
     ("_retrieval/common.py", "resolved[:MIN_ID_DISPLAY]"): "object id",
     ("agent.py", "block.text[:400]"): "local debug trace to the operator's stderr, not to a model",
     ("agent.py", "json.dumps(getattr(block, 'input', {}))[:300]"): "local debug trace to the operator's stderr",

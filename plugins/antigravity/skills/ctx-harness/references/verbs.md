@@ -5,6 +5,10 @@ index entry is not enough; each verb's output is bounded and deterministic.
 
 ## Answer a question / compose facts (start here)
 
+- `ctx pack "<task>" [--budget N] [--files N] [--no-history] [--json]` —
+  build a ranked turn-one context pack for a task: relevant symbols, bounded
+  code slices, and recent history/checkpoints in one shot (also available as
+  the MCP `pack` op).
 - `ctx ask "<question>" --intent <intent> [--symbol X] [--run r]
   [--against B] [--command C] [--depth N] [--plan]` — compile a repository
   question into one bounded evidence view (a typed `ctx.plan/v1` preset run
@@ -44,6 +48,9 @@ index entry is not enough; each verb's output is bounded and deterministic.
   receives a digest with span tokens at omission points. `--focus '<q>'`
   biases evidence selection. Failing runs get a larger digest budget than
   successes by policy (failure is evidence; success is boilerplate).
+- `ctx intake [PATH|-] [--label L] [--name N] [--focus Q] [--clip] [--json]`
+  — ingest an external file, stdin payload, or clipboard text into the CAS
+  store as an addressable handle with a bounded digest.
 - `ctx search <ref> '<p1>' ['<p2>' ...] [--context N] [--glob G] [--fixed]`
   — one batched multi-pattern search over run:/blob:/repo: refs.
 - `ctx get <ref> --lines A:B | --bytes A:B | --records A:B |
@@ -98,16 +105,26 @@ index entry is not enough; each verb's output is bounded and deterministic.
   map; entries carry token price and definition count.
 - `ctx def repo:<path>:<Symbol>` / `ctx refs <Symbol>` — definition site /
   reference sites, snapshot-backed with spans.
+- `ctx lsp {def,refs,hover,diagnostics,rename,actions} <target> [--new-name N]`
+  — on-demand language-server query (`file:line:col` or `repo:file:Symbol`)
+  with deterministic fallback when no language server is installed.
 - `ctx diag [path]` — deterministic lint/syntax digest.
 - `ctx diff run:A run:B` — regression delta between two captured runs
   (failure-set and template changes, with spans).
 
-## Session economics
+## Session economics & health
 
 - `ctx stats --session` — wire scorecard: token classes, cache hit,
-  cold-prefix vs true invalidations, timing split, effort mix.
-- `ctx gain` — cumulative containment savings by verb.
-- `ctx checkpoint` — freeze task state into a new cache epoch.
+  cold-prefix vs true invalidations, timing split, effort mix (falls back
+  to `CTX_WINDOW_FILE` gateway telemetry when present).
+- `ctx gain [--json]` — cumulative containment savings by verb.
+- `ctx checkpoint [--goal G] [--state S] [--decision D] [--hypothesis H]
+  [--evidence ref] [--attempted A] [--file F]` / `ctx checkpoint --show
+  checkpoint:<id>` — pin task state and evidence handles into a reusable
+  `checkpoint:<id>` (shared across linked git worktrees; also available as
+  the MCP `checkpoint` op).
+- `ctx doctor [--antigravity] [--json]` — validate store, linked-worktree
+  sharing, hooks, session ledgers, window telemetry, and classifier.
 
 ## Judgment ledger
 
@@ -122,12 +139,11 @@ index entry is not enough; each verb's output is bounded and deterministic.
 - `ctx plan validate <plan.json|->` / `ctx plan price …` — static totality
   check with typed rejections · the pre-execution cost card. Nothing runs.
 - `ctx plan run <plan.json|->` — execute a `ctx.plan/v1` DAG (repo.changed,
-  test.run, evidence.join, ast.search, semantic.taint, …) locally; ONE
-  ranked investigation digest returns: conclusion candidates with plane
+  test.run, evidence.join, ast.search, semantic.taint, …) locally with the
+  replan allowance (default 1; exceeding it is declared, recorded, and
+  argues for patch/verify instead of another sweep); ONE ranked
+  investigation digest returns: conclusion candidates with plane
   attribution, counterevidence, coverage, per-node `blob:` addresses.
-- `ctx plan run <plan.json|->` — the epochal loop: same execution plus
-  the replan allowance (default 1; exceeding it is declared, recorded, and
-  argues for patch/verify instead of another sweep).
 - Use a plan when you would otherwise run 3+ exploration commands whose
   sequence you can already name; use interactive verbs when each result
   changes what you would do next.

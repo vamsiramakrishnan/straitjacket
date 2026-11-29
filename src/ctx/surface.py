@@ -1445,8 +1445,7 @@ def claude_deferral_state(child_env: dict[str, str]) -> tuple[str, list[str]]:
             host = (urlparse(base).hostname or "").lower()
         except Exception:
             host = ""
-        if host not in ("api.anthropic.com",) and not host.endswith(".anthropic.com") \
-                and host not in ("127.0.0.1", "localhost"):
+        if host not in ("api.anthropic.com",) and not host.endswith(".anthropic.com"):
             return "inline", [f"non-first-party ANTHROPIC_BASE_URL ({host or 'unparsed'}): "
                               "Claude Code turns deferred loading off"]
     why.append("ENABLE_TOOL_SEARCH=true" if ets == "true" else "tool search on by default")
@@ -1597,10 +1596,16 @@ def probe_mcp_tools(argv: list[str], *, timeout: float = 8.0) -> list[dict[str, 
     return probe_mcp_server(argv, timeout=timeout)["tools"]
 
 
+def _probe_cache_path(ws_root: Path | str) -> Path:
+    from ctx.sessiondir import surface_dir
+
+    return Path(surface_dir(ws_root, "probe-cache.json"))
+
+
 def read_probe_cache(ws_root: Path | str) -> dict[str, Any]:
     """The cached probe results (never spawns). Fail-open to {}."""
     try:
-        cache = json.loads((Path(ws_root) / _PROBE_CACHE).read_text(encoding="utf-8"))
+        cache = json.loads(_probe_cache_path(ws_root).read_text(encoding="utf-8"))
     except Exception:
         return {}
     return cache if isinstance(cache, dict) else {}
@@ -1644,9 +1649,8 @@ def probe_surface(ws_root: Path | str, *, timeout: float = 8.0,
     remembered for :data:`PROBE_FAILURE_TTL_S` so it is not respawned on every
     hook. Returns [] when nothing probes."""
     import time
-    root = Path(ws_root)
     cache: dict[str, Any] = {}
-    cpath = root / _PROBE_CACHE
+    cpath = _probe_cache_path(ws_root)
     if use_cache:
         try:
             cache = json.loads(cpath.read_text(encoding="utf-8"))

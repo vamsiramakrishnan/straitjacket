@@ -33,6 +33,7 @@ already loaded by the hook itself.
 from __future__ import annotations
 
 import json
+import os
 
 from ctx.sessiondir import session_reads_dir
 
@@ -48,24 +49,49 @@ WINDOW_FILENAME = "window.json"
 
 
 def window_path(workspace_root) -> str:
-    """Where the proxy writes its snapshot. Absolute, str."""
+    """Where the proxy (or an external gateway via ``CTX_WINDOW_FILE``) writes
+    its snapshot. Absolute, str."""
+    override = os.environ.get("CTX_WINDOW_FILE", "").strip()
+    if override:
+        return override
     return session_reads_dir(workspace_root, PROXY_SUBDIR, WINDOW_FILENAME)
+
+
+def _reject_nonfinite(token: str) -> None:
+    """Reject non-standard JSON ``NaN`` / ``Infinity`` constants so window
+    telemetry stays strictly finite and fails open to ``{}``."""
+    raise ValueError(f"non-finite JSON constant: {token}")
 
 
 def read_window_doc(workspace_root) -> dict:
     """The proxy's window document, or ``{}``.
 
-    Fail-open by contract — see the module docstring. Callers pull their own
-    keys out of the returned mapping and are responsible for their own type
-    checks on the values, because the document is written by another process
-    and a key may be present but nonsense (a string ``window_pct``, a boolean
-    where a number belongs).
+    Checks ``CTX_WINDOW_FILE`` first when set and readable (letting an external
+    gateway such as Branchyard/AIPlex push live multi-wire window pressure into
+    Straitjacket with zero extra proxy hop), then falls back to
+    ``<workspace>/.ctx-session-reads/proxy/window.json``. Fail-open by contract:
+    missing, unreadable, or corrupt JSON (including non-finite NaN/Infinity
+    constants) always yields ``{}``. Callers pull their own keys out of the
+    returned mapping and are responsible for their own type checks on the values.
     """
+    override = os.environ.get("CTX_WINDOW_FILE", "").strip()
+    if override:
+        try:
+            with open(override, "r", encoding="utf-8") as fh:
+                doc = json.load(fh, parse_constant=_reject_nonfinite)
+            if isinstance(doc, dict):
+                return doc
+        except Exception:
+            pass
     if not workspace_root:
         return {}
     try:
-        with open(window_path(workspace_root), "r", encoding="utf-8") as fh:
-            doc = json.load(fh)
+        with open(
+            session_reads_dir(workspace_root, PROXY_SUBDIR, WINDOW_FILENAME),
+            "r",
+            encoding="utf-8",
+        ) as fh:
+            doc = json.load(fh, parse_constant=_reject_nonfinite)
     except Exception:
         return {}
     return doc if isinstance(doc, dict) else {}

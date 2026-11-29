@@ -223,13 +223,22 @@ def render_help(*, show_all: bool = False, width: int = 78) -> str:
     return "\n".join(out)
 
 
+_SUGGESTION_ALIASES: dict[str, tuple[str, ...]] = {
+    "status": ("doctor", "gain", "stats"),
+}
+
+
 def did_you_mean(word: str) -> str:
     """`ctx summarise` should suggest, not dump the whole command list."""
     names = list(all_commands())
-    close = difflib.get_close_matches(word, names, n=3, cutoff=0.55)
-    if not close:
-        # substring fallback: `ctx check` -> checkpoint
-        close = [n for n in names if word in n or n in word][:3]
+    aliased = _SUGGESTION_ALIASES.get(word.lower())
+    if aliased:
+        close = [c for c in aliased if c in names]
+    else:
+        close = difflib.get_close_matches(word, names, n=3, cutoff=0.55)
+        if not close:
+            # substring fallback: `ctx check` -> checkpoint
+            close = [n for n in names if word in n or n in word][:3]
     lines = [f"ctx: there is no '{word}' command."]
     if close:
         lines.append("")

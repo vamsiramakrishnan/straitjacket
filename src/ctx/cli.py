@@ -79,43 +79,138 @@ def main(argv: list[str] | None = None) -> int:
         return supervise_main(args[2])
 
     if args and args[0] == "mcp":
-        from ctx.mcp import serve
-
-        workspace = None
-        if "--workspace" in args:
-            i = args.index("--workspace")
-            if i + 1 >= len(args):
-                print("ctx mcp: --workspace requires a path", file=sys.stderr)
-                return 2
-            workspace = args[i + 1]
-        return serve(bounded_only="--bounded-only" in args, workspace=workspace,
-                     with_edits="--with-edits" in args)
+        return _mcp_main(args[1:])
 
     return _main_slow(args)
 
 
+_MCP_USAGE = (
+    "usage: ctx mcp [--bounded-only] [--workspace PATH] [--lock-workspace] [--with-edits]\n"
+    "\n"
+    "Serve the bounded MCP retrieval server over stdio (JSON-RPC 2.0).\n"
+    "  --bounded-only    serve observe-class retrieval ops only (default)\n"
+    "  --workspace PATH  pin server to PATH (rejects arguments.workspace overrides)\n"
+    "  --lock-workspace  pin server to current working directory\n"
+    "  --with-edits      also expose ctx_edit anchored edit tool (requires --workspace)\n"
+)
+
+_STATUSLINE_USAGE = (
+    "usage: ctx statusline <host> [--rollout PATH] [--workspace PATH]\n"
+    "\n"
+    "Render one compact status line from host JSON on stdin (or a Codex rollout JSONL).\n"
+)
+
+
+def _mcp_main(rest: list[str]) -> int:
+    """Fast path for `ctx mcp`: parse flags cleanly before reading stdio."""
+    workspace: str | None = None
+    bounded_only = False
+    with_edits = False
+    lock_workspace = False
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in ("-h", "--help"):
+            sys.stdout.write(_MCP_USAGE)
+            return 0
+        if tok == "--bounded-only":
+            bounded_only = True
+            i += 1
+        elif tok == "--with-edits":
+            with_edits = True
+            i += 1
+        elif tok == "--lock-workspace":
+            lock_workspace = True
+            i += 1
+        elif tok == "--workspace":
+            if i + 1 >= len(rest) or not rest[i + 1]:
+                print("ctx mcp: --workspace requires a path", file=sys.stderr)
+                sys.stderr.write(_MCP_USAGE)
+                return 2
+            workspace = rest[i + 1]
+            i += 2
+        elif tok.startswith("--workspace="):
+            workspace = tok.split("=", 1)[1]
+            if not workspace:
+                print("ctx mcp: --workspace requires a path", file=sys.stderr)
+                sys.stderr.write(_MCP_USAGE)
+                return 2
+            i += 1
+        else:
+            print(f"ctx mcp: unknown argument: {tok}", file=sys.stderr)
+            sys.stderr.write(_MCP_USAGE)
+            return 2
+
+    from ctx.mcp import serve
+
+    return serve(
+        bounded_only=bounded_only,
+        workspace=workspace,
+        with_edits=with_edits,
+        lock_workspace=lock_workspace,
+    )
+
+
 def _statusline_main(rest: list[str]) -> int:
     """Fast path for `ctx statusline <host> [--rollout PATH] [--workspace W]`.
-    Fail-open: any error prints nothing and returns 0 so a broken status line
-    never surfaces an error into the host's prompt."""
+    Handles `-h/--help` and unknown flags with exit 2 before reading stdin;
+    runtime render errors fail open (empty stdout, exit 0) so a broken status
+    line never surfaces an error into the host's prompt."""
     import json
     import os
 
-    from ctx import statusline
-
-    host = rest[0] if rest else "claude-code"
+    host: str | None = None
     rollout = None
     ws = None
-    i = 1
+    i = 0
     while i < len(rest):
-        if rest[i] == "--rollout" and i + 1 < len(rest):
+        tok = rest[i]
+        if tok in ("-h", "--help"):
+            sys.stdout.write(_STATUSLINE_USAGE)
+            return 0
+        if tok == "--rollout":
+            if i + 1 >= len(rest) or not rest[i + 1]:
+                print("ctx statusline: --rollout requires a path", file=sys.stderr)
+                sys.stderr.write(_STATUSLINE_USAGE)
+                return 2
             rollout = rest[i + 1]
             i += 2
-        elif rest[i] == "--workspace" and i + 1 < len(rest):
+        elif tok.startswith("--rollout="):
+            rollout = tok.split("=", 1)[1]
+            if not rollout:
+                print("ctx statusline: --rollout requires a path", file=sys.stderr)
+                sys.stderr.write(_STATUSLINE_USAGE)
+                return 2
+            i += 1
+        elif tok == "--workspace":
+            if i + 1 >= len(rest) or not rest[i + 1]:
+                print("ctx statusline: --workspace requires a path", file=sys.stderr)
+                sys.stderr.write(_STATUSLINE_USAGE)
+                return 2
             ws = rest[i + 1]
             i += 2
-        else:
+        elif tok.startswith("--workspace="):
+            ws = tok.split("=", 1)[1]
+            if not ws:
+                print("ctx statusline: --workspace requires a path", file=sys.stderr)
+                sys.stderr.write(_STATUSLINE_USAGE)
+                return 2
             i += 1
+        elif tok.startswith("-"):
+            print(f"ctx statusline: unknown option: {tok}", file=sys.stderr)
+            sys.stderr.write(_STATUSLINE_USAGE)
+            return 2
+        elif host is None:
+            host = tok
+            i += 1
+        else:
+            print(f"ctx statusline: unexpected argument: {tok}", file=sys.stderr)
+            sys.stderr.write(_STATUSLINE_USAGE)
+            return 2
+
+    from ctx import statusline
+
+    host = host or "claude-code"
     try:
         if rollout is not None:
             line = statusline.codex_rollout_summary(rollout, workspace_root=ws)
@@ -717,7 +812,8 @@ def _build_parser():
     p_seq.add_argument("--timeout", type=float, help="per-step timeout seconds")
     p_seq.add_argument("--focus", help="bias step digests toward this question")
 
-    sub.add_parser("gain", help="cumulative token/cost savings from telemetry")
+    p_gain = sub.add_parser("gain", help="cumulative token/cost savings from telemetry")
+    p_gain.add_argument("--json", action="store_true", dest="as_json", help="emit structured JSON")
 
     p_prune = sub.add_parser(
         "prune",
@@ -1149,6 +1245,7 @@ def _build_parser():
 
     p_doctor = sub.add_parser("doctor", help="validate installation and store health")
     p_doctor.add_argument("--antigravity", action="store_true")
+    p_doctor.add_argument("--json", action="store_true", dest="as_json", help="emit structured JSON")
 
     p_gc = sub.add_parser("gc", help="mark-and-sweep expired artifacts")
     p_gc.add_argument("--retention-days", type=int, dest="retention_days")

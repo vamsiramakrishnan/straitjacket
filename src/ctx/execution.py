@@ -23,7 +23,10 @@ from ctx.textutil import decode_stream
 from ctx.workspace import Workspace
 
 
-class ExecutionError(Exception):
+from ctx import CtxError
+
+
+class ExecutionError(CtxError):
     pass
 
 
@@ -200,7 +203,7 @@ def run_capture(
     """
     if not argv:
         raise ExecutionError("empty command")
-    store = store or Store(ws.workspace_id)
+    store = store or Store(ws.workspace_id, workspace_root=ws.root)
 
     if runtime is not None:
         if not operation_key:
@@ -481,8 +484,10 @@ def snapshot_file(store: Store, ws: Workspace, rel_path: str, *, max_bytes: int 
     # or if it points at something excluded. Refusing more is always safe.
     for candidate in (asked, ws.relativize(full)):
         if ws.is_ignored(candidate):
+            is_git_meta = candidate == ".git" or candidate.startswith(".git/") or "/.git/" in candidate
+            hint = " (git metadata is protected by built-in policy)" if is_git_meta else ""
             raise ExecutionError(
-                f"path is excluded from capture by policy: {candidate}"
+                f"path is excluded from capture by policy: {candidate}{hint}"
             )
     if max_bytes is None:
         data = full.read_bytes()

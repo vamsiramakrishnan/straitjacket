@@ -46,7 +46,7 @@ import re
 # ctx.sessiondir imports `os` only, and ctx.proxywindow adds `json` (already
 # loaded here) on top of it — for exactly this reason.
 from ctx.proxywindow import read_window_doc
-from ctx.sessiondir import session_reads_dir
+from ctx.sessiondir import ensure_ledger_gitignore, session_reads_dir
 
 # Hot path: `note_call` runs on every intercepted tool call, so this module is
 # imported by hook.py on every one of them. `pathlib` (~4.7 ms) and `typing`
@@ -95,6 +95,7 @@ def _mutate_state(workspace_root: Path | str, fn) -> dict[str, Any]:
     """flock'd read-modify-write of the state blob; returns the new state.
     Fail-open: any problem returns whatever ``fn`` produces from {}."""
     try:
+        ensure_ledger_gitignore(workspace_root)
         path = _state_path(workspace_root)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
@@ -175,10 +176,15 @@ def note_call(
     if mode == "passive":
         return "passive"
 
+    import math
+
     window_doc = read_window_doc(workspace_root)
     pct = window_doc.get("window_pct")
-    window_hot = isinstance(pct, (int, float)) and not isinstance(pct, bool) and (
-        float(pct) >= window_pressure_pct / 2
+    window_hot = (
+        isinstance(pct, (int, float))
+        and not isinstance(pct, bool)
+        and math.isfinite(float(pct))
+        and float(pct) >= window_pressure_pct / 2
     )
 
     def step(state: dict[str, Any]) -> dict[str, Any]:

@@ -44,9 +44,16 @@ TOOL_SCHEMA: dict[str, Any] = {
         "ctx.plan/v1 evidence plan executed as a single bounded digest), "
         "q (compose typed evidence in one call: a total `|`-pipeline over "
         "symbols/sites/files/records streams — options.pipeline, e.g. "
-        "\"refs Foo | group file | top 3 | get --context 5\")."
+        "\"refs Foo | group file | top 3 | get --context 5\"), "
+        "pack (turn-one ranked context pack for options.task), "
+        "checkpoint (create or show a pinned epoch checkpoint — options.goal or options.show/ref)."
         " relay_watch (subscribe this harness to a relay topic — options.subscriber, options.topic, optional options.selector and options.action), relay_publish (announce an ADDRESS to whoever is watching — options.topic, options.ref, optional options.to/options.note/options.interrupt), relay_pending (what the relay has queued for options.subscriber, without consuming it). task (the collaboration ledger for options.task — claims, handbacks, steward decisions, inbox — or the task list when omitted), inbox (addresses handed to options.node in options.task), send (hand options.node an ADDRESS — options.ref, never content — with an optional bounded options.note)."
     ),
+    "annotations": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "openWorldHint": False,
+    },
     "inputSchema": {
         "type": "object",
         "required": ["op"],
@@ -56,31 +63,24 @@ TOOL_SCHEMA: dict[str, Any] = {
                     "search", "get", "stats", "map",
                     "def", "refs", "diag", "callers", "callees", "impact",
                     "diff", "repo", "doctor", "investigate", "q",
+                    "pack", "checkpoint",
                     "task", "inbox", "send",
                     "relay_watch", "relay_publish", "relay_pending",
                 ],
                 "description": (
-                    "callers/callees: direct call-graph edges for options.symbol; "
-                    "impact: transitive callers (blast radius, options.depth<=6); "
-                    "diff: regression delta between two run: refs (options.refA/refB); "
-                    "investigate: execute an observe-class ctx.plan/v1 evidence plan "
-                    "(options.plan, a JSON object) — total DAG, bounded, one digest; "
-                    "q: one total pipeline (options.pipeline) — stages joined by '|', "
-                    "no loops, no recursion, max 8 stages, so cost is statically "
-                    "bounded; prefer it over several round-trips when the answer is a "
-                    "composition (locate → narrow → read). "
-                    "execute-class ops (test.run, ast.rewrite.*) are CLI-only. "
-                    "task: the collaboration ledger for options.task (or the list "
-                    "when omitted); inbox: addresses sent to options.node in "
-                    "options.task; send: hand options.node an ADDRESS (options.ref, "
-                    "never content) with an optional bounded options.note — the "
-                    "handoff bus between harnesses."
+                    "Bounded retrieval verb (execute-class ops such as run/py/rewrite stay CLI-only). "
+                    "Prefer q (options.pipeline — total '|'-pipeline, max 8 stages, locate → narrow → read in one call) "
+                    "or pack (options.task) over multi-turn round-trips; use checkpoint (options.goal or options.show/ref) "
+                    "to snapshot state; task/inbox/send and relay_* exchange addresses, never content."
                 ),
             },
-            "workspace": {"type": "string", "description": "workspace path or alias"},
+            "workspace": {
+                "type": "string",
+                "description": "workspace path or [aliases] name from ctx.toml (omit when server is pinned)",
+            },
             "ref": {
                 "type": "string",
-                "description": "run:<id>[#stdout|#stderr] | blob:<id> | snapshot:<id> | repo:[path]",
+                "description": "run:<id>[#stdout|#stderr] | blob:<id> | snapshot:<id> | checkpoint:<id> | repo:[path]",
             },
             "patterns": {
                 "type": "array",
@@ -94,7 +94,7 @@ TOOL_SCHEMA: dict[str, Any] = {
             },
             "options": {
                 "type": "object",
-                "description": "search options: {fixed,all,context,glob,scope,maxMatches} · map options: {budget,focus} · def/refs/diag options: {target,symbol,path} · callers/callees/impact options: {symbol,depth} · diff options: {refA,refB} · q options: {pipeline} · task/inbox/send options: {task,node,ref,from,note}",
+                "description": "search: {fixed,all,context,glob,scope,maxMatches} · map: {budget,focus} · def/refs/diag: {target,symbol,path} · callers/callees/impact: {symbol,depth} · diff: {refA,refB} · investigate: {plan} · q: {pipeline} · pack: {task,budget,maxFiles,history,json} · checkpoint: {goal,state,decisions,hypotheses,evidence,attempted,files,show} · doctor: {antigravity} · task/inbox/send: {task,node,ref,from,note} · relay_*: {subscriber,topic,selector,action,ref,to,note,origin,interrupt}",
             },
             "maxTokens": {
                 "type": "integer",
@@ -138,6 +138,30 @@ def _evict_expired_ws_cache(now: float) -> None:
         _evict_ws_cache_entry(k)
 
 
+def _resolve_workspace_arg(workspace_arg: str | None) -> str | None:
+    """Resolve a ``[aliases]`` name from the default workspace when
+    ``workspace_arg`` is a bare alias rather than an existing filesystem path."""
+    if not workspace_arg or not isinstance(workspace_arg, str):
+        return workspace_arg
+    from pathlib import Path
+
+    if Path(workspace_arg).expanduser().exists():
+        return workspace_arg
+    try:
+        from ctx.workspace import resolve_workspace
+
+        base = resolve_workspace(None)
+        aliased = base.config.aliases.get(workspace_arg)
+        if aliased:
+            target = Path(aliased).expanduser()
+            if not target.is_absolute():
+                target = base.root / target
+            return str(target)
+    except Exception:
+        pass
+    return workspace_arg
+
+
 def _resolve_cached(workspace_arg: str | None) -> tuple[Any, Any]:
     import time
 
@@ -150,8 +174,13 @@ def _resolve_cached(workspace_arg: str | None) -> tuple[Any, Any]:
     if hit is not None:
         _WS_CACHE.move_to_end(workspace_arg)
         return hit[1], hit[2]
-    ws = resolve_workspace(workspace_arg)
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+    resolved_arg = _resolve_workspace_arg(workspace_arg)
+    ws = resolve_workspace(resolved_arg)
+    store = Store(
+        ws.workspace_id,
+        retention_days=ws.config.store.retention_days,
+        workspace_root=ws.root,
+    )
     _WS_CACHE[workspace_arg] = (now, ws, store)
     _WS_CACHE.move_to_end(workspace_arg)
     while len(_WS_CACHE) > _WS_CACHE_MAXSIZE:
@@ -164,6 +193,28 @@ def _dispatch(args: dict[str, Any]) -> str:
     return dispatch_bounded(ws, store, args)
 
 
+def _require_str_list(opts: dict[str, Any], field: str) -> list[str] | None:
+    """Validate optional list-of-strings checkpoint fields so a bare string is
+    never silently iterated into single characters."""
+    from ctx.retrieval import RetrievalError
+
+    val = opts.get(field)
+    if val is None:
+        return None
+    if isinstance(val, str) or not isinstance(val, (list, tuple)):
+        raise RetrievalError(
+            f"options.{field} must be a list of strings (got {type(val).__name__})"
+        )
+    out: list[str] = []
+    for item in val:
+        if not isinstance(item, str):
+            raise RetrievalError(
+                f"options.{field} elements must be strings (got {type(item).__name__})"
+            )
+        out.append(item)
+    return out
+
+
 def dispatch_bounded(ws, store, args: dict[str, Any], *, runtime=None) -> str:
     """Shared bounded retrieval dispatch; callers own workspace and connection.
 
@@ -171,17 +222,23 @@ def dispatch_bounded(ws, store, args: dict[str, Any], *, runtime=None) -> str:
     server's process-local workspace cache never cross thread boundaries.
     """
     # Heavy modules load lazily so server startup stays fast.
+    from ctx import bounds
     from ctx.retrieval import Selector, RetrievalError, get, search, stats, charge_turn_budget, _span, _span_anchored
 
     op = args.get("op")
+    raw_opts = args.get("options")
+    if raw_opts is not None and not isinstance(raw_opts, dict):
+        raise RetrievalError("options must be a JSON object")
+    opts: dict[str, Any] = raw_opts or {}
 
     max_tokens = args.get("maxTokens")
-    if isinstance(max_tokens, int):
+    bounded_max_tokens: int | None = None
+    if isinstance(max_tokens, int) and not isinstance(max_tokens, bool):
         # Enforce the range the schema DECLARES. It was advertised and never
         # checked, so a negative cap flowed into the budgets below and out to
         # textutil.bounded as a negative slice (ctx.bounds). Schema and check
         # read the same constants so they cannot drift apart again.
-        max_tokens = max(_MAX_TOKENS_MIN, min(_MAX_TOKENS_MAX, max_tokens))
+        bounded_max_tokens = max(_MAX_TOKENS_MIN, min(_MAX_TOKENS_MAX, max_tokens))
         # Tighten budgets to the caller's cap (never loosen beyond policy),
         # on a per-call copy so the cached workspace stays pristine.
         from dataclasses import replace
@@ -193,14 +250,13 @@ def dispatch_bounded(ws, store, args: dict[str, Any], *, runtime=None) -> str:
                 ws.config,
                 budgets=replace(
                     b,
-                    result_tokens=min(b.result_tokens, max_tokens),
-                    digest_tokens=min(b.digest_tokens, max_tokens),
+                    result_tokens=min(b.result_tokens, bounded_max_tokens),
+                    digest_tokens=min(b.digest_tokens, bounded_max_tokens),
                 ),
             ),
         )
 
     if op == "search":
-        opts = args.get("options") or {}
         result = search(
             store,
             ws,
@@ -208,13 +264,16 @@ def dispatch_bounded(ws, store, args: dict[str, Any], *, runtime=None) -> str:
             list(args.get("patterns") or []),
             fixed=bool(opts.get("fixed")),
             mode_all=bool(opts.get("all")),
-            context=int(opts.get("context", 0)),
+            context=bounds.count(bounds.explicit(opts.get("context"), 0)),
             glob=opts.get("glob"),
             scope=opts.get("scope"),
             max_matches=opts.get("maxMatches"),
         )
     elif op == "get":
-        sel_raw = args.get("selector") or {}
+        sel_raw = args.get("selector")
+        if sel_raw is not None and not isinstance(sel_raw, dict):
+            raise RetrievalError("selector must be a JSON object")
+        sel_raw = sel_raw or {}
         # The MCP surface takes the same anchored grammar as the CLI. An agent
         # reaching ctx through a tool call gets the same verifiable address it
         # would get from a shell command -- two spellings of one contract, not
@@ -238,16 +297,19 @@ def dispatch_bounded(ws, store, args: dict[str, Any], *, runtime=None) -> str:
             raise RetrievalError("get requires a ref")
         result = get(store, ws, args["ref"], selector)
     elif op == "stats":
-        result = stats(store, ws, args.get("ref") or "repo:", scope=(args.get("options") or {}).get("scope"))
+        result = stats(store, ws, args.get("ref") or "repo:", scope=opts.get("scope"))
     elif op == "map":
         from ctx.repomap import repo_map
 
-        opts = args.get("options") or {}
-        result = repo_map(store, ws, budget=int(opts.get("budget", 600)), focus=opts.get("focus"))
+        result = repo_map(
+            store,
+            ws,
+            budget=bounds.count(bounds.explicit(opts.get("budget"), 600)),
+            focus=opts.get("focus"),
+        )
     elif op in ("def", "refs", "diag"):
         from ctx.codeverbs import cmd_def, cmd_diag, cmd_refs
 
-        opts = args.get("options") or {}
         if op == "def":
             target = opts.get("target") or args.get("ref")
             if not target:
@@ -263,7 +325,6 @@ def dispatch_bounded(ws, store, args: dict[str, Any], *, runtime=None) -> str:
     elif op in ("callers", "callees", "impact"):
         from ctx.callgraph import cmd_callees, cmd_callers, cmd_impact
 
-        opts = args.get("options") or {}
         symbol = opts.get("symbol") or args.get("ref")
         if not symbol:
             raise RetrievalError(f"{op} requires options.symbol")
@@ -272,11 +333,15 @@ def dispatch_bounded(ws, store, args: dict[str, Any], *, runtime=None) -> str:
         elif op == "callees":
             result = cmd_callees(store, ws, symbol)
         else:
-            result = cmd_impact(store, ws, symbol, depth=int(opts.get("depth", 6)))
+            result = cmd_impact(
+                store,
+                ws,
+                symbol,
+                depth=bounds.count(bounds.explicit(opts.get("depth"), 6)),
+            )
     elif op == "diff":
         from ctx.rundiff import run_diff
 
-        opts = args.get("options") or {}
         ref_a = opts.get("refA")
         ref_b = opts.get("refB")
         if not ref_a or not ref_b:
@@ -285,7 +350,6 @@ def dispatch_bounded(ws, store, args: dict[str, Any], *, runtime=None) -> str:
     elif op == "investigate":
         from ctx.plan_exec import execute_plan
 
-        opts = args.get("options") or {}
         plan_doc = opts.get("plan")
         if not isinstance(plan_doc, dict):
             raise RetrievalError(
@@ -306,7 +370,7 @@ def dispatch_bounded(ws, store, args: dict[str, Any], *, runtime=None) -> str:
         # have, which is why py stays CLI-only and this does not.
         from ctx.query import run_query
 
-        pipeline = (args.get("options") or {}).get("pipeline")
+        pipeline = opts.get("pipeline")
         if not isinstance(pipeline, str) or not pipeline.strip():
             raise RetrievalError(
                 "q requires options.pipeline — e.g. "
@@ -320,24 +384,87 @@ def dispatch_bounded(ws, store, args: dict[str, Any], *, runtime=None) -> str:
         text, code = run_query(ws, store, pipeline)
         if code != 0:
             raise RetrievalError(text)
-        return text
+        result = text
+    elif op == "pack":
+        from ctx.pack import DEFAULT_BUDGET_TOKENS, DEFAULT_MAX_FILES, build_pack, render_pack
+        from ctx.textutil import model_visible, redact_strings
+
+        task = opts.get("task")
+        if not isinstance(task, str) or not task.strip():
+            raise RetrievalError("pack requires options.task (non-empty task description)")
+        budget_tokens = bounds.count(bounds.explicit(opts.get("budget"), DEFAULT_BUDGET_TOKENS))
+        if bounded_max_tokens is not None:
+            budget_tokens = min(budget_tokens, bounded_max_tokens)
+        max_files = bounds.count(
+            bounds.explicit(opts.get("maxFiles", opts.get("max_files")), DEFAULT_MAX_FILES)
+        )
+        pack = build_pack(
+            store,
+            ws,
+            task,
+            budget_tokens=budget_tokens,
+            max_files=max_files,
+            history=bool(opts.get("history", True)),
+        )
+        if opts.get("json"):
+            result = json.dumps(
+                redact_strings(pack.payload(), ws.config.redaction),
+                indent=2,
+                sort_keys=True,
+            )
+        else:
+            result = model_visible(render_pack(pack), ws.config.redaction)
+    elif op == "checkpoint":
+        from ctx.checkpoint import create_checkpoint, show_checkpoint
+
+        show_ref = opts.get("show") or args.get("ref")
+        if show_ref:
+            result = show_checkpoint(store, ws, str(show_ref))
+        else:
+            goal = opts.get("goal")
+            if not isinstance(goal, str) or not goal.strip():
+                raise RetrievalError(
+                    "checkpoint requires options.goal (or options.show / ref)"
+                )
+            _cp_id, result = create_checkpoint(
+                store,
+                ws,
+                goal=goal,
+                state=opts.get("state"),
+                decisions=_require_str_list(opts, "decisions"),
+                hypotheses=_require_str_list(opts, "hypotheses"),
+                evidence=_require_str_list(opts, "evidence"),
+                attempted=_require_str_list(opts, "attempted"),
+                files=_require_str_list(opts, "files"),
+            )
     elif op in ("relay_watch", "relay_publish", "relay_pending"):
         from ctx.textutil import model_visible
 
         # Notes stored by other agents are model-visible content.
-        result = model_visible(_relay_ops(ws, op, args.get("options") or {}), ws.config.redaction)
+        result = model_visible(_relay_ops(ws, op, opts), ws.config.redaction)
     elif op in ("task", "inbox", "send"):
         from ctx.textutil import model_visible
 
-        result = model_visible(_task_ops(ws, op, args.get("options") or {}), ws.config.redaction)
+        result = model_visible(_task_ops(ws, op, opts), ws.config.redaction)
     elif op == "repo":
         result = stats(store, ws, "repo:")
     elif op == "doctor":
         from ctx.installer import doctor_report
 
-        result = doctor_report(ws, antigravity=True)
+        if "antigravity" in opts:
+            ag = bool(opts.get("antigravity"))
+        else:
+            ag = (ws.root / ".agents" / "plugins" / "ctx-harness").exists()
+        result = doctor_report(ws, antigravity=ag)
     else:
-        raise RetrievalError(f"unknown op {op!r}")
+        import difflib
+
+        valid_ops = list(TOOL_SCHEMA["inputSchema"]["properties"]["op"]["enum"])
+        close = difflib.get_close_matches(str(op or ""), valid_ops, n=3, cutoff=0.5)
+        hint = f" (did you mean: {', '.join(close)}?)" if close else ""
+        raise RetrievalError(
+            f"unknown op {op!r}{hint}; valid ops: {', '.join(valid_ops)}"
+        )
 
     warning = charge_turn_budget(store, ws, result)
     if warning:
@@ -455,7 +582,19 @@ def _relay_ops(ws, op: str, opts: dict[str, Any]) -> str:
         raise RetrievalError(str(e)) from None
 
 
-def _tool_call(params: dict[str, Any], *, edit_workspace: str | None = None) -> dict[str, Any]:
+def _tool_call(
+    params: dict[str, Any],
+    *,
+    edit_workspace: str | None = None,
+    pinned_workspace: str | None = None,
+) -> dict[str, Any]:
+    from pathlib import Path
+
+    if not isinstance(params, dict):
+        return {
+            "content": [{"type": "text", "text": "ctx: ValueError: params must be a JSON object"}],
+            "isError": True,
+        }
     name = params.get("name")
     if name != "ctx" and not (name == "ctx_edit" and edit_workspace):
         return {
@@ -464,10 +603,23 @@ def _tool_call(params: dict[str, Any], *, edit_workspace: str | None = None) -> 
         }
     args = params.get("arguments") or {}
     try:
+        if not isinstance(args, dict):
+            raise ValueError(f"{name} arguments must be an object")
         if name == "ctx_edit":
             from ctx.mcp_edits import dispatch
             text = dispatch(args, edit_workspace)
         else:
+            if pinned_workspace is not None:
+                req_ws = args.get("workspace")
+                if req_ws:
+                    if Path(str(req_ws)).expanduser().resolve() != Path(pinned_workspace).expanduser().resolve():
+                        from ctx.retrieval import RetrievalError
+
+                        raise RetrievalError(
+                            "workspace is pinned for this MCP server; "
+                            "omit arguments.workspace to query the pinned workspace"
+                        )
+                args = {**args, "workspace": pinned_workspace}
             text = _dispatch(args)
         return {"content": [{"type": "text", "text": text}], "isError": False}
     except Exception as e:
@@ -501,13 +653,26 @@ def _meta_workspace(params: dict[str, Any]) -> str | None:
     return None
 
 
-def serve(bounded_only: bool = True, workspace: str | None = None, with_edits: bool = False) -> int:
+def serve(
+    bounded_only: bool = True,
+    workspace: str | None = None,
+    with_edits: bool = False,
+    lock_workspace: bool = False,
+) -> int:
     """Run the stdio MCP server until EOF. ``bounded_only`` is the only
     supported v1 mode and is accepted for forward compatibility."""
+    from pathlib import Path
+
     del bounded_only
     if with_edits and not workspace:
         print("ctx mcp --with-edits requires --workspace", file=sys.stderr)
         return 2
+    # Pin whenever --workspace is explicitly given on CLI OR --lock-workspace is set.
+    pinned_workspace: str | None = None
+    if workspace:
+        pinned_workspace = str(Path(workspace).expanduser().resolve())
+    elif lock_workspace:
+        pinned_workspace = str(Path.cwd().resolve())
     stdin = sys.stdin.buffer
     stdout = sys.stdout
 
@@ -532,6 +697,14 @@ def serve(bounded_only: bool = True, workspace: str | None = None, with_edits: b
             continue  # e.g. a JSON array/batch: msg.get below would raise AttributeError
         method = msg.get("method")
         msg_id = msg.get("id")
+        raw_params = msg.get("params")
+        if raw_params is not None and not isinstance(raw_params, dict):
+            if msg_id is not None:
+                reply(
+                    msg_id,
+                    error={"code": -32602, "message": "Invalid params: expected JSON object"},
+                )
+            continue
         if method == "initialize":
             reply(
                 msg_id,
@@ -550,16 +723,29 @@ def serve(bounded_only: bool = True, workspace: str | None = None, with_edits: b
                 schemas.append(EDIT_SCHEMA)
             reply(msg_id, {"tools": schemas})
         elif method == "tools/call":
-            params = msg.get("params") or {}
-            if isinstance(params, dict):
-                fallback_ws = workspace or _meta_workspace(params)
-                if fallback_ws:
-                    arguments = params.get("arguments")
-                    if arguments is None:
-                        arguments = {}
-                    if isinstance(arguments, dict) and not arguments.get("workspace"):
-                        params = {**params, "arguments": {**arguments, "workspace": fallback_ws}}
-            reply(msg_id, _tool_call(params, edit_workspace=workspace if with_edits else None))
+            if not isinstance(raw_params, dict):
+                if msg_id is not None:
+                    reply(
+                        msg_id,
+                        error={"code": -32602, "message": "Invalid params: expected JSON object"},
+                    )
+                continue
+            params = raw_params
+            fallback_ws = pinned_workspace or _meta_workspace(params)
+            if fallback_ws:
+                arguments = params.get("arguments")
+                if arguments is None:
+                    arguments = {}
+                if isinstance(arguments, dict) and not arguments.get("workspace"):
+                    params = {**params, "arguments": {**arguments, "workspace": fallback_ws}}
+            reply(
+                msg_id,
+                _tool_call(
+                    params,
+                    edit_workspace=pinned_workspace if with_edits else None,
+                    pinned_workspace=pinned_workspace,
+                ),
+            )
         elif method == "ping":
             reply(msg_id, {})
         elif msg_id is not None:

@@ -65,7 +65,10 @@ def _referenced_blobs(node: object, _depth: int = 0) -> set[str]:
     return found
 
 
-class StoreError(Exception):
+from ctx import CtxError
+
+
+class StoreError(CtxError):
     pass
 
 
@@ -129,8 +132,8 @@ class StoreLocation:
         return "user-state backend"
 
 
-_STORE_POLICIES: dict[str, tuple[Path, str]] = {}
-_STORE_LOCATIONS: dict[str, StoreLocation] = {}
+_STORE_POLICIES: dict[tuple[str, str], tuple[Path, str]] = {}
+_STORE_LOCATIONS: dict[tuple[str, str], StoreLocation] = {}
 _FALLBACK_MARKER = "store-backend.json"
 
 
@@ -142,11 +145,19 @@ def register_workspace_store(workspace_id: str, workspace_root: Path, backend: s
     workspace-local fallback so future processes keep resolving run handles.
     """
 
-    # Always invalidate the process-local choice: test runners, embedded hosts,
-    # and long-lived MCP servers can change CTX_STATE_HOME between independent
-    # workspace resolutions while retaining the same stable workspace id.
-    _STORE_LOCATIONS.pop(workspace_id, None)
-    _STORE_POLICIES[workspace_id] = (workspace_root.resolve(), backend)
+    # Always invalidate the process-local choice for this (workspace_id, root):
+    # test runners, embedded hosts, and long-lived MCP servers can change
+    # CTX_STATE_HOME between independent workspace resolutions while retaining
+    # the same stable workspace id, AND multiple worktrees of one repo share a
+    # workspace_id without colliding on [store] backend = "local".
+    resolved = workspace_root.resolve()
+    key = (workspace_id, str(resolved))
+    _STORE_LOCATIONS.pop(key, None)
+    _STORE_LOCATIONS.pop((workspace_id, ""), None)
+    # Re-insert so insertion order reflects the most recent registration for
+    # legacy callers that omit workspace_root.
+    _STORE_POLICIES.pop(key, None)
+    _STORE_POLICIES[key] = (resolved, backend)
 
 
 def _probe_writable(root: Path) -> None:
@@ -197,24 +208,38 @@ def _record_fallback(workspace_root: Path) -> None:
     )
 
 
-def _resolve_store_location(workspace_id: str) -> StoreLocation:
-    cached = _STORE_LOCATIONS.get(workspace_id)
+def _resolve_store_location(
+    workspace_id: str,
+    workspace_root: Path | None = None,
+) -> StoreLocation:
+    if workspace_root is not None:
+        key = (workspace_id, str(workspace_root.resolve()))
+    else:
+        # Legacy caller without workspace_root: pick the most recently
+        # registered policy for this workspace_id if one exists.
+        matching_keys = [k for k in _STORE_POLICIES if k[0] == workspace_id]
+        key = matching_keys[-1] if matching_keys else (workspace_id, "")
+
+    cached = _STORE_LOCATIONS.get(key)
     if cached is not None:
         return cached
 
-    policy = _STORE_POLICIES.get(workspace_id)
+    policy = _STORE_POLICIES.get(key)
     if policy is None:
-        location = StoreLocation(default_state_root(), "user-state", "user-state")
-        _STORE_LOCATIONS[workspace_id] = location
-        return location
+        if workspace_root is not None:
+            policy = (workspace_root.resolve(), "user-state")
+        else:
+            location = StoreLocation(default_state_root(), "user-state", "user-state")
+            _STORE_LOCATIONS[key] = location
+            return location
 
-    workspace_root, requested = policy
-    local_root = _workspace_store_root(workspace_root)
+    resolved_root, requested = policy
+    local_root = _workspace_store_root(resolved_root)
     local_workspace_root = local_root / "workspaces" / workspace_id
     if requested == "local":
         _probe_writable(local_workspace_root)
         location = StoreLocation(local_root, "workspace-local", requested)
-    elif _marker_requests_fallback(workspace_root):
+    elif _marker_requests_fallback(resolved_root):
         _probe_writable(local_workspace_root)
         location = StoreLocation(
             local_root, "workspace-local-fallback", requested, sticky=True
@@ -227,7 +252,7 @@ def _resolve_store_location(workspace_id: str) -> StoreLocation:
         except OSError as user_state_error:
             try:
                 _probe_writable(local_workspace_root)
-                _record_fallback(workspace_root)
+                _record_fallback(resolved_root)
             except OSError as local_error:
                 raise StoreError(
                     "no writable ctx store backend: user-state and workspace-local "
@@ -236,14 +261,17 @@ def _resolve_store_location(workspace_id: str) -> StoreLocation:
                 ) from local_error
             location = StoreLocation(local_root, "workspace-local-fallback", requested)
 
-    _STORE_LOCATIONS[workspace_id] = location
+    _STORE_LOCATIONS[key] = location
     return location
 
 
-def effective_store_location(workspace_id: str) -> StoreLocation:
+def effective_store_location(
+    workspace_id: str,
+    workspace_root: Path | None = None,
+) -> StoreLocation:
     """Return the effective location, resolving it on first use."""
 
-    return _resolve_store_location(workspace_id)
+    return _resolve_store_location(workspace_id, workspace_root=workspace_root)
 
 
 def canonical_json(obj: Any) -> bytes:
@@ -336,11 +364,21 @@ class Store:
         workspace_id: str,
         state_root: Path | None = None,
         retention_days: int = 30,
+        *,
+        workspace_root: Path | None = None,
     ):
         self.workspace_id = workspace_id
         self.retention_days = retention_days
+        self.workspace_root = workspace_root.resolve() if workspace_root is not None else None
         if state_root is not None:
             self.location = StoreLocation(state_root, "explicit", "explicit")
+        elif self.workspace_root is not None:
+            try:
+                self.location = effective_store_location(
+                    workspace_id, workspace_root=self.workspace_root
+                )
+            except TypeError:
+                self.location = effective_store_location(workspace_id)
         else:
             self.location = effective_store_location(workspace_id)
         self.root = self.location.root / "workspaces" / workspace_id
@@ -438,12 +476,30 @@ class Store:
         self._register(h, "blob", {"bytes": size})
         return h, size
 
+    def _missing_id_message(self, label: str, short: str) -> str:
+        msg = (
+            f"no {label} matches id {short!r} in this workspace; it was "
+            "either never captured here, or `ctx gc` / the retention window "
+            "has already collected it. Re-capture the evidence "
+            "(`ctx run -- <command>`); `ctx pin <handle>` keeps an artifact "
+            "past retention next time"
+        )
+        if self.location.backend in ("workspace-local", "workspace-local-fallback"):
+            msg += (
+                " (store backend is workspace-local, so handles from other "
+                "linked worktrees are not shared; set [store] backend = "
+                "'user-state' to share across worktrees)"
+            )
+        return msg
+
     def get_blob(self, blob_hash: str) -> bytes:
         path = self.blob_path(self.resolve_id(blob_hash, kinds=("blob",)))
         try:
             return path.read_bytes()
         except FileNotFoundError:
-            raise UnknownIdError(f"blob:{blob_hash[:MIN_ID_DISPLAY]} not found") from None
+            raise UnknownIdError(
+                self._missing_id_message("blob", blob_hash[:MIN_ID_DISPLAY])
+            ) from None
 
     # ----------------------------------------------------------- manifests
     def put_manifest(self, manifest: dict[str, Any], kind: str) -> str:
@@ -466,7 +522,9 @@ class Store:
         try:
             return json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            raise UnknownIdError(f"manifest {manifest_id[:MIN_ID_DISPLAY]} not found") from None
+            raise UnknownIdError(
+                self._missing_id_message("manifest", manifest_id[:MIN_ID_DISPLAY])
+            ) from None
 
     # -------------------------------------------------------- line indexes
     def line_index(self, blob_hash: str) -> "array.array":
@@ -520,8 +578,7 @@ class Store:
             # FileNotFoundError where every other missing-object path raises
             # the documented UnknownIdError (which the CLI maps to exit 2).
             raise UnknownIdError(
-                f"blob {blob_hash[:MIN_ID_DISPLAY]} not found "
-                "(collected by gc or retention); re-capture it"
+                self._missing_id_message("blob", blob_hash[:MIN_ID_DISPLAY])
             ) from None
 
     # ------------------------------------------------------------- lookups
@@ -571,13 +628,7 @@ class Store:
             rows = [r for r in rows if r[1] in kinds]
         ids = [r[0] for r in rows]
         if not ids:
-            raise UnknownIdError(
-                f"no object matches id prefix {short!r} in this workspace; it was "
-                "either never captured here, or `ctx gc` / the retention window "
-                "has already collected it. Re-capture the evidence "
-                "(`ctx run -- <command>`); `ctx pin <handle>` keeps an artifact "
-                "past retention next time"
-            )
+            raise UnknownIdError(self._missing_id_message("object", short))
         if len(ids) > 1:
             raise AmbiguousIdError(short, ids)
         return ids[0]

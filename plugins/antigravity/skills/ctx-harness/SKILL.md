@@ -97,41 +97,40 @@ Keep the transcript bounded and append-only: full payloads live in CTX artifacts
 
 ## Verb index
 
-**Answer / compose (highest leverage — start here for questions):**
-`ask` (a repository question → one bounded evidence view; intents
-`locate`/`impact`/`diagnose`) · `q` (total pipeline algebra over typed
-streams: `refs`/`search`/`fails`/`corpus`/`records` sources; `where`
-`group` `top` `count` `distinct` `histogram` combinators; `get`/`outline`
-materializers) · `plan` (author a `ctx.plan/v1` DAG, then `plan run` — one
-round per hypothesis, not one per operation).
+**Answer / compose (start here):**
+`pack "<task>"` (turn-one ranked context pack) · `ask` (one bounded evidence
+view: `locate`/`impact`/`diagnose`) · `q` (typed stream algebra:
+`refs`/`search`/`fails`/`corpus`/`records`; `where`/`group`/`top`/`count`/
+`distinct`/`histogram`; `get`/`outline`) · `plan` (`ctx.plan/v1` DAG →
+`plan run` — one round per hypothesis).
 
-**Capture:** `run` · `seq` (declared command tree — N mechanical steps, one
-round, per-step provenance) · `py` (programmable capture — a Python
-script chains N ops with computed control flow; only its digest returns,
-the script itself is an addressable blob) · `run --bg`/`job`/`jobs`
-(long-runner backgrounding — live tail, wait, kill; finalized jobs are
-ordinary `run:` artifacts).
+**Capture:** `run` · `intake` (ingest files/stdin/clipboard) · `seq` (N
+mechanical steps, one round) · `py` (scripted control flow; only digest
+returns, script stored as `blob:`) · `run --bg`/`job`/`jobs` (background long
+runners; finalize as `run:` artifacts).
 
 **Retrieve / inspect:** `search` (batched patterns; span-precise sites) ·
 `get` (exact slices incl. `--span`) · `stats` (shape; on one code file:
 priced symbol outline) · `map` (ranked codebase map) · `def`/`refs`/`diag`
 (symbol verbs) · `callers`/`callees`/`impact` (call graph —
-direct/transitive, one query replaces a recursive grep trace) ·
-`diff run:A run:B` (regression delta).
+direct/transitive, one query replaces recursive grep) · `diff run:A run:B`
+(regression delta).
 
-**Economics / ledger:** `stats --session` / `gain` · `checkpoint` (resume
-point) · `debt` (deferral ledger).
+**Economics / health:** `stats --session` / `gain` · `checkpoint` (pin state
+& handles across worktrees or under window pressure) · `doctor` · `debt`
+(deferral ledger).
 
-Full flags and when-to-use detail: read `references/verbs.md`. For
-compiled evidence plans (`ctx ask`/`ctx plan`/`ctx plan run`), read
+Full flags and detail: read `references/verbs.md`. For compiled evidence
+plans (`ctx ask`/`ctx plan`/`ctx plan run`), read
 `references/evidence-plans.md`.
 
 ## Repository references
 
 - `repo:` — current workspace; `repo:path` — file or subtree
   (snapshot-on-read). `run:<id>#stdout|#stderr` — captured streams.
-- `ws:<alias>/repo:<path>` — explicit root in multi-workspace sessions.
-- Addressing edge cases (ignores, symlinks, nested repos): read
+- `ws:<alias>/repo:<path>` — explicit root; linked worktrees share
+  `run:`/`blob:`/`checkpoint:` handles via `commondir`.
+- Addressing, worktrees, private ledgers, window pressure: read
   `references/repository-addressing.md`.
 
 ## Decision rule

@@ -58,7 +58,7 @@ retention_days = 30
 
 [redaction]
 enabled = true
-patterns = ["aws-access-key", "aws-secret-key", "private-key", "github-token", "gitlab-token", "slack-token", "stripe-key", "twilio-key", "sendgrid-key", "npm-token", "pypi-token", "huggingface-token", "anthropic-key", "jwt", "google-api-key", "generic-api-token", "url-credentials"]  # fix: template pinned only 3 of 16 code-default patterns
+patterns = ["aws-access-key", "aws-secret-key", "private-key", "github-token", "gitlab-token", "slack-token", "stripe-key", "twilio-key", "sendgrid-key", "npm-token", "pypi-token", "huggingface-token", "anthropic-key", "jwt", "google-api-key", "generic-api-token", "bearer-token", "url-credentials"]
 """
 
 _CTXIGNORE_TEMPLATE = """\
@@ -917,13 +917,12 @@ def _render_claude_md(exe: str) -> str:
 Harnessed by `{exe}`: noisy output comes back as a bounded, addressable
 digest; work with it, not around it.
 
-- Answer code questions with `ctx ask "<q>" --intent locate|impact` (where X
-  is used; what breaks if it changes), not a search/read loop; add
-  `--symbol X` unless one is named.
-- Compose facts with `ctx q '<stage> | <stage>'`, not grep/awk/jq
-  pipes: `refs X | group file | top 3 | get`.
-- Capture noisy commands with `ctx run -- <cmd>`; pull bytes with `ctx get
-  <handle>`; cite handles, don't re-quote.
+- Start tasks with `ctx pack`; answer questions with `ctx ask "<q>" --intent
+  locate|impact` (add `--symbol X` unless named), not a search/read loop.
+- Compose facts with `ctx q '<stage> | <stage>'`, not grep/awk/jq pipes:
+  `refs X | group file | top 3 | get`.
+- Capture with `ctx run -- <cmd>`; fetch with `ctx get <handle>`; pin state
+  with `ctx checkpoint`; cite handles, don't re-quote.
 - Digest excerpts are verbatim with real line numbers; "(exact)" counts are
   exact; "every error-like line is one of these N messages" is true; a
   "varies" message stands for several values, listed on its row or by its
@@ -1087,7 +1086,66 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
     exe = shutil.which("ctx")
     check("ctx on PATH", exe is not None, exe or "not found (hook uses absolute path)")
 
-    check("workspace resolved", True, f"id={ws.workspace_id} root=<workspace>")
+    from ctx.workspace import _git_common_repo_root
+
+    common_root = _git_common_repo_root(ws.root)
+    is_linked_worktree = common_root is not None and common_root.resolve() != ws.root.resolve()
+    ws_detail = f"id={ws.workspace_id} root=<workspace>"
+    if is_linked_worktree:
+        ws_detail += " worktree=linked (shared commondir)"
+        if ws.config.store.backend == "local":
+            ws_detail += "; warning: [store] backend='local' disables cross-worktree CAS sharing"
+    check("workspace resolved", True, ws_detail)
+
+    priv_all = os.environ.get("CTX_PRIVATE_LEDGERS_ALL", "").strip().lower() in ("1", "true", "yes", "on")
+    priv_prefixes = os.environ.get("CTX_PRIVATE_LEDGER_PREFIXES", "").strip()
+    if priv_all:
+        ledger_detail = "private (CTX_PRIVATE_LEDGERS_ALL=1 — worktree stays git-clean)"
+    elif priv_prefixes:
+        ledger_detail = f"hybrid (CTX_PRIVATE_LEDGER_PREFIXES={priv_prefixes}; others in .ctx-session-reads/)"
+    else:
+        ledger_detail = "workspace-local (.ctx-session-reads/ with .gitignore)"
+    check("session ledgers", True, ledger_detail)
+
+    try:
+        import math
+        from ctx.proxywindow import read_window_doc
+
+        win_env = os.environ.get("CTX_WINDOW_FILE", "").strip()
+        win_doc = read_window_doc(ws.root)
+        pct_raw = win_doc.get("window_pct")
+        pct_val = (
+            float(pct_raw)
+            if isinstance(pct_raw, (int, float))
+            and not isinstance(pct_raw, bool)
+            and math.isfinite(float(pct_raw))
+            else None
+        )
+        if win_doc:
+            src_label = "CTX_WINDOW_FILE (gateway)" if win_env else "local proxy (window.json)"
+            parts = [src_label]
+            if pct_val is not None:
+                thr = ws.config.budgets.window_pressure_pct
+                pstate = "pressure active" if pct_val >= thr else "normal"
+                parts.append(f"window={pct_val:g}% ({pstate}, threshold={thr}%)")
+            tok_raw = win_doc.get("context_tokens") or win_doc.get("last_input_tokens")
+            lim_raw = win_doc.get("context_limit")
+            if isinstance(tok_raw, (int, float)) and not isinstance(tok_raw, bool) and math.isfinite(float(tok_raw)):
+                if isinstance(lim_raw, (int, float)) and not isinstance(lim_raw, bool) and math.isfinite(float(lim_raw)) and lim_raw > 0:
+                    parts.append(f"tokens={int(tok_raw):,}/{int(lim_raw):,}")
+                else:
+                    parts.append(f"tokens={int(tok_raw):,}")
+            model_val = win_doc.get("model")
+            if isinstance(model_val, str) and model_val:
+                parts.append(f"model={model_val}")
+            check("window telemetry", True, " · ".join(parts))
+        elif win_env:
+            check("window telemetry", True, "CTX_WINDOW_FILE set (waiting for telemetry or unreadable)")
+        else:
+            check("window telemetry", True, "inactive (set CTX_WINDOW_FILE or run under ctx wrap --proxy)")
+    except Exception as e:  # noqa: BLE001
+        check("window telemetry", True, f"probe failed: {type(e).__name__}: {e}")
+
     check(
         "policy loaded",
         True,
@@ -1108,11 +1166,14 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
     try:
         from ctx.store import Store
 
-        store = Store(ws.workspace_id)
+        store = Store(ws.workspace_id, workspace_root=ws.root)
         try:
             probe = store.put_blob(b"ctx-doctor-probe")
             store.get_blob(probe)
-            check("store writable", True, store.location.detail)
+            detail = store.location.detail
+            if is_linked_worktree and store.location.backend in ("workspace-local", "workspace-local-fallback"):
+                detail += " (linked worktree: cross-worktree CAS sharing disabled)"
+            check("store writable", True, detail)
         finally:
             # `ctx mcp` serves `op: "doctor"` from a long-lived process;
             # an unclosed Store per call is the leak _WS_CACHE exists for.
@@ -1164,7 +1225,7 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
         from ctx import codeindex
         from ctx.store import Store as _Store
 
-        _st = _Store(ws.workspace_id)
+        _st = _Store(ws.workspace_id, workspace_root=ws.root)
         try:
             _idx = codeindex.Index(_st, ws)
             _status = _idx.status()
@@ -1304,6 +1365,8 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
         check(name, ok, detail)
         if ok:
             wrapped.append(name.split()[0])
+    if priv_all or bool(os.environ.get("CTX_WINDOW_FILE", "").strip()):
+        wrapped.append("sidecar")
     check(
         "an agent is wrapped",
         bool(wrapped),
@@ -1333,7 +1396,7 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
         if schema_path.is_file():
             from ctx.store import Store as _S
 
-            _store = _S(ws.workspace_id)
+            _store = _S(ws.workspace_id, workspace_root=ws.root)
             try:
                 row = _store.db.execute(
                     "SELECT id FROM objects WHERE kind='run' ORDER BY created_at DESC LIMIT 1"
@@ -1425,7 +1488,7 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
         from ctx.retrieval import telemetry_summary
         from ctx.store import Store as _Store
 
-        _tstore = _Store(ws.workspace_id)
+        _tstore = _Store(ws.workspace_id, workspace_root=ws.root)
         try:
             t = telemetry_summary(_tstore)
         finally:

@@ -12,11 +12,11 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from ctx import pathglob
+from ctx import CtxError, pathglob
 from ctx.config import CONFIG_FILENAME, Config, load_config, load_ctxignore
 
 
-class WorkspaceError(Exception):
+class WorkspaceError(CtxError):
     pass
 
 
@@ -65,41 +65,92 @@ class Workspace:
         via ``..`` or symlinks unless policy explicitly allows it."""
         p = Path(rel_or_abs)
         candidate = p if p.is_absolute() else self.root / p
-        resolved = candidate.resolve()
         root = self.root.resolve()
+        try:
+            resolved = candidate.resolve()
+        except RuntimeError:
+            raise PathEscapeError(
+                f"symlink loop in path: {self.relativize_as_asked(p)!s}"
+            ) from None
         if not self.config.workspace.allow_outside_root:
             if not resolved.is_relative_to(root):  # S5 ADOPT #5 (stdlib ≥3.9)
                 raise PathEscapeError(
-                    f"path resolves outside the workspace: {self.relativize(p)!s}"
+                    f"path resolves outside the workspace: {self.relativize(p)!s} "
+                    "(pass --workspace <dir> or define an alias under [aliases] in ctx.toml)"
                 )
             if not self.config.workspace.follow_symlinks:
-                # Reject any symlinked component that points outside the root,
-                # even when the final resolution lands back inside. Walk EVERY
-                # component from the leaf up to (not including) the root — the
-                # earlier `while not exists` walk skipped intermediate
-                # directory symlinks whenever the full path already existed,
-                # so a mid-path `evil -> /outside/back_inside` was never
-                # inspected (bug bash S6 #3).
+                # Reject any symlink hop that leaves the workspace root, even
+                # across multi-hop intra-workspace chains (e.g.
+                # sub/hop1 -> hop2 -> /outside/back_inside -> ws/safe.txt)
+                # whose final resolution lands back inside. Walk component by
+                # component, expanding each symlink target one hop at a time
+                # with a POSIX loop cap.
                 root_abs = self.root.absolute()
-                probe = candidate.absolute()
-                while probe != probe.parent and probe != root_abs:
-                    if probe.is_symlink():
-                        # Check the IMMEDIATE target (one readlink hop),
-                        # resolved relative to the link's own directory — not
-                        # the fully-collapsed path. A hop that leaves the
-                        # workspace is an escape even when a later hop lands
-                        # back inside (bug bash S6 #3).
-                        raw = Path(os.readlink(probe))
-                        base = raw if raw.is_absolute() else (probe.parent / raw)
-                        # Lexical normalization only (os.path.normpath) — do
-                        # NOT .resolve(), which would follow the NEXT symlink
-                        # and collapse an outside hop back inside.
-                        hop = Path(os.path.normpath(base))
-                        if hop != root and root not in hop.parents:
+                cand_abs = candidate.absolute()
+
+                def _inside(target: Path) -> bool:
+                    return target.is_relative_to(root) or target.is_relative_to(root_abs)
+
+                def _rebase(target: Path) -> tuple[Path, list[str]]:
+                    if target.is_relative_to(root):
+                        return root, list(target.relative_to(root).parts)
+                    if target.is_relative_to(root_abs):
+                        return root, list(target.relative_to(root_abs).parts)
+                    anchor = Path(target.anchor or "/")
+                    parts = list(target.parts[1:] if target.anchor else target.parts)
+                    return anchor, parts
+
+                cur, pending = _rebase(cand_abs)
+                hops = 0
+                max_hops = 40
+                while pending:
+                    part = pending.pop(0)
+                    if part in ("", "."):
+                        continue
+                    if part == "..":
+                        cur = cur.parent
+                        continue
+                    nxt = cur / part
+                    if nxt.is_symlink():
+                        if not _inside(nxt):
                             raise PathEscapeError(
-                                f"symlink escapes the workspace: {self.relativize(probe)!s}"
+                                f"symlink escapes the workspace: {self.relativize_as_asked(nxt)!s}"
                             )
-                    probe = probe.parent
+                        hops += 1
+                        if hops > max_hops:
+                            raise PathEscapeError(
+                                f"symlink loop in path: {self.relativize_as_asked(nxt)!s}"
+                            )
+                        raw = Path(os.readlink(nxt))
+                        base = raw if raw.is_absolute() else (cur / raw)
+                        # Lexical normalization only — do NOT .resolve(), which
+                        # would collapse an intermediate outside hop back inside.
+                        hop = Path(os.path.normpath(base))
+                        if not _inside(hop):
+                            raise PathEscapeError(
+                                f"symlink escapes the workspace: {self.relativize_as_asked(nxt)!s}"
+                            )
+                        if raw.is_absolute():
+                            cur, raw_parts = _rebase(raw)
+                            pending = raw_parts + pending
+                        else:
+                            # Guard against relative targets that bounce above root
+                            # (e.g. ../../outside/../ws/file) before returning.
+                            probe_cur = cur
+                            for seg in raw.parts:
+                                if seg in ("", "."):
+                                    continue
+                                if seg == "..":
+                                    probe_cur = probe_cur.parent
+                                    if not _inside(probe_cur):
+                                        raise PathEscapeError(
+                                            f"symlink escapes the workspace: {self.relativize_as_asked(nxt)!s}"
+                                        )
+                                else:
+                                    probe_cur = probe_cur / seg
+                            pending = list(raw.parts) + pending
+                    else:
+                        cur = nxt
         if must_exist and not resolved.exists():
             raise WorkspaceError(f"no such path in workspace: {self.relativize(p)!s}")
         return resolved
@@ -331,27 +382,70 @@ def _git_dir(root: Path) -> Path | None:
     return None
 
 
+def _git_common_dir(git_dir: Path) -> Path:
+    """Resolve the shared git common directory for a worktree gitdir.
+
+    In a linked git worktree, ``.git`` points to ``<main>/.git/worktrees/<name>``
+    whose ``commondir`` file points to the shared ``.git`` directory holding
+    ``config``, ``refs/``, and ``packed-refs``. For a regular checkout or a
+    submodule without ``commondir``, ``git_dir`` itself is the common directory.
+    """
+    common_file = git_dir / "commondir"
+    if common_file.is_file():
+        try:
+            raw = common_file.read_text(encoding="utf-8").strip()
+            if raw:
+                target = Path(raw)
+                return target.resolve() if target.is_absolute() else (git_dir / target).resolve()
+        except (OSError, UnicodeDecodeError):
+            pass
+    return git_dir
+
+
+def _git_common_repo_root(root: Path) -> Path | None:
+    """For a linked git worktree, return the shared repository root derived from
+    its ``commondir`` (the parent of ``.git`` for standard repos, or the bare
+    ``commondir`` itself). Returns None for regular checkouts, submodules, and
+    non-git directories."""
+    git_dir = _git_dir(root)
+    if git_dir is None:
+        return None
+    common_dir = _git_common_dir(git_dir)
+    if common_dir == git_dir:
+        return None
+    return common_dir.parent.resolve() if common_dir.name == ".git" else common_dir.resolve()
+
+
 def _git_info(root: Path) -> GitInfo | None:
     """Latency-critical path: git identity from direct file reads — HEAD,
     refs, packed-refs, and config — with zero subprocess spawns."""
     git_dir = _git_dir(root)
     if git_dir is None:
         return None
+    common_dir = _git_common_dir(git_dir)
+    ref_dirs = (git_dir, common_dir) if common_dir != git_dir else (git_dir,)
 
     head: str | None = None
     try:
         head_content = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
         if head_content.startswith("ref: "):
             ref = head_content[len("ref: ") :]
-            ref_path = git_dir / ref
-            if ref_path.is_file():
-                head = ref_path.read_text(encoding="utf-8").strip() or None
-            else:
-                packed = git_dir / "packed-refs"
-                if packed.is_file():
-                    for line in packed.read_text(encoding="utf-8").splitlines():
-                        if line.endswith(" " + ref):
-                            head = line.split(" ", 1)[0]
+            for base_dir in ref_dirs:
+                ref_path = base_dir / ref
+                if ref_path.is_file():
+                    head = ref_path.read_text(encoding="utf-8").strip() or None
+                    break
+            if head is None:
+                for base_dir in (common_dir, git_dir) if common_dir != git_dir else (git_dir,):
+                    packed = base_dir / "packed-refs"
+                    if packed.is_file():
+                        for line in packed.read_text(encoding="utf-8").splitlines():
+                            if line.startswith("#") or line.startswith("^"):
+                                continue
+                            if line.endswith(" " + ref):
+                                head = line.split(" ", 1)[0]
+                                break
+                        if head is not None:
                             break
         elif len(head_content) >= 40:
             head = head_content  # detached HEAD
@@ -359,9 +453,12 @@ def _git_info(root: Path) -> GitInfo | None:
         pass
 
     remote: str | None = None
+    config_path = common_dir / "config"
+    if not config_path.is_file() and common_dir != git_dir:
+        config_path = git_dir / "config"
     try:
         in_origin = False
-        for line in (git_dir / "config").read_text(encoding="utf-8").splitlines():
+        for line in config_path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if line.startswith("["):
                 in_origin = line.replace(" ", "") in ('[remote"origin"]',)
@@ -392,9 +489,15 @@ def normalize_remote(url: str) -> str:
 
 def stable_workspace_id(root: Path, config: Config, git: GitInfo | None) -> str:
     """Opaque workspace id. With a committed ``repo_key`` (or a normalized
-    remote) the id is stable across clones; otherwise it derives from the
-    local root path but is never itself emitted as a path."""
-    seed = config.repo_key or (git.remote if git else None) or str(root.resolve())
+    remote) the id is stable across clones; otherwise linked git worktrees
+    derive identity from their shared repo common root and standalone
+    workspaces derive from the local root path (never emitted as a path)."""
+    common_root = _git_common_repo_root(root)
+    seed = (
+        config.repo_key
+        or (git.remote if git else None)
+        or str((common_root or root).resolve())
+    )
     return "ws_" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
 
 
@@ -410,7 +513,9 @@ def resolve_workspace(
 
     1. explicit ``--workspace``;
     2. longest containing hook workspacePath vs target/cwd;
-    3. nearest ancestor containing ``ctx.toml``;
+    3. nearest ancestor containing ``ctx.toml`` (stopping at the nearest
+       ``.git`` repository/worktree boundary so an ancestor checkout's
+       uncommitted ``ctx.toml`` cannot hijack a nested linked worktree);
     4. ``git rev-parse --show-toplevel``;
     5. nearest ancestor containing ``.agents/``;
     6. cwd as plain-folder workspace.
@@ -443,6 +548,9 @@ def resolve_workspace(
             if (anc / CONFIG_FILENAME).is_file():
                 root = anc
                 break
+            if _git_dir(anc) is not None:
+                root = anc
+                break
     if root is None:
         root = _git_toplevel(cwd)
     if root is None:
@@ -453,7 +561,8 @@ def resolve_workspace(
     if root is None:
         root = cwd
 
-    config = load_config(root)
+    common_root = _git_common_repo_root(root)
+    config = load_config(root, fallback_root=common_root)
     git = _git_info(root)
     workspace_id = stable_workspace_id(root, config, git)
     # Store selection remains lazy (workspace discovery is read-only), but the
@@ -466,6 +575,6 @@ def resolve_workspace(
         root=root,
         workspace_id=workspace_id,
         config=config,
-        ignore_globs=load_ctxignore(root),
+        ignore_globs=load_ctxignore(root, fallback_root=common_root),
         git=git,
     )

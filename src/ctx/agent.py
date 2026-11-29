@@ -192,10 +192,10 @@ def _tools(ws, store):
 
     @sdk.tool(
         "get",
-        "A bounded slice of a file: lines 'A:B', or a symbol name (any language with a "
-        "parser), or a handle such as run:<id>#stdout or blob:<id>. path is repo-relative "
-        "or a handle.",
-        {"path": str, "lines": str, "symbol": str},
+        "A bounded slice of a file: lines 'A:B', a symbol name (any language with a "
+        "parser), a digest span token, or a handle such as run:<id>#stdout or blob:<id>. "
+        "path is repo-relative or a handle.",
+        {"path": str, "lines": str, "symbol": str, "span": str},
     )
     async def get(args: dict[str, Any]) -> dict[str, Any]:
         from ctx.retrieval import RetrievalError, Selector, _span_anchored, get as _get
@@ -204,9 +204,15 @@ def _tools(ws, store):
         ref = path if ":" in path.split("/")[0] and not path.startswith("/") else f"repo:{path.lstrip('/')}"
         lines = str(args.get("lines") or "").strip() or None
         symbol = str(args.get("symbol") or "").strip() or None
+        span = str(args.get("span") or "").strip() or None
         try:
             la, lb, anchor = _span_anchored(lines) if lines else (None, None, None)
-            sel = Selector(lines=(la, lb) if la is not None else None, lines_anchor=anchor, symbol=symbol)
+            sel = Selector(
+                lines=(la, lb) if la is not None else None,
+                lines_anchor=anchor,
+                symbol=symbol,
+                span=span,
+            )
             return text(_get(store, ws, ref, sel))
         except (RetrievalError, ValueError, OSError) as e:
             return text(f"get: {e}")
@@ -239,7 +245,37 @@ def _tools(ws, store):
         except Exception as e:
             return text(f"pack: {e}")
 
-    return [search, outline, get, refs, pack]
+    @sdk.tool(
+        "checkpoint",
+        "Create a pinned epoch checkpoint (goal, optional state/evidence/files) or show "
+        "an existing checkpoint:<id> handle (show).",
+        {"goal": str, "state": str, "evidence": list, "files": list, "show": str},
+    )
+    async def checkpoint(args: dict[str, Any]) -> dict[str, Any]:
+        from ctx.checkpoint import create_checkpoint, show_checkpoint
+
+        try:
+            show_ref = str(args.get("show") or "").strip()
+            if show_ref:
+                return text(show_checkpoint(store, ws, show_ref))
+            goal = str(args.get("goal") or "").strip()
+            if not goal:
+                return text("checkpoint: provide goal (or show)")
+            ev = args.get("evidence")
+            fl = args.get("files")
+            _cid, rendered = create_checkpoint(
+                store,
+                ws,
+                goal=goal,
+                state=str(args.get("state") or "") or None,
+                evidence=list(ev) if isinstance(ev, (list, tuple)) else None,
+                files=list(fl) if isinstance(fl, (list, tuple)) else None,
+            )
+            return text(rendered)
+        except Exception as e:
+            return text(f"checkpoint: {e}")
+
+    return [search, outline, get, refs, pack, checkpoint]
 
 
 # ------------------------------------------------------------- the run
@@ -396,7 +432,7 @@ def run_agent(ws, task: str, *, model: str | None = None, max_turns: int | None 
 
     ctx_exe = ctx_command()  # never imports `ctx` from the working directory
     claude_path = shutil.which("claude")
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
 
     def stream(msg) -> None:
         if not verbose:

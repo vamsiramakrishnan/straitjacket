@@ -21,6 +21,8 @@ crash, because a status line must never break the host's REPL.
 from __future__ import annotations
 
 import json
+import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +32,14 @@ from ctx.sessiondir import session_reads_path
 from ctx.textutil import fmt_tokens_compact
 
 _SEP = "  ·  "
+_DEFAULT_WINDOW_PRESSURE_PCT = 70.0
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
 
 
 def _dig(obj: Any, *paths: str) -> Any:
@@ -85,8 +95,8 @@ def _tokens_from_payload(host: str, payload: dict[str, Any]) -> dict[str, int]:
         "output": ("usage.output_tokens", "candidates_token_count", "tokens.output"),
     }
     for cat, paths in mapping.items():
-        v = _dig(payload, *paths)
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
+        v = _finite_float(_dig(payload, *paths))
+        if v is not None:
             out[cat] = int(v)
     return out
 
@@ -96,13 +106,30 @@ def _session_cost(host: str, payload: dict[str, Any], model: str,
     """(cost_usd, host_reported). Prefer a dollar cost the host already
     computed (Claude Code); otherwise price token counts, returning None when
     no tokens are available to price."""
-    reported = _dig(payload, "cost.total_cost_usd", "cost_usd", "total_cost_usd")
-    if isinstance(reported, (int, float)) and not isinstance(reported, bool):
-        return float(reported), True
+    reported = _finite_float(_dig(payload, "cost.total_cost_usd", "cost_usd", "total_cost_usd"))
+    if reported is not None:
+        return reported, True
     tokens = _tokens_from_payload(host, payload)
     if tokens:
-        return pricing.cost_usd(tokens, model, workspace_root=workspace_root), False
+        cost = pricing.cost_usd(tokens, model, workspace_root=workspace_root)
+        return (cost if math.isfinite(cost) else None), False
     return None, False
+
+
+def _window_pressure_threshold(workspace_root: Path | str | None, win: dict[str, Any]) -> float:
+    w_thr = _finite_float(win.get("window_pressure_pct"))
+    if w_thr is not None and w_thr > 0:
+        return w_thr
+    if workspace_root is not None:
+        try:
+            from ctx.config import load_config
+
+            thr = _finite_float(load_config(Path(workspace_root)).budgets.window_pressure_pct)
+            if thr is not None and thr > 0:
+                return thr
+        except Exception:
+            pass
+    return _DEFAULT_WINDOW_PRESSURE_PCT
 
 
 def render(host: str, payload: dict[str, Any],
@@ -114,16 +141,25 @@ def render(host: str, payload: dict[str, Any],
             return ""
         host = (host or "").lower()
         segs: list[str] = []
+        win = read_window_doc(workspace_root)
 
         model = _dig(payload, "model.display_name", "model.id", "model") or ""
+        if not model and isinstance(win.get("model"), str):
+            model = win["model"]
         model = str(model)
         if model:
             segs.append(_short_model(model))
 
-        pct = _dig(payload, "context_window.used_percentage",
-                   "context.used_percentage", "context_used_pct")
-        if isinstance(pct, (int, float)) and not isinstance(pct, bool):
-            segs.append(f"ctx {float(pct):.0f}%")
+        pct = _finite_float(
+            _dig(payload, "context_window.used_percentage",
+                 "context.used_percentage", "context_used_pct")
+        )
+        if pct is None:
+            pct = _finite_float(win.get("window_pct"))
+        if pct is not None:
+            threshold = _window_pressure_threshold(workspace_root, win)
+            pressure_mark = " ⚠" if pct >= threshold else ""
+            segs.append(f"ctx {pct:.0f}%{pressure_mark}")
         elif _dig(payload, "exceeds_200k_tokens") is True:
             segs.append("ctx >200K")
 
@@ -134,7 +170,13 @@ def render(host: str, payload: dict[str, Any],
 
         added = _dig(payload, "cost.total_lines_added")
         removed = _dig(payload, "cost.total_lines_removed")
-        if isinstance(added, int) and isinstance(removed, int) and (added or removed):
+        if (
+            isinstance(added, int)
+            and not isinstance(added, bool)
+            and isinstance(removed, int)
+            and not isinstance(removed, bool)
+            and (added or removed)
+        ):
             segs.append(f"+{added}/-{removed}")
 
         branch = _dig(payload, "vcs.branch", "git.branch", "workspace.branch")
@@ -143,8 +185,8 @@ def render(host: str, payload: dict[str, Any],
             segs.append(f"⎇ {branch}{dirty}")
 
         # Harness signature segment: what ctx has contained this session, read
-        # cheaply from the session ledger.
-        seg = _harness_segment(workspace_root)
+        # cheaply from the session ledger (reusing the single window doc read).
+        seg = _harness_segment(workspace_root, win=win)
         if seg:
             segs.append(seg)
 
@@ -160,8 +202,20 @@ _HOOK_MARKERS: tuple[tuple[str, str], ...] = (
     (".claude/settings.json", "hook claude-code"),
     (".claude/settings.local.json", "hook claude-code"),
     (".codex/hooks.json", "hook codex"),
+    (".ctx/hosts/hermes.json", "ctx"),
+    (".omp/mcp.json", "ctx"),
+    ("opencode.json", "ctx"),
+    (".ctx/hosts/dsh.cordis.patch.yml", "ctx"),
 )
 _PLUGIN_REL = ".agents/plugins/ctx-harness"
+
+
+def _sidecar_env_active() -> bool:
+    """Whether Branchyard / external sidecar env vars signal live ctx attachment."""
+    return bool(
+        os.environ.get("CTX_WINDOW_FILE", "").strip()
+        or os.environ.get("CTX_PRIVATE_LEDGERS_ALL", "").strip() in ("1", "true", "yes", "on")
+    )
 
 
 def _harness_installed(root: Path) -> bool:
@@ -170,6 +224,8 @@ def _harness_installed(root: Path) -> bool:
     Cheap and fail-open: a status line must never raise, and must never make
     the host's REPL wait. Mirrors doctor's "an agent is wrapped" check."""
     try:
+        if _sidecar_env_active():
+            return True
         for rel, marker in _HOOK_MARKERS:
             try:
                 if marker in (root / rel).read_text(encoding="utf-8", errors="replace"):
@@ -181,7 +237,11 @@ def _harness_installed(root: Path) -> bool:
         return False
 
 
-def _harness_segment(workspace_root: Path | str | None) -> str | None:
+def _harness_segment(
+    workspace_root: Path | str | None,
+    *,
+    win: dict[str, Any] | None = None,
+) -> str | None:
     """The status line's one statement about ctx.
 
     Before, this segment was simply omitted whenever there was nothing to
@@ -199,7 +259,7 @@ def _harness_segment(workspace_root: Path | str | None) -> str | None:
         return None
     try:
         root = Path(workspace_root)
-        saved = _harness_saved(root)
+        saved = _harness_saved(root, win=win)
         if saved:
             return f"ctx◇ {saved}"
         return "ctx◇ idle" if _harness_installed(root) else "ctx◇ off"
@@ -207,7 +267,11 @@ def _harness_segment(workspace_root: Path | str | None) -> str | None:
         return None
 
 
-def _harness_saved(workspace_root: Path | str | None) -> str | None:
+def _harness_saved(
+    workspace_root: Path | str | None,
+    *,
+    win: dict[str, Any] | None = None,
+) -> str | None:
     """Tokens kept out of context, for the status line.
 
     This is the one number that tells a user the harness is doing anything, so
@@ -218,15 +282,20 @@ def _harness_saved(workspace_root: Path | str | None) -> str | None:
     Never raises; nothing to report → None."""
     if workspace_root is None:
         return None
-    root = Path(workspace_root)
-    doc = read_window_doc(root)
-    saved = doc.get("contained_tokens") or doc.get("saved_tokens")
-    if isinstance(saved, (int, float)) and not isinstance(saved, bool) and saved > 0:
-        return f"{_fmt_tokens(int(saved))} kept out"
-    contained = _contained_tokens_from_telemetry(root)
-    if contained and contained > 0:
-        return f"{_fmt_tokens(contained)} kept out"
-    return None
+    try:
+        root = Path(workspace_root)
+        doc = win if isinstance(win, dict) else read_window_doc(root)
+        saved = _finite_float(doc.get("contained_tokens"))
+        if saved is None or saved <= 0:
+            saved = _finite_float(doc.get("saved_tokens"))
+        if saved is not None and saved > 0:
+            return f"{_fmt_tokens(int(saved))} kept out"
+        contained = _contained_tokens_from_telemetry(root)
+        if contained and contained > 0:
+            return f"{_fmt_tokens(contained)} kept out"
+        return None
+    except Exception:
+        return None
 
 
 def _contained_tokens_from_telemetry(root: Path) -> int | None:
@@ -243,9 +312,12 @@ def _contained_tokens_from_telemetry(root: Path) -> int | None:
         from ctx.store import Store
 
         ws = resolve_workspace(str(root))
-        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
-        path = store.audit_dir / "telemetry.jsonl"
-        size = path.stat().st_size
+        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
+        try:
+            path = store.audit_dir / "telemetry.jsonl"
+            size = path.stat().st_size
+        finally:
+            store.close()
     except Exception:
         return None
 

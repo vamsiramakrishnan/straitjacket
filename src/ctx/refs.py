@@ -15,7 +15,10 @@ import re
 from dataclasses import dataclass
 
 
-class RefError(Exception):
+from ctx import CtxError
+
+
+class RefError(CtxError):
     pass
 
 

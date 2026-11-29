@@ -21,6 +21,10 @@ IGNORE_FILENAME = ".ctxignore"
 # Secret-bearing paths excluded from automatic capture regardless of config
 # (SPEC §5.5). ``.ctxignore`` adds to these; nothing can remove them silently.
 BUILTIN_DENY_GLOBS = (
+    ".git",
+    ".git/**",
+    "**/.git",
+    "**/.git/**",
     ".env",
     ".env.*",
     "**/.env",
@@ -699,12 +703,20 @@ def _pick(data: dict[str, Any], cls: type, **overrides: Any) -> Any:
     return cls(**kwargs)
 
 
-def load_config(workspace_root: Path | None) -> Config:
+def load_config(
+    workspace_root: Path | None,
+    *,
+    fallback_root: Path | None = None,
+) -> Config:
     """Load ``ctx.toml`` from the workspace root; malformed files degrade to
     defaults rather than blocking the harness (fail-open, SPEC §15)."""
     if workspace_root is None:
         return Config(picker=resolve_picker(None, None))
     path = workspace_root / CONFIG_FILENAME
+    if not path.is_file() and fallback_root is not None:
+        fallback_path = fallback_root / CONFIG_FILENAME
+        if fallback_path.is_file():
+            path = fallback_path
     if not path.is_file():
         return Config(picker=resolve_picker(None, workspace_root))
     # Lazy: tomllib costs ~4ms at import and the common hook-path case
@@ -832,17 +844,28 @@ def load_config(workspace_root: Path | None) -> Config:
     )
 
 
-def load_ctxignore(workspace_root: Path | None) -> tuple[str, ...]:
+def load_ctxignore(
+    workspace_root: Path | None,
+    *,
+    fallback_root: Path | None = None,
+) -> tuple[str, ...]:
     """Globs from ``.ctxignore`` merged with the built-in secret deny list."""
     patterns: list[str] = list(BUILTIN_DENY_GLOBS)
+    path: Path | None = None
     if workspace_root is not None:
-        path = workspace_root / IGNORE_FILENAME
-        if path.is_file():
-            try:
-                for line in path.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if line and not line.startswith("#"):
-                        patterns.append(line)
-            except (OSError, UnicodeDecodeError):
-                pass
+        cand = workspace_root / IGNORE_FILENAME
+        if cand.is_file():
+            path = cand
+        elif fallback_root is not None:
+            fb = fallback_root / IGNORE_FILENAME
+            if fb.is_file():
+                path = fb
+    if path is not None:
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    patterns.append(line)
+        except (OSError, UnicodeDecodeError):
+            pass
     return tuple(dict.fromkeys(patterns))

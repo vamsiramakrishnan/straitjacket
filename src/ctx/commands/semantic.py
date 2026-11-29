@@ -11,7 +11,7 @@ def cmd_semantic(ws, ns) -> int:
     from ctx.semantic.evidence import read_document
     from ctx.store import Store
 
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     try:
         if ns.semantic_cmd == "prepare":
             if ns.request_file == "-":

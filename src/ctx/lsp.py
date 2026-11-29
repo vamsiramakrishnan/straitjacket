@@ -579,7 +579,7 @@ def symbol_position(root: Path, rel: str, symbol: str) -> tuple[int, int] | None
     from ctx.workspace import resolve_workspace
 
     ws = resolve_workspace(str(root))
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     try:
         rows = skeleton_for(store, ws, rel).get("symbols") or []
     finally:

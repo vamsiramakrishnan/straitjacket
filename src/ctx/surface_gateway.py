@@ -325,9 +325,15 @@ def _server_family(name: str, argv: list[str]) -> str:
     return surface.family_of(cap)
 
 
+def _state_path(ws_root: Path | str) -> Path:
+    from ctx.sessiondir import surface_dir
+
+    return Path(surface_dir(ws_root, "gateway-state.json"))
+
+
 def _state_doc(ws_root: Path | str) -> dict[str, Any]:
     try:
-        doc = json.loads((Path(ws_root) / STATE_FILE).read_text(encoding="utf-8"))
+        doc = json.loads(_state_path(ws_root).read_text(encoding="utf-8"))
         return doc if isinstance(doc, dict) else {}
     except Exception:
         return {}
@@ -355,7 +361,7 @@ def save_state(ws_root: Path | str, revealed: set[str], *,
         if tools is not None:
             doc["tools"] = sorted([list(t) for t in tools])
         doc = {k: v for k, v in doc.items() if v or k == "revealed"}
-        path = Path(ws_root) / STATE_FILE
+        path = _state_path(ws_root)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     except Exception:

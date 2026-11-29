@@ -54,6 +54,15 @@ def _content_text(content: Any) -> str:
     return json.dumps(content, ensure_ascii=False, sort_keys=True)
 
 
+def _is_private_state_dir(state_dir: Path) -> bool:
+    """True when rescued blocks live under a private ledger directory outside
+    the workspace (so raw absolute host paths must never be emitted to the model)."""
+    if os.environ.get("CTX_PRIVATE_LEDGERS_ALL", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    parts = Path(state_dir).parts
+    return "ledgers" in parts
+
+
 def _stub_prefix(state_dir: Path) -> str:
     """A path for stubs that RESOLVES from the agent's workspace cwd.
 
@@ -94,11 +103,30 @@ def head_line(text: str) -> str:
     return ""
 
 
-def stub_for(text: str, sha: str, prefix: str) -> str:
+def stub_for(
+    text: str,
+    sha: str,
+    prefix: str,
+    *,
+    blob_ref: str | None = None,
+    private: bool = False,
+) -> str:
     """The replacement content — pure function of the elided bytes."""
     nbytes = len(text.encode("utf-8"))
     head = head_line(text)
     head_part = f'first line: "{head}" — ' if head else ""
+    if blob_ref:
+        return (
+            f"[ctx rescue: tool_result elided ({nbytes} bytes, sha256:{short_id(sha)}) — "
+            f"{head_part}full content preserved verbatim as {blob_ref}; "
+            f"retrieve with `ctx get {blob_ref}`]"
+        )
+    if private:
+        return (
+            f"[ctx rescue: tool_result elided ({nbytes} bytes, sha256:{short_id(sha)}) — "
+            f"{head_part}full content preserved verbatim in private rescue archive "
+            f"(elided/{sha}.txt); retrieve by sha256:{short_id(sha)}]"
+        )
     return (
         f"[ctx rescue: tool_result elided ({nbytes} bytes, sha256:{short_id(sha)}) — "
         f"{head_part}full content preserved verbatim at "
@@ -124,12 +152,17 @@ def plan_epoch(messages: list[dict], *, keep_recent: int, min_block_bytes: int) 
 
 
 def apply_elision(
-    messages: list[dict], elide: set[int], state_dir: Path
+    messages: list[dict],
+    elide: set[int],
+    state_dir: Path,
+    *,
+    store: Any = None,
 ) -> tuple[list[dict], int]:
     """Replace the selected tool_result blocks with stubs, persisting each
     block's full bytes first. Returns (new_messages, blocks_elided). Pure
     with respect to the transcript: same input -> byte-identical output."""
     elided_dir = state_dir / "elided"
+    is_private = _is_private_state_dir(state_dir)
     out_msgs: list[dict] = []
     ordinal = 0
     n_elided = 0
@@ -143,15 +176,29 @@ def apply_elision(
             if isinstance(block, dict) and block.get("type") == "tool_result":
                 if ordinal in elide:
                     text = _content_text(block.get("content", ""))
-                    sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                    raw_bytes = text.encode("utf-8")
+                    sha = hashlib.sha256(raw_bytes).hexdigest()
                     path = elided_dir / f"{sha}.txt"
                     if not path.is_file():  # persist BEFORE replacing
                         elided_dir.mkdir(parents=True, exist_ok=True)
                         tmp = elided_dir / f".{sha}.tmp"
                         tmp.write_text(text, encoding="utf-8")
                         os.replace(tmp, path)
+                    blob_ref: str | None = None
+                    if store is not None:
+                        try:
+                            blob_id = store.put_blob(raw_bytes)
+                            blob_ref = f"blob:{short_id(blob_id)}"
+                        except Exception:
+                            blob_ref = None
                     new_block = dict(block)
-                    new_block["content"] = stub_for(text, sha, _stub_prefix(state_dir))
+                    new_block["content"] = stub_for(
+                        text,
+                        sha,
+                        _stub_prefix(state_dir),
+                        blob_ref=blob_ref,
+                        private=is_private,
+                    )
                     new_content.append(new_block)
                     n_elided += 1
                 else:
@@ -171,11 +218,15 @@ class RescueState:
 
     def __init__(self, state_dir: Path, threshold_pct: float, *,
                  keep_recent: int = DEFAULT_KEEP_RECENT,
-                 min_block_bytes: int = DEFAULT_MIN_BLOCK_BYTES) -> None:
+                 min_block_bytes: int = DEFAULT_MIN_BLOCK_BYTES,
+                 store: Any = None,
+                 workspace_id: str = "") -> None:
         self.state_dir = Path(state_dir)
         self.threshold_pct = float(threshold_pct)
         self.keep_recent = int(keep_recent)
         self.min_block_bytes = int(min_block_bytes)
+        self.store = store
+        self.workspace_id = workspace_id
         self._path = self.state_dir / "rescue.json"
         self._elide: set[int] = set()
         self._epochs = 0
@@ -232,7 +283,31 @@ class RescueState:
                 elide = set(self._elide)
             if not elide:
                 return body, 0
-            new_messages, n = apply_elision(messages, elide, self.state_dir)
+            active_store = self.store
+            owned_store = None
+            if (
+                active_store is None
+                and self.workspace_id
+                and self.workspace_id.startswith("ws_")
+                and _is_private_state_dir(self.state_dir)
+            ):
+                try:
+                    from ctx.store import Store
+
+                    owned_store = Store(self.workspace_id)
+                    active_store = owned_store
+                except Exception:
+                    active_store = None
+            try:
+                new_messages, n = apply_elision(
+                    messages, elide, self.state_dir, store=active_store
+                )
+            finally:
+                if owned_store is not None:
+                    try:
+                        owned_store.close()
+                    except Exception:
+                        pass
             if n == 0:
                 return body, 0
             doc["messages"] = new_messages

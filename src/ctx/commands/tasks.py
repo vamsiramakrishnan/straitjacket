@@ -10,7 +10,7 @@ def cmd_execution_task(ws, ns):
     from ctx.semantic.contract import parse_json
     from ctx.store import Store
     from ctx.task_runtime import TaskRuntime, ExecutionPaused
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     try:
         if ns.task_cmd == "prepare":
             if ns.request_file == "-":

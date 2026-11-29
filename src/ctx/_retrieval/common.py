@@ -15,7 +15,10 @@ from ctx.textutil import _redaction_of, bounded, redact, sanitize_for_model
 from ctx.workspace import Workspace
 
 
-class RetrievalError(Exception):
+from ctx import CtxError
+
+
+class RetrievalError(CtxError):
     pass
 
 
@@ -172,7 +175,18 @@ def _route_workspace(store: Store, ws: Workspace, ref: Ref) -> tuple[Store, Work
     if not target_path.is_absolute():
         target_path = ws.root / target_path
     target = resolve_workspace(str(target_path))
-    return Store(target.workspace_id, retention_days=target.config.store.retention_days), target
+    try:
+        routed = Store(
+            target.workspace_id,
+            retention_days=target.config.store.retention_days,
+            workspace_root=target.root,
+        )
+    except TypeError:
+        routed = Store(
+            target.workspace_id,
+            retention_days=target.config.store.retention_days,
+        )
+    return routed, target
 
 
 @contextmanager

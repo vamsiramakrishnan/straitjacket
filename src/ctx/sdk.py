@@ -7,8 +7,9 @@ evidence has been published. No process-global cwd or environment mutation.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 import hashlib
 import math
 import os
@@ -16,22 +17,53 @@ from pathlib import Path
 import re
 import threading
 import time
+from typing import Any
 import uuid
 
 from ctx.execution import run_capture
 from ctx.store import Store, canonical_json
 from ctx.toolresult import CommandResult, render_command_result
 from ctx.tooltelemetry import record_tool_call
-from ctx.workspace import resolve_workspace
+from ctx.workspace import _git_common_repo_root, resolve_workspace
 
-READ_OPS = frozenset({"get", "search", "stats", "map", "def", "refs", "diag",
-                     "callers", "callees", "impact", "diff", "q", "repo", "investigate"})
+__all__ = ["READ_OPS", "ToolSession", "CommandResult"]
+
+READ_OPS: frozenset[str] = frozenset({
+    "get", "search", "stats", "map", "def", "refs", "diag",
+    "callers", "callees", "impact", "diff", "q", "pack", "repo", "investigate",
+})
 
 
-def _timeout(value):
+def _timeout(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) or value <= 0:
         raise ValueError("timeout must be a positive finite number")
     return float(value)
+
+
+def _str_seq(value: Sequence[str] | None, name: str) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes, bytearray)):
+        raise ValueError(f"{name} must be a sequence of strings, not {type(value).__name__}")
+    items = list(value)
+    if not all(isinstance(item, str) for item in items):
+        raise ValueError(f"{name} must contain only strings")
+    return items
+
+
+def _format_range(value: str | tuple[int, int] | list[int] | None, name: str) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if not value.strip():
+            raise ValueError(f"{name} must be a non-empty range string")
+        return value.strip()
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        a, b = value
+        if type(a) is not int or type(b) is not int or a < 0 or b < a:
+            raise ValueError(f"{name} tuple must be (start, end) integers")
+        return f"{a}:{b}"
+    raise ValueError(f"{name} must be 'start:end' or a (start, end) tuple")
 
 
 class ToolSession:
@@ -42,30 +74,43 @@ class ToolSession:
     overlay; values are never written to manifests or telemetry.
     """
 
-    def __init__(self, workspace, *, timeout=600, max_tokens=None, env=None, producer="sdk",
-                 durable=False, task_id=None, limits=None, context_epoch=None, retry_failed=False):
-        self.root = resolve_workspace(str(workspace)).root
-        self.timeout = _timeout(timeout)
+    def __init__(
+        self,
+        workspace: str | os.PathLike[str],
+        *,
+        timeout: float = 600,
+        max_tokens: int | None = None,
+        env: Mapping[str, str] | None = None,
+        producer: str = "sdk",
+        durable: bool = False,
+        task_id: str | None = None,
+        limits: Any = None,
+        context_epoch: str | None = None,
+        retry_failed: bool = False,
+    ) -> None:
+        self.root: Path = resolve_workspace(str(workspace)).root
+        self.timeout: float = _timeout(timeout)
         if max_tokens is not None and (type(max_tokens) is not int or not 64 <= max_tokens <= 4000):
             raise ValueError("max_tokens must be an integer in 64..4000")
-        self.max_tokens = max_tokens
-        self.env = dict(env or {})
-        self.producer = producer
+        self.max_tokens: int | None = max_tokens
+        self.env: dict[str, str] = dict(env or {})
+        self.producer: str = producer
         self._refs: set[str] = set()
         self._lock = threading.Lock()
-        self._metrics = {"custom_tool_calls": 0, "delivered_bytes": 0, "retrieval_calls": 0}
+        self._metrics: dict[str, int] = {"custom_tool_calls": 0, "delivered_bytes": 0, "retrieval_calls": 0}
         self._execution_lock = threading.RLock()
-        self._delivery = {}
+        self._delivery: dict[str, Any] = {}
+        self.context_epoch: str = ""
         self.set_context_epoch(uuid.uuid4().hex if context_epoch is None else context_epoch)
         # Hosts that cannot signal context loss must receive full reads.
-        self.reuse = context_epoch is not None
-        self.task_id = None
-        self.retry_failed = retry_failed
+        self.reuse: bool = context_epoch is not None
+        self.task_id: str | None = None
+        self.retry_failed: bool = retry_failed
         if durable or task_id is not None or limits is not None:
             from ctx.task_runtime import TaskRuntime
             from ctx import taskledger
             ws = self._workspace()
-            store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+            store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
             try:
                 task_id = taskledger.new_task_id() if task_id is None else task_id
                 taskledger._check_task_id(task_id)
@@ -84,7 +129,7 @@ class ToolSession:
             finally:
                 store.close()
 
-    def set_context_epoch(self, epoch):
+    def set_context_epoch(self, epoch: str) -> None:
         """Call after context loss/compaction; reuse never crosses this boundary."""
         if not isinstance(epoch, str) or not epoch or len(epoch) > 200:
             raise ValueError("context_epoch needs 1..200 characters")
@@ -94,8 +139,25 @@ class ToolSession:
             self.context_epoch = epoch
             self.reuse = True
 
+    @property
+    def workspace_id(self) -> str:
+        """Stable workspace id shared across all linked git worktrees of this repo."""
+        return self._workspace().workspace_id
+
+    @property
+    def commondir(self) -> Path:
+        """Shared git repository root (via commondir for linked worktrees), or workspace root."""
+        common = _git_common_repo_root(self.root)
+        return common.resolve() if common is not None else self.root.resolve()
+
+    def window_state(self) -> dict[str, Any]:
+        """Fail-open live window telemetry from ``CTX_WINDOW_FILE`` or local proxy."""
+        from ctx.proxywindow import read_window_doc
+
+        return read_window_doc(self.root)
+
     @contextmanager
-    def _scope(self, ws, store, stop, *, serialize=False):
+    def _scope(self, ws: Any, store: Store, stop: threading.Event, *, serialize: bool = False):
         from ctx.task_runtime import TaskRuntime, ExecutionPaused
         locked = self.task_id is not None or serialize
         if locked:
@@ -128,7 +190,17 @@ class ToolSession:
             if locked:
                 self._execution_lock.release()
 
-    def _perform(self, runtime, key, op, request, function, *, kind="observe", timeout=None):
+    def _perform(
+        self,
+        runtime: Any,
+        key: str | None,
+        op: str,
+        request: dict[str, Any],
+        function: Any,
+        *,
+        kind: str = "observe",
+        timeout: float | None = None,
+    ) -> Any:
         if key is not None and (not isinstance(key, str) or not key or len(key) > 200):
             raise ValueError("operation_key needs 1..200 characters")
         if runtime is None:
@@ -148,22 +220,25 @@ class ToolSession:
             return tuple(sorted(self._refs))
 
     @property
-    def metrics(self):
+    def metrics(self) -> dict[str, int]:
         with self._lock:
             return dict(self._metrics)
 
-    def _record(self, store, **row):
+    def _record(self, store: Store, **row: Any) -> None:
         with self._lock:
             self._metrics["custom_tool_calls"] += 1
             self._metrics["delivered_bytes"] += row["delivered_bytes"]
             self._metrics["retrieval_calls"] += row["op"] not in {"run", "repair"}
         record_tool_call(store, **row)
 
-    def _admit(self, text):
+    def _admit(self, text: str) -> None:
         with self._lock:
-            self._refs.update(m.group(0) for m in re.finditer(r"\b(?:run|blob|snapshot):[0-9a-f]{6,64}\b", text))
+            self._refs.update(
+                m.group(0)
+                for m in re.finditer(r"\b(?:run|blob|snapshot|checkpoint):[0-9a-f]{6,64}\b", text)
+            )
 
-    def _workspace(self):
+    def _workspace(self) -> Any:
         # Refresh gitHead and committed policy after edits/commits. Keep budgets
         # on a per-call copy; parallel tools cannot loosen one another's policy.
         ws = resolve_workspace(str(self.root))
@@ -179,7 +254,7 @@ class ToolSession:
                 digest_tokens=min(b.digest_tokens, self.max_tokens))))
         return ws
 
-    async def _worker(self, function, *args):
+    async def _worker(self, function: Any, *args: Any) -> Any:
         stop = threading.Event()
         task = asyncio.create_task(asyncio.to_thread(function, stop, *args))
         try:
@@ -198,17 +273,42 @@ class ToolSession:
                 task.exception()  # consume a cleanup error; cancellation wins
             raise
 
-    async def run(self, command, *, working_directory="", timeout_seconds=None,
-                  focus=None, delivery="auto", operation_key=None) -> CommandResult:
+    async def run(
+        self,
+        command: str | Sequence[str],
+        *,
+        working_directory: str = "",
+        timeout_seconds: float | None = None,
+        focus: str | None = None,
+        delivery: str = "auto",
+        operation_key: str | None = None,
+    ) -> CommandResult:
         """Execute argv, or an explicit Bash command string, with typed status."""
         return await self._command(command, working_directory, timeout_seconds, focus, delivery, operation_key, False)
 
-    async def run_model(self, command, *, working_directory="", timeout_seconds=None,
-                        focus=None, delivery="auto", operation_key=None) -> str:
+    async def run_model(
+        self,
+        command: str | Sequence[str],
+        *,
+        working_directory: str = "",
+        timeout_seconds: float | None = None,
+        focus: str | None = None,
+        delivery: str = "auto",
+        operation_key: str | None = None,
+    ) -> str:
         """Execute with compact model delivery and measure the actual view bytes."""
         return await self._command(command, working_directory, timeout_seconds, focus, delivery, operation_key, True)
 
-    async def _command(self, command, working_directory, timeout_seconds, focus, delivery, operation_key, model_view):
+    async def _command(
+        self,
+        command: str | Sequence[str],
+        working_directory: str,
+        timeout_seconds: float | None,
+        focus: str | None,
+        delivery: str,
+        operation_key: str | None,
+        model_view: bool,
+    ) -> Any:
         timeout = self.timeout if timeout_seconds is None else _timeout(timeout_seconds)
         if timeout > self.timeout:
             raise ValueError("command timeout exceeds the session timeout")
@@ -221,7 +321,17 @@ class ToolSession:
             raise ValueError("delivery must be auto or digest")
         return await self._worker(self._run, argv, working_directory, timeout, focus, delivery, operation_key, model_view)
 
-    def _run(self, stop, argv, cwd, timeout, focus, delivery, operation_key, model_view):
+    def _run(
+        self,
+        stop: threading.Event,
+        argv: list[str],
+        cwd: str,
+        timeout: float,
+        focus: str | None,
+        delivery: str,
+        operation_key: str | None,
+        model_view: bool,
+    ) -> Any:
         from ctx.retrieval import record_telemetry
         started = time.monotonic()
         if stop.is_set():
@@ -231,7 +341,7 @@ class ToolSession:
         workdir = ws.confine(cwd or ".", must_exist=True)
         if not workdir.is_dir():
             raise ValueError("working_directory must be a directory")
-        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
         try:
             with self._scope(ws, store, stop) as runtime:
                 env = {**os.environ, **self.env}
@@ -265,7 +375,16 @@ class ToolSession:
         finally:
             store.close()
 
-    async def retrieve(self, op, *, ref=None, patterns=None, selector=None, options=None, operation_key=None) -> str:
+    async def retrieve(
+        self,
+        op: str,
+        *,
+        ref: str | None = None,
+        patterns: Sequence[str] | None = None,
+        selector: Mapping[str, Any] | None = None,
+        options: Mapping[str, Any] | None = None,
+        operation_key: str | None = None,
+    ) -> str:
         """Typed observe-only retrieval; shares the MCP's bounded dispatch."""
         if op not in READ_OPS:
             raise ValueError("operation is not a read operation")
@@ -282,11 +401,11 @@ class ToolSession:
         return await self._worker(self._retrieve, {"op": op, "ref": ref,
             "patterns": list(patterns or []), "selector": dict(selector or {}), "options": dict(options or {})}, operation_key)
 
-    def _retrieve(self, stop, args, operation_key):
+    def _retrieve(self, stop: threading.Event, args: dict[str, Any], operation_key: str | None) -> str:
         from ctx.mcp import dispatch_bounded
         started = time.monotonic()
         ws = self._workspace()
-        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
         try:
             if stop.is_set():
                 return ""
@@ -312,18 +431,79 @@ class ToolSession:
         finally:
             store.close()
 
-    async def get(self, ref, *, start_line, end_line, fresh=False, operation_key=None):
-        if type(start_line) is not int or type(end_line) is not int or not 1 <= start_line <= end_line:
+    async def get(
+        self,
+        ref: str,
+        *,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        span: str | None = None,
+        symbol: str | None = None,
+        bytes: str | tuple[int, int] | None = None,
+        records: str | tuple[int, int] | None = None,
+        json_pointer: str | None = None,
+        hashlines: bool = False,
+        fresh: bool = False,
+        operation_key: str | None = None,
+    ) -> str:
+        """Read a bounded slice of a file or stored handle.
+
+        Accepts ``start_line``/``end_line``, ``span``, ``symbol``, ``bytes``,
+        ``records``, ``json_pointer``, and ``hashlines``.
+        """
+        if (start_line is None) != (end_line is None):
+            raise ValueError("get needs an inclusive positive line range")
+        if start_line is not None and (
+            type(start_line) is not int or type(end_line) is not int or not 1 <= start_line <= end_line
+        ):
             raise ValueError("get needs an inclusive positive line range")
         from ctx.refs import parse_ref
         parsed = parse_ref(ref)
-        if parsed.kind == "repo" and not parsed.workspace_alias:
-            return await self.navigate(parsed.path, start_line=start_line, end_line=end_line,
-                                       fresh=fresh, operation_key=operation_key)
-        return await self.retrieve("get", ref=ref, selector={"lines": f"{start_line}:{end_line}"}, operation_key=operation_key)
+        has_extra = any(x is not None for x in (span, symbol, bytes, records, json_pointer)) or bool(hashlines)
+        if (
+            parsed.kind == "repo"
+            and not parsed.workspace_alias
+            and start_line is not None
+            and end_line is not None
+            and not has_extra
+        ):
+            return await self.navigate(
+                parsed.path,
+                start_line=start_line,
+                end_line=end_line,
+                fresh=fresh,
+                operation_key=operation_key,
+            )
+        selector: dict[str, Any] = {}
+        if start_line is not None and end_line is not None:
+            selector["lines"] = f"{start_line}:{end_line}"
+        if span is not None:
+            selector["span"] = span
+        if symbol is not None:
+            selector["symbol"] = symbol
+        bytes_arg = _format_range(bytes, "bytes")
+        if bytes_arg is not None:
+            selector["bytes"] = bytes_arg
+        records_arg = _format_range(records, "records")
+        if records_arg is not None:
+            selector["records"] = records_arg
+        if json_pointer is not None:
+            selector["jsonPointer"] = json_pointer
+        if hashlines:
+            selector["hashlines"] = True
+        return await self.retrieve("get", ref=ref, selector=selector, operation_key=operation_key)
 
-    async def navigate(self, path, *, symbol=None, start_line=None, end_line=None,
-                       mode="auto", fresh=False, operation_key=None):
+    async def navigate(
+        self,
+        path: str,
+        *,
+        symbol: str | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        mode: str = "auto",
+        fresh: bool = False,
+        operation_key: str | None = None,
+    ) -> str:
         """Small files/ranges read directly; large files outline before bodies.
 
         Reuse applies only to complete lines delivered in this context epoch.
@@ -342,11 +522,21 @@ class ToolSession:
             raise ValueError("choose a symbol or line range")
         return await self._worker(self._navigate, path, symbol, start_line, end_line, mode, fresh, operation_key)
 
-    def _navigate(self, stop, path, symbol, start, end, mode, fresh, operation_key):
+    def _navigate(
+        self,
+        stop: threading.Event,
+        path: str,
+        symbol: str | None,
+        start: int | None,
+        end: int | None,
+        mode: str,
+        fresh: bool,
+        operation_key: str | None,
+    ) -> str:
         from ctx.toolviews import navigate, MAX_SOURCE_BYTES
         from ctx.execution import snapshot_file
         ws = self._workspace()
-        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
         started = time.monotonic()
         try:
             with self._scope(ws, store, stop, serialize=True) as runtime:
@@ -374,21 +564,253 @@ class ToolSession:
         finally:
             store.close()
 
-    async def search(self, ref, pattern, *, context=3, fixed=False):
+    async def search(
+        self,
+        ref: str,
+        pattern: str | Sequence[str],
+        *,
+        context: int = 3,
+        fixed: bool = False,
+        glob: str | None = None,
+        scope: str | None = None,
+        operation_key: str | None = None,
+    ) -> str:
         if type(context) is not int or not 0 <= context <= 100:
             raise ValueError("context must be an integer in 0..100")
-        return await self.retrieve("search", ref=ref, patterns=[pattern], options={"context": context, "fixed": fixed})
+        patterns = [pattern] if isinstance(pattern, str) else list(pattern)
+        options: dict[str, Any] = {"context": context, "fixed": fixed}
+        if glob is not None:
+            options["glob"] = glob
+        if scope is not None:
+            options["scope"] = scope
+        return await self.retrieve("search", ref=ref, patterns=patterns, options=options, operation_key=operation_key)
 
-    async def query(self, pipeline, *, operation_key=None):
+    async def pack(
+        self,
+        task: str,
+        *,
+        budget_tokens: int | None = None,
+        max_files: int | None = None,
+        history: bool = True,
+        as_json: bool = False,
+        operation_key: str | None = None,
+    ) -> str:
+        """Build a ranked turn-one context pack for ``task``."""
+        options: dict[str, Any] = {"task": task, "history": bool(history)}
+        if budget_tokens is not None:
+            options["budget"] = budget_tokens
+        if max_files is not None:
+            options["maxFiles"] = max_files
+        if as_json:
+            options["json"] = True
+        return await self.retrieve("pack", options=options, operation_key=operation_key)
+
+    async def checkpoint(
+        self,
+        goal: str | None = None,
+        *,
+        state: str | None = None,
+        decisions: Sequence[str] | None = None,
+        hypotheses: Sequence[str] | None = None,
+        evidence: Sequence[str] | None = None,
+        attempted: Sequence[str] | None = None,
+        files: Sequence[str] | None = None,
+        show: str | None = None,
+        operation_key: str | None = None,
+    ) -> str:
+        """Create a pinned epoch checkpoint or display an existing one."""
+        if show is None and (not isinstance(goal, str) or not goal.strip()):
+            raise ValueError("checkpoint requires a non-empty goal or show handle")
+        return await self._worker(
+            self._checkpoint,
+            goal,
+            state,
+            _str_seq(decisions, "decisions"),
+            _str_seq(hypotheses, "hypotheses"),
+            _str_seq(evidence, "evidence"),
+            _str_seq(attempted, "attempted"),
+            _str_seq(files, "files"),
+            show,
+            operation_key,
+        )
+
+    def _checkpoint(
+        self,
+        stop: threading.Event,
+        goal: str | None,
+        state: str | None,
+        decisions: list[str] | None,
+        hypotheses: list[str] | None,
+        evidence: list[str] | None,
+        attempted: list[str] | None,
+        files: list[str] | None,
+        show: str | None,
+        operation_key: str | None,
+    ) -> str:
+        from ctx.checkpoint import create_checkpoint, show_checkpoint
+
+        started = time.monotonic()
+        ws = self._workspace()
+        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
+        try:
+            if stop.is_set():
+                return ""
+            with self._scope(ws, store, stop, serialize=True) as runtime:
+                if show is not None:
+                    value = self._perform(
+                        runtime,
+                        operation_key,
+                        "tool.checkpoint",
+                        {"show": show},
+                        lambda allowance: {"text": show_checkpoint(store, ws, show)},
+                    )
+                    text = value["text"]
+                else:
+                    def _create(allowance):
+                        cp_id, rendered = create_checkpoint(
+                            store,
+                            ws,
+                            goal=str(goal),
+                            state=state,
+                            decisions=decisions,
+                            hypotheses=hypotheses,
+                            evidence=evidence,
+                            attempted=attempted,
+                            files=files,
+                        )
+                        return {"id": cp_id, "text": rendered}
+
+                    value = self._perform(
+                        runtime,
+                        operation_key,
+                        "tool.checkpoint",
+                        {
+                            "goal": goal,
+                            "state": state,
+                            "decisions": decisions,
+                            "hypotheses": hypotheses,
+                            "evidence": evidence,
+                            "attempted": attempted,
+                            "files": files,
+                        },
+                        _create,
+                        kind="mutate",
+                    )
+                    text = value["text"]
+                    if value.get("id"):
+                        self._admit(f"checkpoint:{value['id']}")
+                self._admit(text)
+            self._record(
+                store,
+                op="checkpoint",
+                delivered_bytes=0 if stop.is_set() else len(text.encode("utf-8", "surrogateescape")),
+                elapsed_seconds=time.monotonic() - started,
+                producer=self.producer,
+            )
+            return text
+        except Exception as exc:
+            self._record(
+                store,
+                op="checkpoint",
+                delivered_bytes=0,
+                elapsed_seconds=time.monotonic() - started,
+                error=type(exc).__name__,
+                producer=self.producer,
+            )
+            raise
+        finally:
+            store.close()
+
+    async def intake(
+        self,
+        data: str | bytes,
+        *,
+        label: str = "paste",
+        name: str | None = None,
+        focus: str | None = None,
+        operation_key: str | None = None,
+    ) -> Any:
+        """Store raw text or bytes in the workspace store and return an ``IntakeReceipt``."""
+        if isinstance(data, str):
+            raw = data.encode("utf-8")
+        elif isinstance(data, (bytes, bytearray)):
+            raw = bytes(data)
+        else:
+            raise ValueError("intake data must be str or bytes")
+        return await self._worker(self._intake, raw, label, name, focus, operation_key)
+
+    def _intake(
+        self,
+        stop: threading.Event,
+        raw: bytes,
+        label: str,
+        name: str | None,
+        focus: str | None,
+        operation_key: str | None,
+    ) -> Any:
+        from ctx.intake import IntakeReceipt, intake_bytes
+
+        started = time.monotonic()
+        ws = self._workspace()
+        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
+        try:
+            with self._scope(ws, store, stop, serialize=True) as runtime:
+                value = self._perform(
+                    runtime,
+                    operation_key,
+                    "tool.intake",
+                    {
+                        "sha256": hashlib.sha256(raw).hexdigest(),
+                        "label": label,
+                        "name": name,
+                        "focus": focus,
+                    },
+                    lambda allowance: asdict(intake_bytes(store, ws, raw, label=label, name=name, focus=focus)),
+                )
+                receipt = IntakeReceipt(**value)
+                self._admit(receipt.address)
+                self._admit(receipt.digest)
+            self._record(
+                store,
+                op="intake",
+                delivered_bytes=0 if stop.is_set() else len(receipt.digest.encode("utf-8", "surrogateescape")),
+                captured_bytes=len(raw),
+                elapsed_seconds=time.monotonic() - started,
+                producer=self.producer,
+            )
+            return receipt
+        except Exception as exc:
+            self._record(
+                store,
+                op="intake",
+                delivered_bytes=0,
+                elapsed_seconds=time.monotonic() - started,
+                error=type(exc).__name__,
+                producer=self.producer,
+            )
+            raise
+        finally:
+            store.close()
+
+    async def query(self, pipeline: str, *, operation_key: str | None = None) -> str:
         """Compose locate/narrow/read in one bounded, observe-only query."""
         return await self.retrieve("q", options={"pipeline": pipeline}, operation_key=operation_key)
 
-    async def investigate(self, plan, *, operation_key=None):
+    async def investigate(self, plan: Mapping[str, Any], *, operation_key: str | None = None) -> str:
         """Execute an observe-only evidence plan with aggregate bounded delivery."""
-        return await self.retrieve("investigate", options={"plan": plan}, operation_key=operation_key)
+        return await self.retrieve("investigate", options={"plan": dict(plan)}, operation_key=operation_key)
 
-    async def repair(self, failure_ref, *, request=None, edit_receipt=None, targeted,
-                     regression, witnesses=(), operation_key=None):
+    async def repair(
+        self,
+        failure_ref: str,
+        *,
+        request: dict[str, Any] | None = None,
+        edit_receipt: str | None = None,
+        targeted: Sequence[Any],
+        regression: Sequence[Any],
+        witnesses: Sequence[str] = (),
+        operation_key: str | None = None,
+    ) -> dict[str, Any]:
         """Apply an anchored request (or verify a receipt), then check exact bytes.
 
         ``targeted`` and ``regression`` are lists of edit_verification.Check.
@@ -396,21 +818,51 @@ class ToolSession:
         """
         return await self._start_repair(failure_ref, request, edit_receipt, targeted, regression, witnesses, operation_key, False)
 
-    async def repair_model(self, failure_ref, *, request=None, edit_receipt=None, targeted,
-                           regression, witnesses=(), operation_key=None):
+    async def repair_model(
+        self,
+        failure_ref: str,
+        *,
+        request: dict[str, Any] | None = None,
+        edit_receipt: str | None = None,
+        targeted: Sequence[Any],
+        regression: Sequence[Any],
+        witnesses: Sequence[str] = (),
+        operation_key: str | None = None,
+    ) -> str:
         """Repair with a bounded model summary; full proof stays addressable."""
         return await self._start_repair(failure_ref, request, edit_receipt, targeted, regression, witnesses, operation_key, True)
 
-    async def _start_repair(self, failure_ref, request, edit_receipt, targeted, regression, witnesses, operation_key, model_view):
+    async def _start_repair(
+        self,
+        failure_ref: str,
+        request: dict[str, Any] | None,
+        edit_receipt: str | None,
+        targeted: Sequence[Any],
+        regression: Sequence[Any],
+        witnesses: Sequence[str],
+        operation_key: str | None,
+        model_view: bool,
+    ) -> Any:
         if (request is None) == (edit_receipt is None):
             raise ValueError("provide an edit request or an applied edit receipt")
         return await self._worker(self._repair, failure_ref, request, edit_receipt,
                                   list(targeted), list(regression), tuple(witnesses), operation_key, model_view)
 
-    def _repair(self, stop, failure_ref, request, edit_receipt, targeted, regression, witnesses, operation_key, model_view):
+    def _repair(
+        self,
+        stop: threading.Event,
+        failure_ref: str,
+        request: dict[str, Any] | None,
+        edit_receipt: str | None,
+        targeted: list[Any],
+        regression: list[Any],
+        witnesses: tuple[str, ...],
+        operation_key: str | None,
+        model_view: bool,
+    ) -> Any:
         from ctx.toolrepair import repair
         ws = self._workspace()
-        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
         started = time.monotonic()
         try:
             with self._scope(ws, store, stop, serialize=True) as runtime:
@@ -441,14 +893,14 @@ class ToolSession:
         finally:
             store.close()
 
-    async def export(self, path):
+    async def export(self, path: str | os.PathLike[str]) -> Any:
         """Export this session's observed handles through the existing capsule."""
         return await self._worker(self._export, Path(path))
 
-    def _export(self, stop, path):
+    def _export(self, stop: threading.Event, path: Path) -> Any:
         from ctx.capsule import export
         ws = self._workspace()
-        store = Store(ws.workspace_id)
+        store = Store(ws.workspace_id, workspace_root=ws.root)
         try:
             return export(store, list(self.handles), path)
         finally:

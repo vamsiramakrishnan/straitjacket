@@ -21,7 +21,28 @@ def cmd_init(ws, ns) -> int:
 
 
 def cmd_doctor(ws, ns) -> int:
-    from ctx.installer import doctor_report
+    import json as _json
+
+    from ctx.installer import doctor_checks, doctor_report
+    from ctx.workspace import _git_common_repo_root
+
+    if getattr(ns, "as_json", False):
+        checks = doctor_checks(ws, antigravity=ns.antigravity)
+        common_root = _git_common_repo_root(ws.root)
+        linked = common_root is not None and common_root.resolve() != ws.root.resolve()
+        ok = all(item_ok for _, item_ok, _ in checks)
+        doc = {
+            "schema": "ctx.doctor/v1",
+            "ok": ok,
+            "workspace_id": ws.workspace_id,
+            "worktree": "linked" if linked else "primary",
+            "checks": [
+                {"name": name, "ok": item_ok, "detail": detail}
+                for name, item_ok, detail in checks
+            ],
+        }
+        print(_json.dumps(doc, indent=2, sort_keys=True))
+        return 0 if ok else 1
 
     report = doctor_report(ws, antigravity=ns.antigravity)
     print(report)
@@ -29,23 +50,25 @@ def cmd_doctor(ws, ns) -> int:
 
 
 def cmd_gc(ws, ns) -> int:
+    from ctx import bounds
     from ctx.store import Store
 
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
-    from ctx import bounds
-
-    # bounds.explicit, not `or`: --retention-days 0 means collect everything
-    # already expired. `or` made the one spelling that means 'now' the one
-    # spelling that silently did nothing.
-    days = int(bounds.explicit(ns.retention_days, ws.config.store.retention_days))
-    # An explicitly supplied horizon is the user overriding the configured
-    # policy, so it outranks the retention leases that policy minted.
-    result = store.gc(days, override_retention=ns.retention_days is not None)
-    print(
-        f"gc: removed {result['blobs_removed']} blobs, "
-        f"{result['manifests_removed']} manifests (retention {days}d)"
-    )
-    return 0
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
+    try:
+        # bounds.explicit, not `or`: --retention-days 0 means collect everything
+        # already expired. `or` made the one spelling that means 'now' the one
+        # spelling that silently did nothing.
+        days = int(bounds.explicit(ns.retention_days, ws.config.store.retention_days))
+        # An explicitly supplied horizon is the user overriding the configured
+        # policy, so it outranks the retention leases that policy minted.
+        result = store.gc(days, override_retention=ns.retention_days is not None)
+        print(
+            f"gc: removed {result['blobs_removed']} blobs, "
+            f"{result['manifests_removed']} manifests (retention {days}d)"
+        )
+        return 0
+    finally:
+        store.close()
 
 
 def cmd_pin(ws, ns) -> int:
@@ -53,16 +76,19 @@ def cmd_pin(ws, ns) -> int:
     from ctx.refs import parse_ref
     from ctx.store import Store
 
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     try:
-        ref = parse_ref(ns.ref)
-        store.pin(ref.id or "")
-    except _bad_input_errors() as e:
-        # `pin` takes the same handles as `get`; it owes the same attributed
-        # message and the same exit code (docs/CLI.md, "Exit codes").
-        return _fail("pin", e)
-    print(f"pinned {ref.display()}")
-    return 0
+        try:
+            ref = parse_ref(ns.ref)
+            store.pin(ref.id or "")
+        except _bad_input_errors() as e:
+            # `pin` takes the same handles as `get`; it owes the same attributed
+            # message and the same exit code (docs/CLI.md, "Exit codes").
+            return _fail("pin", e)
+        print(f"pinned {ref.display()}")
+        return 0
+    finally:
+        store.close()
 
 
 def cmd_checkpoint(ws, ns) -> int:
@@ -70,35 +96,45 @@ def cmd_checkpoint(ws, ns) -> int:
     from ctx.commands._errors import bad_input_errors, fail
     from ctx.store import Store
 
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
-    if ns.show:
-        # `--show` takes the same handles as `get`, so it owes the same
-        # attributed message and the same exit code. Without this an
-        # unresolvable checkpoint fell through to cli.py's blanket handler
-        # and exited 1 -- indistinguishable, to a calling script, from ctx
-        # itself failing -- while the identical mistake through `ctx get`
-        # exited 2 as documented.
+    store = Store(
+        ws.workspace_id,
+        retention_days=ws.config.store.retention_days,
+        workspace_root=ws.root,
+    )
+    try:
+        if ns.show:
+            # `--show` takes the same handles as `get`, so it owes the same
+            # attributed message and the same exit code. Without this an
+            # unresolvable checkpoint fell through to cli.py's blanket handler
+            # and exited 1 -- indistinguishable, to a calling script, from ctx
+            # itself failing -- while the identical mistake through `ctx get`
+            # exited 2 as documented.
+            try:
+                print(show_checkpoint(store, ws, ns.show))
+            except bad_input_errors() as e:
+                return fail("checkpoint", e)
+            return 0
+        if not ns.goal:
+            print("ctx checkpoint: --goal is required (or --show <checkpoint:id>)", file=sys.stderr)
+            return 2
         try:
-            print(show_checkpoint(store, ws, ns.show))
+            _, doc = create_checkpoint(
+                store,
+                ws,
+                goal=ns.goal,
+                state=ns.state,
+                decisions=ns.decisions,
+                hypotheses=ns.hypotheses,
+                evidence=ns.evidence,
+                attempted=ns.attempted,
+                files=ns.files,
+            )
         except bad_input_errors() as e:
             return fail("checkpoint", e)
+        print(doc)
         return 0
-    if not ns.goal:
-        print("ctx checkpoint: --goal is required (or --show <checkpoint:id>)", file=sys.stderr)
-        return 2
-    _, doc = create_checkpoint(
-        store,
-        ws,
-        goal=ns.goal,
-        state=ns.state,
-        decisions=ns.decisions,
-        hypotheses=ns.hypotheses,
-        evidence=ns.evidence,
-        attempted=ns.attempted,
-        files=ns.files,
-    )
-    print(doc)
-    return 0
+    finally:
+        store.close()
 
 
 def cmd_debt(ws, ns) -> int:
@@ -111,8 +147,11 @@ def cmd_debt(ws, ns) -> int:
         return 0
     if ns.debt_cmd == "resolve":
         ok = _debt.resolve(ws.root, ns.id)
-        print("resolved" if ok else f"unknown debt id: {ns.id}")
-        return 0 if ok else 1
+        if ok:
+            print("resolved")
+            return 0
+        print(f"ctx debt: unknown debt id: {ns.id}", file=sys.stderr)
+        return 1
     from ctx.textutil import model_visible
 
     # Notes stored by an earlier call are model-visible content now.
@@ -122,88 +161,138 @@ def cmd_debt(ws, ns) -> int:
 
 def cmd_gain(ws, ns=None) -> int:
     """Cumulative containment savings, made legible (rtk's `gain` lesson:
-    the metric users can watch is the metric that keeps the harness on).
-    `ctx gain` takes no options; ns is accepted for dispatch uniformity."""
+    the metric users can watch is the metric that keeps the harness on)."""
     import json as _json
 
     from ctx.store import Store
 
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
-    path = store.audit_dir / "telemetry.jsonl"
-    per_op: dict[str, dict[str, int]] = {}
-    if path.is_file():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                ev = _json.loads(line)
-            except _json.JSONDecodeError:
-                continue
-            op = str(ev.get("op") or "?")
-            slot = per_op.setdefault(op, {"events": 0, "raw": 0, "emitted": 0})
-            slot["events"] += 1
-            slot["raw"] += int(ev.get("raw_bytes", 0))
-            slot["emitted"] += int(ev.get("emitted_bytes", 0))
-    if not per_op:
-        # Two failures in one line, before: it went to stdout while every
-        # other error goes to stderr, and it blamed the user for not having
-        # run anything — when the usual cause is that nothing is hooked, so
-        # commands ran and were never intercepted. `ctx doctor` answers
-        # exactly that question ("an agent is wrapped"), so send them there.
-        print(
-            "ctx gain: no telemetry for this workspace yet.\n"
-            "  Most often this means no agent is hooked, not that nothing ran —\n"
-            "  commands went straight to the shell and ctx never saw them.\n"
-            "  Check:  ctx doctor        (look for 'an agent is wrapped')\n"
-            "  Fix:    ctx setup    (hook the agents you have installed)",
-            file=sys.stderr,
-        )
-        return 1
-    total_raw = sum(s["raw"] for s in per_op.values())
-    total_emitted = sum(s["emitted"] for s in per_op.values())
-    saved_tok = max(0, (total_raw - total_emitted) // 4)
-    # Byte sizes go through the one shared formatter (`1.4 MiB`), the same
-    # one every digest header uses — this was the last place rendering raw
-    # `{n:,} bytes` by hand.
-    from ctx.textutil import fmt_bytes
+    as_json = bool(getattr(ns, "as_json", False)) if ns is not None else False
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
+    try:
+        path = store.audit_dir / "telemetry.jsonl"
+        per_op: dict[str, dict[str, int]] = {}
+        if path.is_file():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    ev = _json.loads(line)
+                except _json.JSONDecodeError:
+                    continue
+                op = str(ev.get("op") or "?")
+                slot = per_op.setdefault(op, {"events": 0, "raw": 0, "emitted": 0})
+                slot["events"] += 1
+                slot["raw"] += int(ev.get("raw_bytes", 0))
+                slot["emitted"] += int(ev.get("emitted_bytes", 0))
+        if not per_op:
+            if as_json:
+                print(
+                    _json.dumps(
+                        {
+                            "schema": "ctx.gain/v1",
+                            "workspace_id": ws.workspace_id,
+                            "events": 0,
+                            "raw_bytes": 0,
+                            "emitted_bytes": 0,
+                            "compression_ratio": 0.0,
+                            "est_tokens_saved": 0,
+                            "est_spend_avoided_usd": 0.0,
+                            "model": None,
+                            "by_verb": {},
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                )
+                return 0
+            # Two failures in one line, before: it went to stdout while every
+            # other error goes to stderr, and it blamed the user for not having
+            # run anything — when the usual cause is that nothing is hooked, so
+            # commands ran and were never intercepted. `ctx doctor` answers
+            # exactly that question ("an agent is wrapped"), so send them there.
+            print(
+                "ctx gain: no telemetry for this workspace yet.\n"
+                "  Most often this means no agent is hooked, not that nothing ran —\n"
+                "  commands went straight to the shell and ctx never saw them.\n"
+                "  Check:  ctx doctor        (look for 'an agent is wrapped')\n"
+                "  Fix:    ctx setup    (hook the agents you have installed)",
+                file=sys.stderr,
+            )
+            return 1
+        total_events = sum(s["events"] for s in per_op.values())
+        total_raw = sum(s["raw"] for s in per_op.values())
+        total_emitted = sum(s["emitted"] for s in per_op.values())
+        ratio_total = total_raw / max(1, total_emitted)
+        saved_tok = max(0, (total_raw - total_emitted) // 4)
+        from ctx import pricing
+        from ctx.engagement import session_model
 
-    print(f"[ctx gain · workspace {ws.workspace_id[:12]}]")
-    print(
-        f"contained: {fmt_bytes(total_raw)} raw -> {fmt_bytes(total_emitted)} emitted "
-        f"({total_raw / max(1, total_emitted):.1f}x)"
-    )
-    print(f"est tokens kept out of context: {saved_tok:,}")
-    # Input-price framing only; the real savings compound through cache reads.
-    # Price against the session's own model when the proxy recorded one
-    # (host-neutral: works for Gemini/GPT/Claude alike); otherwise show a
-    # cheap->premium band from the shipped table rather than naming one vendor.
-    from ctx import pricing
-    from ctx.engagement import session_model
+        model = session_model(ws.root)
+        if model:
+            rate = float(pricing.price_for(model, workspace_root=ws.root).input)
+        else:
+            rate = float((pricing.load_table(ws.root).get("fallback") or {}).get("in", 3.0))
+        spend_usd = saved_tok * rate / 1e6
 
-    model = session_model(ws.root)
-    if model:
-        p = pricing.price_for(model, workspace_root=ws.root)
+        if as_json:
+            doc = {
+                "schema": "ctx.gain/v1",
+                "workspace_id": ws.workspace_id,
+                "events": total_events,
+                "raw_bytes": total_raw,
+                "emitted_bytes": total_emitted,
+                "compression_ratio": round(ratio_total, 2),
+                "est_tokens_saved": saved_tok,
+                "est_spend_avoided_usd": round(spend_usd, 4),
+                "model": model or None,
+                "rate_per_mtok_in": rate,
+                "by_verb": {
+                    op: {
+                        "events": s["events"],
+                        "raw_bytes": s["raw"],
+                        "emitted_bytes": s["emitted"],
+                        "compression_ratio": round(s["raw"] / max(1, s["emitted"]), 2),
+                    }
+                    for op, s in sorted(per_op.items())
+                },
+            }
+            print(_json.dumps(doc, indent=2, sort_keys=True))
+            return 0
+
+        # Byte sizes go through the one shared formatter (`1.4 MiB`), the same
+        # one every digest header uses — this was the last place rendering raw
+        # `{n:,} bytes` by hand.
+        from ctx.textutil import fmt_bytes
+
+        print(f"[ctx gain · workspace {ws.workspace_id[:12]}]")
         print(
-            f"est spend avoided (input-priced): ~${saved_tok * p.input / 1e6:.2f} "
-            f"({model} @ ${p.input:g}/Mtok in)"
+            f"contained: {fmt_bytes(total_raw)} raw -> {fmt_bytes(total_emitted)} emitted "
+            f"({ratio_total:.1f}x)"
         )
-    else:
-        # No session model recorded yet. A min-to-max sweep of the whole price
-        # table spans ~100x, which is not an answer a human can use. Quote one
-        # number at the table's mid-tier fallback, name the assumption, and say
-        # how to make it exact.
-        rate = float((pricing.load_table(ws.root).get("fallback") or {}).get("in", 3.0))
-        print(
-            f"est spend avoided (input-priced): ~${saved_tok * rate / 1e6:.2f} "
-            f"(assuming ${rate:g}/Mtok in — no model seen yet; "
-            f"run under `ctx wrap` for your real rate)"
-        )
-    print("by verb:")
-    for op, s in sorted(per_op.items(), key=lambda kv: -kv[1]["raw"]):
-        ratio = s["raw"] / max(1, s["emitted"])
-        print(
-            f"  {op:7s} {s['events']:>5,} events · {fmt_bytes(s['raw']):>12} -> "
-            f"{fmt_bytes(s['emitted']):>10} ({ratio:.1f}x)"
-        )
-    return 0
+        print(f"est tokens kept out of context: {saved_tok:,}")
+        if model:
+            print(
+                f"est spend avoided (input-priced): ~${spend_usd:.2f} "
+                f"({model} @ ${rate:g}/Mtok in)"
+            )
+        else:
+            # No session model recorded yet. A min-to-max sweep of the whole price
+            # table spans ~100x, which is not an answer a human can use. Quote one
+            # number at the table's mid-tier fallback, name the assumption, and say
+            # how to make it exact.
+            print(
+                f"est spend avoided (input-priced): ~${spend_usd:.2f} "
+                f"(assuming ${rate:g}/Mtok in — no model seen yet; "
+                f"run under `ctx wrap` for your real rate)"
+            )
+        print("by verb:")
+        for op, s in sorted(per_op.items(), key=lambda kv: -kv[1]["raw"]):
+            ratio = s["raw"] / max(1, s["emitted"])
+            print(
+                f"  {op:7s} {s['events']:>5,} events · {fmt_bytes(s['raw']):>12} -> "
+                f"{fmt_bytes(s['emitted']):>10} ({ratio:.1f}x)"
+            )
+        return 0
+    finally:
+        store.close()
 
 
 def cmd_policy(ws, ns) -> int:
@@ -221,16 +310,19 @@ def cmd_policy(ws, ns) -> int:
         return 1
     from ctx.store import Store
 
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
-    kwargs = {"min_runs": ns.min_runs} if ns.min_runs is not None else {}
-    if getattr(ns, "plan_value", False):
-        from ctx.policy import compile_plan_value
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
+    try:
+        kwargs = {"min_runs": ns.min_runs} if ns.min_runs is not None else {}
+        if getattr(ns, "plan_value", False):
+            from ctx.policy import compile_plan_value
 
-        kwargs["plan_value"] = compile_plan_value(ws)
-    policy = compile_policy(store, ws, **kwargs)
-    print(render_policy(policy))
-    print(f"written: {write_policy(ws, policy)}")
-    return 0
+            kwargs["plan_value"] = compile_plan_value(ws)
+        policy = compile_policy(store, ws, **kwargs)
+        print(render_policy(policy))
+        print(f"written: {write_policy(ws, policy)}")
+        return 0
+    finally:
+        store.close()
 
 
 def cmd_ladders(ws, ns) -> int:
@@ -374,7 +466,7 @@ def cmd_index(ws, ns) -> int:
     from ctx.store import Store
     from ctx.textutil import fmt_bytes
 
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     try:
         if getattr(ns, "status", False):
             return _index_status(ws, store)

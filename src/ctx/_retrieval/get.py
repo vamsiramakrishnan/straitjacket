@@ -146,18 +146,30 @@ def _effective_result_tokens(ws: Workspace | None, budget) -> int:
     if ws is None or base < _DEFAULT_RESULT_TOKENS:
         return base
     try:
+        import math
         from ctx.proxywindow import read_window_doc
 
         doc = read_window_doc(getattr(ws, "root", None))
         pct = doc.get("window_pct")
         raw_pressure = bounds.explicit(getattr(budget, "window_pressure_pct", None), 70)
         pressure = float(raw_pressure) if isinstance(raw_pressure, (int, float)) else 70.0
-        if isinstance(pct, (int, float)) and not isinstance(pct, bool) and float(pct) >= pressure:
+        if (
+            isinstance(pct, (int, float))
+            and not isinstance(pct, bool)
+            and math.isfinite(float(pct))
+            and float(pct) >= pressure
+        ):
             return base
         raw_c = doc.get("turn_carriage_tokens")
         if raw_c is None:
             raw_c = doc.get("last_input_tokens")
-        carriage = int(raw_c) if isinstance(raw_c, (int, float)) and not isinstance(raw_c, bool) else 0
+        carriage = (
+            int(raw_c)
+            if isinstance(raw_c, (int, float))
+            and not isinstance(raw_c, bool)
+            and math.isfinite(float(raw_c))
+            else 0
+        )
         if carriage >= 12000:
             turn_cap = bounds.count(
                 bounds.explicit(getattr(budget, "turn_retrieval_tokens", None), 2800)
@@ -368,6 +380,10 @@ def _get_routed(
 
     if ref.kind == "run":
         manifest = store.get_manifest(ref.id or "")
+        if manifest.get("schema") != "ctx.invocation/v1" or not isinstance(manifest.get("streams"), dict):
+            raise RetrievalError(
+                f"expected run:<id> (ctx.invocation/v1), got {manifest.get('schema') or 'unknown'!r}"
+            )
         short = short_id(manifest["id"])
         stream = ref.stream or "stdout"
         meta = manifest["streams"].get(stream)
@@ -405,6 +421,10 @@ def _get_routed(
     elif ref.kind in ("blob", "snapshot"):
         if ref.kind == "snapshot":
             manifest = store.get_manifest(ref.id or "")
+            if manifest.get("schema") != "ctx.snapshot/v1" or "blob" not in manifest:
+                raise RetrievalError(
+                    f"expected snapshot:<id> (ctx.snapshot/v1), got {manifest.get('schema') or 'unknown'!r}"
+                )
             data = store.get_blob(str(manifest["blob"]).removeprefix("sha256:"))
             label = f"snapshot:{short_id(manifest['id'])} ({manifest.get('path', '?')})"
             # Label divergence when the current worktree differs (SPEC §15).

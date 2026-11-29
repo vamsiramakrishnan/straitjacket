@@ -5,6 +5,20 @@ from __future__ import annotations
 import sys
 
 
+def _confine_output_path(ws, raw_path: str):
+    from ctx.edit_transactions import EditTransactionError
+
+    dest = ws.confine(raw_path)
+    rel_asked = ws.relativize_as_asked(raw_path)
+    rel_real = ws.relativize(dest)
+    if ws.is_ignored(rel_asked) or ws.is_ignored(rel_real):
+        raise EditTransactionError(
+            f"output path excluded by policy: {rel_asked}",
+            code="excluded_path",
+        )
+    return dest
+
+
 def cmd_edit(ws, ns) -> int:
     import json
 
@@ -19,7 +33,11 @@ def cmd_edit(ws, ns) -> int:
     )
     from ctx.store import Store
 
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+    store = Store(
+        ws.workspace_id,
+        retention_days=ws.config.store.retention_days,
+        workspace_root=ws.root,
+    )
     from ctx.edit_verification import Check, VerificationError, verify_edit
     from ctx.astgrep import EngineMissing, RewriteError
 
@@ -41,7 +59,7 @@ def cmd_edit(ws, ns) -> int:
             result = plan_expansion(ws, store, ns.verification, pattern=ns.pattern,
                                     replacement=ns.replacement, language=ns.lang, glob=ns.glob)
             if ns.receipt:
-                write_json(ws.confine(ns.receipt), result)
+                write_json(_confine_output_path(ws, ns.receipt), result)
             _emit_result(ws, store, result)
             return 0
         if ns.edit_cmd == "handoff":
@@ -57,7 +75,7 @@ def cmd_edit(ws, ns) -> int:
             result = verify_edit(ws, store, ns.ref,
                                  [Check(ns.kind, tuple(command), ns.timeout)], witnesses=ns.witness)
             if ns.receipt:
-                write_json(ws.confine(ns.receipt), result)
+                write_json(_confine_output_path(ws, ns.receipt), result)
             _emit_result(ws, store, result)
             return 0 if result["outcome"] == "passed" else 3
         if ns.edit_cmd == "replace":
@@ -67,7 +85,7 @@ def cmd_edit(ws, ns) -> int:
             result = replace_span(ws, store, ns.ref, ns.lines,
                                   replacement_path.read_text(encoding="utf-8"), apply=ns.apply)
             if ns.receipt:
-                write_json(ws.confine(ns.receipt), result)
+                write_json(_confine_output_path(ws, ns.receipt), result)
             _emit_result(ws, store, result)
             return 0
         if ns.edit_cmd in {"preview", "apply"} and ns.file.startswith("blob:"):
@@ -77,8 +95,8 @@ def cmd_edit(ws, ns) -> int:
             source = ws.confine(ns.file, must_exist=True)
             value = load_json(source)
         if ns.edit_cmd == "plan":
+            destination = _confine_output_path(ws, ns.out)
             result = create_edit_plan(ws, store, value)
-            destination = ws.confine(ns.out)
             write_json(destination, result)
             print(
                 f"[ctx edit · planned] {len(result['edits'])} edit(s) · "
@@ -90,7 +108,7 @@ def cmd_edit(ws, ns) -> int:
         else:
             result = apply_edit_plan(ws, value)
         if ns.receipt:
-            write_json(ws.confine(ns.receipt), result)
+            write_json(_confine_output_path(ws, ns.receipt), result)
         _emit_result(ws, store, result)
         return 0
     except (VerificationError, RewriteError, EngineMissing) as e:
@@ -99,7 +117,10 @@ def cmd_edit(ws, ns) -> int:
     except EditTransactionError as e:
         receipt_path = getattr(ns, "receipt", None)
         if receipt_path and e.receipt is not None:
-            write_json(ws.confine(receipt_path), e.receipt)
+            try:
+                write_json(_confine_output_path(ws, receipt_path), e.receipt)
+            except Exception as receipt_err:
+                print(f"ctx edit: {receipt_err}", file=sys.stderr)
         print(f"ctx edit: {e}", file=sys.stderr)
         return 2
     finally:

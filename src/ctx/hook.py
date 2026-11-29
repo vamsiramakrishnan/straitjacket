@@ -121,6 +121,7 @@ is read fail-open — a corrupt policy changes nothing.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -786,7 +787,8 @@ def _window_pct(workspace_root: str | None) -> float | None:
     pct = read_window_doc(workspace_root).get("window_pct")
     if isinstance(pct, bool) or not isinstance(pct, (int, float)):
         return None
-    return float(pct)
+    val = float(pct)
+    return val if math.isfinite(val) else None
 
 
 def _apply_window_pressure(
@@ -806,7 +808,7 @@ def _apply_window_pressure(
     The factor scales ``max_inline_bytes``, ``session_read_budget_bytes``,
     and the head/tail ``-n`` cap; affected reasons carry ``_window_note``."""
     pct = _window_pct(workspace_root)
-    if pct is None:
+    if pct is None or not math.isfinite(pct):
         return policy
     threshold = int(policy.get("window_pressure_pct", _WINDOW_PRESSURE_PCT_DEFAULT))
     if pct < threshold:
@@ -828,7 +830,8 @@ def _apply_window_pressure(
         int(int(policy.get("max_tool_output_bytes", _MAX_TOOL_OUTPUT_BYTES_DEFAULT)) * factor),
     )
     tightened["_head_tail_max"] = max(1, int(_HEAD_TAIL_MAX * factor))
-    tightened["_window_note"] = f" [window {pct:g}% full — budgets tightened]"
+    checkpoint_hint = " (consider ctx checkpoint)" if pct >= 80 else ""
+    tightened["_window_note"] = f"{checkpoint_hint} [window {pct:g}% full — budgets tightened]"
     return tightened
 
 
@@ -1705,10 +1708,13 @@ _RESPONSE_KEYS_FLAT = ("tool_response", "toolResponse", "tool_output", "toolOutp
 def _ancestor_workspace(start: str) -> str:
     """The workspace containing ``start``, by the same markers
     ``ctx.workspace.resolve_workspace`` uses after explicit and hook paths:
-    the nearest ancestor with ``ctx.toml``, else with ``.git``, else with
-    ``.agents/``, else ``start`` itself. A host reports the shell's current
-    directory as ``cwd``; taking it for the workspace put ledgers, policy and
-    the confinement root in whatever subdirectory the agent had cd'd into."""
+    the nearest ancestor with ``ctx.toml`` or ``.git`` (stopping at the
+    nearest ``.git`` boundary so an ancestor checkout's uncommitted
+    ``ctx.toml`` cannot hijack a nested linked git worktree), else the
+    nearest ancestor with ``.agents/``, else ``start`` itself. A host reports
+    the shell's current directory as ``cwd``; taking it for the workspace put
+    ledgers, policy and the confinement root in whatever subdirectory the
+    agent had cd'd into."""
     here = os.path.abspath(start)
     chain = []
     cur = here
@@ -1718,10 +1724,15 @@ def _ancestor_workspace(start: str) -> str:
         if parent == cur:
             break
         cur = parent
-    for marker in ("ctx.toml", ".git", ".agents"):
-        for d in chain:
-            if os.path.exists(os.path.join(d, marker)):
-                return d
+    for d in chain:
+        if os.path.isfile(os.path.join(d, "ctx.toml")):
+            return d
+        git_marker = os.path.join(d, ".git")
+        if os.path.isdir(git_marker) or os.path.isfile(git_marker):
+            return d
+    for d in chain:
+        if os.path.isdir(os.path.join(d, ".agents")):
+            return d
     return here
 
 
@@ -4056,7 +4067,7 @@ def _skeleton_outline_for(path_str: str, workspace_root: str | None, size: int,
             from ctx.workspace import resolve_workspace
 
             ws = resolve_workspace(workspace_root)
-            store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+            store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
             sk = skeleton_for(store, ws, rel)
             if not sk.get("symbols"):
                 return None
@@ -7228,7 +7239,7 @@ def _emission_gate(payload: dict[str, Any], flavor: str, reserve: int = 0) -> st
         from ctx.workspace import resolve_workspace
 
         ws = resolve_workspace(ws_root or ".")
-        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
         _GATE_STATS.pop("handle", None)
         text, _short = digest_output(
             store,
@@ -7730,7 +7741,7 @@ def _failure_evidence(payload: dict[str, Any], flavor: str) -> str | None:
     from ctx.workspace import resolve_workspace
 
     ws = resolve_workspace(ws_root)
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     digest, _short = digest_output(store, ws, name, full, "", is_error=True,
                                    argv=_command_argv(command), contained=False,
                                    producer=_relay_subscriber(flavor, payload), picker=True)

@@ -121,24 +121,32 @@ def index_is_current(ws: Workspace, index: Path) -> bool:
     nowhere, least of all here.
 
     Basis: no tracked file may be newer than the index, and (when `ctx index`
-    left its sidecar) the file count must match. The bound worth stating is
-    that a deletion which touches no surviving file is invisible to a
-    mtime-only check — that is why the sidecar records the count at all.
+    left its sidecar) the file count and recorded per-file ``files_sha`` hashes
+    must match. Checking ``files_sha`` also prevents another worktree's index
+    (or an older-mtime edit of identical file count) from passing as current.
     """
     basis = _index_basis(index)
     if basis is None:
         return False
     recorded_count: int | None = None
+    recorded_sha: dict[str, str] | None = None
     try:
         meta = json.loads(index.with_name(_SIDECAR_NAME).read_text(encoding="utf-8"))
         recorded_count = int(meta["files"])
+        raw_sha = meta.get("files_sha")
+        if isinstance(raw_sha, dict):
+            recorded_sha = {str(k): str(v) for k, v in raw_sha.items()}
     except Exception:
         pass  # a project's own index has no sidecar; mtime alone still bounds it
 
     count, newest = _source_state(ws)
     if newest > basis:
         return False
-    return recorded_count is None or recorded_count == count
+    if recorded_count is not None and recorded_count != count:
+        return False
+    if recorded_sha is not None and content_hashes(ws) != recorded_sha:
+        return False
+    return True
 
 
 def file_basis(index: Path) -> dict[str, str] | None:
@@ -221,16 +229,16 @@ def find_index(ws: Workspace, store=None) -> Path | None:
         from ctx.scip_index import index_path
 
         if store is not None:
-            generated = index_path(store)
+            generated = index_path(store, ws)
         else:
             # Only when the caller has none: every retrieval verb already
             # holds an open store, and opening a second one per lookup is
             # both wasted work and an avoidable lock on the hot path.
             from ctx.store import Store
 
-            own = Store(ws.workspace_id)
+            own = Store(ws.workspace_id, workspace_root=ws.root)
             try:
-                generated = index_path(own)
+                generated = index_path(own, ws)
             finally:
                 own.close()
         return generated if generated.is_file() else None

@@ -74,7 +74,7 @@ def test_tool_surface_answers_in_process(state_home, repo):
     ws = make_ws(repo)
     store = make_store(ws)
     tools = {t.name: t for t in _tools(ws, store)}
-    assert set(tools) == {"search", "outline", "get", "refs", "pack"}
+    assert set(tools) == {"search", "outline", "get", "refs", "pack", "checkpoint"}
     assert "Grep" not in BUILTIN_TOOLS and "Glob" not in BUILTIN_TOOLS
 
     out = asyncio.run(tools["outline"].handler({"path": "calc.py"}))

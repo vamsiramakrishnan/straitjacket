@@ -415,7 +415,7 @@ def store_texts(cwd: str, texts: list[str]):
         return None
     old_umask = os.umask(0o077)
     try:
-        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
         if store.location.backend == "workspace-local-fallback":
             return None                    # never put a prompt in the repository by accident
         _private(store)
@@ -435,7 +435,7 @@ def store_texts(cwd: str, texts: list[str]):
     finally:
         os.umask(old_umask)
     check = _resolve(cwd)
-    store2 = Store(check.workspace_id, retention_days=check.config.store.retention_days)
+    store2 = Store(check.workspace_id, retention_days=check.config.store.retention_days, workspace_root=check.root)
     for i, receipt in enumerate(receipts):
         if receipt is None:
             continue
