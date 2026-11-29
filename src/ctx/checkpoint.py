@@ -44,8 +44,11 @@ def create_checkpoint(
         except RefError as e:
             raise RefError(f"checkpoint evidence {item!r}: {e}") from e
         if ref.id:
-            full = store.resolve_id(ref.id)
-            store.pin(full)  # survives gc for the life of the checkpoint
+            from ctx._retrieval.common import _routed_workspace
+
+            with _routed_workspace(store, ws, ref) as (ev_store, _ev_ws):
+                full = ev_store.resolve_id(ref.id)
+                ev_store.pin(full)  # survives gc for the life of the checkpoint
             # parse_ref lower-cases the id; ref_text is what the user TYPED,
             # and the ref grammar accepts [0-9a-fA-F]. A case-sensitive
             # replace therefore no-opped on `run:6A1B3F5B#stdout`, silently
@@ -75,6 +78,10 @@ def create_checkpoint(
 
 
 def render_checkpoint(ws: Workspace, cp_id: str, manifest: dict[str, Any]) -> str:
+    if manifest.get("schema") != "ctx.checkpoint/v1" or "goal" not in manifest:
+        raise RefError(
+            f"expected checkpoint:<id> (ctx.checkpoint/v1), got {manifest.get('schema') or 'unknown'!r}"
+        )
     lines = [f"[ctx checkpoint:{short_id(cp_id)}]"]
     lines.append(f"goal: {manifest['goal']}")
     if manifest.get("state"):
@@ -107,8 +114,17 @@ def render_checkpoint(ws: Workspace, cp_id: str, manifest: dict[str, Any]) -> st
 
 
 def show_checkpoint(store: Store, ws: Workspace, cp_ref: str) -> str:
+    from ctx._retrieval.common import _routed_workspace
+
     ref = parse_ref(cp_ref)
     if ref.kind != "checkpoint":
         raise RefError(f"expected checkpoint:<id>, got {cp_ref!r}")
-    manifest = store.get_manifest(ref.id or "")
-    return render_checkpoint(ws, str(manifest["id"]).removeprefix("sha256:"), manifest)
+    with _routed_workspace(store, ws, ref) as (target_store, target_ws):
+        manifest = target_store.get_manifest(ref.id or "")
+        if manifest.get("schema") != "ctx.checkpoint/v1" or "goal" not in manifest:
+            raise RefError(
+                f"expected checkpoint:<id> (ctx.checkpoint/v1), got {manifest.get('schema') or 'unknown'!r}"
+            )
+        return render_checkpoint(
+            target_ws, str(manifest["id"]).removeprefix("sha256:"), manifest
+        )

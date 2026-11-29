@@ -908,14 +908,18 @@ configuration. Conflicts require reconciliation even with `--apply`.
 See [Getting started](GETTING-STARTED.md) for ownership and preservation rules.
 
 `ctx mcp --bounded-only --workspace /absolute/project` serves the bounded MCP
-tool with that default workspace. A tool call's explicit `workspace` overrides
-the default. The MCP tool does not execute arbitrary commands; use `ctx run`
+tool pinned to that workspace (passing a different `arguments.workspace` returns
+an error; omit `arguments.workspace` to query the pinned workspace). Use
+`--lock-workspace` to pin the server to the current working directory without
+spelling the path. The MCP tool does not execute arbitrary commands; use `ctx run`
 through the agent's terminal and permission flow.
 
 Add `--with-edits` to expose `ctx_edit` with anchored patch plans, apply receipts,
 and structural rewrite previews. This requires `--workspace`; edit calls cannot
 override that workspace. The new host integrations and ACP workers enable this
-tool. Plain `ctx mcp` retains the retrieval-only surface.
+tool. Plain `ctx mcp` retains the retrieval-only surface. Both `ctx mcp` and
+`ctx statusline <host> [--rollout PATH] [--workspace PATH]` accept `--help` and
+exit `2` on unknown flags before reading stdin.
 
 `ctx setup --host <name> --acp --acp-model <exact-agent-model-id>` configures an
 ACP worker endpoint alongside the selected host's setup. Optional flags are

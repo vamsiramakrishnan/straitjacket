@@ -45,33 +45,74 @@ def _send(sock, value):
     sock.sendall(struct.pack("!I", len(data)) + data)
 
 
+_LSP_ENV_ALLOWLIST = (
+    "PATH",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "PYENV_VERSION",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "GOPATH",
+    "GOMODCACHE",
+    "GOROOT",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "NODE_PATH",
+    "NVM_DIR",
+    "JAVA_HOME",
+    "HOME",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+)
+
+
 def _address(root: Path, argv: list[str]) -> Path:
     directory = Path(tempfile.gettempdir()) / f"ctx-lsp-{os.getuid()}"
     directory.mkdir(mode=0o700, exist_ok=True)
     stat = directory.lstat()
     if directory.is_symlink() or stat.st_uid != os.getuid() or stat.st_mode & 0o077:
         raise LspError("LSP socket directory must be private to the current user")
-    # Hash, never persist, environment values. A different interpreter/config or
-    # ctx implementation must not reuse an already-running server's old state.
-    volatile = {'_', 'SHLVL', 'CTX_TASK_QUERY', 'CTX_TASK_CONTEXT_FILE', 'CTX_EDIT_ATTEMPT',
-                'CTX_MODEL', 'CTX_HOST', 'CTX_TURN_ID', 'CTX_CONVERSATION_ID'}
-    identity = [str(root.resolve()), argv, sorted((k, v) for k, v in os.environ.items() if k not in volatile),
-                Path(__file__).read_bytes().hex(), Path(__file__).with_name('lsp.py').read_bytes().hex()]
+    # Hash, never persist, only LSP-relevant toolchain/config environment values.
+    # Unrelated per-turn harness/gateway vars (BRANCHYARD_*, AIPLEX_*,
+    # ANTHROPIC_*, PWD, etc.) must reuse the same warm broker.
+    env_items = sorted(
+        (k, v)
+        for k, v in os.environ.items()
+        if k in _LSP_ENV_ALLOWLIST or k.startswith("CTX_LSP_")
+    )
+    identity = [
+        str(root.resolve()),
+        argv,
+        env_items,
+        Path(__file__).read_bytes().hex(),
+        Path(__file__).with_name('lsp.py').read_bytes().hex(),
+    ]
     key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
     return directory / (key + '.sock')
 
 
 def dispatch(client: Client, request: dict) -> dict:
     from ctx.skeleton import language_for
+    from ctx.workspace import WorkspaceError, resolve_workspace
 
     rel, operation = request['rel'], request['operation']
     if operation not in {'definition', 'references', 'hover', 'diagnostics', 'rename', 'actions'}:
         raise LspError('unsupported LSP operation')
+    ws = resolve_workspace(str(client.root))
+    try:
+        resolved = ws.confine(rel, must_exist=True)
+    except WorkspaceError as exc:
+        raise LspError(str(exc)) from None
+    rel_asked = ws.relativize_as_asked(rel)
+    rel_real = ws.relativize(resolved)
+    if ws.is_ignored(rel_asked) or ws.is_ignored(rel_real):
+        raise LspError(f'path excluded by policy: {rel_asked}')
     # Refresh documents already known to this server before answering a new query.
     for uri in list(client.documents):
         from ctx.lsp import _rel_of
         opened = _rel_of(uri, client.root)
-        if opened and (client.root / opened).is_file():
+        if opened and not ws.is_ignored(opened) and (client.root / opened).is_file():
             client.open(opened, language_for(opened) or '')
         else:
             client.notify('textDocument/didClose', {'textDocument': {'uri': uri}})

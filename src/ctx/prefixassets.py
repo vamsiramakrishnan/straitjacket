@@ -40,7 +40,9 @@ from pathlib import Path
 # joined the tool description. An agent that cannot read them in the catalogue
 # cannot ask to be told when its background job lands, which is the whole
 # point of the relay; the cost is one cold prefix-cache write per model.
-PREFIX_VERSION = 12
+# v13: pack and checkpoint joined the ctx MCP tool schema so agents can build
+# ranked turn-one context packs and create/read pinned checkpoints over MCP.
+PREFIX_VERSION = 13
 
 _MANIFEST_NAME = "prefix-manifest.json"
 

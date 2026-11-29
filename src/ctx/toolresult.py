@@ -465,18 +465,30 @@ def _inline_thresholds(ws, cmd_str: str, dense: bool) -> tuple[int, int]:
         bounds.explicit(getattr(budgets, "result_tokens", None), _DEFAULT_RESULT_TOKENS)
     )
     try:
+        import math
         from ctx.proxywindow import read_window_doc
 
         doc = read_window_doc(getattr(ws, "root", None))
         pct = doc.get("window_pct")
         raw_pressure = bounds.explicit(getattr(budgets, "window_pressure_pct", None), 70)
         pressure_pct = float(raw_pressure) if isinstance(raw_pressure, (int, float)) else 70.0
-        if isinstance(pct, (int, float)) and not isinstance(pct, bool) and float(pct) >= pressure_pct:
+        if (
+            isinstance(pct, (int, float))
+            and not isinstance(pct, bool)
+            and math.isfinite(float(pct))
+            and float(pct) >= pressure_pct
+        ):
             return min(base_bytes, 8192), min(base_lines, 120)
         raw_c = doc.get("turn_carriage_tokens")
         if raw_c is None:
             raw_c = doc.get("last_input_tokens")
-        carriage = int(raw_c) if isinstance(raw_c, (int, float)) and not isinstance(raw_c, bool) else 0
+        carriage = (
+            int(raw_c)
+            if isinstance(raw_c, (int, float))
+            and not isinstance(raw_c, bool)
+            and math.isfinite(float(raw_c))
+            else 0
+        )
     except Exception:
         carriage = 0
 

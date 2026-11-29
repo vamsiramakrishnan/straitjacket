@@ -136,7 +136,7 @@ def _run_investigation(ws, ns, text: str | None = None) -> int:
     except OSError:
         pass
 
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     node_rows: dict[str, int] = {}
     out, code = execute_plan(ws, store, text, tier="cli", node_rows=node_rows)
     if code == 2:
@@ -210,7 +210,7 @@ def cmd_ask(ws, ns) -> int:
         print(plan_json)
         return 0
 
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     out, code = execute_plan(ws, store, plan_json, tier="cli")
     if code == 2:  # a validation rejection: the text IS the typed reason
         print(f"[ctx ask]\n{header}")

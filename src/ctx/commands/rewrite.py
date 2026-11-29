@@ -15,7 +15,7 @@ def cmd_rewrite(ws, ns) -> int:
     from ctx import astgrep
     from ctx.store import Store
 
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     try:
         rows, meta = astgrep.rewrite_preview(
             ws, store, ns.pattern, ns.replacement,

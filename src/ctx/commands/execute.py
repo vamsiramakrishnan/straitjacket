@@ -51,143 +51,145 @@ def cmd_run(ws, ns) -> int:
         print("ctx run: --shell mode takes exactly one command string", file=sys.stderr)
         return 2
 
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
-
     structured = bool(getattr(ns, "json", False))
     if structured and (ns.bg or ns.bg_after is not None or getattr(ns, "passthrough", False)):
         print("ctx run: --json requires a foreground run without --passthrough", file=sys.stderr)
         return 2
 
-    ns.cwd = _caller_cwd(ws, ns)
-    if ns.bg or ns.bg_after is not None:
-        return _run_bg(ws, store, ns, command)
-
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     try:
-        capture = run_capture(
-            ws,
-            command,
-            cwd=ns.cwd,
-            shell=ns.shell,
-            timeout=ns.timeout,
-            store=store,
-        )
-    except ExecutionError as e:
-        # 127, the documented "command not found" code (docs/CLI.md's
-        # exit-code table) and the shell convention. `ctx seq` already mapped
-        # the identical ExecutionError to 127; `ctx run` returned a bare 1,
-        # so the same failure reported differently depending on which verb
-        # you reached it through. One behaviour, two doors, again.
-        if structured:
-            import json
-            print(json.dumps({"schema": "ctx.command-result/v1", "ref": None,
-                "command_exit_code": None, "signal": None, "timed_out": False,
-                "cancelled": False, "error": "launch_failed"}, separators=(",", ":")))
-        else:
-            print(f"ctx run: {e}", file=sys.stderr)
-        return 127
+        ns.cwd = _caller_cwd(ws, ns)
+        if ns.bg or ns.bg_after is not None:
+            return _run_bg(ws, store, ns, command)
 
-    if structured:
-        from ctx.toolresult import render_command_result
-        from ctx.retrieval import record_telemetry
-        result = render_command_result(ws, store, capture, focus=ns.focus,
-            delivery="digest" if ns.focus else "auto")
-        text = result.to_json()
-        record_telemetry(store, "run", sum(s["bytes"] for s in capture.manifest["streams"].values()),
-                         len(text.encode()) + 1)
-        print(text)
-        return 124 if result.timed_out else 0 if result.command_exit_code == 0 else 3
-
-    # Reflex arc (docs/REFLEX.md layer 3): a signature already intervened on
-    # this session re-arriving here IS the starvation loop — check_command
-    # scores it (deduped against the hook's sighting of the same re-run) and
-    # reports the densify latch. Latched → render the dense census and
-    # declare it in the printed header. Fail-open: broken reflex state means
-    # a plain digest, never a failed run.
-    sig = None
-    dense = False
-    try:
-        import shlex
-
-        from ctx import reflex
-
-        cmd_str = command[0] if ns.shell else shlex.join(command)
-        sig = reflex.command_signature(cmd_str)
-        if sig:
-            dense = reflex.check_command(ws.root, cmd_str) == "densify" or (
-                reflex.densify_latched(ws.root, sig)
-            )
-    except Exception:
-        sig, dense = None, False
-
-    # EDC phase 4: resolve the delivery plan and hand it to the renderer
-    # when the digest layer accepts it (duck-typed `plan=` kwarg; absent →
-    # legacy rendering, byte-identical by construction). The render-time
-    # plan uses the digest base budget; the emission backstop re-resolves
-    # with the actual zero-hop marker in `_emit_run_digest`.
-    render_kwargs = {}
-    try:
-        import inspect
-
-        if "plan" in inspect.signature(render_run_digest).parameters:
-            outcome = (
-                "success" if capture.manifest["result"]["exitCode"] == 0 else "failure"
-            )
-            render_kwargs["plan"] = _delivery_plan(
+        try:
+            capture = run_capture(
                 ws,
-                outcome=outcome,
-                family="run",
-                base_tokens=ws.config.budgets.digest_tokens,
-                signature=sig,
+                command,
+                cwd=ns.cwd,
+                shell=ns.shell,
+                timeout=ns.timeout,
+                store=store,
             )
-    except Exception:
-        render_kwargs = {}
+        except ExecutionError as e:
+            # 127, the documented "command not found" code (docs/CLI.md's
+            # exit-code table) and the shell convention. `ctx seq` already mapped
+            # the identical ExecutionError to 127; `ctx run` returned a bare 1,
+            # so the same failure reported differently depending on which verb
+            # you reached it through. One behaviour, two doors, again.
+            if structured:
+                import json
+                print(json.dumps({"schema": "ctx.command-result/v1", "ref": None,
+                    "command_exit_code": None, "signal": None, "timed_out": False,
+                    "cancelled": False, "error": "launch_failed"}, separators=(",", ":")))
+            else:
+                print(f"ctx run: {e}", file=sys.stderr)
+            return 127
 
-    # `--passthrough` (the hook rewrite's mode): output that is complete and
-    # fits the inline budget reaches the transcript verbatim, so the digest
-    # is stored and addressable but never emitted — record it as raw->raw
-    # rather than booking a saving the model never received.
-    passthrough = bool(getattr(ns, "passthrough", False))
-    verbatim = passthrough and _passthrough_fits(ws, capture.manifest)
-    digest, manifest = render_run_digest(
-        store, ws, capture.manifest, focus=ns.focus, dense=dense,
-        contained=not verbatim, record_delivery=not verbatim, picker=not verbatim,
-        **render_kwargs
-    )
-    # A digest that omitted content is an intervention (hypothesis: the model
-    # uses the digest, not a re-run). Record it so the reflex arc can score
-    # the next command against it.
-    try:
-        if sig:
+        if structured:
+            from ctx.toolresult import render_command_result
+            from ctx.retrieval import record_telemetry
+            result = render_command_result(ws, store, capture, focus=ns.focus,
+                delivery="digest" if ns.focus else "auto")
+            text = result.to_json()
+            record_telemetry(store, "run", sum(s["bytes"] for s in capture.manifest["streams"].values()),
+                             len(text.encode()) + 1)
+            print(text)
+            return 124 if result.timed_out else 0 if result.command_exit_code == 0 else 3
+
+        # Reflex arc (docs/REFLEX.md layer 3): a signature already intervened on
+        # this session re-arriving here IS the starvation loop — check_command
+        # scores it (deduped against the hook's sighting of the same re-run) and
+        # reports the densify latch. Latched → render the dense census and
+        # declare it in the printed header. Fail-open: broken reflex state means
+        # a plain digest, never a failed run.
+        sig = None
+        dense = False
+        try:
+            import shlex
+
             from ctx import reflex
 
-            if reflex.has_omissions(digest):
-                short = short_id(manifest.get("id", ""))
-                reflex.note_intervention(
-                    ws.root, sig, short, hints=reflex.count_hints(digest)
+            cmd_str = command[0] if ns.shell else shlex.join(command)
+            sig = reflex.command_signature(cmd_str)
+            if sig:
+                dense = reflex.check_command(ws.root, cmd_str) == "densify" or (
+                    reflex.densify_latched(ws.root, sig)
                 )
-    except Exception:
-        pass
-    if dense:
-        # Printed declaration only — the stored digest identity/meta hash is
-        # computed inside render_run_digest and never sees reflex state.
-        from ctx.reflex import DENSIFY_HEADER
+        except Exception:
+            sig, dense = None, False
 
-        digest = DENSIFY_HEADER + "\n" + digest
-    note = None
-    if ns.shell:
-        from ctx._proc import capture_shell_choice
+        # EDC phase 4: resolve the delivery plan and hand it to the renderer
+        # when the digest layer accepts it (duck-typed `plan=` kwarg; absent →
+        # legacy rendering, byte-identical by construction). The render-time
+        # plan uses the digest base budget; the emission backstop re-resolves
+        # with the actual zero-hop marker in `_emit_run_digest`.
+        render_kwargs = {}
+        try:
+            import inspect
 
-        note = capture_shell_choice()[1]
-    if verbatim:
-        return _emit_passthrough(ws, store, manifest, note=note)
-    if note:
-        digest = digest.rstrip("\n") + "\n" + note
-    rc = _emit_run_digest(ws, digest, manifest, store=store, signature=sig)
-    # Under a hook rewrite the host renders our exit status as the command's.
-    # ctx's own `3` ("the thing you asked about failed") is right for a human
-    # or a script that called ctx on purpose; for a rewritten tool call it
-    # reads as a foreign failure code, and the model cannot see the real one.
-    return _native_exit(manifest) if passthrough else rc
+            if "plan" in inspect.signature(render_run_digest).parameters:
+                outcome = (
+                    "success" if capture.manifest["result"]["exitCode"] == 0 else "failure"
+                )
+                render_kwargs["plan"] = _delivery_plan(
+                    ws,
+                    outcome=outcome,
+                    family="run",
+                    base_tokens=ws.config.budgets.digest_tokens,
+                    signature=sig,
+                )
+        except Exception:
+            render_kwargs = {}
+
+        # `--passthrough` (the hook rewrite's mode): output that is complete and
+        # fits the inline budget reaches the transcript verbatim, so the digest
+        # is stored and addressable but never emitted — record it as raw->raw
+        # rather than booking a saving the model never received.
+        passthrough = bool(getattr(ns, "passthrough", False))
+        verbatim = passthrough and _passthrough_fits(ws, capture.manifest)
+        digest, manifest = render_run_digest(
+            store, ws, capture.manifest, focus=ns.focus, dense=dense,
+            contained=not verbatim, record_delivery=not verbatim, picker=not verbatim,
+            **render_kwargs
+        )
+        # A digest that omitted content is an intervention (hypothesis: the model
+        # uses the digest, not a re-run). Record it so the reflex arc can score
+        # the next command against it.
+        try:
+            if sig:
+                from ctx import reflex
+
+                if reflex.has_omissions(digest):
+                    short = short_id(manifest.get("id", ""))
+                    reflex.note_intervention(
+                        ws.root, sig, short, hints=reflex.count_hints(digest)
+                    )
+        except Exception:
+            pass
+        if dense:
+            # Printed declaration only — the stored digest identity/meta hash is
+            # computed inside render_run_digest and never sees reflex state.
+            from ctx.reflex import DENSIFY_HEADER
+
+            digest = DENSIFY_HEADER + "\n" + digest
+        note = None
+        if ns.shell:
+            from ctx._proc import capture_shell_choice
+
+            note = capture_shell_choice()[1]
+        if verbatim:
+            return _emit_passthrough(ws, store, manifest, note=note)
+        if note:
+            digest = digest.rstrip("\n") + "\n" + note
+        rc = _emit_run_digest(ws, digest, manifest, store=store, signature=sig)
+        # Under a hook rewrite the host renders our exit status as the command's.
+        # ctx's own `3` ("the thing you asked about failed") is right for a human
+        # or a script that called ctx on purpose; for a rewritten tool call it
+        # reads as a foreign failure code, and the model cannot see the real one.
+        return _native_exit(manifest) if passthrough else rc
+    finally:
+        store.close()
 
 
 def _native_exit(manifest: dict) -> int:
@@ -294,55 +296,58 @@ def cmd_job(ws, ns) -> int:
     from ctx.store import Store
     from ctx.textutil import short_id
 
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     try:
-        job_id = resolve_job_id(store, ns.job_id)
-        if getattr(ns, "announce", False):
-            # The detached completion hook the supervisor spawns. Prints the
-            # queued signals rather than the digest: nothing is watching this
-            # process's stdout, and the digest is what the *receiver* will
-            # fetch from the address it is handed.
-            from ctx.jobs import announce_job
+        try:
+            job_id = resolve_job_id(store, ns.job_id)
+            if getattr(ns, "announce", False):
+                # The detached completion hook the supervisor spawns. Prints the
+                # queued signals rather than the digest: nothing is watching this
+                # process's stdout, and the digest is what the *receiver* will
+                # fetch from the address it is handed.
+                from ctx.jobs import announce_job
 
-            queued = announce_job(ws, store, job_id)
-            for row in queued:
-                print(f"queued {row['kind']} for {row['to']} · {row['signal_id']}")
-            if not queued:
-                print(f"job {job_id} finalized · nobody watching, nothing queued")
-            return 0
-        if ns.kill:
-            digest, manifest = kill_job(ws, store, job_id)
-            short = short_id(manifest["id"])
-            print(f"[ctx job:{job_id} killed · finalized → run:{short}]")
-            _emit_run_digest(ws, digest, manifest, store=store)
-            return 0
-        if ns.wait:
-            if not wait_for_done(store, job_id, timeout=ns.timeout):
-                print(job_status(store, job_id, tail=ns.tail))
-                return 124
-            digest, manifest = finalize_job(ws, store, job_id)
-            short = short_id(manifest["id"])
-            print(f"[ctx job:{job_id} finalized → run:{short}]")
-            return _emit_run_digest(ws, digest, manifest, store=store)
-        state = job_state(store, job_id)
-        if state in ("done", "finalized"):
-            digest, manifest = finalize_job(ws, store, job_id)
-            short = short_id(manifest["id"])
-            print(f"[ctx job:{job_id} finalized → run:{short}]")
-            # The plain query was the one branch that computed the run's
-            # exit code and then returned 0: `ctx run --bg -- false`, then a
-            # later bare `ctx job <id>`, reported success.
-            return _emit_run_digest(ws, digest, manifest, store=store)
-        status = job_status(store, job_id, tail=ns.tail)
-        print(status)
-        # 3, not 1: "the thing you asked about failed" is not "ctx failed".
-        # run/py/seq already draw that line (see _emit_run_digest), and the
-        # 1 here collided with this function's own JobError handler on the
-        # next line — a caller could not tell a failed job from a bad job id.
-        return 3 if state == "failed" else 0
-    except JobError as e:
-        print(f"ctx job: {e}", file=sys.stderr)
-        return 1
+                queued = announce_job(ws, store, job_id)
+                for row in queued:
+                    print(f"queued {row['kind']} for {row['to']} · {row['signal_id']}")
+                if not queued:
+                    print(f"job {job_id} finalized · nobody watching, nothing queued")
+                return 0
+            if ns.kill:
+                digest, manifest = kill_job(ws, store, job_id)
+                short = short_id(manifest["id"])
+                print(f"[ctx job:{job_id} killed · finalized → run:{short}]")
+                _emit_run_digest(ws, digest, manifest, store=store)
+                return 0
+            if ns.wait:
+                if not wait_for_done(store, job_id, timeout=ns.timeout):
+                    print(job_status(store, job_id, tail=ns.tail))
+                    return 124
+                digest, manifest = finalize_job(ws, store, job_id)
+                short = short_id(manifest["id"])
+                print(f"[ctx job:{job_id} finalized → run:{short}]")
+                return _emit_run_digest(ws, digest, manifest, store=store)
+            state = job_state(store, job_id)
+            if state in ("done", "finalized"):
+                digest, manifest = finalize_job(ws, store, job_id)
+                short = short_id(manifest["id"])
+                print(f"[ctx job:{job_id} finalized → run:{short}]")
+                # The plain query was the one branch that computed the run's
+                # exit code and then returned 0: `ctx run --bg -- false`, then a
+                # later bare `ctx job <id>`, reported success.
+                return _emit_run_digest(ws, digest, manifest, store=store)
+            status = job_status(store, job_id, tail=ns.tail)
+            print(status)
+            # 3, not 1: "the thing you asked about failed" is not "ctx failed".
+            # run/py/seq already draw that line (see _emit_run_digest), and the
+            # 1 here collided with this function's own JobError handler on the
+            # next line — a caller could not tell a failed job from a bad job id.
+            return 3 if state == "failed" else 0
+        except JobError as e:
+            print(f"ctx job: {e}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
 
 
 def cmd_jobs(ws, ns=None) -> int:
@@ -350,9 +355,12 @@ def cmd_jobs(ws, ns=None) -> int:
     from ctx.jobs import list_jobs
     from ctx.store import Store
 
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
-    print(list_jobs(store))
-    return 0
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
+    try:
+        print(list_jobs(store))
+        return 0
+    finally:
+        store.close()
 
 
 def cmd_py(ws, ns) -> int:
@@ -365,7 +373,7 @@ def cmd_py(ws, ns) -> int:
         rel = ws.relativize(full)
         if ws.is_ignored(rel):
             print(f"ctx py: path is excluded from capture by policy: {rel}", file=sys.stderr)
-            return 1
+            return 2
         script = full.read_text(encoding="utf-8")
     elif ns.script in (None, "-"):
         if sys.stdin.isatty():
@@ -378,38 +386,41 @@ def cmd_py(ws, ns) -> int:
     else:
         script = ns.script
 
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     try:
-        text, code, timed_out = run_eval(
-            ws, store, script, timeout=ns.timeout, cwd=ns.cwd, focus=ns.focus
-        )
-    except ExecutionError as e:
-        print(f"ctx py: {e}", file=sys.stderr)
-        return 1
+        try:
+            text, code, timed_out = run_eval(
+                ws, store, script, timeout=ns.timeout, cwd=ns.cwd, focus=ns.focus
+            )
+        except ExecutionError as e:
+            print(f"ctx py: {e}", file=sys.stderr)
+            return 1
 
-    # Delivery plan (EDC §13): zero-hop inline uses the result budget;
-    # failure asymmetry (a failing script's traceback is evidence — timeout
-    # 124 included, docs/LADDERS.md edge 4) and window pressure compose in
-    # the resolver, floor-protected.
-    base = (
-        ws.config.budgets.result_tokens
-        if "output (complete):" in text
-        else ws.config.budgets.digest_tokens
-    )
-    plan = _delivery_plan(
-        ws,
-        outcome="success" if code == 0 else "failure",
-        family="eval",
-        base_tokens=base,
-    )
-    _emit_bounded_digest(ws, store, text, plan)
-    # 124 is the documented TIMEOUT code, so it may only be returned when the
-    # runner actually timed the child out. A script that returns 124 itself is
-    # a plain failure -- reading the child's exit code as a timeout signal was
-    # the defect (a script cannot be trusted to describe why it stopped).
-    if timed_out:
-        return 124
-    return 0 if code == 0 else 3
+        # Delivery plan (EDC §13): zero-hop inline uses the result budget;
+        # failure asymmetry (a failing script's traceback is evidence — timeout
+        # 124 included, docs/LADDERS.md edge 4) and window pressure compose in
+        # the resolver, floor-protected.
+        base = (
+            ws.config.budgets.result_tokens
+            if "output (complete):" in text
+            else ws.config.budgets.digest_tokens
+        )
+        plan = _delivery_plan(
+            ws,
+            outcome="success" if code == 0 else "failure",
+            family="eval",
+            base_tokens=base,
+        )
+        _emit_bounded_digest(ws, store, text, plan)
+        # 124 is the documented TIMEOUT code, so it may only be returned when the
+        # runner actually timed the child out. A script that returns 124 itself is
+        # a plain failure -- reading the child's exit code as a timeout signal was
+        # the defect (a script cannot be trusted to describe why it stopped).
+        if timed_out:
+            return 124
+        return 0 if code == 0 else 3
+    finally:
+        store.close()
 
 
 def cmd_seq(ws, ns) -> int:
@@ -417,7 +428,6 @@ def cmd_seq(ws, ns) -> int:
     from ctx.seq import run_seq
     from ctx.store import Store as _Store
 
-    store = _Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
     # `--step` (documented in docs/CLI.md) and the positional form are the
     # same list. Flags first, then positionals -- the order a reader of
     # `ctx seq --step A --step B C` would expect.
@@ -426,25 +436,29 @@ def cmd_seq(ws, ns) -> int:
         print("ctx seq: at least one step is required "
               "(positional, or --step 'cmd' repeated)", file=sys.stderr)
         return 2
-    text, code, timed_out = run_seq(
-        ws, store, steps,
-        halt_on_fail=not ns.keep_going,
-        timeout=ns.timeout, focus=ns.focus,
-    )
-    # Delivery plan (EDC §13): seq always emits against the result
-    # budget; failure asymmetry + pressure compose in the resolver.
-    # Engagement parity with run/eval (docs/LADDERS.md edge 1): lean
-    # or passive sessions must not pay for suggestion lines here
-    # either — _emit_bounded_digest applies the same filter.
-    plan = _delivery_plan(
-        ws,
-        outcome="success" if code == 0 else "failure",
-        family="seq",
-        base_tokens=ws.config.budgets.result_tokens,
-    )
-    _emit_bounded_digest(ws, store, text, plan)
-    # Same contract as `ctx py`: 124 means the RUNNER timed a step out,
-    # which only the timed_out flag can say (docs/CLI.md exit codes).
-    if timed_out:
-        return 124
-    return 0 if code == 0 else 3
+    store = _Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
+    try:
+        text, code, timed_out = run_seq(
+            ws, store, steps,
+            halt_on_fail=not ns.keep_going,
+            timeout=ns.timeout, focus=ns.focus,
+        )
+        # Delivery plan (EDC §13): seq always emits against the result
+        # budget; failure asymmetry + pressure compose in the resolver.
+        # Engagement parity with run/eval (docs/LADDERS.md edge 1): lean
+        # or passive sessions must not pay for suggestion lines here
+        # either — _emit_bounded_digest applies the same filter.
+        plan = _delivery_plan(
+            ws,
+            outcome="success" if code == 0 else "failure",
+            family="seq",
+            base_tokens=ws.config.budgets.result_tokens,
+        )
+        _emit_bounded_digest(ws, store, text, plan)
+        # Same contract as `ctx py`: 124 means the RUNNER timed a step out,
+        # which only the timed_out flag can say (docs/CLI.md exit codes).
+        if timed_out:
+            return 124
+        return 0 if code == 0 else 3
+    finally:
+        store.close()

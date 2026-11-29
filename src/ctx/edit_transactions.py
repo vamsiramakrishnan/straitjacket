@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ctx import anchors
+from ctx import CtxError, anchors
 from ctx.execution import snapshot_file
 from ctx.store import Store, canonical_json
 from ctx.workspace import Workspace, WorkspaceError
@@ -44,7 +44,7 @@ RECEIPT_SCHEMA = "ctx.edit-receipt/v1"
 MAX_EDITS = 128
 
 
-class EditTransactionError(Exception):
+class EditTransactionError(CtxError):
     """A refusal, optionally carrying the safe receipt that explains it."""
 
     def __init__(self, message: str, *, receipt: dict[str, Any] | None = None, code: str = "invalid_request"):
@@ -211,6 +211,15 @@ def create_edit_plan(
         if not full.is_file():
             raise EditTransactionError(f"edit target is not a file: {path_value}")
         rel = ws.relativize_as_asked(path_value)
+        rel_real = ws.relativize(full)
+        if ws.is_ignored(rel) or ws.is_ignored(rel_real):
+            is_git_meta = any(
+                c == ".git" or c.startswith(".git/") or "/.git/" in c for c in (rel, rel_real)
+            )
+            hint = " (git metadata is protected by built-in policy)" if is_git_meta else ""
+            raise EditTransactionError(
+                f"edit target excluded by current policy{hint}", code="excluded_path"
+            )
         cache_key = (rel, item.get("snapshot"))
         if cache_key not in cached:
             if item.get("snapshot"):
@@ -221,8 +230,6 @@ def create_edit_plan(
                 if (snap.get("schema") != "ctx.snapshot/v1" or snap.get("path") != rel
                         or snap.get("workspaceId") != ws.workspace_id):
                     raise EditTransactionError("snapshot does not identify this workspace file")
-                if ws.is_ignored(rel) or ws.is_ignored(ws.relativize(full)):
-                    raise EditTransactionError("snapshot target excluded by current policy")
             else:
                 snap = snapshot_file(store, ws, path_value)
             data = store.get_blob(snap["blob"].removeprefix("sha256:"))
@@ -302,8 +309,15 @@ def _prepare(ws: Workspace, plan: dict[str, Any], operation: str) -> list[_Prepa
             grouped.setdefault(str(edit["path"]), []).append(edit)
         for rel in sorted(grouped):
             full = ws.confine(rel, must_exist=True)
-            if ws.is_ignored(rel) or ws.is_ignored(ws.relativize(full)):
-                raise EditTransactionError("edit target excluded by current policy", code="excluded_path")
+            rel_real = ws.relativize(full)
+            if ws.is_ignored(rel) or ws.is_ignored(rel_real):
+                is_git_meta = any(
+                    c == ".git" or c.startswith(".git/") or "/.git/" in c for c in (rel, rel_real)
+                )
+                hint = " (git metadata is protected by built-in policy)" if is_git_meta else ""
+                raise EditTransactionError(
+                    f"edit target excluded by current policy{hint}", code="excluded_path"
+                )
             before = full.read_bytes()
             _, pieces = _text_lines(before, rel)
             resolved: list[_ResolvedEdit] = []
@@ -531,7 +545,7 @@ def _apply_edit_plan(ws: Workspace, plan: dict[str, Any], *, attempt_key: str | 
     # The write already succeeded. Evidence storage failure must stay distinct
     # from apply failure, and makes the result ineligible for prewalk.
     try:
-        receipt_store = Store(ws.workspace_id)
+        receipt_store = Store(ws.workspace_id, workspace_root=ws.root)
         try:
             receipt["planRef"] = "blob:" + receipt_store.put_blob(canonical_json(plan))
             receipt["receiptRef"] = "blob:" + receipt_store.put_blob(canonical_json(receipt))

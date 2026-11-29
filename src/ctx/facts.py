@@ -176,17 +176,55 @@ def _note_error(where: str, exc: BaseException) -> None:
     LAST_ERROR = f"{where}: {type(exc).__name__}: {exc}"
 
 
-def facts_db_path(store: Store) -> Path:
-    """``facts.sqlite`` lives beside the catalog in the workspace store."""
+def _facts_worktree_key(ws: Workspace | None) -> str | None:
+    """Return a worktree-scoped key when *ws* is a linked git worktree so
+    concurrent worktrees sharing a repo Store keep isolated mutable facts."""
+    if ws is None:
+        return None
+    from ctx.workspace import _git_common_repo_root
+
+    if _git_common_repo_root(ws.root) is None:
+        return None
+    return hashlib.sha256(str(ws.root.resolve()).encode("utf-8")).hexdigest()[:16]
+
+
+def facts_db_path(store: Store, ws: Workspace | None = None) -> Path:
+    """``facts.sqlite`` lives beside the catalog in the workspace store,
+    isolated per linked git worktree so parallel branches never clobber
+    each other's derived decl/imp/changed rows."""
+    wt_key = _facts_worktree_key(ws)
+    if wt_key is not None:
+        return Path(store.root) / "indexes" / "worktrees" / wt_key / FACTS_DB_NAME
     return Path(store.root) / "indexes" / FACTS_DB_NAME
 
 
-def _connect(store: Store) -> sqlite3.Connection | None:
-    """Open (creating or repairing) the fact store. A corrupt database file
-    is unlinked and recreated empty — facts are derived artifacts, always
-    recomputable from blobs/manifests/worktree; losing them loses nothing.
-    Returns None (fail-open) when even a fresh file cannot be opened."""
-    path = facts_db_path(store)
+def _is_corrupt_sqlite_error(exc: sqlite3.Error) -> bool:
+    """True only for genuine on-disk corruption, never transient lock/busy errors."""
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    msg = str(exc).lower()
+    if "locked" in msg or "busy" in msg:
+        return False
+    return any(
+        needle in msg
+        for needle in (
+            "file is not a database",
+            "not a database",
+            "database disk image is malformed",
+            "malformed",
+            "corrupt",
+            "encrypted or is not a database",
+        )
+    )
+
+
+def _connect(store: Store, ws: Workspace | None = None) -> sqlite3.Connection | None:
+    """Open (creating or repairing) the fact store. A genuinely corrupt
+    database file is unlinked and recreated empty — facts are derived
+    artifacts, always recomputable from blobs/manifests/worktree; transient
+    lock/busy contention NEVER unlinks a live database. Returns None
+    (fail-open) when the database cannot be opened."""
+    path = facts_db_path(store, ws)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as e:
@@ -195,7 +233,8 @@ def _connect(store: Store) -> sqlite3.Connection | None:
     for attempt in (0, 1):
         conn: sqlite3.Connection | None = None
         try:
-            conn = sqlite3.connect(path, timeout=10)
+            conn = sqlite3.connect(path, timeout=5.0)
+            conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(_SCHEMA)
@@ -205,7 +244,7 @@ def _connect(store: Store) -> sqlite3.Connection | None:
             if conn is not None:
                 with contextlib.suppress(Exception):
                     conn.close()
-            if attempt:
+            if attempt or not _is_corrupt_sqlite_error(e):
                 return None
             for suffix in ("", "-wal", "-shm"):
                 with contextlib.suppress(OSError):
@@ -303,7 +342,7 @@ def derive_file(store: Store, ws: Workspace, rel: str) -> dict[str, Any]:
         _note_error("facts.derive_file(import ctx.skeleton)", e)
         result["ok"] = True  # degraded, not broken: facts simply unavailable
         return result
-    conn = _connect(store)
+    conn = _connect(store, ws)
     if conn is None:
         return result
     try:
@@ -428,7 +467,7 @@ def derive_run(
             mid_full = hashlib.sha256(canonical_json(body)).hexdigest()
         run_id = mid_full[:SHORT_ID]
         result["run"] = run_id
-        conn = _connect(store)
+        conn = _connect(store, ws)
         if conn is None:
             return result
         key = f"run:{run_id}"
@@ -549,7 +588,7 @@ def derive_generation(
     result = {"ok": False, "generation": None, "changed": 0, "skipped": False}
     conn = None
     try:
-        store = store or Store(ws.workspace_id)
+        store = store or Store(ws.workspace_id, workspace_root=ws.root)
         gen = _short_id(gen_hash) if gen_hash else current_generation(ws)
         if gen is None:
             return result  # non-git workspace / git unavailable: no generation plane
@@ -559,7 +598,7 @@ def derive_generation(
             if changed_files is not None
             else changed_files_snapshot(ws)
         )
-        conn = _connect(store)
+        conn = _connect(store, ws)
         if conn is None:
             return result
         fingerprint = hashlib.sha256("\n".join(files).encode("utf-8")).hexdigest()
@@ -584,9 +623,9 @@ def derive_generation(
             conn.close()
 
 
-def fact_counts(store: Store) -> dict[str, int]:
+def fact_counts(store: Store, ws: Workspace | None = None) -> dict[str, int]:
     """Row counts per predicate (referee/idempotency instrumentation)."""
-    conn = _connect(store)
+    conn = _connect(store, ws)
     if conn is None:
         return {}
     try:
@@ -645,7 +684,7 @@ def failing_in_changed(
     file that HAS decls but none containing the line is excluded — the
     failure is in that file but not inside any indexed symbol."""
     try:
-        conn = _connect(store)
+        conn = _connect(store, ws)
         if conn is None:
             return []
         try:
@@ -708,7 +747,7 @@ def untouched_failures(
     when no generation is known (an unknown changed-set must not be
     reported as 'nothing changed'). Rows sorted (file, line, test)."""
     try:
-        conn = _connect(store)
+        conn = _connect(store, ws)
         if conn is None:
             return []
         try:
@@ -751,7 +790,7 @@ def shared_cause_groups(
     Rows: {group, file, failure_class|symbol, count, tests}, sorted by
     (-count, group, file, key)."""
     try:
-        conn = _connect(store)
+        conn = _connect(store, ws)
         if conn is None:
             return []
         try:
@@ -814,7 +853,7 @@ def symbol_neighbors(
     - ``scope-sibling``: decls sharing the declaring file+scope — a
       structural heuristic, not a reference graph."""
     try:
-        conn = _connect(store)
+        conn = _connect(store, ws)
         if conn is None:
             return []
         try:
@@ -882,7 +921,7 @@ def fails_sites(
     newest captured run manifest is derived on demand (bounded, fail-open).
     Sorted (file, line, test)."""
     try:
-        conn = _connect(store)
+        conn = _connect(store, ws)
         if conn is None:
             return []
         try:
@@ -911,7 +950,10 @@ def fails_sites(
         finally:
             conn.close()
         if run_id is not None:
-            rows = _fails_for(store, run_id)
+            try:
+                rows = _fails_for(store, run_id, ws=ws)
+            except TypeError:
+                rows = _fails_for(store, run_id)
             if rows:
                 return rows[: bounds.count(limit)]
         # Not derived yet: derive on demand (explicit ref, or newest capture).
@@ -920,15 +962,19 @@ def fails_sites(
         )
         if not derived.get("ok"):
             return []
-        rows = _fails_for(store, str(derived.get("run") or run_id))
+        target_run = str(derived.get("run") or run_id)
+        try:
+            rows = _fails_for(store, target_run, ws=ws)
+        except TypeError:
+            rows = _fails_for(store, target_run)
         return rows[: bounds.count(limit)]
     except Exception as e:
         _note_error("facts.fails_sites", e)
         return []
 
 
-def _fails_for(store: Store, run_id: str) -> list[dict[str, Any]]:
-    conn = _connect(store)
+def _fails_for(store: Store, run_id: str, ws: Workspace | None = None) -> list[dict[str, Any]]:
+    conn = _connect(store, ws)
     if conn is None:
         return []
     try:
@@ -994,7 +1040,7 @@ def sites_in_changed(
     symbol/span), with the same declared file-level degradation as
     :func:`failing_in_changed` when a changed file has no decl rows."""
     try:
-        conn = _connect(store)
+        conn = _connect(store, ws)
         if conn is None:
             return []
         try:
@@ -1052,7 +1098,7 @@ def decls_rows(
     """Declared symbols as a bounded stream. Rows: {symbol, kind, file,
     line, line_b, scope, span}, sorted (file, line, symbol)."""
     try:
-        conn = _connect(store)
+        conn = _connect(store, ws)
         if conn is None:
             return []
         try:
@@ -1209,7 +1255,7 @@ def _auto_capture_fails(store: Store, ws: Workspace) -> tuple[list[dict[str, Any
         if not derived.get("ok"):
             return [], teach_no_run(target)
         run_id = str(derived.get("run") or "")
-        rows = _fails_for(store, run_id)
+        rows = _fails_for(store, run_id, ws=ws)
         note = (
             "auto-captured: no prior test run existed, so this stage ran "
             f"python -m pytest {target} -q under the birth gate → run:{run_id} "

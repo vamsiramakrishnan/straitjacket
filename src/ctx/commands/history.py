@@ -27,7 +27,7 @@ def cmd_replay(ns) -> int:
         from ctx.workspace import resolve_workspace
 
         ws = resolve_workspace(getattr(ns, "workspace", None) or ".")
-        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
         report = picker_report(ws.root, store.audit_dir / "telemetry.jsonl")
         print(_json.dumps(report, indent=2, sort_keys=True) if ns.replay_json
               else render_picker_report(report))

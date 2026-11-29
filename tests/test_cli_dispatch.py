@@ -355,7 +355,7 @@ def test_cmd_debt_add_list_resolve_round_trip(workspace_dir, capsys):
     assert cmd_debt(ws, Namespace(debt_cmd="resolve", id=eid)) == 0
     assert capsys.readouterr().out.strip() == "resolved"
     assert cmd_debt(ws, Namespace(debt_cmd="resolve", id="nope")) == 1
-    assert "unknown debt id" in capsys.readouterr().out
+    assert "unknown debt id" in capsys.readouterr().err
 
 
 def test_cmd_stats_session_without_wire_observations(workspace_dir, capsys):
@@ -367,7 +367,7 @@ def test_cmd_stats_session_without_wire_observations(workspace_dir, capsys):
 
     ws = resolve_workspace(str(workspace_dir))
     assert cmd_stats(ws, Namespace(session=True)) == 1
-    assert "no wire observations" in capsys.readouterr().out
+    assert "no wire observations" in capsys.readouterr().err
 
 
 def test_cmd_replay_needs_transcripts(capsys):

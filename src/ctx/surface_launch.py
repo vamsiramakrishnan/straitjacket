@@ -586,9 +586,11 @@ def write_receipt(ws_root: Path, receipt: dict[str, Any]) -> str | None:
     directory); returns its workspace-relative path or None."""
     import tempfile
 
+    from ctx.sessiondir import surface_dir
+
     tmp = None
     try:
-        path = Path(ws_root) / RECEIPT_FILE
+        path = Path(surface_dir(ws_root, "wrap-receipt.json"))
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".wrap-receipt-", dir=path.parent)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:

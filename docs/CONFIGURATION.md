@@ -581,9 +581,9 @@ A fixed built-in denylist always blocks capture of secret-bearing paths — you
 cannot remove these, only add to them:
 
 ```
-.env  .env.*  **/.env  **/.env.*  **/secrets/**  **/credentials/**
-**/*.pem  **/*.key  **/id_rsa*  **/id_ed25519*  **/.aws/**
-**/.config/gcloud/**  **/.ssh/**
+.env  .env.*  **/.env  **/.env.*  .git  .git/**  **/.git  **/.git/**
+**/secrets/**  **/credentials/**  **/*.pem  **/*.key  **/id_rsa*
+**/id_ed25519*  **/.aws/**  **/.config/gcloud/**  **/.ssh/**
 ```
 
 Credential files are refused by name as well, by the same list the shell guard uses
@@ -603,17 +603,46 @@ rule above, under which `.env.example` is refused too.)
 
 `.ctxignore` at the workspace root **adds** to that list — one glob per line,
 `#` comments and blank lines ignored. It is additive only: nothing you write can
-remove a built-in secret denial. `ctx init` seeds it with the secret list plus
-common noise (`node_modules`, `.venv`, `dist`, `build`).
+remove a built-in secret or `.git/**` denial. `ctx init` seeds it with the secret
+list plus common noise (`node_modules`, `.venv`, `dist`, `build`).
+
+## Linked worktrees, private ledgers, and window telemetry
+
+When running multiple branches or agents in parallel across linked Git worktrees
+(e.g. `git worktree add` or a worktree orchestrator):
+
+- **Shared immutable CAS store (`commondir`)**: linked worktrees resolve the
+  repository's common Git directory (`commondir`) so every worktree of the same
+  repo derives the same `workspace_id` and shares one immutable CAS store
+  (`blobs/`, `manifests/`, `catalog.sqlite3`). Handles minted in one worktree
+  (`run:<id>`, `blob:<id>`, `checkpoint:<id>`) resolve directly in sibling
+  worktrees without re-running commands. Mutable derived indexes (trigram index,
+  facts DB, SCIP index) stay isolated per worktree. Note: setting
+  `[store] backend = "local"` disables cross-worktree sharing (each worktree
+  gets its own `.ctx/store/`).
+- **Git-clean worktrees (`CTX_PRIVATE_LEDGERS_ALL` / `CTX_PRIVATE_LEDGER_PREFIXES`)**:
+  set `CTX_PRIVATE_LEDGERS_ALL=1` (truthy: `1`, `true`, `yes`, `on`) to route
+  session ledgers into the store instead of writing `.ctx/` files inside the
+  working tree. To restrict private routing to specific prefixes, set
+  `CTX_PRIVATE_LEDGER_PREFIXES` (comma-separated relative prefixes).
+- **External context-window telemetry (`CTX_WINDOW_FILE`)**: point
+  `CTX_WINDOW_FILE` at a JSON file updated by an API gateway or proxy (for
+  example `{"window_pct": 84, "model": "claude-sonnet-4", "contained_tokens": 18200}`).
+  Hooks and retrieval tighten budgets automatically under pressure, suggest
+  `ctx checkpoint` once fill reaches `80%`, and surface the metrics in
+  `ctx statusline` and `ctx stats --session`. Malformed or non-finite values
+  (`NaN`/`Infinity`) fail open and are ignored.
 
 ## Verifying your configuration
 
 ```bash
 ctx doctor                 # validate the install, store, hooks, and classifier
 ctx doctor --antigravity   # also validate the Antigravity plugin
+ctx doctor --json          # machine-readable JSON check report
 ```
 
-`ctx doctor` prints one `✓`/`✗` per check and exits non-zero if any fail. See
+`ctx doctor` prints one `✓`/`✗` per check (including linked-worktree sharing,
+session ledger mode, and window telemetry) and exits non-zero if any fail. See
 [Troubleshooting](TROUBLESHOOTING.md) for what each failing check means.
 
 ---

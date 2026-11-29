@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import tempfile
 from dataclasses import dataclass, fields
@@ -197,11 +198,11 @@ def read_window(ws_root: Path | str | None) -> tuple[float | None, str | None]:
     Any missing/corrupt telemetry → (None, None)."""
     doc = read_window_doc(ws_root)
     pct_raw = doc.get("window_pct")
-    pct = (
-        float(pct_raw)
-        if isinstance(pct_raw, (int, float)) and not isinstance(pct_raw, bool)
-        else None
-    )
+    pct: float | None = None
+    if isinstance(pct_raw, (int, float)) and not isinstance(pct_raw, bool):
+        val = float(pct_raw)
+        if math.isfinite(val):
+            pct = val
     model_raw = doc.get("model")
     model = str(model_raw) if isinstance(model_raw, str) and model_raw else None
     return pct, model
@@ -386,7 +387,7 @@ def _pressure_factor(window_pct: float | None, threshold: int) -> float | None:
     budgets (docs/LADDERS.md edge 2 — the two halves of the defense finally
     meet): 2 points of budget per point of fullness above threshold,
     floored at a quarter. None below threshold / without telemetry."""
-    if window_pct is None or window_pct < threshold:
+    if window_pct is None or not math.isfinite(window_pct) or window_pct < threshold:
         return None
     return max(0.25, 1 - (window_pct - threshold) / 100 * 2)
 

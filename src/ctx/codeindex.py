@@ -49,6 +49,7 @@ a repository parse.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import mmap
@@ -387,12 +388,37 @@ def _symbols_for(source: str, lang: str | None, rel: str) -> list[list[Any]]:
     return out
 
 
+def _worktree_key(ws: Workspace) -> str:
+    return hashlib.sha256(str(ws.root.resolve()).encode("utf-8")).hexdigest()[:16]
+
+
+@contextlib.contextmanager
+def _exclusive_lock(lock_path: Path):
+    """Cross-process exclusive advisory lock for index catalog/segment writes."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - non-POSIX
+        yield
+        return
+    with lock_path.open("a+b") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
 class Index:
     """The workspace's text index: catalog + segments, synced on demand."""
 
     def __init__(self, store: Store, ws: Workspace):
         self.store = store
         self.ws = ws
+        self._wt_key = _worktree_key(ws)
         self.branch = _branch_identity(ws)
         self.dir = self._directory(self.branch)
         self.catalog_path = self.dir / "catalog.json"
@@ -404,8 +430,9 @@ class Index:
     def _directory(self, branch: str | None) -> Path:
         base = index_dir(self.store)
         if branch is None:
-            return base
-        return base / "branches" / hashlib.sha256(branch.encode()).hexdigest()[:24]
+            return base / "worktrees" / self._wt_key
+        key = hashlib.sha256(f"{self._wt_key}|{branch}".encode("utf-8")).hexdigest()[:24]
+        return base / "branches" / key
 
     def _refresh_branch(self) -> bool:
         branch = _branch_identity(self.ws)
@@ -478,81 +505,93 @@ class Index:
         t0 = time.monotonic()
         branch_changed = self._refresh_branch()
         root = self.ws.root
-        files = self.files
-        rels = self._listing()
-        present = set(rels)
-        removed = [rel for rel in files if rel not in present]
-        for rel in removed:
-            del files[rel]
+        with _exclusive_lock(self.dir / ".sync.lock"):
+            # Re-read the committed catalog under lock so concurrent syncs
+            # never reuse segment numbers or clobber another writer's entries.
+            self.close()
+            self.catalog = self._load_catalog()
+            files = self.files
+            rels = self._listing()
+            present = set(rels)
+            removed = [rel for rel in files if rel not in present]
+            for rel in removed:
+                del files[rel]
 
-        changed: list[tuple[str, int, int]] = []
-        for rel in rels:
-            try:
-                st = (root / rel).stat()
-            except OSError:
-                continue
-            if st.st_size > MAX_FILE_BYTES:
-                if files.pop(rel, None) is not None:
-                    removed.append(rel)
-                continue
-            ent = files.get(rel)
-            if ent is None or force or ent[2] != st.st_size or ent[3] != st.st_mtime_ns:
-                changed.append((rel, st.st_size, st.st_mtime_ns))
-
-        indexed = 0
-        skipped_binary = 0
-        entries: list[tuple[FileMeta, set[int]]] = []
-        if changed:
-            from ctx.skeleton import language_for
-
-            for rel, size, mtime_ns in changed:
+            changed: list[tuple[str, int, int]] = []
+            for rel in rels:
                 try:
-                    data = (root / rel).read_bytes()
+                    st = (root / rel).stat()
                 except OSError:
                     continue
-                if b"\x00" in data[:8192]:
-                    skipped_binary += 1
-                    files.pop(rel, None)
+                if st.st_size > MAX_FILE_BYTES:
+                    if files.pop(rel, None) is not None:
+                        removed.append(rel)
                     continue
-                sha = _sha12(data)
                 ent = files.get(rel)
-                if ent is not None and ent[4] == sha and not force:
-                    # touched, not changed: refresh the fingerprint only
-                    ent[2], ent[3] = size, mtime_ns
-                    continue
-                lang = language_for(rel)
-                text = data.decode("utf-8", "replace")
-                meta = FileMeta(
-                    rel=rel, sha=sha, size=size, mtime_ns=mtime_ns, lang=lang,
-                    lines=text.count("\n") + (1 if text and not text.endswith("\n") else 0),
-                    symbols=_symbols_for(text, lang, rel),
-                )
-                entries.append((meta, trigram_keys(data)))
-                indexed += 1
-                if len(entries) >= SEGMENT_FILES:
+                if ent is None or force or ent[2] != st.st_size or ent[3] != st.st_mtime_ns:
+                    changed.append((rel, st.st_size, st.st_mtime_ns))
+
+            indexed = 0
+            skipped_binary = 0
+            entries: list[tuple[FileMeta, set[int]]] = []
+            if changed:
+                from ctx.skeleton import language_for
+
+                for rel, size, mtime_ns in changed:
+                    try:
+                        data = (root / rel).read_bytes()
+                    except OSError:
+                        continue
+                    if b"\x00" in data[:8192]:
+                        skipped_binary += 1
+                        files.pop(rel, None)
+                        continue
+                    sha = _sha12(data)
+                    ent = files.get(rel)
+                    if ent is not None and ent[4] == sha and not force:
+                        # touched, not changed: refresh the fingerprint only
+                        ent[2], ent[3] = size, mtime_ns
+                        continue
+                    lang = language_for(rel)
+                    text = data.decode("utf-8", "replace")
+                    meta = FileMeta(
+                        rel=rel, sha=sha, size=size, mtime_ns=mtime_ns, lang=lang,
+                        lines=text.count("\n") + (1 if text and not text.endswith("\n") else 0),
+                        symbols=_symbols_for(text, lang, rel),
+                    )
+                    entries.append((meta, trigram_keys(data)))
+                    indexed += 1
+                    if len(entries) >= SEGMENT_FILES:
+                        self._append_segment(entries)
+                        entries = []
+                if entries:
                     self._append_segment(entries)
-                    entries = []
-            if entries:
-                self._append_segment(entries)
 
-        compacted = False
-        if len(self.catalog["segments"]) > MAX_SEGMENTS:
-            self._compact()
-            compacted = True
+            compacted = False
+            old_segments: list[str] = []
+            if len(self.catalog["segments"]) > MAX_SEGMENTS:
+                old_segments = self._compact()
+                compacted = True
 
-        if changed or removed or not self.built or compacted:
-            self.catalog["built_at"] = self.catalog.get("built_at") or time.time()
-            self.catalog["synced_at"] = time.time()
-            self._save_catalog()
+            if changed or removed or not self.built or compacted:
+                self.catalog["built_at"] = self.catalog.get("built_at") or time.time()
+                self.catalog["synced_at"] = time.time()
+                self._save_catalog()
 
-        self.last_sync = {
-            "files": len(files), "checked": len(rels), "indexed": indexed,
-            "removed": len(removed), "binary": skipped_binary,
-            "segments": len(self.catalog["segments"]), "compacted": compacted,
-            "ms": round((time.monotonic() - t0) * 1000, 1),
-            "branch": self.branch, "branch_changed": branch_changed,
-        }
-        return self.last_sync
+            for seg_id in old_segments:
+                try:
+                    (self.dir / f"{seg_id}.tri").unlink()
+                except OSError:
+                    pass
+
+            self.last_sync = {
+                "files": len(self.files), "checked": len(rels), "indexed": indexed,
+                "removed": len(removed), "binary": skipped_binary,
+                "segments": len(self.catalog["segments"]), "compacted": compacted,
+                "ms": round((time.monotonic() - t0) * 1000, 1),
+                "branch": self.branch, "branch_changed": branch_changed,
+            }
+            return self.last_sync
 
     def _append_segment(self, entries: list[tuple[FileMeta, set[int]]]) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -564,9 +603,9 @@ class Index:
         for lid, (m, _) in enumerate(entries):
             self.files[m.rel] = [seg_id, lid, m.size, m.mtime_ns, m.sha, m.lang, m.lines]
 
-    def _compact(self) -> None:
-        """Rewrite the live files into fresh segments and drop the old ones.
-        Re-reads from disk: the cheapest correct merge, and it re-verifies."""
+    def _compact(self) -> list[str]:
+        """Rewrite the live files into fresh segments and return old segment
+        ids for removal after the updated catalog is persisted."""
         live = sorted(self.files)
         old = list(self.catalog["segments"])
         self.close()
@@ -597,11 +636,7 @@ class Index:
                 entries = []
         if entries:
             self._append_segment(entries)
-        for seg_id in old:
-            try:
-                (self.dir / f"{seg_id}.tri").unlink()
-            except OSError:
-                pass
+        return old
 
     # ------------------------------------------------------------ queries
     def _current(self, seg_id: str, lid: int, rel: str) -> bool:
@@ -616,7 +651,7 @@ class Index:
             rels = list(self.files) if allowed is None else [r for r in self.files if r in allowed]
             return sorted(rels)
         out: list[str] = []
-        for seg_id in self.catalog["segments"]:
+        for seg_id in list(self.catalog["segments"]):
             try:
                 seg = self.segment(seg_id)
             except (OSError, ValueError):
@@ -625,6 +660,8 @@ class Index:
             if ids is None:
                 ids = set(range(len(seg.files)))
             for lid in ids:
+                if not (0 <= lid < len(seg.files)):
+                    continue
                 rel = seg.files[lid]["rel"]
                 if allowed is not None and rel not in allowed:
                     continue
@@ -638,14 +675,21 @@ class Index:
         return len(self.candidates(expr_for_literal(text)))
 
     def meta(self, rel: str) -> dict[str, Any] | None:
-        ent = self.files.get(rel)
-        if ent is None:
-            return None
-        try:
-            seg = self.segment(ent[0])
-        except (OSError, ValueError):
-            return None
-        return seg.files[ent[1]]
+        for attempt in (0, 1):
+            ent = self.files.get(rel)
+            if ent is None:
+                return None
+            try:
+                seg = self.segment(ent[0])
+                if 0 <= ent[1] < len(seg.files):
+                    return seg.files[ent[1]]
+            except (OSError, ValueError):
+                pass
+            if attempt:
+                return None
+            self.close()
+            self.catalog = self._load_catalog()
+        return None
 
     def symbols(self, rel: str) -> list[list[Any]]:
         m = self.meta(rel)
@@ -656,7 +700,7 @@ class Index:
         name contains it, case-insensitively, when ``exact`` is False)."""
         want = name.lower()
         out: list[tuple[str, str, int]] = []
-        for seg_id in self.catalog["segments"]:
+        for seg_id in list(self.catalog["segments"]):
             try:
                 seg = self.segment(seg_id)
             except (OSError, ValueError):

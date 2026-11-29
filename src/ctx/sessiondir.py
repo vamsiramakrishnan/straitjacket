@@ -180,6 +180,38 @@ def ensure_private_dir(path: str) -> None:
     os.makedirs(parent, mode=0o700, exist_ok=True)
 
 
+def ensure_ledger_gitignore(workspace_root) -> None:
+    """Ensure ``<workspace>/.ctx-session-reads/.gitignore`` ignores bookkeeping
+    files when writing inside the workspace (no-op under private-ledger mode)."""
+    if not workspace_root or _force_private_all(workspace_root):
+        return
+    try:
+        ledger_root = os.path.join(str(workspace_root), LEDGER_DIR_NAME)
+        gi = os.path.join(ledger_root, ".gitignore")
+        if not os.path.exists(gi):
+            os.makedirs(ledger_root, exist_ok=True)
+            with open(gi, "w", encoding="utf-8") as fh:
+                fh.write("*\n")
+    except OSError:
+        pass
+
+
+def surface_dir(workspace_root, *parts: str) -> str:
+    """``<workspace_root>/.ctx-surface[/parts...]``, or under
+    :func:`private_ledger_dir` when ``CTX_PRIVATE_LEDGERS_ALL`` is active."""
+    if _force_private_all(workspace_root):
+        return os.path.join(private_ledger_dir(workspace_root), "surface", *parts)
+    return os.path.join(str(workspace_root), ".ctx-surface", *parts)
+
+
+def collab_dir(workspace_root, *parts: str) -> str:
+    """``<workspace_root>/.ctx/collab[/parts...]``, or under
+    :func:`private_ledger_dir` when ``CTX_PRIVATE_LEDGERS_ALL`` is active."""
+    if _force_private_all(workspace_root):
+        return os.path.join(private_ledger_dir(workspace_root), "collab", *parts)
+    return os.path.join(str(workspace_root), ".ctx", "collab", *parts)
+
+
 def session_reads_path(workspace_root, *parts: str):
     """:func:`session_reads_dir` as a :class:`pathlib.Path`.
 

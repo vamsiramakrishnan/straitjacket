@@ -104,9 +104,10 @@ def clean_git_root(root: Path) -> bool:
     # untracked change turned every isolated wave into the serial fallback.
     from ctx.sessiondir import LEDGER_DIR_NAME
 
+    bookkeeping = (LEDGER_DIR_NAME, ".ctx-surface", ".ctx")
     for line in status.stdout.decode("utf-8", "replace").splitlines():
         entry = line[3:].strip().strip('"')
-        if entry == LEDGER_DIR_NAME or entry.startswith(LEDGER_DIR_NAME + "/"):
+        if any(entry == d or entry.startswith(d + "/") for d in bookkeeping):
             continue
         if entry:
             return False
@@ -170,10 +171,14 @@ class IsolatedWorktree:
     def capture(self) -> WorktreePatch:
         if self.path is None:
             raise WorktreeIsolationError("isolated worktree is not active")
-        staged = _git(self.path, "add", "-A")
+        from ctx.sessiondir import LEDGER_DIR_NAME
+
+        bookkeeping = (LEDGER_DIR_NAME, ".ctx-surface", ".ctx")
+        excludes = [f":(exclude){d}" for d in bookkeeping if not _path_allowed(d, self.targets)]
+        staged = _git(self.path, "add", "-A", "--", ".", *excludes)
         if staged.returncode != 0:
             raise WorktreeIsolationError(f"could not stage isolated changes: {_git_error(staged)}")
-        names = _git(self.path, "diff", "--cached", "--name-only", "-z", "HEAD")
+        names = _git(self.path, "diff", "--cached", "--name-only", "-z", "HEAD", "--", ".", *excludes)
         if names.returncode != 0:
             raise WorktreeIsolationError(f"could not inspect isolated changes: {_git_error(names)}")
         changed = tuple(
@@ -185,7 +190,7 @@ class IsolatedWorktree:
         if outside:
             shown = ", ".join(repr(path) for path in outside[:4])
             raise WorktreeIsolationError(f"worker changed paths outside declared targets: {shown}")
-        diff = _git(self.path, "diff", "--cached", "--binary", "--full-index", "HEAD")
+        diff = _git(self.path, "diff", "--cached", "--binary", "--full-index", "HEAD", "--", ".", *excludes)
         if diff.returncode != 0:
             raise WorktreeIsolationError(f"could not capture isolated patch: {_git_error(diff)}")
         return WorktreePatch(data=diff.stdout, changed_paths=changed)

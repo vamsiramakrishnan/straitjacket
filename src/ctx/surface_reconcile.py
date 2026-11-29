@@ -173,10 +173,16 @@ def signals_from_workspace(ws_root: Path | str, *, intent: str = "",
 
 
 # ------------------------------------------------------- shadow + enforce
+def _shadow_ledger_path(ws_root: Path | str) -> Path:
+    from ctx.sessiondir import surface_dir
+
+    return Path(surface_dir(ws_root, "reconcile-shadow.jsonl"))
+
+
 def _append_shadow(ws_root: Path | str, actions: list[Action], *, phase: str,
                    enforced: bool) -> None:
     try:
-        path = Path(ws_root) / SHADOW_LEDGER
+        path = _shadow_ledger_path(ws_root)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as fh:
             for act in actions:
@@ -242,7 +248,7 @@ def referee(ws_root: Path | str) -> dict[str, Any]:
     safe = unsafe = 0
     per_family: dict[str, dict[str, int]] = {}
     try:
-        lines = (Path(ws_root) / SHADOW_LEDGER).read_text(encoding="utf-8").splitlines()
+        lines = _shadow_ledger_path(ws_root).read_text(encoding="utf-8").splitlines()
     except OSError:
         lines = []
     for line in lines:

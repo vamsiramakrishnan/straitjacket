@@ -63,7 +63,10 @@ _SAFE_RE = re.compile(r"[^A-Za-z0-9._+-]+")
 _LABEL_CHARS = 48
 
 
-class IntakeError(Exception):
+from ctx import CtxError
+
+
+class IntakeError(CtxError):
     """A declared refusal: nothing was stored. The message says why."""
 
 

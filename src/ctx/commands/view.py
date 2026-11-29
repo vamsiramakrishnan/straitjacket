@@ -103,39 +103,42 @@ def _load(ws, target: str) -> tuple:
         raise _Load("target contains control characters; rename the file")
     head = target.split(":", 1)[0] if ":" in target else ""
     if head in ("blob", "run", "sha256") and not Path(target).exists():
-        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
         try:
-            # The same grammar every other verb parses handles with.
-            from ctx.refs import RefError, parse_ref
-
             try:
-                parsed = parse_ref("blob:" + target[7:] if head == "sha256" else target)
-            except RefError as exc:
+                # The same grammar every other verb parses handles with.
+                from ctx.refs import RefError, parse_ref
+
+                try:
+                    parsed = parse_ref("blob:" + target[7:] if head == "sha256" else target)
+                except RefError as exc:
+                    raise _Load(str(exc)) from None
+                if head == "run":
+                    ident, stream = parsed.id or "", parsed.stream or ""
+                    manifest = store.get_manifest(ident)
+                    name = stream or "stdout"
+                    meta = (manifest.get("streams") or {}).get(name)
+                    if meta is None:
+                        raise _Load(f"run:{ident[:12]} has no stream {name!r}")
+                    if _unsafe_name(name):
+                        raise _Load("stream name contains control characters")
+                    full = str(meta["blob"]).removeprefix("sha256:")
+                    label = f"run:{short_id(manifest['id'])}#{name}"
+                else:
+                    full = store.resolve_id(parsed.id or "", kinds=("blob",))
+                    label = f"blob:{full[:12]}"
+            except StoreError as exc:
                 raise _Load(str(exc)) from None
-            if head == "run":
-                ident, stream = parsed.id or "", parsed.stream or ""
-                manifest = store.get_manifest(ident)
-                name = stream or "stdout"
-                meta = (manifest.get("streams") or {}).get(name)
-                if meta is None:
-                    raise _Load(f"run:{ident[:12]} has no stream {name!r}")
-                if _unsafe_name(name):
-                    raise _Load("stream name contains control characters")
-                full = str(meta["blob"]).removeprefix("sha256:")
-                label = f"run:{short_id(manifest['id'])}#{name}"
-            else:
-                full = store.resolve_id(parsed.id or "", kinds=("blob",))
-                label = f"blob:{full[:12]}"
-        except StoreError as exc:
-            raise _Load(str(exc)) from None
-        try:
-            src = media.snapshot_path(store.blob_path(full))
-        except media.MediaError as exc:
-            raise _Load(f"{label}: {exc} (collected by retention? re-capture it)") from None
-        if src.sha256() != full:
-            src.close()
-            raise _Load(f"{label}: stored bytes do not match their id")
-        return label, src
+            try:
+                src = media.snapshot_path(store.blob_path(full))
+            except media.MediaError as exc:
+                raise _Load(f"{label}: {exc} (collected by retention? re-capture it)") from None
+            if src.sha256() != full:
+                src.close()
+                raise _Load(f"{label}: stored bytes do not match their id")
+            return label, src
+        finally:
+            store.close()
     from ctx.workspace import PathEscapeError, WorkspaceError
 
     name = Path(target).name or target
@@ -278,13 +281,16 @@ def _view(ws, ns, media, sel, label, src) -> int:
 
     from ctx.store import Store
 
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
-    mat = None
-    if derived.data:  # an empty result (no scene changes) has nothing to open
-        try:
-            mat = media.materialize(ws, store, derived)
-        except media.MediaError as exc:
-            return _fail(ns, str(exc), 1, target=label)
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
+    try:
+        mat = None
+        if derived.data:  # an empty result (no scene changes) has nothing to open
+            try:
+                mat = media.materialize(ws, store, derived)
+            except media.MediaError as exc:
+                return _fail(ns, str(exc), 1, target=label)
+    finally:
+        store.close()
     rec = derived.record
     facts["derived"] = {
         "op": derived.op, "mime": derived.mime,

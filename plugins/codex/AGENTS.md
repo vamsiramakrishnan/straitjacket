@@ -31,6 +31,6 @@ pre-filter around it.
   `records run:<id>#stdout --jsonl | group level | count`.
 - For an existing file: grep, read windows, or
   `ctx search repo:<file> PATTERN`.
-- Bounded retrieval verbs: `ctx search`, `ctx get`, `ctx stats`, `ctx map`,
-  `ctx def`/`refs`/`impact`.
+- Bounded verbs: `ctx pack`, `ctx search`, `ctx get`, `ctx stats`, `ctx map`,
+  `ctx def`/`refs`/`impact`, `ctx checkpoint`, `ctx doctor`.
 <!-- ctx-harness:end -->

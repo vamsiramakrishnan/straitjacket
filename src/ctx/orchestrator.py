@@ -1379,7 +1379,7 @@ def _checkpoint_node(
         # module comment on _CHECKPOINT_LOCK). Own Store per call so the sqlite
         # connection is never shared across threads.
         with _CHECKPOINT_LOCK:
-            store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+            store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
             try:  # ensure the sqlite connection is closed even if create_checkpoint raises
                 blob_id = store.put_blob(payload) if payload else None
                 evidence = [f"blob:{blob_id} node {node.id} full output"] if blob_id else []
@@ -1648,7 +1648,7 @@ def run_route(
 
     started = time.monotonic()
     resolved_exe = exe or _ctx_executable()
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     nodes: list[AssignedNode] = list(plan.assigned)
     state: dict[str, str] = {a.node.id: "pending" for a in nodes}
     cp: dict[str, str] = {}
@@ -1895,7 +1895,7 @@ def run_route(
                         from ctx.workspace import resolve_workspace
                         from ctx.store import Store as _ProofStore
                         proof_ws = resolve_workspace(str(work_root))
-                        proof_store = _ProofStore(proof_ws.workspace_id)
+                        proof_store = _ProofStore(proof_ws.workspace_id, workspace_root=proof_ws.root)
                         try:
                             accepted = _prewalk.accept_handoff(
                                 proof_ws, proof_store, out, attempt_key)
@@ -2444,7 +2444,7 @@ def _plan_from_ledger(ws, task_id: str, hosts) -> tuple[RoutePlan, str]:
     st = _ledger.task_state(_ledger.load(ws.root, task_id))
     if not st.task:
         raise RouteError("no ctx.task/v1 row in the ledger")
-    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days)
+    store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     task = ""
     goals: dict[str, str] = {}
     recorded: list[dict] = []

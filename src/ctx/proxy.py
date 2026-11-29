@@ -585,7 +585,7 @@ def _make_server(
     if rescue_pct and rescue_pct > 0:
         from ctx.rescue import RescueState
 
-        server.ctx_rescue = RescueState(state_dir, rescue_pct)
+        server.ctx_rescue = RescueState(state_dir, rescue_pct, workspace_id=workspace_id)
     return server
 
 

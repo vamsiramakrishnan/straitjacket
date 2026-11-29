@@ -585,7 +585,7 @@ def _op_evidence_failures(pc: PlanContext, args: dict, _inp) -> dict[str, Any]:
     run_id: str | None = None
     gen: str | None = None
     try:
-        conn = facts._connect(pc.store)
+        conn = facts._connect(pc.store, pc.ws)
         if conn is not None:
             try:
                 run_id = (

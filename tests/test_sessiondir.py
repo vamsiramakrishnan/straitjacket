@@ -142,6 +142,7 @@ def test_every_writer_lands_under_one_directory(tmp_path):
 
     written = {p.name for p in (tmp_path / LEDGER_DIR_NAME).iterdir()}
     assert written == {
+        ".gitignore",
         "engagement.json",
         "sess-01.count",
         "guard-failures.jsonl",

@@ -83,10 +83,19 @@ class IndexError_(Exception):
     """Indexing could not run or did not produce an index."""
 
 
-def index_path(store: Store) -> Path:
+def index_path(store: Store, ws: Workspace | None = None) -> Path:
     """Where ctx keeps a generated index for this workspace — the store's
-    audit area, never the worktree."""
-    return Path(store.audit_dir) / "scip" / "index.scip"
+    audit area, never the worktree, isolated per linked git worktree."""
+    base = Path(store.audit_dir) / "scip"
+    if ws is not None:
+        import hashlib
+
+        from ctx.workspace import _git_common_repo_root
+
+        if _git_common_repo_root(ws.root) is not None:
+            wt_key = hashlib.sha256(str(ws.root.resolve()).encode("utf-8")).hexdigest()[:16]
+            return base / "worktrees" / wt_key / "index.scip"
+    return base / "index.scip"
 
 
 def available(language: str) -> Indexer | None:
@@ -126,6 +135,8 @@ def build(
 ) -> tuple[Path, int]:
     """Run ``language``'s indexer over the workspace; return (path, bytes).
 
+    Builds into a sibling temp file and atomically replaces ``index.scip``
+    only on exit 0 so a failed rebuild preserves any previously valid index.
     Raises :class:`IndexError_` with an actionable message when no indexer is
     installed, the run fails, or it produces nothing.
     """
@@ -138,10 +149,12 @@ def build(
                 break
         raise IndexError_(f"no SCIP indexer for {language} on PATH{hint}")
 
-    out = index_path(store)
+    out = index_path(store, ws)
     out.parent.mkdir(parents=True, exist_ok=True)
-    if out.exists():
-        out.unlink()
+    tmp_out = out.parent / f".index.scip.tmp-{os.getpid()}-{id(ws):x}"
+    tmp_meta = out.parent / f".index.meta.json.tmp-{os.getpid()}-{id(ws):x}"
+    if tmp_out.exists():
+        tmp_out.unlink()
 
     # `rust-analyzer scip .` writes ./index.scip and takes no output path, so
     # it runs in a scratch cwd is not an option — it must see the project. It
@@ -149,47 +162,55 @@ def build(
     # repository never keeps a build artifact.
     stray = ws.root / "index.scip"
     stray_existed = stray.exists()
-    argv = [ix.binary, *ix.argv] if ix.emits_to_cwd else [ix.binary, *ix.argv, str(out)]
+    argv = [ix.binary, *ix.argv] if ix.emits_to_cwd else [ix.binary, *ix.argv, str(tmp_out)]
     try:
-        proc = subprocess.run(
-            argv, cwd=str(ws.root), capture_output=True, text=True, timeout=timeout,
-            env={**os.environ, "SCIP_NO_PROGRESS": "1"},
+        try:
+            proc = subprocess.run(
+                argv, cwd=str(ws.root), capture_output=True, text=True, timeout=timeout,
+                env={**os.environ, "SCIP_NO_PROGRESS": "1"},
+            )
+        except subprocess.TimeoutExpired as e:
+            raise IndexError_(f"{ix.binary} exceeded {timeout:.0f}s") from e
+        except OSError as e:
+            raise IndexError_(f"{ix.binary} could not run: {e}") from e
+
+        if ix.emits_to_cwd and stray.is_file() and not stray_existed:
+            stray.replace(tmp_out)
+
+        # A nonzero exit is a failed index even when a file was left behind:
+        # indexers routinely emit partial output before giving up on a
+        # compilation or dependency error, and publishing that would install a
+        # silently incomplete exact tier — answers missing whole files, in the
+        # voice that says it is exact. Verified against the indexer this ships
+        # against: `rust-analyzer scip` exits 0 on a successful run that emits
+        # duplicate-symbol warnings, so this rejects failures, not noise.
+        if proc.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+            tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+            detail = " · ".join(t.strip() for t in tail) if tail else "no output"
+            raise IndexError_(f"{ix.binary} failed (exit {proc.returncode}): {detail}")
+
+        # Record the tree this index describes. Without it the only currency
+        # signal is the index file's own mtime, which cannot see a deletion that
+        # touched no surviving file — see `scip_ingest.index_is_current`.
+        # ...and, per file, the content it described: with that, a later edit
+        # makes the index partially usable (exact for the untouched files, a
+        # lower rung for the changed ones, disclosed) instead of useless — see
+        # `scip_ingest.refs_partial`.
+        from ctx.scip_ingest import _SIDECAR_NAME, _source_state, content_hashes
+
+        count, newest = _source_state(ws)
+        tmp_meta.write_text(
+            json.dumps({"language": language, "files": count, "max_mtime_ns": newest,
+                        "files_sha": content_hashes(ws, store)}),
+            encoding="utf-8",
         )
-    except subprocess.TimeoutExpired as e:
-        raise IndexError_(f"{ix.binary} exceeded {timeout:.0f}s") from e
-    except OSError as e:
-        raise IndexError_(f"{ix.binary} could not run: {e}") from e
-
-    if ix.emits_to_cwd and stray.is_file() and not stray_existed:
-        stray.replace(out)
-
-    # A nonzero exit is a failed index even when a file was left behind:
-    # indexers routinely emit partial output before giving up on a
-    # compilation or dependency error, and publishing that would install a
-    # silently incomplete exact tier — answers missing whole files, in the
-    # voice that says it is exact. Verified against the indexer this ships
-    # against: `rust-analyzer scip` exits 0 on a successful run that emits
-    # duplicate-symbol warnings, so this rejects failures, not noise.
-    if proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
-        if out.is_file():
-            out.unlink()
-        tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
-        detail = " · ".join(t.strip() for t in tail) if tail else "no output"
-        raise IndexError_(f"{ix.binary} failed (exit {proc.returncode}): {detail}")
-
-    # Record the tree this index describes. Without it the only currency
-    # signal is the index file's own mtime, which cannot see a deletion that
-    # touched no surviving file — see `scip_ingest.index_is_current`.
-    # ...and, per file, the content it described: with that, a later edit
-    # makes the index partially usable (exact for the untouched files, a
-    # lower rung for the changed ones, disclosed) instead of useless — see
-    # `scip_ingest.refs_partial`.
-    from ctx.scip_ingest import _SIDECAR_NAME, _source_state, content_hashes
-
-    count, newest = _source_state(ws)
-    out.with_name(_SIDECAR_NAME).write_text(
-        json.dumps({"language": language, "files": count, "max_mtime_ns": newest,
-                    "files_sha": content_hashes(ws, store)}),
-        encoding="utf-8",
-    )
-    return out, out.stat().st_size
+        os.replace(tmp_out, out)
+        os.replace(tmp_meta, out.with_name(_SIDECAR_NAME))
+        return out, out.stat().st_size
+    finally:
+        for leftover in (tmp_out, tmp_meta):
+            if leftover.exists():
+                try:
+                    leftover.unlink()
+                except OSError:
+                    pass

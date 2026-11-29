@@ -159,7 +159,11 @@ def _blob_ids(manifest: dict[str, Any]) -> set[str]:
 
 
 def collect(
-    store: Store, handles: list[str], *, include_task_text: bool = False
+    store: Store,
+    handles: list[str],
+    *,
+    include_task_text: bool = False,
+    ws: Any = None,
 ) -> tuple[dict[str, dict], set[str], list[dict[str, str]], dict[str, str]]:
     """Resolve handles to (manifests, blob ids, unresolved, traversed).
 
@@ -170,88 +174,131 @@ def collect(
     would ship a checkpoint whose evidence stayed behind; treating every
     64-hex string as a blob would try to read a manifest as one.
 
+    When ``ws`` is provided, ``ws:<alias>/...`` handles are routed through
+    ``_route_workspace`` and closed over their target store.
+
     A handle that names no stored object is reported, never guessed at and
     never silently dropped: a capsule missing the one line the argument
     rests on is worse than no capsule.
     """
     manifests: dict[str, dict] = {}
     blobs: set[str] = set()
+    blob_bytes: dict[str, bytes] = {}
     unresolved: list[dict[str, str]] = []
     #: Prose-bearing manifests walked for their evidence but deliberately
     #: left out: {id: schema}. Reported, never silently dropped.
     traversed: dict[str, str] = {}
-    # (id — full or abbreviated, the handle that pulled it in, whether a
-    # caller cited it).
-    # The distinction matters at the end: a cited handle that resolves to
-    # nothing is a hole in the argument and gets reported. An id discovered
-    # by walking a manifest may not be an object at all — `digest.bytesHash`,
-    # `source.worktreeHash` and friends are 64 hex characters of fingerprint,
-    # not addresses — so a miss there is normal and silent.
-    queue: list[tuple[str, str, bool]] = []
+    queue: list[tuple[Store, str, str, bool]] = []
+    routed_stores: list[Store] = []
 
-    for text in handles:
-        head = text.split(None, 1)[0] if text.split() else ""
-        if not head:
-            continue
-        try:
-            ref = parse_ref(head)
-        except RefError as e:
-            unresolved.append({"handle": text, "reason": str(e)})
-            continue
-        if ref.kind == "repo":
-            # A repo: address points at the worktree, which travels by git,
-            # not by capsule. Recorded so the reader knows it was cited.
-            continue
-        if not ref.id:
-            unresolved.append({"handle": text, "reason": "no id in reference"})
-            continue
-        try:
-            queue.append((store.resolve_id(ref.id), text, True))
-        except Exception as e:
-            unresolved.append({"handle": text, "reason": f"{type(e).__name__}: {e}"})
+    try:
+        for text in handles:
+            head = text.split(None, 1)[0] if text.split() else ""
+            if not head:
+                continue
+            try:
+                ref = parse_ref(head)
+            except RefError as e:
+                unresolved.append({"handle": text, "reason": str(e)})
+                continue
+            if ref.kind == "repo":
+                # A repo: address points at the worktree, which travels by git,
+                # not by capsule. Recorded so the reader knows it was cited.
+                continue
+            if not ref.id:
+                unresolved.append({"handle": text, "reason": "no id in reference"})
+                continue
+            target_store = store
+            if ref.workspace_alias is not None:
+                if ws is None:
+                    unresolved.append(
+                        {"handle": text, "reason": f"workspace alias {ref.workspace_alias!r} requires workspace context"}
+                    )
+                    continue
+                try:
+                    from ctx._retrieval.common import _route_workspace
 
-    while queue:
-        ident, origin, cited = queue.pop()
-        try:
-            full = ident if len(ident) == 64 else store.resolve_id(ident)
-        except Exception as e:
-            if cited:
-                unresolved.append({"handle": origin, "reason": f"{type(e).__name__}: {e}"})
-            continue
-        if full in manifests or full in blobs or full in traversed:
-            continue
-        if store.blob_path(full).is_file():
-            blobs.add(full)
-            continue
-        try:
-            manifest = store.get_manifest(full)
-        except Exception as e:
-            if cited:
-                unresolved.append(
-                    {"handle": origin, "reason": f"{short_id(full)}: {type(e).__name__}: {e}"}
-                )
-            continue
-        if not include_task_text and str(manifest.get("schema") or "") in TASK_TEXT_SCHEMAS:
-            # Walked for the evidence it cites, left out of the capsule: its
-            # prose is the task text this format promises not to carry.
-            traversed[full] = str(manifest.get("schema") or "")
-        else:
-            manifests[full] = manifest
-        queue.extend((ref_id, origin, False) for ref_id in _blob_ids(manifest) if ref_id != full)
+                    target_store, _ = _route_workspace(store, ws, ref)
+                    if target_store is not store:
+                        routed_stores.append(target_store)
+                except Exception as e:
+                    unresolved.append({"handle": text, "reason": f"{type(e).__name__}: {e}"})
+                    continue
+            try:
+                queue.append((target_store, target_store.resolve_id(ref.id), text, True))
+            except Exception as e:
+                unresolved.append({"handle": text, "reason": f"{type(e).__name__}: {e}"})
 
+        while queue:
+            cur_store, ident, origin, cited = queue.pop()
+            try:
+                full = ident if len(ident) == 64 else cur_store.resolve_id(ident)
+            except Exception as e:
+                if cited:
+                    unresolved.append({"handle": origin, "reason": f"{type(e).__name__}: {e}"})
+                continue
+            if full in manifests or full in blobs or full in traversed:
+                continue
+            if cur_store.blob_path(full).is_file():
+                blobs.add(full)
+                if cur_store is not store:
+                    try:
+                        blob_bytes[full] = cur_store.get_blob(full)
+                    except Exception:
+                        pass
+                continue
+            try:
+                manifest = cur_store.get_manifest(full)
+            except Exception as e:
+                if cited:
+                    unresolved.append(
+                        {"handle": origin, "reason": f"{short_id(full)}: {type(e).__name__}: {e}"}
+                    )
+                continue
+            if not include_task_text and str(manifest.get("schema") or "") in TASK_TEXT_SCHEMAS:
+                # Walked for the evidence it cites, left out of the capsule: its
+                # prose is the task text this format promises not to carry.
+                traversed[full] = str(manifest.get("schema") or "")
+            else:
+                manifests[full] = manifest
+            queue.extend(
+                (cur_store, ref_id, origin, False)
+                for ref_id in _blob_ids(manifest)
+                if ref_id != full
+            )
+    finally:
+        for rs in routed_stores:
+            try:
+                rs.close()
+            except Exception:
+                pass
+
+    if blob_bytes:
+        _ROUTED_BLOB_CACHE[id(blobs)] = blob_bytes
     return manifests, blobs, unresolved, traversed
 
 
+_ROUTED_BLOB_CACHE: dict[int, dict[str, bytes]] = {}
+
+
 # ----------------------------------------------------------------- building
-def _members(store: Store, manifests: dict[str, dict], blobs: set[str]) -> list[Member]:
+def _members(
+    store: Store,
+    manifests: dict[str, dict],
+    blobs: set[str],
+    extra_blobs: dict[str, bytes] | None = None,
+) -> list[Member]:
     members: list[Member] = []
     for mid in sorted(manifests):
         members.append(Member(f"manifests/{mid}.json", canonical_json(manifests[mid])))
     for bid in sorted(blobs):
-        try:
-            data = store.get_blob(bid)
-        except Exception as e:
-            raise CapsuleError(f"blob {bid[:12]} is referenced but unreadable: {e}") from e
+        if extra_blobs and bid in extra_blobs:
+            data = extra_blobs[bid]
+        else:
+            try:
+                data = store.get_blob(bid)
+            except Exception as e:
+                raise CapsuleError(f"blob {bid[:12]} is referenced but unreadable: {e}") from e
         members.append(Member(f"blobs/{bid}", data))
     return members
 
@@ -275,7 +322,7 @@ def _write_tar(path: Path, index: dict[str, Any], members: list[Member]) -> None
 
 def export(
     store: Store, handles: list[str], path: Path, *, note: str | None = None,
-    include_task_text: bool = False,
+    include_task_text: bool = False, ws: Any = None,
 ) -> CapsuleReport:
     """Write a capsule closing over ``handles``. Returns what went in it.
 
@@ -285,13 +332,14 @@ def export(
     promise false at millisecond resolution.
     """
     manifests, blobs, unresolved, traversed = collect(
-        store, handles, include_task_text=include_task_text
+        store, handles, include_task_text=include_task_text, ws=ws
     )
+    extra_blobs = _ROUTED_BLOB_CACHE.pop(id(blobs), None)
     if not manifests and not blobs:
         raise CapsuleError(
             "nothing to export: no handle resolved to a stored manifest or blob"
         )
-    members = _members(store, manifests, blobs)
+    members = _members(store, manifests, blobs, extra_blobs=extra_blobs)
     index = {
         "schema": SCHEMA,
         "version": CAPSULE_VERSION,
@@ -385,7 +433,22 @@ def verify(path: Path) -> tuple[dict[str, Any], dict[str, bytes], list[str]]:
         elif name.startswith("manifests/"):
             stem = Path(name).stem
             try:
-                addr = manifest_id_for(json.loads(data.decode("utf-8")))
+                body = json.loads(data.decode("utf-8"))
+            except Exception as e:
+                problems.append(f"{name}: not readable as a manifest: {e}")
+                continue
+            if not isinstance(body, dict):
+                problems.append(f"{name}: manifest must be a JSON object")
+                continue
+            schema = body.get("schema")
+            if not isinstance(schema, str) or not schema.strip():
+                problems.append(f"{name}: missing or non-string manifest schema")
+                continue
+            if schema not in _MANIFEST_SCHEMA_KINDS:
+                problems.append(f"{name}: unrecognized manifest schema {schema!r}")
+                continue
+            try:
+                addr = manifest_id_for(body)
             except Exception as e:
                 problems.append(f"{name}: not readable as a manifest: {e}")
                 continue
@@ -433,6 +496,17 @@ def verify(path: Path) -> tuple[dict[str, Any], dict[str, bytes], list[str]]:
     return index, members, problems
 
 
+_MANIFEST_SCHEMA_KINDS: dict[str, str] = {
+    "ctx.invocation/v1": "run",
+    "ctx.snapshot/v1": "snapshot",
+    "ctx.checkpoint/v1": "checkpoint",
+    "ctx.investigation/v1": "investigation",
+    "ctx.search/v1": "search",
+    "ctx.semantic.artifact/v1": "semantic",
+    "ctx.execution-artifact/v1": "execution",
+}
+
+
 def import_capsule(store: Store, path: Path, *, pin: bool = True) -> CapsuleReport:
     """Load a verified capsule into ``store``. Refuses a capsule with any
     failing member — a partial import leaves a handle resolving to bytes
@@ -454,7 +528,10 @@ def import_capsule(store: Store, path: Path, *, pin: bool = True) -> CapsuleRepo
             blobs += 1
         elif name.startswith("manifests/"):
             body = json.loads(data.decode("utf-8"))
-            kind = str(body.get("schema", "")).split("/")[0].removeprefix("ctx.") or "run"
+            schema = body.get("schema") if isinstance(body, dict) else None
+            kind = _MANIFEST_SCHEMA_KINDS.get(schema) if isinstance(schema, str) else None
+            if kind is None:
+                raise CapsuleError(f"{name}: unsupported manifest schema {schema!r}")
             mid = store.put_manifest(body, kind=kind)
             if mid != Path(name).stem:
                 raise CapsuleError(f"{name}: store addressed it as {mid[:12]}")

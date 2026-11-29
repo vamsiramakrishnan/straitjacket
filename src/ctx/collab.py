@@ -513,4 +513,6 @@ def spawn(
 
 
 def ledger_for_workspace(ws: Any) -> Ledger:
-    return Ledger(Path(ws.root) / ".ctx" / "collab")
+    from ctx.sessiondir import collab_dir
+
+    return Ledger(Path(collab_dir(ws.root)))

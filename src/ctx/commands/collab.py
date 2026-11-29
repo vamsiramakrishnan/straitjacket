@@ -89,15 +89,22 @@ def cmd_collab(ws, ns) -> int:
             from ctx import collab_sessions
 
             def root(session):
+                from ctx.sessiondir import collab_dir
+
                 if len(session) != 32 or any(c not in "0123456789abcdef" for c in session):
                     raise CollabError("invalid session ID")
-                return Path(ws.root) / ".ctx/collab/sessions" / session
+                return Path(collab_dir(ws.root, "sessions", session))
 
             if action == "launch":
                 task = _require_task(ledger, ns.task_id)
                 extra = ""
                 if ns.prompt_file:
-                    extra = Path(ns.prompt_file).read_text()
+                    prompt_path = ws.confine(ns.prompt_file, must_exist=True)
+                    if ws.is_ignored(ws.relativize_as_asked(ns.prompt_file)) or ws.is_ignored(ws.relativize(prompt_path)):
+                        raise CollabError(
+                            f"prompt file excluded by policy: {ws.relativize_as_asked(ns.prompt_file)}"
+                        )
+                    extra = prompt_path.read_text(encoding="utf-8")
                     if len(extra.encode()) > 32768:
                         raise CollabError("additional prompt exceeds 32 KiB")
                 ledger.claim(ns.task_id, "agy")
@@ -135,8 +142,12 @@ def cmd_collab(ws, ns) -> int:
             print(json.dumps(result, indent=2))
             return 0
         if action == "plan":
-            from pathlib import Path
-            ledger.plan(ns.task_id, ns.by, json.loads(Path(ns.file).read_text()))
+            plan_path = ws.confine(ns.file, must_exist=True)
+            if ws.is_ignored(ws.relativize_as_asked(ns.file)) or ws.is_ignored(ws.relativize(plan_path)):
+                raise CollabError(
+                    f"plan file excluded by policy: {ws.relativize_as_asked(ns.file)}"
+                )
+            ledger.plan(ns.task_id, ns.by, json.loads(plan_path.read_text(encoding="utf-8")))
             print(f"{ns.task_id}: plan recorded")
             return 0
         if action == "progress":
@@ -213,8 +224,12 @@ def cmd_collab(ws, ns) -> int:
             ledger.integrate(ns.task_id, accepted=ns.accepted, note=ns.note)
             print(f"{ns.task_id} {'integrated' if ns.accepted else 'rejected'}")
             return 0
-    except (CollabError, OSError, ValueError) as exc:
-        return _die(str(exc))
+    except Exception as exc:
+        from ctx.workspace import WorkspaceError
+
+        if isinstance(exc, (CollabError, OSError, ValueError, WorkspaceError)):
+            return _die(str(exc))
+        raise
 
     return _die(f"unknown action {action!r}")
 
