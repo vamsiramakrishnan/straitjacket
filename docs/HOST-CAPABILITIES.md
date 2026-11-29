@@ -1,9 +1,10 @@
 # Host capabilities — what each agent can actually enforce
 
-Straitjacket is the sidecar; the hosts below are the coding harnesses. Each
-integration connects the sidecar's evidence tools to the user's existing agent.
-The optional `antigravity-sdk` entry is a separate ctx-owned agent runtime,
-not a requirement for using the sidecar with Google's Antigravity CLI.
+Straitjacket is the context sidecar; the hosts below are the coding harnesses.
+Each integration connects lossless output capture, bounded retrieval, LSP/symbol
+navigation, and optional edit verification to your existing agent. The optional
+`antigravity-sdk` entry is a separate ctx-owned agent runtime, not a requirement
+for using the sidecar with Google's Antigravity CLI.
 
 **Status:** current implementation and published host contracts. Claude Code
 (2.1.322) and Antigravity (`agy` 1.5.5) have live receipts for the facts marked

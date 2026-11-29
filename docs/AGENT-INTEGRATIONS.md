@@ -1,8 +1,9 @@
 # Keep your agent; add Straitjacket
 
-**Straitjacket is a context and evidence sidecar, not a replacement coding
-harness.** The harness owns the model and tool loop. The sidecar adds bounded
-capture, retrieval, and optional edit verification.
+**Straitjacket is a context sidecar, not a replacement coding harness.** Keep
+your agent's model, auth, and tool loop while cutting wasteful token spend,
+reducing turns with LSP, and delaying context compaction — without lossy
+compression.
 
 <p>
   <a href="https://code.claude.com/"><img src="https://raw.githubusercontent.com/vamsiramakrishnan/straitjacket/main/assets/agents/claude.svg" width="36" height="36" alt="Claude Code" title="Claude Code"></a>
@@ -15,9 +16,10 @@ capture, retrieval, and optional edit verification.
 </p>
 
 Continue using Claude Code, Codex, Antigravity, Hermes, Oh My Pi, OpenCode, or
-DeepSeek Harness. Straitjacket adds evidence capture, bounded retrieval, and an
-optional verified edit workflow. Your coding agent retains its conversation,
-models, authentication, native tools, and permission prompts.
+DeepSeek Harness. Straitjacket keeps noisy command output on disk behind
+exact handles, exposes reused LSP and symbol lookups, and adds an optional
+verified edit workflow. Your coding agent retains its conversation, models,
+authentication, native tools, and permission prompts.
 
 This guide covers the four new native integrations. For Claude Code, Codex, and
 Antigravity setup, see [Getting started](GETTING-STARTED.md). The

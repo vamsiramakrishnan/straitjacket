@@ -1,12 +1,18 @@
 # Why straitjacket exists
 
-Large tool results compete with the code, instructions, and decisions already
-in an agent's context. Truncating a result can also remove the evidence needed
-for the next step.
+Coding agents burn tokens and hit context compaction early for predictable
+reasons: noisy test runs and build logs stay resident across every subsequent
+turn, agents spend extra turns grepping and reading whole files instead of
+querying a language server, and unused tool/skill schemas pad every request.
+Meanwhile, lossy shortcuts — head-and-tail truncation, keyword filters, or LLM
+summarization — throw bytes away permanently and can silently erase the line
+needed for the next decision.
 
-Straitjacket stores captured output and returns a bounded view with retrieval
-addresses. Use it when retaining access to omitted evidence matters. Small,
-complete native results may be cheaper and easier to use.
+Straitjacket is a context sidecar that solves this **without lossy
+compression**. It keeps full captured outputs intact on disk, returns compact
+digests with exact retrieval handles, uses reused language servers (LSP) and
+symbol lookup to cut exploratory turns, and keeps active context lean to delay
+compaction events. Small, already-bounded native results can stay native.
 
 The measurements below distinguish a digest's properties from end-to-end task
 success. They include cases where adding the harness increased cost.
@@ -170,12 +176,25 @@ ctx get repo:src/auth.py --lines 40:52@07407f1c
 Resolution verifies the original position, relocates the same content if it
 moved, and refuses if the content no longer exists.
 
-For repository navigation, `ctx map`, `ctx def`, `ctx refs`, and `ctx callers`
-return structure instead of raw search floods.
+For repository navigation and multi-file edits, `ctx lsp` queries your
+installed language servers over a reused local socket (hover, references, fresh
+diagnostics, sealed cross-file renames, and code actions), while `ctx map`,
+`ctx def`, `ctx refs`, and `ctx callers` return symbol structure instead of raw
+search floods. In a controlled 9-file Python refactor replay, LSP semantic
+rename cut scripted tool calls from 14 to 7 and reduced tool-result tokens by
+18.7% compared with discovery/read/explicit edits
+([receipt](../evals/lsp-edit-comparison-2026-10-29.md)).
+
+To delay host compaction events further, `ctx prune` and
+`ctx wrap claude --surface auto` keep unused skill descriptions and MCP schemas
+out of every turn, while opt-in epoch-latched rescue (`ctx checkpoint` and
+`--rescue-pct`) offloads aging oversized tool results to disk in frozen
+cache-friendly epochs without deleting a single byte
+([Lossless rescue](LOSSLESS-RESCUE.md)).
 
 For deterministic fan-out, `ctx seq`, `ctx q`, and `ctx plan run` execute known
 work beside the repository and return one bounded result. They do not try to
-plan through uncertainty. The model regains control when evidence can change
+plan through uncertainty. The model regains control when new output can change
 the hypothesis.
 
 ## Where the boundary is
@@ -365,15 +384,17 @@ time.
 
 Until that run exists, the claim should remain narrow.
 
-straitjacket helps when evidence is large, dispersed, repeated, or expected to
-outlive the turn.
+straitjacket helps when command output is large, repeated, or expected to
+outlive the turn — and when semantic LSP lookups or schema pruning keep the
+active transcript lean and delay compaction.
 
 On small, already-bounded tasks, the native path may be better.
 
-The goal is not the lowest token count. It is the lowest resident context that
-preserves recoverable evidence.
+The goal is not lossy compression. It is the lowest resident context that keeps
+every omitted byte recoverable verbatim.
 
 ---
 
 [Getting started](GETTING-STARTED.md) · [How it works](HOW-IT-WORKS.md) ·
+[Language servers (LSP)](LSP.md) · [Lossless rescue](LOSSLESS-RESCUE.md) ·
 [Evaluation receipts](../evals/) · [Architecture](ARCHITECTURE.md)
