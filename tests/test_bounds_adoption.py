@@ -93,6 +93,9 @@ ALLOWED: dict[str, str] = {
     "residence.py": (
         "cache-amortization retained-token estimate floor, not an emission bound"
     ),
+    "lsp_edits.py": (
+        "per-file hunk budget floor (an edited file always needs at least 1 hunk)"
+    ),
 }
 
 #: file -> why a ``x or DEFAULT`` on a bound-ish name is correct there.

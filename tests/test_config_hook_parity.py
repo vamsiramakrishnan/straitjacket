@@ -27,6 +27,8 @@ def test_default_policy_matches_typed_config():
     assert pol["steering"] == cfg.guard.steering
     assert pol["collapse"] == cfg.guard.collapse
     assert pol["speculative_native"] == cfg.guard.speculative_native
+    assert pol["post_edit_diagnostics"] == cfg.guard.post_edit_diagnostics
+    assert pol["read_diff_dedup"] == cfg.guard.read_diff_dedup
     assert list(pol["allow_commands"]) == list(cfg.guard.allow_commands)
     assert list(pol["deny_commands"]) == list(cfg.guard.deny_commands)
 
@@ -50,6 +52,8 @@ def test_typed_config_models_every_key_the_hot_path_reads(tmp_path):
             [guard]
             collapse = false
             speculative_native = false
+            post_edit_diagnostics = false
+            read_diff_dedup = false
             allow_commands = ["mytool", "safebin"]
             deny_commands = ["dangerbin"]
 
@@ -68,6 +72,8 @@ def test_typed_config_models_every_key_the_hot_path_reads(tmp_path):
     # Keys the typed loader used to silently drop:
     assert cfg.guard.collapse is False
     assert cfg.guard.speculative_native is False
+    assert cfg.guard.post_edit_diagnostics is False
+    assert cfg.guard.read_diff_dedup is False
     assert cfg.guard.allow_commands == ("mytool", "safebin")
     assert cfg.guard.deny_commands == ("dangerbin",)
     assert cfg.engagement.emission_nudge_tokens == 12345
@@ -76,6 +82,8 @@ def test_typed_config_models_every_key_the_hot_path_reads(tmp_path):
     pol = _load_guard_policy(str(tmp_path))
     assert pol["collapse"] == cfg.guard.collapse
     assert pol["speculative_native"] == cfg.guard.speculative_native
+    assert pol["post_edit_diagnostics"] == cfg.guard.post_edit_diagnostics
+    assert pol["read_diff_dedup"] == cfg.guard.read_diff_dedup
     assert list(pol["allow_commands"]) == list(cfg.guard.allow_commands)
     assert list(pol["deny_commands"]) == list(cfg.guard.deny_commands)
     assert pol["max_inline_bytes"] == cfg.budgets.max_inline_bytes

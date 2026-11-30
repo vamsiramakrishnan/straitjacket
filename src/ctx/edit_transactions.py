@@ -369,9 +369,13 @@ def _prepare(ws: Workspace, plan: dict[str, Any], operation: str) -> list[_Prepa
 
 
 def _file_receipt(
-    item: _PreparedFile, diagnostic: dict[str, Any] | None = None
+    item: _PreparedFile,
+    diagnostic: dict[str, Any] | None = None,
+    *,
+    diff_summary: dict[str, int] | None = None,
+    delta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    receipt = {
+    receipt: dict[str, Any] = {
         "path": item.rel,
         "beforeSha256": _sha(item.before),
         "afterSha256": _sha(item.after),
@@ -388,12 +392,76 @@ def _file_receipt(
             for edit in item.edits
         ],
     }
+    if diff_summary is not None:
+        receipt["diffSummary"] = dict(diff_summary)
     if diagnostic is not None:
-        receipt["diagnostics"] = {
+        diag_doc: dict[str, Any] = {
             "receiptId": diagnostic.get("receiptId"),
             "outcome": diagnostic.get("outcome", "unavailable"),
         }
+        if delta is not None:
+            diag_doc["delta"] = delta
+        receipt["diagnostics"] = diag_doc
     return receipt
+
+
+def _aggregate_delta_doc(file_deltas: dict[str, Any]) -> dict[str, Any]:
+    """Build a compact transaction-wide diagnostic delta summary."""
+    from ctx.post_edit_diagnostics import _diagnostic_doc
+
+    deltas = [file_deltas[k] for k in sorted(file_deltas) if file_deltas[k] is not None]
+    if not deltas:
+        return {
+            "baselineAvailable": False,
+            "introducedCount": 0,
+            "resolvedCount": 0,
+            "preExistingCount": 0,
+            "reportedCount": 0,
+        }
+    all_baseline = all(d.baseline_available for d in deltas)
+    introduced_rows: list[dict[str, Any]] = []
+    resolved_rows: list[dict[str, Any]] = []
+    reported_rows: list[dict[str, Any]] = []
+    introduced_total = 0
+    resolved_total = 0
+    pre_existing_total = 0
+    reported_total = 0
+    for d in deltas:
+        introduced_total += len(d.introduced)
+        resolved_total += len(d.resolved)
+        pre_existing_total += len(d.pre_existing)
+        reported_total += len(d.reported)
+        for item in d.introduced:
+            if len(introduced_rows) < 8:
+                introduced_rows.append({"path": d.path, **_diagnostic_doc(item)})
+        for item in d.resolved:
+            if len(resolved_rows) < 8:
+                resolved_rows.append({"path": d.path, **_diagnostic_doc(item)})
+        for item in d.reported:
+            if len(reported_rows) < 8:
+                reported_rows.append({"path": d.path, **_diagnostic_doc(item)})
+
+    doc: dict[str, Any] = {
+        "baselineAvailable": all_baseline,
+        "introducedCount": introduced_total,
+        "resolvedCount": resolved_total,
+        "preExistingCount": pre_existing_total,
+    }
+    if introduced_rows:
+        doc["introduced"] = introduced_rows
+        if introduced_total > len(introduced_rows):
+            doc["omittedIntroduced"] = introduced_total - len(introduced_rows)
+    if resolved_rows:
+        doc["resolved"] = resolved_rows
+        if resolved_total > len(resolved_rows):
+            doc["omittedResolved"] = resolved_total - len(resolved_rows)
+    if not all_baseline or reported_total:
+        doc["reportedCount"] = reported_total
+        if reported_rows:
+            doc["reported"] = reported_rows
+            if reported_total > len(reported_rows):
+                doc["omittedReported"] = reported_total - len(reported_rows)
+    return doc
 
 
 def preview_edit_plan(
@@ -445,12 +513,43 @@ def _apply_edit_plan(ws: Workspace, plan: dict[str, Any], *, attempt_key: str | 
     prepared = _prepare(ws, plan, "apply")
     # Capture these immediately before staging/writing.  The diagnostic layer
     # owns freshness evidence; this transaction owns write ordering.
-    from ctx.post_edit_diagnostics import capture_baseline, verify_post_edit
+    from ctx.edit_delta import (
+        check_caller_impact,
+        compute_diff_and_summary,
+        diff_public_signatures,
+        extract_public_symbols,
+        make_lsp_diagnostic_provider,
+        merge_diagnostic_deltas,
+        warm_cached_lsp_diagnostics,
+    )
+    from ctx.post_edit_diagnostics import (
+        DiagnosticBaseline,
+        DiagnosticSnapshot,
+        builtin_syntax_snapshot_from_bytes,
+        capture_baseline,
+        compute_diagnostic_delta,
+        verify_post_edit,
+    )
 
-    baselines = {
-        item.rel: capture_baseline(ws.root, item.rel)
-        for item in prepared
-    }
+    baselines: dict[str, DiagnosticBaseline] = {}
+    before_texts: dict[str, str] = {}
+    before_builtins: dict[str, DiagnosticSnapshot] = {}
+    before_symbols: dict[str, list[dict[str, Any]]] = {}
+    for item in prepared:
+        b_text = item.before.decode("utf-8", "replace")
+        before_texts[item.rel] = b_text
+        b_sha = _sha(item.before).removeprefix("sha256:")
+        warm_lsp = warm_cached_lsp_diagnostics(
+            ws.root, item.rel, timeout=0.25, expected_digest=b_sha
+        )
+        baselines[item.rel] = capture_baseline(
+            ws.root, item.rel, diagnostics=warm_lsp, before_text=b_text
+        )
+        before_builtins[item.rel] = builtin_syntax_snapshot_from_bytes(
+            item.rel, item.before
+        )
+        before_symbols[item.rel] = extract_public_symbols(b_text, item.rel)
+
     staged: dict[str, Path] = {}
     committed: list[_PreparedFile] = []
     try:
@@ -499,29 +598,110 @@ def _apply_edit_plan(ws: Workspace, plan: dict[str, Any], *, attempt_key: str | 
         if rollback_failed:
             reason += "; rollback could not safely restore: " + ", ".join(rollback_failed)
         raise _refusal(plan, "apply", reason) from None
+
     diagnostics: dict[str, dict[str, Any]] = {}
-    from ctx.lsp import diagnostic_provider, server_for
+    file_deltas: dict[str, Any] = {}
+    file_diff_summaries: dict[str, dict[str, int]] = {}
+    patch_chunks: list[str] = []
+    caller_impact_by_path: dict[str, dict[str, Any]] = {}
+    from ctx.lsp import server_for
     from ctx.skeleton import language_for
     import time
 
+    changed_paths = [item.rel for item in prepared]
+    lsp_enabled = os.environ.get("CTX_LSP", "").lower() not in {"off", "0", "false"}
     diagnostic_deadline = time.monotonic() + 8
+
     for item in prepared:
+        after_text = item.after.decode("utf-8", "replace")
+        before_text = before_texts[item.rel]
+        try:
+            b_lines = before_text.splitlines(keepends=True)
+            a_lines = after_text.splitlines(keepends=True)
+            patch_chunks.extend(
+                difflib.unified_diff(
+                    b_lines, a_lines, fromfile=f"a/{item.rel}", tofile=f"b/{item.rel}"
+                )
+            )
+            _, diff_summary = compute_diff_and_summary(before_text, after_text, item.rel)
+        except Exception:
+            diff_summary = {"linesAdded": 0, "linesRemoved": 0, "hunks": 0}
+        file_diff_summaries[item.rel] = diff_summary
+
+        captured_lsp: list[DiagnosticSnapshot] = []
         try:
             providers = []
             remaining = diagnostic_deadline - time.monotonic()
-            if (os.environ.get('CTX_LSP', '').lower() not in {'off', '0', 'false'}
-                    and server_for(language_for(item.rel))):
-                if remaining > .1:
-                    providers = [diagnostic_provider(ws.root, timeout=min(2, remaining / 3))]
+            if lsp_enabled and server_for(language_for(item.rel)):
+                if remaining > 0.1:
+                    raw_provider = make_lsp_diagnostic_provider(
+                        ws.root,
+                        timeout=min(2, remaining / 3),
+                        changed_paths=changed_paths,
+                    )
+
+                    def _capturing_provider(
+                        path: Path,
+                        baseline: DiagnosticBaseline,
+                        _fn=raw_provider,
+                        _sink=captured_lsp,
+                    ) -> DiagnosticSnapshot:
+                        snap = _fn(path, baseline)
+                        _sink.append(snap)
+                        return snap
+
+                    providers = [_capturing_provider]
                 else:
-                    from ctx.post_edit_diagnostics import DiagnosticSnapshot
-                    providers = [lambda path, baseline: DiagnosticSnapshot(
-                        source='lsp', available=False, reason='transaction diagnostic budget exhausted')]
-            diagnostics[item.rel] = verify_post_edit(
-                ws.root, item.rel, baselines[item.rel], run_builtin=True, persist=True,
+                    providers = [
+                        lambda path, baseline: DiagnosticSnapshot(
+                            source="lsp",
+                            available=False,
+                            reason="transaction diagnostic budget exhausted",
+                        )
+                    ]
+            diag_receipt = verify_post_edit(
+                ws.root,
+                item.rel,
+                baselines[item.rel],
+                run_builtin=True,
+                persist=True,
                 providers=providers,
                 expected_digest=_sha(item.after).removeprefix("sha256:"),
             )
+            diagnostics[item.rel] = diag_receipt
+
+            # Compute deterministic line-shift-aware diagnostic delta from fresh checks.
+            if diag_receipt.get("outcome") in {"clean", "issues"}:
+                checks = diag_receipt.get("checks") or []
+                builtin_delta = None
+                if checks and checks[0].get("freshness") == "fresh":
+                    pre_b = before_builtins[item.rel]
+                    b_baseline = DiagnosticBaseline(
+                        path=item.rel,
+                        document_digest=baselines[item.rel].document_digest,
+                        diagnostics=pre_b.diagnostics if pre_b.available else (),
+                        baseline_available=pre_b.available,
+                        before_text_lines=baselines[item.rel].before_text_lines,
+                    )
+                    after_b = builtin_syntax_snapshot_from_bytes(item.rel, item.after)
+                    builtin_delta = compute_diagnostic_delta(
+                        after_b,
+                        b_baseline,
+                        before_text=before_text,
+                        after_text=after_text,
+                        path=item.rel,
+                    )
+
+                lsp_delta = None
+                if captured_lsp and len(checks) >= 2 and checks[1].get("freshness") == "fresh":
+                    lsp_delta = compute_diagnostic_delta(
+                        captured_lsp[0],
+                        baselines[item.rel],
+                        before_text=before_text,
+                        after_text=after_text,
+                        path=item.rel,
+                    )
+                file_deltas[item.rel] = merge_diagnostic_deltas(builtin_delta, lsp_delta)
         except Exception as e:
             # The source transaction has committed.  A diagnostic adapter
             # failure cannot honestly turn that into an apply refusal (nor can
@@ -531,13 +711,71 @@ def _apply_edit_plan(ws: Workspace, plan: dict[str, Any], *, attempt_key: str | 
                 "outcome": "unavailable",
                 "reason": f"diagnostic_error:{type(e).__name__}",
             }
-    receipt = {
+
+        # 1-hop caller impact ONLY when public signatures/exports changed and
+        # post-edit file parses cleanly.
+        try:
+            after_b_check = builtin_syntax_snapshot_from_bytes(item.rel, item.after)
+            has_syntax_err = after_b_check.available and any(
+                str(d.severity).lower() == "error" for d in after_b_check.diagnostics
+            )
+            remaining = diagnostic_deadline - time.monotonic()
+            if lsp_enabled and not has_syntax_err and remaining > 0.1:
+                after_syms = extract_public_symbols(after_text, item.rel)
+                sig_changes = diff_public_signatures(before_symbols[item.rel], after_syms)
+                if sig_changes:
+                    positions = [
+                        ch["afterPos"]
+                        for ch in sig_changes
+                        if isinstance(ch.get("afterPos"), list)
+                        and len(ch["afterPos"]) == 2
+                    ]
+                    if positions:
+                        impacts = check_caller_impact(
+                            ws,
+                            item.rel,
+                            positions,
+                            changed_paths=changed_paths,
+                            warm_only=True,
+                            timeout=min(1.5, remaining),
+                        )
+                        for row in impacts:
+                            caller_impact_by_path.setdefault(row["path"], row)
+        except Exception:
+            pass
+
+    total_diff_summary = {
+        "files": len(prepared),
+        "linesAdded": sum(s["linesAdded"] for s in file_diff_summaries.values()),
+        "linesRemoved": sum(s["linesRemoved"] for s in file_diff_summaries.values()),
+        "hunks": sum(s["hunks"] for s in file_diff_summaries.values()),
+    }
+    caller_impact_list = [
+        caller_impact_by_path[k] for k in sorted(caller_impact_by_path)
+    ]
+
+    receipt: dict[str, Any] = {
         "schema": RECEIPT_SCHEMA,
         "workspaceId": ws.workspace_id,
         "operation": "apply",
         "planId": plan["id"],
         "outcome": "applied",
-        "files": [_file_receipt(item, diagnostics[item.rel]) for item in prepared],
+        "diffSummary": total_diff_summary,
+        "delta": _aggregate_delta_doc(file_deltas),
+        "callerImpact": caller_impact_list,
+        "files": [
+            _file_receipt(
+                item,
+                diagnostics[item.rel],
+                diff_summary=file_diff_summaries[item.rel],
+                delta=(
+                    file_deltas[item.rel].to_dict(max_items=8)
+                    if item.rel in file_deltas and file_deltas[item.rel] is not None
+                    else None
+                ),
+            )
+            for item in prepared
+        ],
     }
     key = attempt_key if attempt_key is not None else os.environ.get("CTX_EDIT_ATTEMPT")
     if key:
@@ -547,8 +785,34 @@ def _apply_edit_plan(ws: Workspace, plan: dict[str, Any], *, attempt_key: str | 
     try:
         receipt_store = Store(ws.workspace_id, workspace_root=ws.root)
         try:
+            if patch_chunks:
+                receipt["patch"] = "blob:" + receipt_store.put_blob(
+                    "".join(patch_chunks).encode("utf-8")
+                )
             receipt["planRef"] = "blob:" + receipt_store.put_blob(canonical_json(plan))
             receipt["receiptRef"] = "blob:" + receipt_store.put_blob(canonical_json(receipt))
+            try:
+                from ctx.read_delta import SessionReadLedger
+
+                sid = os.environ.get("CTX_SESSION_ID", "default")
+                ledger = SessionReadLedger(ws.root, session_id=sid, ws=ws)
+                for item in prepared:
+                    if item.before != item.after:
+                        b_blob = "blob:" + receipt_store.put_blob(item.before)
+                        a_blob = "blob:" + receipt_store.put_blob(item.after)
+                        ledger.note_edit(
+                            item.rel,
+                            before_sha256=_sha(item.before).removeprefix("sha256:"),
+                            before_blob_ref=b_blob,
+                            after_sha256=_sha(item.after).removeprefix("sha256:"),
+                            after_blob_ref=a_blob,
+                            total_lines=len(
+                                item.after.decode("utf-8", "replace").splitlines()
+                            ),
+                            ws=ws,
+                        )
+            except Exception:
+                pass
         finally:
             receipt_store.close()
     except Exception as exc:

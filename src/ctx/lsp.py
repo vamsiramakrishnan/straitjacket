@@ -29,8 +29,10 @@ Design rules, all measured elsewhere in this repo:
 from __future__ import annotations
 
 from ctx.textutil import clip_redacting  # redaction-aware clips
+import difflib
 import json
 import hashlib
+import re
 import signal
 import os
 import shutil
@@ -139,6 +141,111 @@ def roster() -> dict[str, str]:
     return out
 
 
+_LSP_EOL_RE = re.compile(r"(\r\n|\r|\n)")
+
+
+def lsp_splitlines(text: str, *, keepends: bool = True) -> list[str]:
+    """Split text into lines strictly per LSP 3.17 §3.16.1 (CRLF, CR, or LF only)."""
+    if not text:
+        return []
+    parts = _LSP_EOL_RE.split(text)
+    lines: list[str] = []
+    i = 0
+    n = len(parts)
+    while i < n:
+        content = parts[i]
+        eol = parts[i + 1] if i + 1 < n else ""
+        if content or eol:
+            lines.append(content + eol if keepends else content)
+        i += 2
+    return lines
+
+
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _line_boundary(lines: list[str], idx: int) -> dict[str, int]:
+    """LSP UTF-16 position at the boundary before ``lines[idx]`` (or EOF)."""
+    if idx <= 0:
+        return {"line": 0, "character": 0}
+    if idx < len(lines):
+        return {"line": idx, "character": 0}
+    last = lines[-1]
+    if last.endswith(("\n", "\r")):
+        return {"line": len(lines), "character": 0}
+    return {"line": len(lines) - 1, "character": _utf16_len(last)}
+
+
+def _utf16_offset(text: str, position: dict[str, Any]) -> int:
+    """Resolve a 0-based UTF-16 LSP position to a Python str index."""
+    line = position.get("line")
+    character = position.get("character")
+    if type(line) is not int or type(character) is not int or line < 0 or character < 0:
+        raise ValueError("invalid LSP position")
+    lines = lsp_splitlines(text, keepends=True)
+    if not lines or text.endswith(("\n", "\r")):
+        lines.append("")
+    if line >= len(lines):
+        raise ValueError(f"LSP line {line} outside document")
+    base = sum(len(part) for part in lines[:line])
+    if character == 0:
+        return base
+    content = lines[line].removesuffix("\n").removesuffix("\r")
+    if content.isascii():
+        if character > len(content):
+            raise ValueError(f"LSP column {character} outside line {line}")
+        return base + character
+    units = 0
+    for idx, ch in enumerate(content):
+        if units == character:
+            return base + idx
+        units += 2 if ord(ch) > 0xFFFF else 1
+        if units > character:
+            raise ValueError("LSP position splits a UTF-16 surrogate pair")
+    if units != character:
+        raise ValueError(f"LSP column {character} outside line {line}")
+    return base + len(content)
+
+
+def compute_incremental_changes(old_text: str, new_text: str) -> list[dict[str, Any]]:
+    """Compute minimal reverse-ordered LSP incremental contentChanges (UTF-16)."""
+    if old_text == new_text:
+        return []
+    old_lines = lsp_splitlines(old_text, keepends=True)
+    new_lines = lsp_splitlines(new_text, keepends=True)
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    changes: list[dict[str, Any]] = []
+    for tag, i1, i2, j1, j2 in reversed(matcher.get_opcodes()):
+        if tag == "equal":
+            continue
+        changes.append({
+            "range": {
+                "start": _line_boundary(old_lines, i1),
+                "end": _line_boundary(old_lines, i2),
+            },
+            "text": "".join(new_lines[j1:j2]),
+        })
+    return changes
+
+
+def apply_incremental_changes(text: str, changes: list[dict[str, Any]]) -> str:
+    """Apply a sequence of LSP contentChanges (UTF-16 range or full-text)."""
+    current = text
+    for change in changes:
+        new_text = change["text"]
+        rng = change.get("range")
+        if rng is None:
+            current = new_text
+            continue
+        start = _utf16_offset(current, rng["start"])
+        end = _utf16_offset(current, rng["end"])
+        if end < start:
+            raise ValueError("reversed LSP change range")
+        current = current[:start] + new_text + current[end:]
+    return current
+
+
 class Client:
     """One serialized language-server session, with versioned open documents."""
 
@@ -155,6 +262,7 @@ class Client:
         self._diagnosed: set[str] = set()
         self.documents: dict[str, tuple[int, str]] = {}
         self.diagnostics: dict[str, dict] = {}
+        self._previous_diagnostics: dict[str, dict] = {}
         self.capabilities: dict = {}
         self._document_seq = 0
         self._server_status: dict | None = None
@@ -313,10 +421,14 @@ class Client:
                     if isinstance(msg.get('params'), dict):
                         self._server_status = msg['params']
                 elif isinstance(msg, dict) and msg.get("method") == "textDocument/publishDiagnostics":
-                    uri = str((msg.get("params") or {}).get("uri") or "")
-                    if uri in self.documents:
-                        self._diagnosed.add(uri)
-                        self.diagnostics[uri] = msg["params"]
+                    params = msg.get("params") or {}
+                    uri = str(params.get("uri") or "")
+                    doc = self.documents.get(uri)
+                    if doc is not None:
+                        pub_ver = params.get("version")
+                        if pub_ver is None or (type(pub_ver) is int and pub_ver >= doc[0]):
+                            self._diagnosed.add(uri)
+                            self.diagnostics[uri] = params
                 elif isinstance(msg, dict) and "id" in msg and "method" in msg:
                     # A server→client request: answer so the server never
                     # blocks on us. workspace/configuration wants one entry
@@ -357,7 +469,14 @@ class Client:
         raise LspError(f"{method}: no answer from {self.argv[0]} within {budget:g}s")
 
     # ------------------------------------------------------------- documents
-    def open(self, rel: str, language: str) -> str:
+    def open(
+        self,
+        rel: str,
+        language: str,
+        *,
+        wait_settle: bool = True,
+        force_reopen: bool = False,
+    ) -> str:
         path = (self.root / rel).resolve()
         if not path.is_relative_to(self.root) or not path.is_file():
             raise LspError("document must be a file inside the workspace")
@@ -366,32 +485,35 @@ class Client:
         text = path.read_bytes().decode("utf-8")
         uri = path.as_uri()
         previous = self.documents.get(uri)
-        if previous and previous[1] == text:
+        if previous and previous[1] == text and not force_reopen:
             return uri
         self._diagnosed.discard(uri)
-        self.diagnostics.pop(uri, None)
+        prev_diag = self.diagnostics.pop(uri, None)
+        if prev_diag is not None:
+            self._previous_diagnostics[uri] = prev_diag
         self._document_seq += 1
         version = self._document_seq
         self.documents[uri] = (version, text)
-        if previous:
+        if previous and not force_reopen:
             sync = self.capabilities.get("textDocumentSync", 0)
             kind = sync.get("change", 0) if isinstance(sync, dict) else sync
             if kind not in (1, 2):
                 raise LspError("server does not support document changes")
-            change = {"text": text}
             if kind == 2:
-                old_lines = previous[1].split("\n")
-                change["range"] = {"start": {"line": 0, "character": 0}, "end": {
-                    "line": len(old_lines) - 1,
-                    "character": len(old_lines[-1].encode("utf-16-le")) // 2}}
+                changes = compute_incremental_changes(previous[1], text)
+            else:
+                changes = [{"text": text}]
             self.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": version},
-                                                    "contentChanges": [change]})
+                                                    "contentChanges": changes})
         else:
-            if len(self.documents) > 64:
+            if previous and force_reopen:
+                self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+            elif len(self.documents) > 64:
                 oldest = next(iter(self.documents))
                 self.notify("textDocument/didClose", {"textDocument": {"uri": oldest}})
                 del self.documents[oldest]
                 self.diagnostics.pop(oldest, None)
+                self._previous_diagnostics.pop(oldest, None)
                 self._diagnosed.discard(oldest)
             self.notify("textDocument/didOpen", {"textDocument": {
                 "uri": uri, "languageId": _LANGUAGE_IDS.get(language, language), "version": version, "text": text,
@@ -403,10 +525,33 @@ class Client:
         # (32 sites in 6 files). Its diagnostics for the opened document are
         # the signal that settings are applied and the file is analyzed;
         # a server that never publishes costs at most the settle budget.
-        deadline = time.monotonic() + min(self.timeout, max(0, settle_seconds()))
-        while time.monotonic() < deadline and uri not in self._diagnosed and not self._dead.is_set():
-            time.sleep(0.02)
+        if wait_settle:
+            deadline = time.monotonic() + min(self.timeout, max(0, settle_seconds()))
+            while time.monotonic() < deadline and uri not in self._diagnosed and not self._dead.is_set():
+                time.sleep(0.02)
         return uri
+
+    def reopen(self, rel: str, language: str, *, wait_settle: bool = False) -> str:
+        """Close and re-open ``rel`` at a fresh monotone version to force re-analysis."""
+        return self.open(rel, language, wait_settle=wait_settle, force_reopen=True)
+
+    def cached_diagnostic_report(self, uri: str) -> dict | None:
+        entry = self.documents.get(uri)
+        if entry is None:
+            return None
+        version, text = entry
+        report = self.diagnostics.get(uri)
+        if report is None:
+            return None
+        report_version = report.get("version")
+        if report_version is not None and report_version != version:
+            return None
+        return {
+            "items": report.get("diagnostics", []),
+            "version": report_version,
+            "digest": hashlib.sha256(text.encode()).hexdigest(),
+            "cached": True,
+        }
 
     def diagnostic_report(self, uri: str) -> dict:
         version, text = self.documents[uri]
@@ -421,6 +566,7 @@ class Client:
                     for item in pushed.get('diagnostics', []):
                         if item not in items:
                             items.append(item)
+                self.diagnostics[uri] = {"version": version, "diagnostics": list(items)}
                 return {"items": items, "version": version,
                         "digest": hashlib.sha256(text.encode()).hexdigest(), "fresh": True}
         deadline = time.monotonic() + self.timeout
@@ -507,7 +653,9 @@ def _sites(locs: list[dict[str, Any]], root: Path) -> list[tuple[str, int, str]]
         seen.add((rel, loc["line"]))
         if rel not in texts:
             try:
-                texts[rel] = (root / rel).read_text(encoding="utf-8", errors="replace").splitlines()
+                texts[rel] = lsp_splitlines(
+                    (root / rel).read_text(encoding="utf-8", errors="replace"), keepends=False
+                )
             except OSError:
                 texts[rel] = []
         lines = texts[rel]
@@ -530,10 +678,21 @@ def query(
     return answer, result['server']
 
 
-def semantic_request(root: Path, rel: str, operation: str, *, line=1, col=1,
-                     timeout=DEFAULT_TIMEOUT_S, **options) -> dict:
+def semantic_request(
+    root: Path,
+    rel: str,
+    operation: str,
+    *,
+    line: int = 1,
+    col: int = 1,
+    timeout: float = DEFAULT_TIMEOUT_S,
+    changed_paths: list[str] | None = None,
+    warm_only: bool = False,
+    warm_background: bool = False,
+    **options: Any,
+) -> dict | None:
     from ctx.skeleton import language_for
-    from ctx.lsp_service import dispatch, request
+    from ctx.lsp_service import dispatch, request, request_if_warm
 
     if not 0 < timeout <= 120:
         raise LspError('timeout must be greater than 0 and at most 120 seconds')
@@ -541,9 +700,16 @@ def semantic_request(root: Path, rel: str, operation: str, *, line=1, col=1,
     argv = server_for(language)
     if argv is None:
         raise LspError(f"no language server on PATH for {language or 'this file'}")
-    payload = dict(rel=rel, operation=operation, line=line, col=col, **options)
+    payload: dict[str, Any] = dict(rel=rel, operation=operation, line=line, col=col, **options)
+    if changed_paths is not None:
+        payload['changed_paths'] = list(changed_paths)
+    reuse = os.name == 'posix' and os.environ.get('CTX_LSP_REUSE', '').lower() not in {'off', '0', 'false'}
     try:
-        if os.name == 'posix' and os.environ.get('CTX_LSP_REUSE', '').lower() not in {'off', '0', 'false'}:
+        if warm_only:
+            if not reuse:
+                return None
+            return request_if_warm(Path(root), argv, payload, timeout, warm_background=warm_background)
+        if reuse:
             return request(Path(root), argv, payload, timeout)
         with Client(argv, root, timeout=timeout) as client:
             return dispatch(client, payload)
@@ -551,24 +717,77 @@ def semantic_request(root: Path, rel: str, operation: str, *, line=1, col=1,
         raise LspError(str(exc)) from exc
 
 
-def diagnostic_provider(root: Path, *, timeout: float = 5):
-    """Adapt version-checked server diagnostics to the edit receipt contract."""
-    from ctx.post_edit_diagnostics import Diagnostic, DiagnosticSnapshot
+def _diagnostics_from_items(items: list[dict[str, Any]]):
+    from ctx.post_edit_diagnostics import Diagnostic
 
-    def collect(path, baseline):
-        report = semantic_request(root, path.relative_to(root).as_posix(), 'diagnostics', timeout=timeout)
-        answer = report['answer']
-        diagnostics = tuple(Diagnostic(
+    return tuple(
+        Diagnostic(
             message=clip_redacting(str(item.get('message', '')), 500),
-            severity={1: 'error', 2: 'warning', 3: 'information', 4: 'hint'}.get(item.get('severity', 1), 'error'),
+            severity={1: 'error', 2: 'warning', 3: 'information', 4: 'hint'}.get(
+                item.get('severity', 1), 'error'
+            ),
             line=item.get('range', {}).get('start', {}).get('line', 0) + 1,
             column=item.get('range', {}).get('start', {}).get('character', 0) + 1,
             code=str(item['code']) if 'code' in item else None,
-        ) for item in answer['items'])
-        return DiagnosticSnapshot(source='lsp:' + report['server'], diagnostics=diagnostics,
-                                  document_digest=answer.get('digest') if answer['fresh'] else None,
-                                  reason=answer.get('reason'))
+        )
+        for item in items
+    )
+
+
+def diagnostic_provider(
+    root: Path,
+    *,
+    timeout: float = 5,
+    changed_paths: list[str] | None = None,
+    warm_only: bool = False,
+    warm_background: bool = False,
+):
+    """Adapt version-checked server diagnostics to the edit receipt contract."""
+    from ctx.post_edit_diagnostics import DiagnosticSnapshot
+
+    def collect(path, baseline):
+        report = semantic_request(
+            root,
+            path.relative_to(root).as_posix(),
+            'diagnostics',
+            timeout=timeout,
+            changed_paths=changed_paths,
+            warm_only=warm_only,
+            warm_background=warm_background,
+        )
+        if report is None:
+            return DiagnosticSnapshot(source='lsp', available=False, reason='lsp_cold_warming')
+        answer = report['answer']
+        diagnostics = _diagnostics_from_items(answer['items'])
+        return DiagnosticSnapshot(
+            source='lsp:' + report['server'],
+            diagnostics=diagnostics,
+            document_digest=answer.get('digest') if answer['fresh'] else None,
+            version=answer.get('version') if answer['fresh'] else None,
+            reason=answer.get('reason'),
+        )
     return collect
+
+
+def cached_diagnostic_snapshot(root: Path, rel: str, *, timeout: float = 0.25):
+    """Return a DiagnosticSnapshot from the warm LSP cache, or None without blocking."""
+    from ctx.post_edit_diagnostics import DiagnosticSnapshot
+
+    try:
+        report = semantic_request(root, rel, 'cached_diagnostics', timeout=timeout, warm_only=True)
+    except (LspError, OSError, ValueError):
+        return None
+    if not report:
+        return None
+    answer = report.get('answer') or {}
+    if not answer.get('cached'):
+        return None
+    return DiagnosticSnapshot(
+        source='lsp:' + report['server'],
+        diagnostics=_diagnostics_from_items(answer.get('items', [])),
+        version=answer.get('version'),
+        document_digest=answer.get('digest'),
+    )
 
 
 def symbol_position(root: Path, rel: str, symbol: str) -> tuple[int, int] | None:

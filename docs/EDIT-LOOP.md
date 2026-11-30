@@ -51,9 +51,33 @@ against concurrent writers. On refusal, use the receipt's recovery coordinates
 to reread and create a new plan.
 
 Full plans, diffs, and applied receipts have immutable store addresses while
-retained. Large CLI results return a bounded projection and a `ctx get`
-continuation. `--receipt` also writes the complete result to a local JSON file.
-The existing JSON request workflow (`plan`, `preview`, `apply`) remains available.
+retained. Applied `ctx edit` and `ctx_edit` MCP receipts include compact
+`diffSummary`, line-shift-aware diagnostic `delta` (`+introduced / -resolved`),
+and 1-hop `callerImpact` when public signatures change. Large CLI and MCP
+results return a bounded projection and a `ctx get` continuation. `--receipt`
+also writes the complete result to a local JSON file. The existing JSON request
+workflow (`plan`, `preview`, `apply`) remains available.
+
+## Native harness edit deltas and post-edit read deduplication
+
+For native harness edits (`Edit`, `Write`, `MultiEdit`, `apply_patch`), host
+hooks capture a pre-edit baseline (SHA-256, bounded snapshot, public symbol
+signatures, and warm-only cached LSP diagnostics) in `PreToolUse` and compute a
+line-shift-aware diagnostic delta plus bounded 1-hop caller impact in
+`PostToolUse`. On Claude Code and Codex, actionable findings ride in
+`additionalContext` while clean edits emit zero bytes (and never modify native
+`Edit` `updatedToolOutput`). On Antigravity, where `PostToolUse` emits `{}`, the
+same diff + diagnostic delta workflow is exposed through `ctx_edit` over MCP.
+
+When a session re-reads an overlapping range of a workspace file it previously
+read and then edited (or repeats a large unchanged read), `ctx.read_delta`
+projects a lossless unified diff since the last read (with a refreshed content
+anchor `L<start>:<end>@<anchor>` and `ctx get blob:<id>`) whenever strictly
+smaller than the raw read. Both mechanisms are on by default and can be toggled
+under `[guard]` in `ctx.toml` (`post_edit_diagnostics = false`,
+`read_diff_dedup = false`) or via `CTX_POST_EDIT_DIAGNOSTICS=0` and
+`CTX_READ_DIFF_DEDUP=0`. See the
+[model-free replay receipt](../evals/edit-diff-plane-2026-11-29.md).
 
 ## Verify the resulting behavior
 

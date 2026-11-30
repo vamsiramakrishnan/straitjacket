@@ -620,6 +620,8 @@ def _load_guard_policy(workspace_root: str | None) -> dict[str, Any]:
         # without the ctx capture wrapper on dialects whose PostToolUse hook
         # can replace an unexpected flood. Antigravity can never take it.
         "speculative_native": True,
+        "post_edit_diagnostics": True,
+        "read_diff_dedup": True,
         "max_inline_bytes": _MAX_INLINE_BYTES_DEFAULT,
         "max_inline_lines": _MAX_INLINE_LINES_DEFAULT,
         "session_read_budget_bytes": _SESSION_READ_BUDGET_DEFAULT,
@@ -708,6 +710,16 @@ def _load_guard_policy(workspace_root: str | None) -> dict[str, Any]:
             )
             if isinstance(speculative, bool):
                 policy["speculative_native"] = speculative
+            post_edit_diag = guard.get(
+                "post_edit_diagnostics", policy["post_edit_diagnostics"]
+            )
+            if isinstance(post_edit_diag, bool):
+                policy["post_edit_diagnostics"] = post_edit_diag
+            read_diff = guard.get(
+                "read_diff_dedup", policy["read_diff_dedup"]
+            )
+            if isinstance(read_diff, bool):
+                policy["read_diff_dedup"] = read_diff
             policy["max_inline_bytes"] = int(
                 budgets.get("max_inline_bytes", policy["max_inline_bytes"])
             )
@@ -4989,6 +5001,10 @@ def classify(
             reflex.note_edit(workspace_root)
         except Exception:
             pass
+        try:
+            _capture_pre_edit_baselines(payload, workspace_root, policy)
+        except Exception:
+            pass
         return dict(DECISION_ALLOW)
 
     if kind == "command":
@@ -6249,6 +6265,472 @@ def _record_edit_outcome(payload: dict[str, Any], flavor: str) -> None:
     )
 
 
+_APPLY_PATCH_PATH_RE = re.compile(
+    r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+?)\s*$", re.MULTILINE
+)
+
+
+def _hook_session_id(payload: dict[str, Any]) -> str:
+    raw = (
+        payload.get("session_id")
+        or payload.get("conversation_id")
+        or payload.get("conversationId")
+        or "default"
+    )
+    return str(raw).strip() or "default"
+
+
+def _edit_target_paths(payload: dict[str, Any]) -> list[str]:
+    """Extract target file path(s) from a native edit tool payload (deduped, <= 16)."""
+    ti = payload.get("tool_input") or payload.get("toolInput") or {}
+    if not isinstance(ti, dict):
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            p = val.strip()
+            if p and p not in seen and len(found) < 16:
+                seen.add(p)
+                found.append(p)
+
+    for key in (
+        "file_path",
+        "filePath",
+        "path",
+        "target_file",
+        "TargetFile",
+        "AbsolutePath",
+        "notebook_path",
+    ):
+        _add(ti.get(key))
+
+    tr = payload.get("tool_response")
+    if tr is None:
+        tr = payload.get("toolResponse")
+    if isinstance(tr, dict):
+        for key in ("filePath", "file_path", "notebook_path"):
+            _add(tr.get(key))
+
+    for patch_key in ("patch", "input", "patchText"):
+        patch_val = ti.get(patch_key)
+        if isinstance(patch_val, str) and "*** " in patch_val:
+            for match in _APPLY_PATCH_PATH_RE.finditer(patch_val):
+                _add(match.group(1))
+    return found
+
+
+def _post_edit_diag_enabled(policy: dict[str, Any]) -> bool:
+    if os.environ.get("CTX_POST_EDIT_DIAGNOSTICS", "").strip().lower() in {
+        "0",
+        "off",
+        "false",
+        "no",
+    }:
+        return False
+    return bool(policy.get("post_edit_diagnostics", True))
+
+
+def _read_diff_dedup_enabled(policy: dict[str, Any]) -> bool:
+    if os.environ.get("CTX_READ_DIFF_DEDUP", "").strip().lower() in {
+        "0",
+        "off",
+        "false",
+        "no",
+    }:
+        return False
+    return bool(policy.get("read_diff_dedup", True))
+
+
+def _capture_pre_edit_baselines(
+    payload: dict[str, Any], workspace_root: str | None, policy: dict[str, Any]
+) -> None:
+    """Capture pre-edit snapshots & warm cached LSP diagnostics before a native edit."""
+    diag_on = _post_edit_diag_enabled(policy)
+    dedup_on = _read_diff_dedup_enabled(policy)
+    if not workspace_root or (not diag_on and not dedup_on):
+        return
+    paths = _edit_target_paths(payload)
+    if not paths:
+        return
+    from ctx.edit_delta import capture_pre_edit
+    from ctx.store import Store
+    from ctx.workspace import resolve_workspace
+
+    session_id = _hook_session_id(payload)
+    ws = resolve_workspace(workspace_root)
+    store = Store(
+        ws.workspace_id,
+        retention_days=ws.config.store.retention_days,
+        workspace_root=ws.root,
+    )
+    try:
+        for p in paths:
+            capture_pre_edit(
+                ws.root,
+                p,
+                session_id=session_id,
+                store=store,
+                ws=ws,
+                lsp_timeout=0.25 if diag_on else 0.0,
+            )
+    finally:
+        store.close()
+
+
+def _post_edit_delta_context(payload: dict[str, Any], flavor: str) -> str | None:
+    """Run post-edit diagnostic delta + 1-hop caller impact on a native edit.
+
+    Always updates the session read ledger on successful edits when
+    ``read_diff_dedup`` is enabled, even if ``post_edit_diagnostics`` is off;
+    returns compact ``additionalContext`` text only when actionable (0 bytes
+    when clean or diagnostics disabled).
+    """
+    tool = str(payload.get("tool_name") or payload.get("toolName") or "")
+    if _tool_kind(tool, flavor, payload) != "edit":
+        return None
+    if payload.get("hook_event_name") == "PostToolUseFailure":
+        return None
+    tr = payload.get("tool_response")
+    if tr is None:
+        tr = payload.get("toolResponse")
+    is_error = bool(
+        payload.get("is_error")
+        or payload.get("isError")
+        or (isinstance(tr, dict) and (tr.get("is_error") or tr.get("isError")))
+    )
+    if is_error:
+        return None
+    workspace_root = _resolve_workspace_root(payload)
+    if not workspace_root:
+        return None
+    policy = _load_guard_policy(workspace_root)
+    diag_on = _post_edit_diag_enabled(policy)
+    dedup_on = _read_diff_dedup_enabled(policy)
+    if not diag_on and not dedup_on:
+        return None
+    paths = _edit_target_paths(payload)
+    if not paths:
+        return None
+
+    import hashlib
+    import time
+
+    from ctx.edit_delta import consume_post_edit
+    from ctx.read_delta import MAX_SNAPSHOT_BYTES, SessionReadLedger, safe_workspace_rel
+    from ctx.store import Store
+    from ctx.workspace import resolve_workspace
+
+    ws = resolve_workspace(workspace_root)
+    rels = [r for p in paths if (r := safe_workspace_rel(ws.root, p, ws=ws)) is not None]
+    if not rels:
+        return None
+    session_id = _hook_session_id(payload)
+    store = Store(
+        ws.workspace_id,
+        retention_days=ws.config.store.retention_days,
+        workspace_root=ws.root,
+    )
+    notes: list[str] = []
+    try:
+        if not diag_on:
+            ledger = SessionReadLedger(ws.root, session_id=session_id, ws=ws)
+            for rel in rels:
+                target = ws.root / rel
+                if not target.is_file():
+                    continue
+                try:
+                    if target.stat().st_size > MAX_SNAPSHOT_BYTES:
+                        continue
+                    after_bytes = target.read_bytes()
+                except OSError:
+                    continue
+                after_sha = hashlib.sha256(after_bytes).hexdigest()
+                after_blob_ref = "blob:" + store.put_blob(after_bytes)
+                total_lines = (
+                    len(after_bytes.decode("utf-8", "replace").splitlines())
+                    if b"\x00" not in after_bytes[:8192]
+                    else 0
+                )
+                ledger.note_edit(
+                    rel,
+                    after_sha256=after_sha,
+                    after_blob_ref=after_blob_ref,
+                    total_lines=total_lines,
+                    ws=ws,
+                )
+            return None
+
+        deadline = time.monotonic() + 1.2
+        for rel in rels:
+            rem = max(0.15, deadline - time.monotonic())
+            res = consume_post_edit(
+                ws.root,
+                rel,
+                session_id=session_id,
+                store=store,
+                ws=ws,
+                changed_paths=rels,
+                lsp_timeout=min(0.5, rem),
+                warm_only=True,
+                warm_background=True,
+                update_read_ledger=dedup_on,
+            )
+            if res is not None and res.additional_context:
+                notes.append(res.additional_context)
+    finally:
+        store.close()
+    if not notes or flavor not in ("claude-code", "codex"):
+        return None
+    return "\n".join(notes)
+
+
+def _extract_read_coords(
+    payload: dict[str, Any], tr: Any
+) -> tuple[str | None, int, int | None, dict[str, Any] | None]:
+    """Return ``(path, start_line, end_line, claude_file_dict)`` for a Read call."""
+    f = _read_text_file(tr)
+    ti = payload.get("tool_input") or payload.get("toolInput") or {}
+    ti = ti if isinstance(ti, dict) else {}
+    path: str | None = None
+    if f is not None and isinstance(f.get("filePath"), str) and f["filePath"]:
+        path = f["filePath"]
+    else:
+        for key in ("file_path", "filePath", "AbsolutePath", "TargetFile", "path", "Path"):
+            val = ti.get(key)
+            if isinstance(val, str) and val:
+                path = val
+                break
+    start_line = 1
+    end_line: int | None = None
+    if f is not None:
+        sl = f.get("startLine")
+        if isinstance(sl, int) and not isinstance(sl, bool) and sl >= 1:
+            start_line = sl
+        nl = f.get("numLines")
+        if isinstance(nl, int) and not isinstance(nl, bool) and nl >= 1:
+            end_line = start_line + nl - 1
+    else:
+        for key in ("offset", "StartLine", "start_line"):
+            sl = ti.get(key)
+            if isinstance(sl, int) and not isinstance(sl, bool) and sl >= 1:
+                start_line = sl
+                break
+        el = ti.get("EndLine") or ti.get("end_line")
+        if isinstance(el, int) and not isinstance(el, bool) and el >= start_line:
+            end_line = el
+        else:
+            lim = ti.get("limit")
+            if isinstance(lim, int) and not isinstance(lim, bool) and lim >= 1:
+                end_line = start_line + lim - 1
+    return path, start_line, end_line, f
+
+
+def _try_read_delta(
+    payload: dict[str, Any],
+    flavor: str,
+    tr: Any,
+    stdout: str,
+    ws_root: str | None,
+    policy: dict[str, Any],
+    can_substitute: bool,
+    threshold: int,
+    reserve: int,
+    *,
+    is_error: bool,
+    over_budget: bool,
+    window: dict[str, Any] | None,
+) -> tuple[str | None, bool]:
+    """Attempt lossless diff-since-last-read / unchanged-read dedup on Read.
+
+    Returns ``(replacement_text_or_None, recorded_in_ledger)``.
+    When ``over_budget`` is True and the session has no prior ledger entry for
+    this file, defers recording until ``_fit_read_window`` determines the exact
+    delivered line range so paginated reads are never mis-recorded.
+    """
+    tool_name = str(payload.get("tool_name") or payload.get("toolName") or "")
+    if (
+        is_error
+        or not ws_root
+        or _tool_kind(tool_name, flavor, payload) != "read"
+        or not _read_diff_dedup_enabled(policy)
+        or str(policy.get("mode")) == "advisory"
+    ):
+        return None, False
+    path_str, start_line, end_line, f = _extract_read_coords(payload, tr)
+    if not path_str:
+        return None, False
+    # Claude Code Read must match its text file shape so we never touch media.
+    if flavor == "claude-code" and f is None:
+        return None, False
+
+    from ctx.read_delta import MAX_SNAPSHOT_BYTES, SessionReadLedger, safe_workspace_rel
+    from ctx.store import Store
+    from ctx.workspace import resolve_workspace
+
+    ws = resolve_workspace(ws_root)
+    rel = safe_workspace_rel(ws.root, path_str, ws=ws)
+    if rel is None:
+        return None, False
+    target = ws.root / rel
+    if not target.is_file():
+        return None, False
+    try:
+        if target.stat().st_size > MAX_SNAPSHOT_BYTES:
+            return None, False
+        raw_bytes = target.read_bytes()
+    except OSError:
+        return None, False
+    if b"\x00" in raw_bytes[:8192]:
+        return None, False
+    try:
+        disk_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, False
+
+    disk_lines = disk_text.splitlines()
+    eff_end = end_line if end_line is not None else max(1, len(disk_lines))
+    # Verify tool_response actually reflects the disk slice (avoid synthetic mismatch).
+    seen_text = f["content"] if f is not None else stdout
+    if seen_text.splitlines() != disk_lines[start_line - 1 : eff_end]:
+        return None, False
+
+    session_id = _hook_session_id(payload)
+    ledger = SessionReadLedger(ws.root, session_id=session_id, ws=ws)
+    if over_budget:
+        entry = ledger.get_entry(rel)
+        if entry is None:
+            return None, False
+        ranges = entry.get("ranges") or []
+        covered = any(
+            isinstance(r, (list, tuple))
+            and len(r) == 2
+            and int(r[0]) <= start_line
+            and int(r[1]) >= eff_end
+            for r in ranges
+        )
+        if not covered and int(entry.get("editCountSinceRead", 0)) <= 0:
+            return None, False
+
+    store = Store(
+        ws.workspace_id,
+        retention_days=ws.config.store.retention_days,
+        workspace_root=ws.root,
+    )
+    try:
+        res = ledger.maybe_diff_read(
+            store,
+            ws,
+            rel,
+            current_text=disk_text,
+            start_line=start_line,
+            end_line=eff_end,
+            record_on_miss=not over_budget,
+        )
+    finally:
+        store.close()
+    if res is None or not can_substitute:
+        return None, True
+
+    budget = threshold - max(0, reserve)
+    if flavor == "claude-code" and f is not None and isinstance(tr, dict):
+        shaped = dict(
+            tr,
+            file=dict(
+                f,
+                content=res.rendered,
+                numLines=max(1, len(res.rendered.splitlines())),
+            ),
+        )
+        if _jsize(shaped) > budget:
+            return None, True
+        if window is not None:
+            _settle_window_charge(payload, ws_root, policy, res.rendered_bytes)
+        _GATE_STATS["window"] = (shaped, None)
+        _GATE_STATS["decision"] = f"read_delta_{res.kind}"
+        _GATE_STATS["handle"] = f"ctx get {res.blob_ref}"
+        return res.rendered, True
+
+    if res.rendered_bytes > budget:
+        return None, True
+    _GATE_STATS["decision"] = f"read_delta_{res.kind}"
+    _GATE_STATS["handle"] = f"ctx get {res.blob_ref}"
+    return res.rendered, True
+
+
+def _record_fitted_read(
+    payload: dict[str, Any],
+    ws_root: str | None,
+    policy: dict[str, Any],
+    fitted_value: Any,
+) -> None:
+    """Record the exact line range delivered by ``_fit_read_window`` in SessionReadLedger."""
+    if not ws_root or not _read_diff_dedup_enabled(policy):
+        return
+    f = _read_text_file(fitted_value)
+    if f is None:
+        return
+    path_str = f.get("filePath")
+    if not isinstance(path_str, str) or not path_str:
+        return
+    start_line = f.get("startLine")
+    num_lines = f.get("numLines")
+    if (
+        not isinstance(start_line, int)
+        or isinstance(start_line, bool)
+        or start_line < 1
+        or not isinstance(num_lines, int)
+        or isinstance(num_lines, bool)
+        or num_lines < 1
+    ):
+        return
+    import hashlib
+
+    from ctx.read_delta import MAX_SNAPSHOT_BYTES, SessionReadLedger, safe_workspace_rel
+    from ctx.store import Store
+    from ctx.workspace import resolve_workspace
+
+    ws = resolve_workspace(ws_root)
+    rel = safe_workspace_rel(ws.root, path_str, ws=ws)
+    if rel is None:
+        return
+    target = ws.root / rel
+    if not target.is_file():
+        return
+    try:
+        if target.stat().st_size > MAX_SNAPSHOT_BYTES:
+            return
+        raw_bytes = target.read_bytes()
+    except OSError:
+        return
+    if b"\x00" in raw_bytes[:8192]:
+        return
+    try:
+        disk_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return
+    store = Store(
+        ws.workspace_id,
+        retention_days=ws.config.store.retention_days,
+        workspace_root=ws.root,
+    )
+    try:
+        blob_ref = "blob:" + store.put_blob(raw_bytes)
+        ledger = SessionReadLedger(ws.root, session_id=_hook_session_id(payload), ws=ws)
+        ledger.record_read(
+            rel,
+            sha256=hashlib.sha256(raw_bytes).hexdigest(),
+            blob_ref=blob_ref,
+            total_lines=len(disk_text.splitlines()),
+            start_line=start_line,
+            end_line=start_line + num_lines - 1,
+            ws=ws,
+        )
+    finally:
+        store.close()
+
+
 def _normalize_tool_response(tr: Any) -> tuple[str, str]:
     """Reduce any tool_response shape to ``(stdout, stderr)`` text.
 
@@ -7198,6 +7680,25 @@ def _emission_gate(payload: dict[str, Any], flavor: str, reserve: int = 0) -> st
         or (isinstance(tr, dict) and tr.get("is_error"))
         or (isinstance(tr, dict) and tr.get("isError"))
     )
+    try:
+        read_delta_text, _read_recorded = _try_read_delta(
+            payload,
+            flavor,
+            tr,
+            stdout,
+            ws_root,
+            policy,
+            can_substitute,
+            threshold,
+            reserve,
+            is_error=is_error,
+            over_budget=size > threshold,
+            window=window,
+        )
+        if read_delta_text is not None:
+            return read_delta_text
+    except Exception:
+        pass
     if size <= threshold:
         if window is not None:
             _settle_window_charge(payload, ws_root, policy, size)
@@ -7227,6 +7728,10 @@ def _emission_gate(payload: dict[str, Any], flavor: str, reserve: int = 0) -> st
         if fitted is not None:
             value, note, delivered = fitted
             _settle_window_charge(payload, ws_root, policy, delivered)
+            try:
+                _record_fitted_read(payload, ws_root, policy, value)
+            except Exception:
+                pass
             _GATE_STATS["window"] = (value, note)
             _GATE_STATS["decision"] = "window_fitted"
             return note
@@ -7453,6 +7958,15 @@ def main_post_tool_use(flavor: str = "antigravity") -> int:
         # are: it influences nothing this call returns, so it must never be
         # able to skip the gate below.
         _record_edit_outcome(payload, flavor)
+    except Exception:
+        pass
+    try:
+        # Post-edit diagnostic delta + 1-hop caller impact for native edits:
+        # updates the session read ledger and returns compact additionalContext
+        # ONLY when errors/resolutions/broken callers exist (0 bytes when clean).
+        edit_delta_note = _post_edit_delta_context(payload, flavor)
+        if edit_delta_note:
+            nudge = edit_delta_note + ("\n" + nudge if nudge else "")
     except Exception:
         pass
     # The governance table decides whether this result is gated at all:

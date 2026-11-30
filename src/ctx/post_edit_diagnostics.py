@@ -17,16 +17,28 @@ contract honestly.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from ctx.textutil import clip_redacting  # redaction-aware clips
+from ctx.textutil import clip_redacting, one_line, sanitize_for_model  # redaction-aware clips
+import difflib
 import hashlib
 import json
 from pathlib import Path
 import tempfile
 import tomllib
-from typing import Any, Callable, Iterable, Literal
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
 from ctx.sessiondir import session_reads_path
 from ctx.textutil import EVIDENCE_LINE_CHARS
+
+_DEFAULT_REDACTION_CACHE: Any = None
+
+
+def _default_redaction():
+    global _DEFAULT_REDACTION_CACHE
+    if _DEFAULT_REDACTION_CACHE is None:
+        from ctx.config import Redaction
+
+        _DEFAULT_REDACTION_CACHE = Redaction()
+    return _DEFAULT_REDACTION_CACHE
 
 
 RECEIPT_SCHEMA = "ctx.post-edit-diagnostics/v1"
@@ -35,6 +47,14 @@ MAX_DIAGNOSTICS = 50
 MAX_MESSAGE_CHARS = 500
 
 Freshness = Literal["fresh", "stale", "unavailable"]
+
+_SEVERITY_RANK = {
+    "error": 0,
+    "warning": 1,
+    "information": 2,
+    "info": 2,
+    "hint": 3,
+}
 
 
 @dataclass(frozen=True)
@@ -74,6 +94,71 @@ class DiagnosticBaseline:
     document_digest: str | None
     diagnostic_version: int | str | None = None
     diagnostic_fingerprint: str | None = None
+    diagnostics: tuple[Diagnostic, ...] = field(default_factory=tuple)
+    baseline_available: bool | None = None
+    before_text_lines: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class DiagnosticDelta:
+    """Line-shift-aware comparison between pre-edit and post-edit diagnostics.
+
+    When ``baseline_available`` is True, diagnostics whose unchanged pre-edit
+    line maps to their post-edit line with matching ``(severity, code, message)``
+    are classified as ``pre_existing`` and suppressed from introduced/resolved.
+    When ``baseline_available`` is False, errors in the post-edit snapshot are
+    placed in ``reported`` without claiming they were absent before the edit.
+    """
+
+    path: str
+    baseline_available: bool
+    introduced: tuple[Diagnostic, ...] = field(default_factory=tuple)
+    resolved: tuple[Diagnostic, ...] = field(default_factory=tuple)
+    pre_existing: tuple[Diagnostic, ...] = field(default_factory=tuple)
+    reported: tuple[Diagnostic, ...] = field(default_factory=tuple)
+    source: str | None = None
+    freshness: Freshness = "fresh"
+
+    @property
+    def has_errors(self) -> bool:
+        items = (*self.introduced, *self.reported)
+        return any(str(item.severity).lower() == "error" for item in items)
+
+    @property
+    def is_clean(self) -> bool:
+        if self.freshness == "unavailable":
+            return True
+        return not self.introduced and not self.resolved and not self.reported
+
+    def to_dict(self, *, max_items: int = MAX_DIAGNOSTICS) -> dict[str, Any]:
+        doc: dict[str, Any] = {
+            "path": self.path,
+            "baselineAvailable": self.baseline_available,
+            "freshness": self.freshness,
+            "introducedCount": len(self.introduced),
+            "resolvedCount": len(self.resolved),
+            "preExistingCount": len(self.pre_existing),
+        }
+        if self.source:
+            doc["source"] = clip_redacting(str(self.source), 80)
+        if self.introduced:
+            shown = self.introduced[:max_items]
+            doc["introduced"] = [_diagnostic_doc(item) for item in shown]
+            if len(self.introduced) > len(shown):
+                doc["omittedIntroduced"] = len(self.introduced) - len(shown)
+        if self.resolved:
+            shown = self.resolved[:max_items]
+            doc["resolved"] = [_diagnostic_doc(item) for item in shown]
+            if len(self.resolved) > len(shown):
+                doc["omittedResolved"] = len(self.resolved) - len(shown)
+        if not self.baseline_available or self.reported:
+            doc["reportedCount"] = len(self.reported)
+            if self.reported:
+                shown = self.reported[:max_items]
+                doc["reported"] = [_diagnostic_doc(item) for item in shown]
+                if len(self.reported) > len(shown):
+                    doc["omittedReported"] = len(self.reported) - len(shown)
+        return doc
 
 
 DiagnosticProvider = Callable[[Path, DiagnosticBaseline], DiagnosticSnapshot]
@@ -113,9 +198,15 @@ def _document_digest(path: Path) -> str | None:
         return None
 
 
+def _clean_diagnostic_message(message: object) -> str:
+    policy = _default_redaction()
+    sanitized, _ = sanitize_for_model(str(message), policy)
+    return clip_redacting(sanitized, MAX_MESSAGE_CHARS, policy)
+
+
 def _diagnostic_doc(diagnostic: Diagnostic) -> dict[str, Any]:
     doc: dict[str, Any] = {
-        "message": clip_redacting(str(diagnostic.message), MAX_MESSAGE_CHARS),
+        "message": _clean_diagnostic_message(diagnostic.message),
         "severity": str(diagnostic.severity).lower()[:24] or "error",
     }
     if diagnostic.line is not None:
@@ -134,54 +225,313 @@ def _diagnostic_fingerprint(diagnostics: Iterable[Diagnostic]) -> str:
     return _sha256(_canonical(docs))
 
 
+def _sort_key(diagnostic: Diagnostic) -> tuple[int, int, int, str, str]:
+    sev = (str(diagnostic.severity).lower()[:24] or "error")
+    line = int(diagnostic.line) if diagnostic.line is not None else 0
+    if diagnostic.line is not None and line <= 0:
+        line = 1
+    col = int(diagnostic.column) if diagnostic.column is not None else 0
+    if diagnostic.column is not None and col <= 0:
+        col = 1
+    code = str(diagnostic.code)[:80] if diagnostic.code is not None else ""
+    msg = _clean_diagnostic_message(diagnostic.message)
+    return (_SEVERITY_RANK.get(sev, 4), line, col, code, msg)
+
+
+def _norm_delta_key(
+    diagnostic: Diagnostic,
+    mapped_line: int | None,
+) -> tuple[str, str | None, str, int | None]:
+    sev = (str(diagnostic.severity).lower()[:24] or "error")
+    code = str(diagnostic.code)[:80] if diagnostic.code is not None else None
+    msg = _clean_diagnostic_message(diagnostic.message)
+    ln = (int(mapped_line) if int(mapped_line) > 0 else 1) if mapped_line is not None else None
+    return (sev, code, msg, ln)
+
+
+def compute_line_map(
+    before_lines: Sequence[str],
+    after_lines: Sequence[str],
+) -> dict[int, int]:
+    """Map 1-based unchanged pre-edit line numbers to post-edit line numbers.
+
+    Uses ``difflib.SequenceMatcher`` with ``autojunk=False`` so alignment is
+    exact and deterministic across all file sizes.
+    """
+
+    matcher = difflib.SequenceMatcher(a=before_lines, b=after_lines, autojunk=False)
+    mapping: dict[int, int] = {}
+    for tag, i1, i2, j1, _j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                mapping[i1 + offset + 1] = j1 + offset + 1
+    return mapping
+
+
+def compute_diagnostic_delta(
+    after: DiagnosticSnapshot | Iterable[Diagnostic],
+    baseline: DiagnosticBaseline | None = None,
+    *,
+    before_text: str | None = None,
+    after_text: str | None = None,
+    line_map: Mapping[int, int] | None = None,
+    path: str | None = None,
+    baseline_available: bool | None = None,
+    source: str | None = None,
+    freshness: Freshness = "fresh",
+) -> DiagnosticDelta:
+    """Compute a deterministic, line-shift-aware diagnostic delta.
+
+    Pre-existing diagnostics on unchanged lines whose shifted line number and
+    ``(severity, code, message)`` match the post-edit diagnostic are classified
+    as ``pre_existing`` rather than falsely reported as ``resolved + introduced``.
+    """
+
+    rel = path or (baseline.path if baseline is not None else "")
+    resolved_source = source
+    resolved_freshness = freshness
+    if isinstance(after, DiagnosticSnapshot):
+        if resolved_source is None:
+            resolved_source = after.source
+        if not after.available:
+            avail = (
+                baseline_available
+                if baseline_available is not None
+                else bool(
+                    baseline is not None
+                    and (
+                        baseline.baseline_available
+                        if baseline.baseline_available is not None
+                        else (baseline.diagnostics or baseline.diagnostic_fingerprint is not None)
+                    )
+                )
+            )
+            return DiagnosticDelta(
+                path=rel,
+                baseline_available=avail,
+                source=resolved_source,
+                freshness="unavailable",
+            )
+        after_items = tuple(sorted(after.diagnostics, key=_sort_key))
+    else:
+        after_items = tuple(sorted(after, key=_sort_key))
+
+    if baseline_available is not None:
+        has_baseline = bool(baseline_available)
+    elif baseline is None:
+        has_baseline = False
+    elif baseline.baseline_available is not None:
+        has_baseline = bool(baseline.baseline_available)
+    else:
+        has_baseline = bool(
+            baseline.diagnostics or baseline.diagnostic_fingerprint is not None
+        )
+
+    if not has_baseline:
+        reported_errors = tuple(
+            item for item in after_items if str(item.severity).lower() == "error"
+        )
+        return DiagnosticDelta(
+            path=rel,
+            baseline_available=False,
+            reported=reported_errors,
+            source=resolved_source,
+            freshness=resolved_freshness,
+        )
+
+    effective_line_map: Mapping[int, int] | None = line_map
+    if effective_line_map is None and after_text is not None:
+        before_lines: Sequence[str] | None = None
+        if before_text is not None:
+            before_lines = before_text.splitlines()
+        elif baseline is not None and baseline.before_text_lines is not None:
+            before_lines = baseline.before_text_lines
+        if before_lines is not None:
+            effective_line_map = compute_line_map(before_lines, after_text.splitlines())
+
+    before_items = tuple(
+        sorted(baseline.diagnostics, key=_sort_key) if baseline is not None else ()
+    )
+
+    after_buckets: dict[tuple[str, str | None, str, int | None], list[Diagnostic]] = {}
+    for item in after_items:
+        key = _norm_delta_key(item, item.line)
+        after_buckets.setdefault(key, []).append(item)
+
+    pre_existing: list[Diagnostic] = []
+    resolved: list[Diagnostic] = []
+    for old_item in before_items:
+        if old_item.line is None:
+            mapped_line: int | None = None
+        elif effective_line_map is None:
+            mapped_line = int(old_item.line) if int(old_item.line) > 0 else 1
+        else:
+            old_ln = int(old_item.line) if int(old_item.line) > 0 else 1
+            if old_ln not in effective_line_map:
+                resolved.append(old_item)
+                continue
+            mapped_line = effective_line_map[old_ln]
+        key = _norm_delta_key(old_item, mapped_line)
+        bucket = after_buckets.get(key)
+        if bucket:
+            pre_existing.append(bucket.pop(0))
+        else:
+            resolved.append(old_item)
+
+    introduced: list[Diagnostic] = []
+    for remaining in after_buckets.values():
+        introduced.extend(remaining)
+
+    return DiagnosticDelta(
+        path=rel,
+        baseline_available=True,
+        introduced=tuple(sorted(introduced, key=_sort_key)),
+        resolved=tuple(sorted(resolved, key=_sort_key)),
+        pre_existing=tuple(sorted(pre_existing, key=_sort_key)),
+        source=resolved_source,
+        freshness=resolved_freshness,
+    )
+
+
+def _format_one_diagnostic(prefix: str, item: Diagnostic) -> str:
+    doc = _diagnostic_doc(item)
+    parts = [f"  {prefix} {doc['severity']}"]
+    if "line" in doc:
+        loc = f"L{doc['line']}"
+        if "column" in doc:
+            loc += f":{doc['column']}"
+        parts.append(loc)
+    if "code" in doc:
+        parts.append(f"[{doc['code']}]")
+    parts.append(one_line(doc["message"]))
+    return " ".join(parts)
+
+
+def format_diagnostic_delta(
+    delta: DiagnosticDelta,
+    *,
+    max_items: int = 8,
+    max_bytes: int | None = None,
+) -> str:
+    """Format a deterministic, concise diagnostic delta string.
+
+    Returns ``""`` when clean and zero diagnostics were resolved (including when
+    all post-edit diagnostics are suppressed pre-existing ones), so clean edits
+    add zero bytes to model context.
+    """
+
+    if delta.freshness == "unavailable":
+        return ""
+    if not delta.introduced and not delta.resolved and not delta.reported:
+        return ""
+
+    src_part = f" ({delta.source})" if delta.source else ""
+
+    def _render(cap: int) -> str:
+        lines: list[str] = []
+        counts: list[str] = []
+        if delta.introduced:
+            counts.append(f"+{len(delta.introduced)} introduced")
+        if delta.resolved:
+            counts.append(f"-{len(delta.resolved)} resolved")
+        if delta.reported:
+            if delta.baseline_available:
+                counts.append(f"{len(delta.reported)} current error(s) (no baseline)")
+            else:
+                counts.append(f"{len(delta.reported)} current error(s)")
+
+        if delta.baseline_available:
+            header = f"diagnostics {delta.path}{src_part}: " + ", ".join(counts)
+            if delta.pre_existing:
+                header += f" ({len(delta.pre_existing)} pre-existing suppressed)"
+        else:
+            header = f"diagnostics {delta.path}{src_part} [no baseline]: " + ", ".join(counts)
+        lines.append(header)
+
+        for item in delta.introduced[:cap]:
+            lines.append(_format_one_diagnostic("+", item))
+        if len(delta.introduced) > cap:
+            lines.append(
+                f"  ... +{len(delta.introduced) - cap} more introduced diagnostics omitted"
+            )
+        for item in delta.reported[:cap]:
+            lines.append(_format_one_diagnostic("!", item))
+        if len(delta.reported) > cap:
+            lines.append(
+                f"  ... +{len(delta.reported) - cap} more current diagnostics omitted"
+            )
+        for item in delta.resolved[:cap]:
+            lines.append(_format_one_diagnostic("- resolved", item))
+        if len(delta.resolved) > cap:
+            lines.append(
+                f"  ... +{len(delta.resolved) - cap} more resolved diagnostics omitted"
+            )
+        return "\n".join(lines)
+
+    cap = max(0, int(max_items))
+    rendered = _render(cap)
+    if max_bytes is None or len(rendered.encode("utf-8")) <= max_bytes:
+        return rendered
+    while cap > 0:
+        cap -= 1
+        rendered = _render(cap)
+        if len(rendered.encode("utf-8")) <= max_bytes:
+            return rendered
+    if max_bytes <= 0:
+        return ""
+    clipped = clip_redacting(rendered, max(0, max_bytes - 3), _default_redaction())
+    while len(clipped.encode("utf-8")) > max_bytes and len(clipped) > 1:
+        clipped = clipped[:-1]
+    return clipped if len(clipped.encode("utf-8")) <= max_bytes else ""
+
+
 def capture_baseline(
     workspace_root: Path,
     path: Path | str,
     *,
     diagnostics: DiagnosticSnapshot | None = None,
+    before_text: str | None = None,
 ) -> DiagnosticBaseline:
     """Capture the file identity and optional provider state before an edit."""
 
     target, relative = _owned_path(workspace_root, path)
+    avail = bool(diagnostics and diagnostics.available)
     return DiagnosticBaseline(
         path=relative,
         document_digest=_document_digest(target),
         diagnostic_version=diagnostics.version if diagnostics else None,
         diagnostic_fingerprint=(
-            _diagnostic_fingerprint(diagnostics.diagnostics)
-            if diagnostics and diagnostics.available
-            else None
+            _diagnostic_fingerprint(diagnostics.diagnostics) if avail else None
+        ),
+        diagnostics=tuple(diagnostics.diagnostics) if avail else (),
+        baseline_available=avail,
+        before_text_lines=(
+            tuple(before_text.splitlines()) if before_text is not None else None
         ),
     )
 
 
-def builtin_syntax_snapshot(path: Path) -> DiagnosticSnapshot:
-    """Check Python, JSON, or TOML syntax synchronously and without side effects.
+def builtin_syntax_snapshot_from_bytes(
+    name_or_rel: str,
+    raw: bytes,
+) -> DiagnosticSnapshot:
+    """Check Python, JSON, or TOML syntax in memory without filesystem I/O."""
 
-    A bounded read prevents a generated file from turning a receipt into an
-    expensive surprise. Unsupported and oversized files are unavailable rather
-    than optimistically clean.
-    """
-
+    suffix = Path(name_or_rel).suffix.lower()
     source_by_suffix = {
         ".py": "python-compile",
         ".json": "json-parser",
         ".toml": "toml-parser",
     }
-    source = source_by_suffix.get(path.suffix.lower(), "builtin-syntax")
-    if path.suffix.lower() not in source_by_suffix:
+    source = source_by_suffix.get(suffix, "builtin-syntax")
+    if suffix not in source_by_suffix:
         return DiagnosticSnapshot(
             source=source, available=False, reason="unsupported_file_type"
         )
-    try:
-        size = path.stat().st_size
-        if size > MAX_DOCUMENT_BYTES:
-            return DiagnosticSnapshot(
-                source=source, available=False, reason="document_too_large"
-            )
-        raw = path.read_bytes()
-    except OSError:
-        return DiagnosticSnapshot(source=source, available=False, reason="read_failed")
+    if len(raw) > MAX_DOCUMENT_BYTES:
+        return DiagnosticSnapshot(
+            source=source, available=False, reason="document_too_large"
+        )
 
     digest = _sha256(raw)
     try:
@@ -201,10 +551,9 @@ def builtin_syntax_snapshot(path: Path) -> DiagnosticSnapshot:
         )
 
     try:
-        suffix = path.suffix.lower()
         if suffix == ".py":
             # compile() checks the grammar without creating __pycache__ files.
-            compile(text, path.name, "exec", dont_inherit=True)
+            compile(text, Path(name_or_rel).name, "exec", dont_inherit=True)
         elif suffix == ".json":
             json.loads(text)
         else:
@@ -235,6 +584,36 @@ def builtin_syntax_snapshot(path: Path) -> DiagnosticSnapshot:
             source=source, diagnostics=(diagnostic,), document_digest=digest
         )
     return DiagnosticSnapshot(source=source, document_digest=digest)
+
+
+def builtin_syntax_snapshot(path: Path) -> DiagnosticSnapshot:
+    """Check Python, JSON, or TOML syntax synchronously and without side effects.
+
+    A bounded read prevents a generated file from turning a receipt into an
+    expensive surprise. Unsupported and oversized files are unavailable rather
+    than optimistically clean.
+    """
+
+    source_by_suffix = {
+        ".py": "python-compile",
+        ".json": "json-parser",
+        ".toml": "toml-parser",
+    }
+    source = source_by_suffix.get(path.suffix.lower(), "builtin-syntax")
+    if path.suffix.lower() not in source_by_suffix:
+        return DiagnosticSnapshot(
+            source=source, available=False, reason="unsupported_file_type"
+        )
+    try:
+        size = path.stat().st_size
+        if size > MAX_DOCUMENT_BYTES:
+            return DiagnosticSnapshot(
+                source=source, available=False, reason="document_too_large"
+            )
+        raw = path.read_bytes()
+    except OSError:
+        return DiagnosticSnapshot(source=source, available=False, reason="read_failed")
+    return builtin_syntax_snapshot_from_bytes(path.name, raw)
 
 
 def _freshness(
