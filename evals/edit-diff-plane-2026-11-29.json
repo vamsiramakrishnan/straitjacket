@@ -9,7 +9,7 @@
     "lsp_edits.py": "4a2d7a1b99a907f16f588a400de98a20f8bded18d1be0a0946ce0912fd257278",
     "edit_expansion.py": "6cc9266039c623287946fcb7a99901107df8bbc33d7740eeb08b3e81d23647a1",
     "post_edit_diagnostics.py": "e29b00666e8b23f1762304389b912a13b69e7e868712b30ef5f990cea1f27beb",
-    "edit_delta.py": "7859abd7eb90ddc0b4357549b3fcdea100d7fe9d483a35c01b6a488d0eee9812",
+    "edit_delta.py": "01aa393d0bde0d938a166076a099000477c112d8ee2658e38ddbb170772c386f",
     "read_delta.py": "7a8bd64e433bb7cd9efa08712949ce515bb69ba3843998ae1c5ea82370705594",
     "edit_transactions.py": "782cfe354803114d875cf1ad5899e6ce137cefd167a19dee103646037128b92f",
     "mcp_edits.py": "781fcfa411b2a083c9398a08f76eb2e1870a2fded236a019fae509d144fda220",

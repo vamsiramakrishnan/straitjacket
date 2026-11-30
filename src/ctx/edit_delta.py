@@ -49,7 +49,7 @@ from ctx.read_delta import (
     safe_session_id,
     safe_workspace_rel,
 )
-from ctx.sessiondir import ensure_ledger_gitignore, session_reads_dir
+from ctx.sessiondir import LEDGER_DIR_NAME, ensure_ledger_gitignore, session_reads_dir
 from ctx.textutil import clip_redacting, one_line, sanitize_for_model
 
 BASELINE_SCHEMA = "ctx.edit-baselines/v1"
@@ -83,7 +83,7 @@ _SKIP_SCAN_DIRS = frozenset({
     ".mypy_cache",
     ".pytest_cache",
     ".ruff_cache",
-    ".ctx-session-reads",
+    LEDGER_DIR_NAME,
 })
 
 _LSP_SEVERITY_MAP = {
