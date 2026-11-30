@@ -100,6 +100,11 @@ class Guard:
     # Repo-tunable classification: prefix matches against the canonical argv.
     allow_commands: tuple[str, ...] = ()
     deny_commands: tuple[str, ...] = ()
+    # Post-edit diagnostic delta + 1-hop caller impact on native harness edits
+    # (additionalContext only, 0 bytes when clean, warm LSP only).
+    post_edit_diagnostics: bool = True
+    # Session read ledger + post-edit diff-since-last-read / duplicate-read dedup.
+    read_diff_dedup: bool = True
     # NOTE: the guard hot path (ctx.hook._load_guard_policy) re-reads these
     # keys with its own stdlib-only parser for latency. tests/test_config_hook_
     # parity.py pins the two readers so they can never silently drift.
@@ -760,6 +765,14 @@ def load_config(
         # every command, so one typo in ctx.toml broke the whole tool.
         allow_commands=_str_tuple(guard_raw.get("allow_commands", ())),
         deny_commands=_str_tuple(guard_raw.get("deny_commands", ())),
+        post_edit_diagnostics=_coerce_like(
+            gd.post_edit_diagnostics,
+            guard_raw.get("post_edit_diagnostics", gd.post_edit_diagnostics),
+        ),
+        read_diff_dedup=_coerce_like(
+            gd.read_diff_dedup,
+            guard_raw.get("read_diff_dedup", gd.read_diff_dedup),
+        ),
     )
     orchestrate = _pick(raw.get("orchestrate") or {}, OrchestratePolicy)
     store = _pick(raw.get("store") or {}, StorePolicy)
