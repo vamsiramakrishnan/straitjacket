@@ -46,6 +46,7 @@ from ctx.read_delta import (
     SessionReadLedger,
     _default_redaction,
     _pos_one,
+    is_secret_or_internal_rel,
     safe_session_id,
     safe_workspace_rel,
 )
@@ -60,6 +61,9 @@ MAX_CALLER_POSITIONS = 8
 MAX_DIAGNOSTICS_PER_CALLER = 4
 MAX_CALLER_SCAN_FILES = 256
 MAX_CALLER_SCAN_FILE_BYTES = 512 * 1024
+MAX_CALLER_WALK_DIRS = 512
+MAX_CALLER_WALK_ENTRIES = 4096
+DEFAULT_CALLER_SCAN_TIMEOUT_S = 0.25
 
 _LANG_EXTENSIONS: dict[str, frozenset[str]] = {
     "python": frozenset({".py", ".pyi"}),
@@ -939,6 +943,43 @@ def collect_pre_edit_lsp_callers(
     ]
 
 
+def _root_gitignore_matcher(root: Path):
+    """Best-effort matcher for root ``.gitignore`` rules without spawning git."""
+    gi = root / ".gitignore"
+    if not gi.is_file() or gi.is_symlink():
+        return None
+    try:
+        if gi.stat().st_size > 256 * 1024:
+            return None
+        lines = [
+            ln.strip()
+            for ln in gi.read_text(encoding="utf-8", errors="replace").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+    except OSError:
+        return None
+    if not lines:
+        return None
+    try:
+        import pathspec
+
+        try:
+            spec = pathspec.PathSpec.from_lines("gitignore", lines)
+        except KeyError:
+            spec = pathspec.PathSpec.from_lines("gitwildmatch", lines)
+        return lambda rel: spec.match_file(rel) or spec.match_file(rel + "/")
+    except Exception:
+        from ctx import pathglob
+
+        pats = [p for p in lines if not p.startswith("!")]
+        return lambda rel: any(
+            pathglob.matches(rel, p)
+            or (p.endswith("/") and pathglob.matches(rel, p.rstrip("/")))
+            or (p.endswith("/**") and pathglob.matches(rel, p.removesuffix("/**")))
+            for p in pats
+        )
+
+
 def find_removed_symbol_callers(
     ws: Any,
     rel: str,
@@ -946,14 +987,18 @@ def find_removed_symbol_callers(
     *,
     exclude_paths: Sequence[str] | None = None,
     max_files: int = MAX_CALLER_FILES,
+    max_elapsed_s: float = DEFAULT_CALLER_SCAN_TIMEOUT_S,
 ) -> list[dict[str, Any]]:
     """Bounded same-language workspace scan for files referencing removed/renamed symbols.
 
-    Respects workspace confinement, ignore policy, secret-path rules, and refuses
-    symlinks. Candidate files are validated by the language server inside
-    ``caller_diagnostics`` so textual hits without real semantic errors emit
-    zero diagnostics.
+    Respects workspace confinement, ignore policy (pruning ``.ctxignore`` and
+    ``.gitignore`` directories before descending), secret-path rules, refuses
+    symlinks, and enforces hard directory, entry, file, and elapsed-time limits
+    so large trees never stall edit hooks. Candidate files are validated by the
+    language server inside ``caller_diagnostics`` so textual hits without real
+    semantic errors emit zero diagnostics.
     """
+    import time
     from ctx.skeleton import language_for
 
     valid_names = sorted(
@@ -963,7 +1008,7 @@ def find_removed_symbol_callers(
             if isinstance(n, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n.strip())
         }
     )
-    if not valid_names or max_files <= 0:
+    if not valid_names or max_files <= 0 or max_elapsed_s <= 0:
         return []
 
     lang = language_for(rel)
@@ -981,29 +1026,58 @@ def find_removed_symbol_callers(
         excluded.update(str(p) for p in exclude_paths)
 
     root = Path(ws.root).resolve()
+    respect_gi = getattr(getattr(getattr(ws, "config", None), "workspace", None), "respect_gitignore", True)
+    gi_match = _root_gitignore_matcher(root) if respect_gi else None
+    deadline = time.monotonic() + float(max_elapsed_s)
     found: list[dict[str, Any]] = []
+    dirs_visited = 0
+    entries_visited = 0
     scanned = 0
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(
-            d
-            for d in dirnames
-            if d not in _SKIP_SCAN_DIRS
-            and not d.startswith(".")
-            and not (Path(dirpath) / d).is_symlink()
-        )
+        if dirs_visited >= MAX_CALLER_WALK_DIRS or time.monotonic() >= deadline:
+            return found
+        dirs_visited += 1
+        cur_dir = Path(dirpath)
+        try:
+            dir_rel = "" if cur_dir == root else cur_dir.relative_to(root).as_posix()
+        except ValueError:
+            dirnames[:] = []
+            continue
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in _SKIP_SCAN_DIRS or d.startswith("."):
+                continue
+            if (cur_dir / d).is_symlink():
+                continue
+            sub_rel = f"{dir_rel}/{d}" if dir_rel else d
+            if (
+                is_secret_or_internal_rel(sub_rel)
+                or ws.is_ignored(sub_rel)
+                or (gi_match is not None and gi_match(sub_rel))
+            ):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
         for fname in sorted(filenames):
-            if scanned >= MAX_CALLER_SCAN_FILES or len(found) >= max_files:
+            entries_visited += 1
+            if (
+                entries_visited > MAX_CALLER_WALK_ENTRIES
+                or scanned >= MAX_CALLER_SCAN_FILES
+                or len(found) >= max_files
+            ):
+                return found
+            if (entries_visited & 63) == 0 and time.monotonic() >= deadline:
                 return found
             if Path(fname).suffix.lower() not in exts:
                 continue
-            full = Path(dirpath) / fname
+            full = cur_dir / fname
             if full.is_symlink():
                 continue
-            try:
-                cand_rel = full.relative_to(root).as_posix()
-            except ValueError:
-                continue
+            cand_rel = f"{dir_rel}/{fname}" if dir_rel else fname
             if cand_rel in excluded:
+                continue
+            if gi_match is not None and gi_match(cand_rel):
                 continue
             safe_rel = safe_workspace_rel(root, cand_rel, ws=ws)
             if safe_rel is None or safe_rel in excluded:
@@ -1036,6 +1110,68 @@ def find_removed_symbol_callers(
             if sites:
                 found.append({"path": safe_rel, "sites": sites})
     return found
+
+
+def merge_removed_symbol_callers(
+    ws: Any,
+    rel: str,
+    removed_changes: Sequence[Mapping[str, Any]],
+    *,
+    captured_callers: Sequence[Mapping[str, Any]] | None = None,
+    exclude_paths: Sequence[str] | None = None,
+    max_files: int = MAX_CALLER_FILES,
+    scan_timeout_s: float = DEFAULT_CALLER_SCAN_TIMEOUT_S,
+) -> list[dict[str, Any]]:
+    """Preserve captured semantic callers first, filling remaining slots with bounded fallback."""
+    if not removed_changes or max_files <= 0 or _lsp_disabled():
+        return []
+
+    excluded = {rel}
+    if exclude_paths:
+        excluded.update(str(p) for p in exclude_paths)
+
+    captured_map: dict[str, set[int]] = {}
+    if captured_callers:
+        for entry in captured_callers:
+            if not isinstance(entry, Mapping):
+                continue
+            raw_p = entry.get("path")
+            if not isinstance(raw_p, str) or not raw_p:
+                continue
+            safe_p = safe_workspace_rel(ws.root, raw_p, ws=ws)
+            if safe_p is None or safe_p in excluded:
+                continue
+            captured_map.setdefault(safe_p, set()).update(
+                int(s)
+                for s in (entry.get("sites") or ())
+                if isinstance(s, int) and not isinstance(s, bool) and s > 0
+            )
+
+    primary = [
+        {"path": p, "sites": sorted(sites)[:8]}
+        for p, sites in sorted(captured_map.items())[:max_files]
+    ]
+    remaining_slots = max_files - len(primary)
+    if remaining_slots <= 0 or scan_timeout_s <= 0:
+        return primary
+
+    removed_names = [
+        str(ch["id"]).rsplit(".", 1)[-1]
+        for ch in removed_changes
+        if ch.get("id")
+    ]
+    if not removed_names:
+        return primary
+
+    discovered = find_removed_symbol_callers(
+        ws,
+        rel,
+        removed_names,
+        exclude_paths=sorted(excluded | set(captured_map.keys())),
+        max_files=remaining_slots,
+        max_elapsed_s=scan_timeout_s,
+    )
+    return primary + discovered[:remaining_slots]
 
 
 def check_caller_impact(
@@ -1847,7 +1983,7 @@ def consume_post_edit(
         )
         after_syms = extract_public_symbols(after_text, rel)
         signature_changes = diff_public_signatures(before_syms, after_syms)
-        if signature_changes:
+        if signature_changes and not _lsp_disabled() and lsp_timeout > 0:
             positions = [
                 ch["afterPos"]
                 for ch in signature_changes
@@ -1856,39 +1992,22 @@ def consume_post_edit(
             removed_changes = [
                 ch for ch in signature_changes if ch.get("afterPos") is None
             ]
-            extra_map: dict[str, set[int]] = {}
+            captured_entries: list[Mapping[str, Any]] = []
             if removed_changes and resolved_baseline.symbol_callers:
                 for ch in removed_changes:
                     sym_id = str(ch.get("id") or "")
                     for entry in resolved_baseline.symbol_callers.get(sym_id, ()):
-                        if not isinstance(entry, Mapping):
-                            continue
-                        p = entry.get("path")
-                        if isinstance(p, str) and p:
-                            extra_map.setdefault(p, set()).update(
-                                int(s)
-                                for s in (entry.get("sites") or ())
-                                if isinstance(s, int) and not isinstance(s, bool) and s > 0
-                            )
-            if removed_changes and len(extra_map) < MAX_CALLER_FILES:
-                removed_names = [
-                    str(ch["id"]).rsplit(".", 1)[-1]
-                    for ch in removed_changes
-                    if ch.get("id")
-                ]
-                for entry in find_removed_symbol_callers(
-                    workspace,
-                    rel,
-                    removed_names,
-                    exclude_paths=list(changed_paths) if changed_paths is not None else [rel],
-                    max_files=MAX_CALLER_FILES,
-                ):
-                    p = entry["path"]
-                    extra_map.setdefault(p, set()).update(entry.get("sites") or ())
-            extra_callers = [
-                {"path": p, "sites": sorted(sites)[:8]}
-                for p, sites in sorted(extra_map.items())[:MAX_CALLER_FILES]
-            ]
+                        if isinstance(entry, Mapping):
+                            captured_entries.append(entry)
+            extra_callers = merge_removed_symbol_callers(
+                workspace,
+                rel,
+                removed_changes,
+                captured_callers=captured_entries,
+                exclude_paths=list(changed_paths) if changed_paths is not None else [rel],
+                max_files=MAX_CALLER_FILES,
+                scan_timeout_s=min(DEFAULT_CALLER_SCAN_TIMEOUT_S, float(lsp_timeout)),
+            )
             if positions or extra_callers:
                 caller_impact = check_caller_impact(
                     workspace,
@@ -1967,6 +2086,7 @@ __all__ = [
     "lsp_snapshot_from_report",
     "make_lsp_diagnostic_provider",
     "merge_diagnostic_deltas",
+    "merge_removed_symbol_callers",
     "post_edit_lsp_diagnostics",
     "warm_cached_lsp_diagnostics",
 ]

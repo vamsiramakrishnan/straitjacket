@@ -519,9 +519,9 @@ def _apply_edit_plan(ws: Workspace, plan: dict[str, Any], *, attempt_key: str | 
         compute_diff_and_summary,
         diff_public_signatures,
         extract_public_symbols,
-        find_removed_symbol_callers,
         make_lsp_diagnostic_provider,
         merge_diagnostic_deltas,
+        merge_removed_symbol_callers,
         warm_cached_lsp_diagnostics,
     )
     from ctx.post_edit_diagnostics import (
@@ -763,31 +763,17 @@ def _apply_edit_plan(ws: Workspace, plan: dict[str, Any], *, attempt_key: str | 
                         if isinstance(ch.get("afterPos"), list)
                         and len(ch["afterPos"]) == 2
                     ]
-                    extra_map: dict[str, set[int]] = {}
-                    for entry in pre_edit_removed_callers.get(item.rel, ()):
-                        p = entry.get("path")
-                        if isinstance(p, str) and p:
-                            extra_map.setdefault(p, set()).update(
-                                int(s) for s in (entry.get("sites") or ()) if isinstance(s, int) and s > 0
-                            )
-                    removed_names = [
-                        str(ch["id"]).rsplit(".", 1)[-1]
-                        for ch in sig_changes
-                        if ch.get("afterPos") is None and ch.get("id")
+                    removed_changes = [
+                        ch for ch in sig_changes if ch.get("afterPos") is None
                     ]
-                    if removed_names and len(extra_map) < 8:
-                        for entry in find_removed_symbol_callers(
-                            ws,
-                            item.rel,
-                            removed_names,
-                            exclude_paths=changed_paths,
-                        ):
-                            p = entry["path"]
-                            extra_map.setdefault(p, set()).update(entry.get("sites") or ())
-                    extra_callers = [
-                        {"path": p, "sites": sorted(sites)[:8]}
-                        for p, sites in sorted(extra_map.items())[:8]
-                    ]
+                    extra_callers = merge_removed_symbol_callers(
+                        ws,
+                        item.rel,
+                        removed_changes,
+                        captured_callers=pre_edit_removed_callers.get(item.rel),
+                        exclude_paths=changed_paths,
+                        scan_timeout_s=min(0.25, remaining),
+                    )
                     if positions or extra_callers:
                         impacts = check_caller_impact(
                             ws,

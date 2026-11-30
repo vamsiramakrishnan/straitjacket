@@ -1120,4 +1120,85 @@ def test_warm_lsp_caller_impact_survives_didchange_push_and_symbol_removal(
     assert receipt["callerImpact"][0]["introducedCount"] == 1
 
 
+def test_captured_semantic_callers_preserved_ahead_of_textual_fallback(
+    state_home, workspace_dir, monkeypatch
+):
+    """Regression (Codex PR #77 #1): captured semantic caller `z_caller.py` must
+    never be evicted by lexicographically earlier unrelated `a0.py`..`a7.py` matches."""
+    from ctx.edit_delta import merge_removed_symbol_callers
+
+    monkeypatch.delenv("CTX_LSP", raising=False)
+    (workspace_dir / "mod.py").write_text("def hello():\n    return 1\n", encoding="utf-8")
+    (workspace_dir / "z_caller.py").write_text("from mod import hello\nhello()\n", encoding="utf-8")
+    for i in range(8):
+        (workspace_dir / f"a{i}.py").write_text(f"# unrelated hello mention {i}\n", encoding="utf-8")
+
+    ws = make_ws(workspace_dir)
+    merged = merge_removed_symbol_callers(
+        ws,
+        "mod.py",
+        [{"id": "hello", "change": "removed", "afterPos": None}],
+        captured_callers=[{"path": "z_caller.py", "sites": [2]}],
+        max_files=8,
+    )
+    paths = [row["path"] for row in merged]
+    assert len(paths) == 8
+    assert paths[0] == "z_caller.py"
+    assert "z_caller.py" in paths
+
+
+def test_fallback_scan_prunes_ignored_directories_and_skips_when_lsp_disabled(
+    state_home, workspace_dir, monkeypatch
+):
+    """Regression (Codex PR #77 #2): fallback scan prunes gitignored directories
+    before descending and never runs when CTX_LSP=off."""
+    import os
+    from ctx import edit_delta
+
+    (workspace_dir / ".gitignore").write_text("generated/\n", encoding="utf-8")
+    (workspace_dir / ".ctxignore").write_text("vendor_gen/\n", encoding="utf-8")
+    (workspace_dir / "mod.py").write_text("def hello():\n    return 1\n", encoding="utf-8")
+    for root_ignored in ("generated", "vendor_gen"):
+        ign_dir = workspace_dir / root_ignored
+        ign_dir.mkdir()
+        for i in range(20):
+            sub = ign_dir / f"pkg_{i:02d}"
+            sub.mkdir()
+            (sub / "gen.py").write_text("hello()\n", encoding="utf-8")
+    (workspace_dir / "z_real.py").write_text("from mod import hello\nhello()\n", encoding="utf-8")
+
+    ws = make_ws(workspace_dir)
+    visited_dirs: list[str] = []
+    real_walk = os.walk
+
+    def spy_walk(top, *args, **kwargs):
+        for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
+            visited_dirs.append(Path(dirpath).name)
+            yield dirpath, dirnames, filenames
+
+    monkeypatch.setattr(os, "walk", spy_walk)
+    found = edit_delta.find_removed_symbol_callers(ws, "mod.py", ["hello"], max_files=8)
+    assert [row["path"] for row in found] == ["z_real.py"]
+    assert "generated" not in visited_dirs
+    assert "vendor_gen" not in visited_dirs
+    assert not any(name.startswith("pkg_") for name in visited_dirs)
+
+    # When CTX_LSP=off, consume_post_edit must never call find_removed_symbol_callers.
+    monkeypatch.setenv("CTX_LSP", "off")
+    called = False
+
+    def fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        return []
+
+    monkeypatch.setattr(edit_delta, "find_removed_symbol_callers", fail_if_called)
+    capture_pre_edit(ws.root, "mod.py", session_id="s-lsp-off", ws=ws)
+    (workspace_dir / "mod.py").write_text("def greet():\n    return 1\n", encoding="utf-8")
+    res = consume_post_edit(ws.root, "mod.py", session_id="s-lsp-off", ws=ws)
+    assert res is not None
+    assert called is False
+
+
+
 
