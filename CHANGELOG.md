@@ -6,6 +6,40 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-11-30 (PyPI release)
+
+Bumps the package version above the historical 0.44.0 PyPI release so plain
+`uv tool install 'ctx-harness[full]'` and `pip install 'ctx-harness[full]'`
+resolve the latest release with no version pin.
+
+- **Frictionless Packaging & `[full]` Meta-Extra** (`pyproject.toml`):
+  - Added `ast-grep-cli>=0.30` to `[code]` so `ast.rewrite.preview` and
+    `ast.rewrite.apply` work out of the box via pure Python wheels with no npm.
+  - Added `[full]` meta-extra (`code,map,fast,image,scip`) while keeping
+    `semgrep` out of the shared Python environment to avoid OpenTelemetry
+    dependency conflicts.
+- **User-Global Setup & Git-Clean Repo Installs** (`ctx.global_setup`, `ctx setup --global`, `ctx setup --git-exclude`):
+  - `ctx setup --global` installs user-global Antigravity hooks
+    (`~/.gemini/config/hooks.json`), global MCP config
+    (`~/.gemini/antigravity-cli/mcp_config.json`), statusLine, global
+    `ctx-harness` skill (`~/.gemini/skills/ctx-harness/SKILL.md`), and
+    private-ledger defaults (`~/.config/ctx/config.toml`).
+  - `ctx setup --git-exclude` idempotently adds ctx-harness repo files to
+    `.git/info/exclude` so external repositories stay `git status`-clean.
+- **Unified Companion Tool Installer** (`ctx.tools_install`, `ctx tools status`, `ctx tools install`):
+  - Detects repository languages (`--auto`) or installs `--all`, `--lsp`,
+    `--scip`, `--semgrep` (isolated `uv tool` / `pipx` env), and `--ast-grep`,
+    printing a unified status table.
+- **Private Ledgers via Config** (`ctx.sessiondir`, `ctx.installer`):
+  - Added `[store] ledgers = "private" | "repo"` support in `ctx.toml` and
+    `~/.config/ctx/config.toml` (written by `ctx setup --global`), eliminating
+    the need to export `CTX_PRIVATE_LEDGERS_ALL=1` in shell profiles.
+- **Antigravity Cloud VM Detection** (`ctx.hosts`, `ctx.installer`):
+  - `ctx wrap detect` and `ctx doctor --antigravity` now detect Antigravity
+    Cloud VMs (`/opt/antigravity` or `~/.gemini/skills`), clearly distinguishing
+    native hook mode (`agy` CLI) from Cloud VM skill+sidecar mode, and surface
+    companion tool (`ast-grep`/`semgrep`) and global hook status.
+
 ## [0.7.0] - 2026-11-29 (PyPI release)
 
 Install this release with `python -m pip install 'ctx-harness==0.7.0'`.

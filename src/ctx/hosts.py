@@ -493,6 +493,21 @@ def _self_hosted_path(spec: HostSpec) -> str | None:
         return None
 
 
+def antigravity_cloud_vm_path(env: dict[str, str] | None = None) -> str | None:
+    """Detect an Antigravity Cloud VM / skill+sidecar environment when no
+    native ``agy`` CLI binary is on PATH.
+
+    Checks ``/opt/antigravity`` first, then ``~/.gemini/skills``.
+    """
+    if Path("/opt/antigravity").is_dir():
+        return "/opt/antigravity"
+    home = (env or os.environ).get("HOME") or os.path.expanduser("~")
+    skills_dir = Path(home) / ".gemini" / "skills"
+    if skills_dir.is_dir():
+        return str(skills_dir)
+    return None
+
+
 def detect(
     spec: HostSpec,
     *,
@@ -507,6 +522,7 @@ def detect(
     ``probe_version`` runs the CLI to capture a version string (off by default;
     it is I/O and non-deterministic, wanted only for the human-facing table)."""
     path = None
+    cloud_vm = False
     for cand in spec.cli_bins:
         path = which(cand)
         if path:
@@ -522,10 +538,20 @@ def detect(
         # developer's own installed SDK leak into every test that builds a
         # synthetic host list.
         path = _self_hosted_path(spec)
+    if path is None and spec.name == "antigravity" and which is shutil.which:
+        # Antigravity Cloud VMs run without a local `agy` CLI binary, using
+        # global skills + sidecar mode instead of native CLI hooks.
+        vm_path = antigravity_cloud_vm_path(env)
+        if vm_path is not None:
+            path = vm_path
+            cloud_vm = True
     installed = path is not None
     model = model_for(spec, env)
     price = price_for(model, workspace_root=workspace_root)
-    version = _probe_version(path, spec.version_argv) if (installed and probe_version) else None
+    if cloud_vm:
+        version = "cloud-vm (skill+sidecar)"
+    else:
+        version = _probe_version(path, spec.version_argv) if (installed and probe_version) else None
     return DetectedHost(
         spec=spec,
         installed=installed,

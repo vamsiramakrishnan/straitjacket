@@ -49,6 +49,7 @@ GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         "You run these",
         (
             ("setup", "detect, configure, and verify your coding agents — one command"),
+            ("tools", "inspect and install companion CLI tools (ast-grep, semgrep, LSPs, SCIP)"),
             ("doctor", "check it is working: hooks, storage, which agents are set up"),
             ("gain", "see what it has kept out of your context, and what that saved"),
         ),

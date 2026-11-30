@@ -319,6 +319,7 @@ _COMMANDS: dict[str, tuple[str, str, bool]] = {
     "task": ("hosts", "cmd_task", True),
     "relay": ("hosts", "cmd_relay", True),
     "setup": ("hosts", "cmd_setup", False),
+    "tools": ("tools", "cmd_tools", False),
     "replay": ("history", "cmd_replay", False),
     "wrap": ("hosts", "cmd_wrap", False),
     "agent": ("hosts", "cmd_agent", True),
@@ -555,6 +556,35 @@ def _build_parser():
         help="after setup, defer the capabilities this repo does not use and "
              "compile each configured host's minimal config (ctx prune --apply)",
     )
+    p_setup.add_argument(
+        "--global", dest="global_install", action="store_true",
+        help="install user-global hooks, MCP config, statusLine, private-ledger default, and skill",
+    )
+    p_setup.add_argument(
+        "--git-exclude", action="store_true",
+        help="add ctx-harness repo files to .git/info/exclude so git status stays clean",
+    )
+    p_setup.add_argument(
+        "--dry-run", action="store_true",
+        help="preview --global changes without writing files",
+    )
+
+    p_tools = sub.add_parser(
+        "tools", prog="ctx tools",
+        help="inspect and install companion CLI tools (ast-grep, semgrep, LSPs, SCIP)",
+    )
+    tools_sub = p_tools.add_subparsers(dest="tools_action")
+    tools_sub.add_parser("status", help="show installed/missing status for companion tools")
+    p_tools_inst = tools_sub.add_parser(
+        "install", help="install companion tools (isolated semgrep, ast-grep wheel, LSPs, SCIP)",
+    )
+    p_tools_inst.add_argument("--all", action="store_true", help="install all supported tools")
+    p_tools_inst.add_argument("--auto", action="store_true", help="detect repo languages and install matching tools (default)")
+    p_tools_inst.add_argument("--lsp", action="store_true", help="install matching LSP servers")
+    p_tools_inst.add_argument("--scip", action="store_true", help="install matching SCIP indexers")
+    p_tools_inst.add_argument("--semgrep", action="store_true", help="install semgrep in an isolated uv/pipx tool env")
+    p_tools_inst.add_argument("--ast-grep", action="store_true", help="install ast-grep CLI via pure Python wheel")
+    p_tools_inst.add_argument("--dry-run", action="store_true", help="print install commands without executing them")
 
     p_run = sub.add_parser("run", help="execute a command with birth-time capture")
     p_run.add_argument("--focus", help="deterministic evidence-selection query")

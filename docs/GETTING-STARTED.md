@@ -40,19 +40,18 @@ unacceptable.
 
 ## Install
 
-Pin this release explicitly. Python package indexes rank 0.44.0 above 0.7.0.
-
 ```bash
-python -m pip install 'ctx-harness==0.7.0'
+uv tool install 'ctx-harness[full]'
+ctx setup --global && ctx tools install --auto
 ctx --version
 ```
 
-Isolated installations also work:
+Or install into a Python environment directly:
 
 ```bash
-pipx install 'ctx-harness==0.7.0'
-# or
-uv tool install 'ctx-harness==0.7.0'
+python -m pip install 'ctx-harness[full]'
+# or with pipx:
+pipx install 'ctx-harness[full]'
 ```
 
 For development:

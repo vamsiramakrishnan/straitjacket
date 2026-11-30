@@ -61,16 +61,22 @@ code = ["jedi>=0.20", "tree-sitter>=0.25", "tree-sitter-python>=0.25",
         "tree-sitter-java>=0.23", "tree-sitter-kotlin>=1.1", "tree-sitter-lua>=0.5",
         "tree-sitter-php>=0.24", "tree-sitter-ruby>=0.23", "tree-sitter-scala>=0.26",
         "tree-sitter-bash>=0.25", "tree-sitter-swift>=0.7",
-        "ast-grep-py>=0.45"]
+        "ast-grep-py>=0.45", "ast-grep-cli>=0.30"]
 # The vendored scip_pb2 is generated with protoc 3.20 so it remains compatible
 # with the protobuf 5.x+ runtimes exercised in CI and does not force upgrades
 # that conflict with Google client libraries. A
 # mismatched/absent runtime raises on import and the ingester degrades to
 # None — SCIP is skipped, never an error.
 scip = ["protobuf>=5.26"]
+# Meta-extra that installs every wheel-backed capability (code, map, fast,
+# image, scip) without pulling semgrep into the shared Python environment.
+# Install semgrep in an isolated tool env via `ctx tools install --semgrep`.
+full = ["ctx-harness[code,map,fast,image,scip]"]
 # Semantic/taint plan operators (docs/EVIDENCE-PLANS.md P3). Invoked
 # hermetically (local rules, --metrics=off, no registry fetch); absence is
-# a declared skip, never an error.
+# a declared skip, never an error. Prefer `ctx tools install --semgrep`
+# (isolated `uv tool` / `pipx` env) over `[sem]` to avoid OpenTelemetry
+# version conflicts in shared Python environments.
 sem = ["semgrep>=1.60"]
 # `ctx agent`: ctx as the host on the Claude Agent SDK (drives the same
 # `claude` binary `ctx wrap claude` does). Its dependency tree (mcp, anyio,

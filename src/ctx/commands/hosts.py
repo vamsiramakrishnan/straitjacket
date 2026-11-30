@@ -213,6 +213,13 @@ def cmd_setup(ns) -> int:
             file=sys.stderr,
         )
         return 2
+    if getattr(ns, "global_install", False):
+        from ctx.global_setup import install_global
+
+        for line in install_global(dry_run=bool(getattr(ns, "dry_run", False))):
+            print(line)
+        return 0
+
     root = resolve_workspace(ns.workspace).root
     preview = bool(getattr(ns, "preview", False))
     apply = bool(getattr(ns, "apply", False))
@@ -274,6 +281,12 @@ def cmd_setup(ns) -> int:
             print(f"ctx setup: {exc}", file=sys.stderr)
             return 2
     code = wrap_setup(root, hosts or None, force_all=bool(ns.all), force_repair=bool(ns.repair), apply_config=apply)
+    if code == 0 and getattr(ns, "git_exclude", False):
+        from ctx.global_setup import apply_git_exclude
+
+        msg = apply_git_exclude(root)
+        if msg:
+            print(msg)
     if code == 0 and getattr(ns, "prune", False):
         # Bound before bloat, at the moment the harness is installed: the
         # same rule `ctx surface trim` recommends, made the default here.

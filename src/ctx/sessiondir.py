@@ -79,42 +79,91 @@ def _is_private(name: str) -> bool:
     return name.startswith(("reflex.json.", "guard-policy-cache.json."))
 
 
+def global_config_path() -> str:
+    """User-global ctx config path (``$XDG_CONFIG_HOME/ctx/config.toml`` or
+    ``~/.config/ctx/config.toml``)."""
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return os.path.join(xdg, "ctx", "config.toml")
+    return os.path.join(os.path.expanduser("~"), ".config", "ctx", "config.toml")
+
+
+def _read_store_ledgers_setting(path: str) -> str | None:
+    """Fast, stdlib-only reader for ``[store] ledgers = "private"|"repo"``."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            in_store = False
+            for raw in fh:
+                line = raw.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    in_store = line[1:-1].strip() == "store"
+                    continue
+                if in_store and "=" in line:
+                    key, val = line.split("=", 1)
+                    if key.strip() == "ledgers":
+                        cleaned = val.strip().strip('"').strip("'").strip().lower()
+                        if cleaned in ("private", "repo"):
+                            return cleaned
+    except OSError:
+        return None
+    return None
+
+
+def ledger_mode_reason(workspace_root) -> tuple[bool, str]:
+    """Return ``(is_private, human_reason)`` for ``workspace_root``."""
+    env_val = os.environ.get("CTX_PRIVATE_LEDGERS_ALL", "").strip().lower()
+    if env_val in ("1", "true", "yes", "on"):
+        return True, "private (CTX_PRIVATE_LEDGERS_ALL=1 — worktree stays git-clean)"
+    if env_val in ("0", "false", "no", "off"):
+        return False, "repo-local (CTX_PRIVATE_LEDGERS_ALL=0)"
+    raw = os.environ.get("CTX_PRIVATE_LEDGER_PREFIXES", "")
+    if raw and workspace_root:
+        ws = str(workspace_root)
+        ws_real = ""
+        for entry in raw.split(os.pathsep):
+            prefix = entry.strip()
+            if not prefix:
+                continue
+            norm = prefix.rstrip(os.sep) or os.sep
+            sep_prefix = norm if norm.endswith(os.sep) else norm + os.sep
+            if ws == norm or ws.startswith(sep_prefix):
+                return True, "private (CTX_PRIVATE_LEDGER_PREFIXES — worktree stays git-clean)"
+            if not ws_real:
+                try:
+                    ws_real = os.path.realpath(ws)
+                except OSError:
+                    ws_real = ws
+            if ws_real == norm or ws_real.startswith(sep_prefix):
+                return True, "private (CTX_PRIVATE_LEDGER_PREFIXES — worktree stays git-clean)"
+    if workspace_root:
+        ws_cfg = os.path.join(str(workspace_root), "ctx.toml")
+        ws_mode = _read_store_ledgers_setting(ws_cfg)
+        if ws_mode == "private":
+            return True, "private (ctx.toml [store] ledgers = \"private\" — worktree stays git-clean)"
+        if ws_mode == "repo":
+            return False, "repo-local (ctx.toml [store] ledgers = \"repo\")"
+    g_cfg = global_config_path()
+    g_mode = _read_store_ledgers_setting(g_cfg)
+    if g_mode == "private":
+        return True, f"private ({g_cfg} — worktree stays git-clean)"
+    if g_mode == "repo":
+        return False, f"repo-local ({g_cfg})"
+    return False, "repo-local (set [store] ledgers = \"private\" or run ctx setup --global)"
+
+
 def _force_private_all(workspace_root) -> bool:
     """True when all ledgers for ``workspace_root`` must stay outside the
     repository (e.g. read-only, shared, or snapshot-retaining filesystems).
 
-    Controlled by two generic environment variables:
-    - ``CTX_PRIVATE_LEDGERS_ALL`` (``1`` / ``true`` / ``yes``): route every
-      ledger for every workspace under :func:`private_ledger_dir`.
-    - ``CTX_PRIVATE_LEDGER_PREFIXES`` (``os.pathsep``-separated prefixes):
-      route every ledger for workspaces whose path or ``realpath`` sits under
-      one of the configured directory prefixes.
+    Controlled by:
+    - ``CTX_PRIVATE_LEDGERS_ALL`` (``1``/``true``/``yes``/``on`` or ``0``/``false``/``no``/``off``)
+    - ``CTX_PRIVATE_LEDGER_PREFIXES`` (``os.pathsep``-separated prefixes)
+    - ``[store] ledgers = "private"`` in ``ctx.toml`` or ``~/.config/ctx/config.toml``
     """
-    if os.environ.get("CTX_PRIVATE_LEDGERS_ALL", "").strip().lower() in ("1", "true", "yes"):
-        return True
-    raw = os.environ.get("CTX_PRIVATE_LEDGER_PREFIXES", "")
-    if not raw:
-        return False
-    ws = str(workspace_root)
-    if not ws:
-        return False
-    ws_real = ""
-    for entry in raw.split(os.pathsep):
-        prefix = entry.strip()
-        if not prefix:
-            continue
-        norm = prefix.rstrip(os.sep) or os.sep
-        sep_prefix = norm if norm.endswith(os.sep) else norm + os.sep
-        if ws == norm or ws.startswith(sep_prefix):
-            return True
-        if not ws_real:
-            try:
-                ws_real = os.path.realpath(ws)
-            except OSError:
-                ws_real = ws
-        if ws_real == norm or ws_real.startswith(sep_prefix):
-            return True
-    return False
+    is_private, _ = ledger_mode_reason(workspace_root)
+    return is_private
 
 
 def session_reads_dir(workspace_root, *parts: str) -> str:

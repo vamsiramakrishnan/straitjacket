@@ -1097,15 +1097,18 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
             ws_detail += "; warning: [store] backend='local' disables cross-worktree CAS sharing"
     check("workspace resolved", True, ws_detail)
 
-    priv_all = os.environ.get("CTX_PRIVATE_LEDGERS_ALL", "").strip().lower() in ("1", "true", "yes", "on")
-    priv_prefixes = os.environ.get("CTX_PRIVATE_LEDGER_PREFIXES", "").strip()
-    if priv_all:
-        ledger_detail = "private (CTX_PRIVATE_LEDGERS_ALL=1 — worktree stays git-clean)"
-    elif priv_prefixes:
-        ledger_detail = f"hybrid (CTX_PRIVATE_LEDGER_PREFIXES={priv_prefixes}; others in .ctx-session-reads/)"
-    else:
-        ledger_detail = "workspace-local (.ctx-session-reads/ with .gitignore)"
+    from ctx.sessiondir import ledger_mode_reason
+
+    priv_all, ledger_detail = ledger_mode_reason(ws.root)
     check("session ledgers", True, ledger_detail)
+
+    ast_grep_bin = shutil.which("ast-grep") or shutil.which("sg")
+    semgrep_bin = shutil.which("semgrep")
+    tool_parts = [
+        f"ast-grep={'ok' if ast_grep_bin else 'missing (ctx tools install --ast-grep)'}",
+        f"semgrep={'ok' if semgrep_bin else 'missing (ctx tools install --semgrep)'}",
+    ]
+    check("companion tools", True, "; ".join(tool_parts))
 
     try:
         import math
@@ -1306,6 +1309,23 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
             "no duplicate installation",
             not dup,
             "plugin and standalone skill are both installed — remove one (SPEC §4.3)" if dup else "",
+        )
+        from ctx.hosts import antigravity_cloud_vm_path
+
+        agy_bin = shutil.which("agy") or shutil.which("antigravity")
+        vm_path = antigravity_cloud_vm_path()
+        if agy_bin:
+            mode_detail = f"native hook mode ({agy_bin})"
+        elif vm_path:
+            mode_detail = f"cloud-vm skill+sidecar mode ({vm_path})"
+        else:
+            mode_detail = "not detected (install agy CLI or run ctx setup --global)"
+        check("antigravity mode", True, mode_detail)
+        global_hooks = Path.home() / ".gemini" / "config" / "hooks.json"
+        check(
+            "global hooks",
+            True,
+            str(global_hooks) if global_hooks.is_file() else "not installed (run: ctx setup --global)",
         )
 
     # What `ctx setup` actually wrote. Until now doctor never opened
