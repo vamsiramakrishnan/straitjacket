@@ -6,6 +6,65 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-29 (PyPI release)
+
+Install this release with `python -m pip install 'ctx-harness==0.7.0'`.
+Python version ordering places the previously published 0.44.0 above 0.7.0.
+
+- **Smart LSP & Diff-Only Edit Plane** (`ctx.lsp`, `ctx.lsp_service`, `ctx.lsp_edits`,
+  `ctx.post_edit_diagnostics`, `ctx.edit_delta`, `ctx.read_delta`,
+  `ctx.edit_transactions`, `ctx.mcp_edits`, `ctx.hook`, `ctx.config`,
+  `evals/edit_diff_plane.py`):
+  - **Incremental UTF-16 LSP sync & minimal-hunk refactor plans**: reused language
+    servers advertising `textDocumentSync == 2` receive minimal reverse-ordered
+    UTF-16 ranged `textDocument/didChange` deltas (with `O(N)` common prefix/suffix
+    trimming and bounded worst-case work on repetitive large files) and targeted
+    `workspace/didChangeWatchedFiles` refreshes for `changed_paths`; LSP rename and
+    code-action edit plans emit per-hunk minimal spans instead of whole-file
+    replacements, with strict LSP 3.17 CRLF/CR/LF line splitting.
+  - **Line-shift diagnostic deltas & 1-hop caller impact**: `PreToolUse` snapshots
+    bounded file baselines, public symbol signatures, and warm-only cached LSP
+    diagnostics without cold-spawning; `PostToolUse` and `ctx edit --apply` emit
+    only newly introduced or resolved diagnostics (suppressing shifted pre-existing
+    noise and emitting 0 bytes on clean edits), warm cold LSP brokers asynchronously
+    in the background with zombie-free reaping, preserve pre-`didChange` caller
+    diagnostic baselines across cross-file push notifications, and run 1-hop caller
+    impact checks whenever public symbols change signature or are removed/renamed.
+  - **Lossless diff-since-last-read**: per-session `SessionReadLedger` projects
+    overlapping re-reads of edited files as unified diffs with refreshed
+    `L<start>:<end>@<anchor>` handles and `ctx get blob:<id> --lines` recovery
+    pointers (or concise unchanged pointers for byte-identical re-reads), deferring
+    ledger commits until delivery is confirmed so budget-rejected or paginated reads
+    never mark unseen lines as seen.
+  - **Supersession-aware rescue & checkpoint diff pinning** (`ctx.rescue`,
+    `ctx.checkpoint`): `ctx rescue` compacts superseded native edit tool calls
+    (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `replace_file_content`,
+    `apply_patch`) and stale `Read` snapshots into frozen lossless epochs carrying
+    diff summaries and retrieval handles while keeping the latest post-edit state
+    verbatim; `ctx checkpoint` pins `edit_diffs` summaries across compaction.
+  - **Config & deterministic replay evaluation**: new `[guard]` toggles
+    `post_edit_diagnostics` and `read_diff_dedup` (default `true`, with
+    `CTX_POST_EDIT_DIAGNOSTICS` / `CTX_READ_DIFF_DEDUP` env overrides) and
+    model-free deterministic replay benchmark (`evals/edit_diff_plane.py` +
+    `evals/edit-diff-plane-2026-11-29.json`).
+- **Unified multi-worktree CAS context plane & confinement hardening**
+  (`ctx.workspace`, `ctx.store`, `ctx.codeindex`, `ctx.facts`, `ctx.scip_index`,
+  `ctx.sessiondir`, `ctx.proxywindow`, `ctx.capsule`, `ctx.mcp`, `ctx.sdk`,
+  `ctx.statusline`, `ctx.commands.*`):
+  - Linked git worktrees derive one shared `workspace_id` from git commondir for
+    cross-worktree immutable CAS handle resolution while keeping mutable indexes
+    worktree-scoped, `codeindex` lock-safe, and `ctx.toml` discovery bounded at the
+    nearest `.git`.
+  - Confinement hardening across `ctx compress`, `ctx mcp` (`--workspace` /
+    `--lock-workspace`), `ctx pack @`, `ctx_edit` (`.git/**` denied), LSP secret
+    and symlink exclusions, multi-hop intra-workspace symlinks, capsule manifest
+    validation, bearer-token redaction in `ctx init`, `CTX_PRIVATE_LEDGERS_ALL=1`
+    ledger redirection, and fail-open `CTX_WINDOW_FILE` telemetry.
+  - CLI, MCP, and Python SDK upgrades: MCP `ToolAnnotations` (preserving resident
+    prefix at 912 tokens), `ctx doctor --json` / `ctx gain --json`, non-blocking
+    `--help` fast paths, `CtxError` hierarchy, top-level SDK exports
+    (`ToolSession`, `CommandResult`), and sidecar-first documentation positioning.
+
 ## [0.6.1] - 2026-11-28 (PyPI release)
 
 Install this release with `python -m pip install 'ctx-harness==0.6.1'`.
