@@ -515,11 +515,13 @@ def _apply_edit_plan(ws: Workspace, plan: dict[str, Any], *, attempt_key: str | 
     # owns freshness evidence; this transaction owns write ordering.
     from ctx.edit_delta import (
         check_caller_impact,
+        collect_pre_edit_lsp_callers,
         compute_diff_and_summary,
         diff_public_signatures,
         extract_public_symbols,
         make_lsp_diagnostic_provider,
         merge_diagnostic_deltas,
+        merge_removed_symbol_callers,
         warm_cached_lsp_diagnostics,
     )
     from ctx.post_edit_diagnostics import (
@@ -535,8 +537,11 @@ def _apply_edit_plan(ws: Workspace, plan: dict[str, Any], *, attempt_key: str | 
     before_texts: dict[str, str] = {}
     before_builtins: dict[str, DiagnosticSnapshot] = {}
     before_symbols: dict[str, list[dict[str, Any]]] = {}
+    pre_edit_removed_callers: dict[str, list[dict[str, Any]]] = {}
+    lsp_enabled_pre = os.environ.get("CTX_LSP", "").lower() not in {"off", "0", "false"}
     for item in prepared:
         b_text = item.before.decode("utf-8", "replace")
+        a_text = item.after.decode("utf-8", "replace")
         before_texts[item.rel] = b_text
         b_sha = _sha(item.before).removeprefix("sha256:")
         warm_lsp = warm_cached_lsp_diagnostics(
@@ -549,6 +554,34 @@ def _apply_edit_plan(ws: Workspace, plan: dict[str, Any], *, attempt_key: str | 
             item.rel, item.before
         )
         before_symbols[item.rel] = extract_public_symbols(b_text, item.rel)
+        if lsp_enabled_pre and before_symbols[item.rel]:
+            try:
+                planned_b = builtin_syntax_snapshot_from_bytes(item.rel, item.after)
+                planned_syntax_err = planned_b.available and any(
+                    str(d.severity).lower() == "error" for d in planned_b.diagnostics
+                )
+                if not planned_syntax_err:
+                    planned_after_syms = extract_public_symbols(a_text, item.rel)
+                    planned_changes = diff_public_signatures(
+                        before_symbols[item.rel], planned_after_syms
+                    )
+                    removed_positions = [
+                        ch["beforePos"]
+                        for ch in planned_changes
+                        if ch.get("afterPos") is None
+                        and isinstance(ch.get("beforePos"), list)
+                        and len(ch["beforePos"]) == 2
+                    ]
+                    if removed_positions:
+                        pre_edit_removed_callers[item.rel] = collect_pre_edit_lsp_callers(
+                            ws,
+                            item.rel,
+                            removed_positions,
+                            exclude_paths=[p.rel for p in prepared],
+                            timeout=0.35,
+                        )
+            except Exception:
+                pass
 
     staged: dict[str, Path] = {}
     committed: list[_PreparedFile] = []
@@ -730,11 +763,23 @@ def _apply_edit_plan(ws: Workspace, plan: dict[str, Any], *, attempt_key: str | 
                         if isinstance(ch.get("afterPos"), list)
                         and len(ch["afterPos"]) == 2
                     ]
-                    if positions:
+                    removed_changes = [
+                        ch for ch in sig_changes if ch.get("afterPos") is None
+                    ]
+                    extra_callers = merge_removed_symbol_callers(
+                        ws,
+                        item.rel,
+                        removed_changes,
+                        captured_callers=pre_edit_removed_callers.get(item.rel),
+                        exclude_paths=changed_paths,
+                        scan_timeout_s=min(0.25, remaining),
+                    )
+                    if positions or extra_callers:
                         impacts = check_caller_impact(
                             ws,
                             item.rel,
                             positions,
+                            extra_callers=extra_callers or None,
                             changed_paths=changed_paths,
                             warm_only=True,
                             timeout=min(1.5, remaining),

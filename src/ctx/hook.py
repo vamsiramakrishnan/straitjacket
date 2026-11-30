@@ -6360,6 +6360,20 @@ def _capture_pre_edit_baselines(
 
     session_id = _hook_session_id(payload)
     ws = resolve_workspace(workspace_root)
+    ti = payload.get("tool_input") or payload.get("toolInput")
+    old_hint: str | None = None
+    new_hint: str | None = None
+    if isinstance(ti, dict) and len(paths) == 1:
+        for k in ("old_string", "oldString", "TargetContent"):
+            v = ti.get(k)
+            if isinstance(v, str) and v:
+                old_hint = v
+                break
+        for k in ("new_string", "newString", "ReplacementContent", "content", "CodeContent"):
+            v = ti.get(k)
+            if isinstance(v, str):
+                new_hint = v
+                break
     store = Store(
         ws.workspace_id,
         retention_days=ws.config.store.retention_days,
@@ -6374,6 +6388,8 @@ def _capture_pre_edit_baselines(
                 store=store,
                 ws=ws,
                 lsp_timeout=0.25 if diag_on else 0.0,
+                old_text=old_hint,
+                new_text=new_hint,
             )
     finally:
         store.close()
@@ -6613,6 +6629,8 @@ def _try_read_delta(
         if not covered and int(entry.get("editCountSinceRead", 0)) <= 0:
             return None, False
 
+    import hashlib
+
     store = Store(
         ws.workspace_id,
         retention_days=ws.config.store.retention_days,
@@ -6627,11 +6645,29 @@ def _try_read_delta(
             start_line=start_line,
             end_line=eff_end,
             record_on_miss=not over_budget,
+            record_on_hit=False,
         )
     finally:
         store.close()
-    if res is None or not can_substitute:
-        return None, True
+
+    def _commit_read(blob_ref: str | None) -> None:
+        ledger.record_read(
+            rel,
+            sha256=hashlib.sha256(raw_bytes).hexdigest(),
+            blob_ref=blob_ref,
+            total_lines=len(disk_lines),
+            start_line=start_line,
+            end_line=eff_end,
+            ws=ws,
+        )
+
+    if res is None:
+        return None, not over_budget
+    if not can_substitute:
+        if not over_budget:
+            _commit_read(res.blob_ref)
+            return None, True
+        return None, False
 
     budget = threshold - max(0, reserve)
     if flavor == "claude-code" and f is not None and isinstance(tr, dict):
@@ -6644,7 +6680,11 @@ def _try_read_delta(
             ),
         )
         if _jsize(shaped) > budget:
-            return None, True
+            if not over_budget:
+                _commit_read(res.blob_ref)
+                return None, True
+            return None, False
+        _commit_read(res.blob_ref)
         if window is not None:
             _settle_window_charge(payload, ws_root, policy, res.rendered_bytes)
         _GATE_STATS["window"] = (shaped, None)
@@ -6653,7 +6693,11 @@ def _try_read_delta(
         return res.rendered, True
 
     if res.rendered_bytes > budget:
-        return None, True
+        if not over_budget:
+            _commit_read(res.blob_ref)
+            return None, True
+        return None, False
+    _commit_read(res.blob_ref)
     _GATE_STATS["decision"] = f"read_delta_{res.kind}"
     _GATE_STATS["handle"] = f"ctx get {res.blob_ref}"
     return res.rendered, True

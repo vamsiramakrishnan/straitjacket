@@ -1011,3 +1011,194 @@ def test_diagnostic_doc_and_format_additional_context_redact_interior_secrets_by
     assert format_additional_context("mod.py", delta, caller_with_secret, max_bytes=0) is None
 
 
+def test_warm_lsp_caller_impact_survives_didchange_push_and_symbol_removal(
+    state_home, workspace_dir, monkeypatch
+):
+    """End-to-end regression for Codex #2 (caller baseline preserved across
+    didChange push) and Codex #4 (removing/renaming a public symbol still
+    triggers 1-hop caller impact in both consume_post_edit and apply_edit_plan)."""
+    import sys
+    from ctx import lsp
+
+    fake = Path(__file__).parent / "fake_lsp_server.py"
+    monkeypatch.setenv("CTX_LSP_SERVERS", json.dumps({"python": [[sys.executable, str(fake)]]}))
+    monkeypatch.setenv("CTX_LSP_SETTLE_S", "0")
+    monkeypatch.setenv("CTX_LSP_IDLE_S", "2")
+    monkeypatch.setenv("CTX_TEST_LSP_BREAK_CALLERS", "1")
+    monkeypatch.delenv("CTX_LSP", raising=False)
+    monkeypatch.delenv("CTX_LSP_REUSE", raising=False)
+
+    mod = workspace_dir / "mod.py"
+    other = workspace_dir / "other.py"
+    initial_mod = "def hello():\n    return 1\n"
+    mod.write_text(initial_mod, encoding="utf-8")
+    other.write_text("from mod import hello\nhello()\n", encoding="utf-8")
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+
+    # Warm BOTH mod.py and other.py cleanly in the reused broker.
+    assert lsp.semantic_request(ws.root, "mod.py", "diagnostics", timeout=2)["answer"]["items"] == []
+    assert lsp.semantic_request(ws.root, "other.py", "diagnostics", timeout=2)["answer"]["items"] == []
+
+    # Part A (Codex #2): signature change via capture_pre_edit -> consume_post_edit.
+    # Step 2 pushes broken diagnostics to open other.py on didChange, yet Step 3
+    # must NOT suppress it as pre-existing.
+    capture_pre_edit(ws.root, "mod.py", session_id="s-c2", store=store, ws=ws)
+    mod.write_text("def hello(required_arg):\n    return required_arg  # BREAK_CALLERS\n", encoding="utf-8")
+    res_sig = consume_post_edit(ws.root, "mod.py", session_id="s-c2", store=store, ws=ws)
+    assert res_sig is not None
+    assert len(res_sig.caller_impact) == 1
+    assert res_sig.caller_impact[0]["path"] == "other.py"
+    assert res_sig.caller_impact[0]["baselineAvailable"] is True
+    assert res_sig.caller_impact[0]["introducedCount"] == 1
+    assert res_sig.additional_context is not None
+    assert "caller impact (1 file(s))" in res_sig.additional_context
+
+    # Restore clean state for Part B.
+    mod.write_text(initial_mod, encoding="utf-8")
+    assert lsp.semantic_request(ws.root, "mod.py", "diagnostics", timeout=2, changed_paths=["mod.py"])["answer"]["items"] == []
+    assert lsp.semantic_request(ws.root, "other.py", "diagnostics", timeout=2)["answer"]["items"] == []
+
+    # Part B (Codex #4 - consume_post_edit): delete/rename `def hello()` -> `def greet()`
+    # so `afterPos` is None; caller impact on `other.py` must STILL be detected!
+    capture_pre_edit(
+        ws.root,
+        "mod.py",
+        session_id="s-c4",
+        store=store,
+        ws=ws,
+        old_text="def hello():",
+        new_text="def greet():",
+    )
+    mod.write_text("def greet():\n    return 1  # BREAK_CALLERS\n", encoding="utf-8")
+    res_ren = consume_post_edit(ws.root, "mod.py", session_id="s-c4", store=store, ws=ws)
+    assert res_ren is not None
+    assert any(ch["change"] == "removed" and ch["afterPos"] is None for ch in res_ren.signature_changes)
+    assert len(res_ren.caller_impact) == 1
+    assert res_ren.caller_impact[0]["path"] == "other.py"
+    assert res_ren.caller_impact[0]["introducedCount"] == 1
+
+    # Restore clean state for Part C (also test consume_post_edit WITHOUT old/new hints!).
+    mod.write_text(initial_mod, encoding="utf-8")
+    assert lsp.semantic_request(ws.root, "mod.py", "diagnostics", timeout=2, changed_paths=["mod.py"])["answer"]["items"] == []
+    assert lsp.semantic_request(ws.root, "other.py", "diagnostics", timeout=2)["answer"]["items"] == []
+
+    capture_pre_edit(ws.root, "mod.py", session_id="s-c4-nohint", store=store, ws=ws)
+    mod.write_text("# BREAK_CALLERS\ndef completely_different():\n    return 2\n", encoding="utf-8")
+    res_del = consume_post_edit(ws.root, "mod.py", session_id="s-c4-nohint", store=store, ws=ws)
+    assert res_del is not None
+    assert len(res_del.caller_impact) == 1
+    assert res_del.caller_impact[0]["path"] == "other.py"
+    assert res_del.caller_impact[0]["introducedCount"] == 1
+
+    # Restore clean state for Part D (Codex #4 - edit_transactions.apply_edit_plan).
+    mod.write_text(initial_mod, encoding="utf-8")
+    assert lsp.semantic_request(ws.root, "mod.py", "diagnostics", timeout=2, changed_paths=["mod.py"])["answer"]["items"] == []
+    assert lsp.semantic_request(ws.root, "other.py", "diagnostics", timeout=2)["answer"]["items"] == []
+
+    mod_lines = initial_mod.splitlines()
+    span = anchors.format_span(1, 2, anchors.anchor(mod_lines[0:2]))
+    plan = create_edit_plan(
+        ws,
+        store,
+        {
+            "schema": REQUEST_SCHEMA,
+            "edits": [
+                {
+                    "path": "mod.py",
+                    "span": span,
+                    "replacement": "def renamed_fn():\n    return 1  # BREAK_CALLERS\n",
+                }
+            ],
+        },
+    )
+    receipt = apply_edit_plan(ws, plan)
+    assert receipt["outcome"] == "applied"
+    assert len(receipt["callerImpact"]) == 1
+    assert receipt["callerImpact"][0]["path"] == "other.py"
+    assert receipt["callerImpact"][0]["introducedCount"] == 1
+
+
+def test_captured_semantic_callers_preserved_ahead_of_textual_fallback(
+    state_home, workspace_dir, monkeypatch
+):
+    """Regression (Codex PR #77 #1): captured semantic caller `z_caller.py` must
+    never be evicted by lexicographically earlier unrelated `a0.py`..`a7.py` matches."""
+    from ctx.edit_delta import merge_removed_symbol_callers
+
+    monkeypatch.delenv("CTX_LSP", raising=False)
+    (workspace_dir / "mod.py").write_text("def hello():\n    return 1\n", encoding="utf-8")
+    (workspace_dir / "z_caller.py").write_text("from mod import hello\nhello()\n", encoding="utf-8")
+    for i in range(8):
+        (workspace_dir / f"a{i}.py").write_text(f"# unrelated hello mention {i}\n", encoding="utf-8")
+
+    ws = make_ws(workspace_dir)
+    merged = merge_removed_symbol_callers(
+        ws,
+        "mod.py",
+        [{"id": "hello", "change": "removed", "afterPos": None}],
+        captured_callers=[{"path": "z_caller.py", "sites": [2]}],
+        max_files=8,
+    )
+    paths = [row["path"] for row in merged]
+    assert len(paths) == 8
+    assert paths[0] == "z_caller.py"
+    assert "z_caller.py" in paths
+
+
+def test_fallback_scan_prunes_ignored_directories_and_skips_when_lsp_disabled(
+    state_home, workspace_dir, monkeypatch
+):
+    """Regression (Codex PR #77 #2): fallback scan prunes gitignored directories
+    before descending and never runs when CTX_LSP=off."""
+    import os
+    from ctx import edit_delta
+
+    (workspace_dir / ".gitignore").write_text("generated/\n", encoding="utf-8")
+    (workspace_dir / ".ctxignore").write_text("vendor_gen/\n", encoding="utf-8")
+    (workspace_dir / "mod.py").write_text("def hello():\n    return 1\n", encoding="utf-8")
+    for root_ignored in ("generated", "vendor_gen"):
+        ign_dir = workspace_dir / root_ignored
+        ign_dir.mkdir()
+        for i in range(20):
+            sub = ign_dir / f"pkg_{i:02d}"
+            sub.mkdir()
+            (sub / "gen.py").write_text("hello()\n", encoding="utf-8")
+    (workspace_dir / "z_real.py").write_text("from mod import hello\nhello()\n", encoding="utf-8")
+
+    ws = make_ws(workspace_dir)
+    visited_dirs: list[str] = []
+    real_walk = os.walk
+
+    def spy_walk(top, *args, **kwargs):
+        for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
+            visited_dirs.append(Path(dirpath).name)
+            yield dirpath, dirnames, filenames
+
+    monkeypatch.setattr(os, "walk", spy_walk)
+    found = edit_delta.find_removed_symbol_callers(ws, "mod.py", ["hello"], max_files=8)
+    assert [row["path"] for row in found] == ["z_real.py"]
+    assert "generated" not in visited_dirs
+    assert "vendor_gen" not in visited_dirs
+    assert not any(name.startswith("pkg_") for name in visited_dirs)
+
+    # When CTX_LSP=off, consume_post_edit must never call find_removed_symbol_callers.
+    monkeypatch.setenv("CTX_LSP", "off")
+    called = False
+
+    def fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        return []
+
+    monkeypatch.setattr(edit_delta, "find_removed_symbol_callers", fail_if_called)
+    capture_pre_edit(ws.root, "mod.py", session_id="s-lsp-off", ws=ws)
+    (workspace_dir / "mod.py").write_text("def greet():\n    return 1\n", encoding="utf-8")
+    res = consume_post_edit(ws.root, "mod.py", session_id="s-lsp-off", ws=ws)
+    assert res is not None
+    assert called is False
+
+
+
+

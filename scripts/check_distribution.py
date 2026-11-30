@@ -48,6 +48,8 @@ REQUIRED_FILES = {
     "ctx/toolviews.py",
     "ctx/toolrepair.py",
     "ctx/mcp_edits.py",
+    "ctx/edit_delta.py",
+    "ctx/read_delta.py",
     "ctx/commands/semantic.py",
     "ctx/semantic/__init__.py",
     "ctx/semantic/contract.py",

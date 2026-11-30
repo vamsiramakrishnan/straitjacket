@@ -605,16 +605,18 @@ class SessionReadLedger:
         max_ratio: float = DEFAULT_MAX_RATIO,
         unchanged_min_bytes: int = DEFAULT_UNCHANGED_MIN_BYTES,
         record_on_miss: bool = True,
+        record_on_hit: bool = True,
     ) -> ReadDeltaResult | None:
         """Project an overlapping re-read as a lossless diff or unchanged pointer.
 
         Returns ``None`` when the file is unsafe/secret/oversized, was never
         previously read over the requested span, or when the rendered delta does
         not beat the raw slice by both ``max_ratio`` and ``min_savings_bytes``.
-        Updates the ledger whenever a delta/pointer is emitted or
-        ``record_on_miss`` is True (callers that may subsequently narrow the
-        emitted window should pass ``record_on_miss=False`` and record the
-        actual emitted span themselves).
+        Updates the ledger whenever a delta/pointer is emitted and
+        ``record_on_hit`` is True, or on a miss when ``record_on_miss`` is True
+        (callers that may subsequently reject or narrow the emitted window
+        should pass ``record_on_hit=False`` / ``record_on_miss=False`` and
+        record the actual delivered span themselves).
         """
         safe_rel = safe_workspace_rel(ws.root, rel, ws=ws)
         if safe_rel is None:
@@ -700,7 +702,7 @@ class SessionReadLedger:
                 if (
                     before_bytes is not None
                     and len(before_bytes) <= MAX_SNAPSHOT_BYTES
-                    and b"\x00" not in before_bytes[:8192]
+                    and before_bytes.find(b"\x00", 0, 8192) == -1
                 ):
                     try:
                         before_text = before_bytes.decode("utf-8")
@@ -765,7 +767,10 @@ class SessionReadLedger:
                                     rendered=rendered,
                                 )
 
-        if result is not None or record_on_miss:
+        should_record = (result is not None and record_on_hit) or (
+            result is None and record_on_miss
+        )
+        if should_record:
             self.record_read(
                 safe_rel,
                 sha256=current_sha,
@@ -791,6 +796,7 @@ def maybe_diff_read(
     max_ratio: float = DEFAULT_MAX_RATIO,
     unchanged_min_bytes: int = DEFAULT_UNCHANGED_MIN_BYTES,
     record_on_miss: bool = True,
+    record_on_hit: bool = True,
 ) -> ReadDeltaResult | None:
     """Convenience wrapper around :meth:`SessionReadLedger.maybe_diff_read`."""
     ledger = SessionReadLedger(ws.root, session_id=session_id, ws=ws)
@@ -805,6 +811,7 @@ def maybe_diff_read(
         max_ratio=max_ratio,
         unchanged_min_bytes=unchanged_min_bytes,
         record_on_miss=record_on_miss,
+        record_on_hit=record_on_hit,
     )
 
 

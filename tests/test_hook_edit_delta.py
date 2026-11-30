@@ -579,3 +579,114 @@ def test_read_diff_dedup_still_works_when_post_edit_diagnostics_is_false(ws):
     assert "diff since last read" in rendered
     assert "+    return x + 2500" in rendered
 
+
+def test_budget_rejected_read_delta_does_not_mark_unseen_lines_as_read(ws):
+    """Regression (Codex #1): when a read-delta passes maybe_diff_read savings
+    thresholds but is rejected by the hook's output budget, falling back to
+    _fit_read_window must record ONLY the delivered prefix so unseen lines
+    outside that prefix are never later withheld as 'unchanged since last read'."""
+    target = ws / "scattered.py"
+    lines = [f"item_{i:03d} = '" + ("a" * 32) + f"_{i:03d}'" for i in range(1, 301)]
+    before_text = "\n".join(lines) + "\n"
+    target.write_text(before_text, encoding="utf-8")
+
+    # 1. Start with generous budget so the entire 300-line file is seen.
+    (ws / "ctx.toml").write_text(
+        "version = 1\n"
+        "[budgets]\n"
+        "max_inline_bytes = 64000\n"
+        "max_inline_lines = 400\n"
+        "max_tool_output_bytes = 64000\n",
+        encoding="utf-8",
+    )
+    out1 = _run_hook(
+        "post",
+        {
+            "tool_name": "Read",
+            "cwd": str(ws),
+            "session_id": "s-budget-reject",
+            "tool_input": {"file_path": str(target), "offset": 1, "limit": 300},
+            "tool_response": _read_tr(target, before_text, start=1, total=300),
+        },
+    )
+    assert "updatedToolOutput" not in out1.get("hookSpecificOutput", {})
+
+    # 2. Make 10 scattered edits across the file (diff ~3.5 KB << 14 KB raw,
+    #    so maybe_diff_read produces a diff hit, yet > 1,200 byte tight budget!).
+    _run_hook(
+        "pre",
+        {
+            "tool_name": "Edit",
+            "cwd": str(ws),
+            "session_id": "s-budget-reject",
+            "tool_input": {"file_path": str(target)},
+        },
+    )
+    after_lines = list(lines)
+    for idx in range(15, 300, 30):
+        after_lines[idx] = f"item_{idx + 1:03d} = '" + ("B" * 32) + f"_{idx + 1:03d}'"
+    after_text = "\n".join(after_lines) + "\n"
+    target.write_text(after_text, encoding="utf-8")
+    _run_hook(
+        "post",
+        {
+            "tool_name": "Edit",
+            "cwd": str(ws),
+            "session_id": "s-budget-reject",
+            "tool_input": {"file_path": str(target)},
+            "tool_response": {"filePath": str(target)},
+        },
+    )
+
+    # 3. Tighten output budget so the rendered diff exceeds `budget` and falls
+    #    back to `_fit_read_window` delivering only a short prefix 1..K.
+    (ws / "ctx.toml").write_text(
+        "version = 1\n"
+        "[budgets]\n"
+        "max_inline_bytes = 1200\n"
+        "max_inline_lines = 300\n"
+        "max_tool_output_bytes = 1200\n",
+        encoding="utf-8",
+    )
+    out2 = _run_hook(
+        "post",
+        {
+            "tool_name": "Read",
+            "cwd": str(ws),
+            "session_id": "s-budget-reject",
+            "tool_input": {"file_path": str(target), "offset": 1, "limit": 300},
+            "tool_response": _read_tr(target, after_text, start=1, total=300),
+        },
+    )
+    uto2 = out2["hookSpecificOutput"]["updatedToolOutput"]
+    assert "diff since last read" not in uto2["file"]["content"]
+    delivered_prefix = uto2["file"]["numLines"]
+    assert 1 <= delivered_prefix < 100
+
+    # 4. Now read unseen edited lines AFTER the delivered prefix (e.g. lines 200..280)
+    #    with enough budget to see them — they MUST NOT be withheld as unchanged!
+    (ws / "ctx.toml").write_text(
+        "version = 1\n"
+        "[budgets]\n"
+        "max_inline_bytes = 64000\n"
+        "max_inline_lines = 400\n"
+        "max_tool_output_bytes = 64000\n",
+        encoding="utf-8",
+    )
+    tail_slice = "\n".join(after_lines[199:280]) + "\n"
+    out3 = _run_hook(
+        "post",
+        {
+            "tool_name": "Read",
+            "cwd": str(ws),
+            "session_id": "s-budget-reject",
+            "tool_input": {"file_path": str(target), "offset": 200, "limit": 81},
+            "tool_response": _read_tr(target, tail_slice, start=200, total=300),
+        },
+    )
+    uto3 = out3.get("hookSpecificOutput", {}).get("updatedToolOutput")
+    if uto3 is not None:
+        assert "unchanged since last read" not in uto3["file"]["content"]
+        assert "B" * 32 in uto3["file"]["content"]
+
+
