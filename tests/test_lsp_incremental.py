@@ -927,3 +927,110 @@ def test_ensure_warm_background_reaps_exited_brokers_no_zombies(state_home, tmp_
     assert zombies == [], f"leaked zombie child PIDs: {zombies} (spawned={spawned_pids})"
 
 
+def test_compute_incremental_changes_is_bounded_on_repetitive_large_documents():
+    """Regression (Codex #3): repetitive 10k-line documents must diff in linear time
+    rather than O(N^2) inside the serialized LSP broker."""
+    base_lines = ["x = 1\n"] * 10_000
+    old_text = "".join(base_lines)
+
+    # Case A: single edited line in the middle (trimmed to 1x1 by prefix/suffix strip)
+    mid_lines = list(base_lines)
+    mid_lines[5_000] = "x = 2\n"
+    new_mid = "".join(mid_lines)
+    t0 = time.monotonic()
+    changes_mid = lsp.compute_incremental_changes(old_text, new_mid)
+    dt_mid = time.monotonic() - t0
+    assert dt_mid < 0.5, f"repetitive 1-line edit took {dt_mid:.3f}s"
+    assert len(changes_mid) == 1
+    assert lsp.apply_incremental_changes(old_text, changes_mid) == new_mid
+
+    # Case B: two distant edits spanning > _INCREMENTAL_DIFF_CELL_CAP (falls back to 1 ranged edit)
+    wide_lines = list(base_lines)
+    wide_lines[10] = "x = 10\n"
+    wide_lines[9_990] = "x = 9990\n"
+    new_wide = "".join(wide_lines)
+    t1 = time.monotonic()
+    changes_wide = lsp.compute_incremental_changes(old_text, new_wide)
+    dt_wide = time.monotonic() - t1
+    assert dt_wide < 0.5, f"repetitive distant 2-line edit took {dt_wide:.3f}s"
+    assert len(changes_wide) == 1
+    assert lsp.apply_incremental_changes(old_text, changes_wide) == new_wide
+
+
+def test_caller_diagnostics_preserves_pre_edit_baseline_across_didchange_push(project, monkeypatch):
+    """Regression (Codex #2): when diagnostics on mod.py sends didChange and the
+    warm server immediately pushes broken diagnostics to open other.py, a follow-up
+    caller_diagnostics call must still see other.py's clean pre-edit baseline."""
+    ws, _ = project
+    monkeypatch.setenv("CTX_TEST_LSP_BREAK_CALLERS", "1")
+    monkeypatch.setenv("CTX_TEST_LSP_CALLER_DELAY_MS", "0")
+
+    # Warm BOTH mod.py and other.py cleanly before edit.
+    r_mod = lsp.semantic_request(ws.root, "mod.py", "diagnostics", timeout=2)
+    r_other = lsp.semantic_request(ws.root, "other.py", "diagnostics", timeout=2)
+    assert r_mod["answer"]["items"] == []
+    assert r_other["answer"]["items"] == []
+
+    # Edit mod.py so didChange immediately triggers a cross-file error push on other.py.
+    (ws.root / "mod.py").write_text("def hello(required_arg):\n    return required_arg  # BREAK_CALLERS\n")
+
+    # Step 2 (as in consume_post_edit): refresh diagnostics on mod.py first.
+    diag_after = lsp.semantic_request(
+        ws.root, "mod.py", "diagnostics", timeout=2, changed_paths=["mod.py"]
+    )
+    assert diag_after["answer"]["fresh"] is True
+
+    # Step 3: caller_diagnostics must STILL report clean `before` and broken `after`!
+    caller_res = lsp.semantic_request(
+        ws.root,
+        "mod.py",
+        "caller_diagnostics",
+        positions=[[1, 5]],
+        changed_paths=["mod.py"],
+        timeout=2,
+    )
+    callers = caller_res["answer"]["callers"]
+    assert len(callers) == 1
+    assert callers[0]["path"] == "other.py"
+    assert callers[0]["before"] is not None
+    assert callers[0]["before"]["items"] == []
+    assert len(callers[0]["after"]["items"]) == 1
+    assert "required_arg" in callers[0]["after"]["items"][0]["message"]
+
+
+def test_caller_diagnostics_extra_callers_checks_valid_and_drops_unsafe(project, monkeypatch):
+    """Regression (Codex #4): caller_diagnostics with empty positions + extra_callers
+    checks valid caller files while filtering out secrets, symlinks, and escapes."""
+    ws, _ = project
+    monkeypatch.setenv("CTX_TEST_LSP_BREAK_CALLERS", "1")
+    (ws.root / "secrets.py").write_text("hello()\n", encoding="utf-8")
+    link_other = ws.root / "link_other.py"
+    link_other.symlink_to(ws.root / "other.py")
+
+    lsp.semantic_request(ws.root, "mod.py", "diagnostics", timeout=2)
+    lsp.semantic_request(ws.root, "other.py", "diagnostics", timeout=2)
+    (ws.root / "mod.py").write_text("def greet():\n    return 1  # BREAK_CALLERS\n")
+    lsp.semantic_request(ws.root, "mod.py", "diagnostics", timeout=2, changed_paths=["mod.py"])
+
+    res = lsp.semantic_request(
+        ws.root,
+        "mod.py",
+        "caller_diagnostics",
+        positions=[],
+        extra_callers=[
+            {"path": "other.py", "sites": [2]},
+            {"path": "secrets.py", "sites": [1]},
+            {"path": "link_other.py", "sites": [2]},
+            {"path": "../outside.py", "sites": [1]},
+        ],
+        changed_paths=["mod.py"],
+        timeout=2,
+    )
+    callers = res["answer"]["callers"]
+    assert [c["path"] for c in callers] == ["other.py"]
+    assert callers[0]["sites"] == [2]
+    assert callers[0]["before"]["items"] == []
+    assert len(callers[0]["after"]["items"]) == 1
+
+
+

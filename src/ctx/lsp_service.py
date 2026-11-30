@@ -175,10 +175,18 @@ def dispatch(client: Client, request: dict) -> dict:
             'versions': {u: v for u, (v, _) in client.documents.items()},
         }
 
-    # Snapshot warm diagnostics before any refresh when inspecting caller regressions.
+    # Snapshot warm diagnostics before any refresh so multi-file didChange
+    # refreshes and subsequent caller_diagnostics calls see clean pre-edit
+    # baselines rather than cross-file diagnostics pushed during didChange.
+    pre_refresh_cached = {
+        u: client.cached_diagnostic_report(u) for u in list(client.documents)
+    }
+    target_uri = resolved.as_uri()
+    prior_pre_change: dict[str, dict] = {}
     cached_before: dict[str, dict | None] = {}
     if operation == 'caller_diagnostics':
-        cached_before = {u: client.cached_diagnostic_report(u) for u in list(client.documents)}
+        prior_pre_change = client.pop_pre_change_caller_diagnostics(target_uri)
+        cached_before = pre_refresh_cached
 
     # Refresh documents already known to this server before answering a new query.
     changed_paths = _valid_changed_paths(request.get('changed_paths'))
@@ -196,15 +204,20 @@ def dispatch(client: Client, request: dict) -> dict:
     for open_uri in refresh_uris:
         opened = _rel_of(open_uri, client.root)
         if opened and not _is_excluded(ws, opened) and (client.root / opened).is_file():
-            client.open(opened, language_for(opened) or '')
+            client.open(opened, language_for(opened) or '', pre_snapshot=pre_refresh_cached)
         else:
             client.notify('textDocument/didClose', {'textDocument': {'uri': open_uri}})
             del client.documents[open_uri]
             client.diagnostics.pop(open_uri, None)
             client._previous_diagnostics.pop(open_uri, None)
             client._diagnosed.discard(open_uri)
+            client.forget_document_snapshots(open_uri)
 
-    uri = client.open(rel, language_for(rel) or '')
+    uri = client.open(rel, language_for(rel) or '', pre_snapshot=pre_refresh_cached)
+    if operation == 'caller_diagnostics':
+        # Discard any snapshot created by this caller_diagnostics refresh itself;
+        # cached_before already holds the pre-refresh baseline for this call.
+        client.pop_pre_change_caller_diagnostics(uri)
     line, col = request.get('line', 1), request.get('col', 1)
     if type(line) is not int or type(col) is not int or line < 1 or col < 1:
         raise LspError('LSP positions must be positive integers')
@@ -217,6 +230,8 @@ def dispatch(client: Client, request: dict) -> dict:
     elif operation == 'diagnostics':
         answer = client.diagnostic_report(uri)
     elif operation == 'caller_diagnostics':
+        from ctx.read_delta import safe_workspace_rel
+
         raw_positions = request.get('positions')
         if raw_positions is None:
             positions = [[line, col]]
@@ -238,6 +253,10 @@ def dispatch(client: Client, request: dict) -> dict:
         max_files = request.get('max_files', 8)
         if type(max_files) is not int or not 1 <= max_files <= 32:
             raise LspError('caller_diagnostics max_files must be an integer between 1 and 32')
+
+        raw_extra = request.get('extra_callers')
+        if raw_extra is not None and not isinstance(raw_extra, list):
+            raise LspError('caller_diagnostics extra_callers must be a list')
 
         orig_timeout = client.timeout
         deadline = time.monotonic() + min(orig_timeout, 2.0)
@@ -275,6 +294,47 @@ def dispatch(client: Client, request: dict) -> dict:
                         caller_sites[other_rel] = set()
                     caller_sites[other_rel].add(int(loc['line']))
 
+            if raw_extra:
+                for entry in raw_extra[:32]:
+                    if isinstance(entry, str):
+                        cand_raw = entry
+                        cand_sites: list[int] = []
+                    elif isinstance(entry, dict) and isinstance(entry.get('path'), str):
+                        cand_raw = entry['path']
+                        raw_sites = entry.get('sites') or []
+                        cand_sites = (
+                            [s for s in raw_sites[:8] if type(s) is int and s > 0]
+                            if isinstance(raw_sites, list)
+                            else []
+                        )
+                    else:
+                        continue
+                    safe_rel = safe_workspace_rel(client.root, cand_raw, ws=ws)
+                    if safe_rel is None:
+                        continue
+                    cand_link = client.root / safe_rel
+                    if cand_link.is_symlink():
+                        continue
+                    try:
+                        other_path = ws.confine(safe_rel, must_exist=True)
+                    except WorkspaceError:
+                        continue
+                    other_real = ws.relativize(other_path)
+                    if other_real == rel_real or other_real != safe_rel:
+                        continue
+                    if other_real not in caller_sites:
+                        if len(caller_sites) >= max_files:
+                            continue
+                        if (
+                            _is_excluded(ws, safe_rel, other_real)
+                            or other_path.is_symlink()
+                            or not other_path.is_file()
+                            or other_path.stat().st_size > 2 * 1024 * 1024
+                        ):
+                            continue
+                        caller_sites[other_real] = set()
+                    caller_sites[other_real].update(cand_sites)
+
             for other_rel in sorted(caller_sites):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -282,7 +342,16 @@ def dispatch(client: Client, request: dict) -> dict:
                 client.timeout = max(0.05, remaining)
                 other_path = ws.confine(other_rel, must_exist=True)
                 other_uri = other_path.as_uri()
-                before_report = cached_before.get(other_uri)
+                before_report = prior_pre_change.get(other_uri)
+                if before_report is not None:
+                    try:
+                        disk_digest = hashlib.sha256(other_path.read_bytes()).hexdigest()
+                    except OSError:
+                        disk_digest = None
+                    if disk_digest is None or before_report.get('digest') != disk_digest:
+                        before_report = None
+                if before_report is None:
+                    before_report = cached_before.get(other_uri)
                 lang = language_for(other_rel) or ''
                 if other_uri in client.documents:
                     client.open(other_rel, lang, wait_settle=False, force_reopen=True)

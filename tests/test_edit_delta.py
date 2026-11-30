@@ -1011,3 +1011,113 @@ def test_diagnostic_doc_and_format_additional_context_redact_interior_secrets_by
     assert format_additional_context("mod.py", delta, caller_with_secret, max_bytes=0) is None
 
 
+def test_warm_lsp_caller_impact_survives_didchange_push_and_symbol_removal(
+    state_home, workspace_dir, monkeypatch
+):
+    """End-to-end regression for Codex #2 (caller baseline preserved across
+    didChange push) and Codex #4 (removing/renaming a public symbol still
+    triggers 1-hop caller impact in both consume_post_edit and apply_edit_plan)."""
+    import sys
+    from ctx import lsp
+
+    fake = Path(__file__).parent / "fake_lsp_server.py"
+    monkeypatch.setenv("CTX_LSP_SERVERS", json.dumps({"python": [[sys.executable, str(fake)]]}))
+    monkeypatch.setenv("CTX_LSP_SETTLE_S", "0")
+    monkeypatch.setenv("CTX_LSP_IDLE_S", "2")
+    monkeypatch.setenv("CTX_TEST_LSP_BREAK_CALLERS", "1")
+    monkeypatch.delenv("CTX_LSP", raising=False)
+    monkeypatch.delenv("CTX_LSP_REUSE", raising=False)
+
+    mod = workspace_dir / "mod.py"
+    other = workspace_dir / "other.py"
+    initial_mod = "def hello():\n    return 1\n"
+    mod.write_text(initial_mod, encoding="utf-8")
+    other.write_text("from mod import hello\nhello()\n", encoding="utf-8")
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+
+    # Warm BOTH mod.py and other.py cleanly in the reused broker.
+    assert lsp.semantic_request(ws.root, "mod.py", "diagnostics", timeout=2)["answer"]["items"] == []
+    assert lsp.semantic_request(ws.root, "other.py", "diagnostics", timeout=2)["answer"]["items"] == []
+
+    # Part A (Codex #2): signature change via capture_pre_edit -> consume_post_edit.
+    # Step 2 pushes broken diagnostics to open other.py on didChange, yet Step 3
+    # must NOT suppress it as pre-existing.
+    capture_pre_edit(ws.root, "mod.py", session_id="s-c2", store=store, ws=ws)
+    mod.write_text("def hello(required_arg):\n    return required_arg  # BREAK_CALLERS\n", encoding="utf-8")
+    res_sig = consume_post_edit(ws.root, "mod.py", session_id="s-c2", store=store, ws=ws)
+    assert res_sig is not None
+    assert len(res_sig.caller_impact) == 1
+    assert res_sig.caller_impact[0]["path"] == "other.py"
+    assert res_sig.caller_impact[0]["baselineAvailable"] is True
+    assert res_sig.caller_impact[0]["introducedCount"] == 1
+    assert res_sig.additional_context is not None
+    assert "caller impact (1 file(s))" in res_sig.additional_context
+
+    # Restore clean state for Part B.
+    mod.write_text(initial_mod, encoding="utf-8")
+    assert lsp.semantic_request(ws.root, "mod.py", "diagnostics", timeout=2, changed_paths=["mod.py"])["answer"]["items"] == []
+    assert lsp.semantic_request(ws.root, "other.py", "diagnostics", timeout=2)["answer"]["items"] == []
+
+    # Part B (Codex #4 - consume_post_edit): delete/rename `def hello()` -> `def greet()`
+    # so `afterPos` is None; caller impact on `other.py` must STILL be detected!
+    capture_pre_edit(
+        ws.root,
+        "mod.py",
+        session_id="s-c4",
+        store=store,
+        ws=ws,
+        old_text="def hello():",
+        new_text="def greet():",
+    )
+    mod.write_text("def greet():\n    return 1  # BREAK_CALLERS\n", encoding="utf-8")
+    res_ren = consume_post_edit(ws.root, "mod.py", session_id="s-c4", store=store, ws=ws)
+    assert res_ren is not None
+    assert any(ch["change"] == "removed" and ch["afterPos"] is None for ch in res_ren.signature_changes)
+    assert len(res_ren.caller_impact) == 1
+    assert res_ren.caller_impact[0]["path"] == "other.py"
+    assert res_ren.caller_impact[0]["introducedCount"] == 1
+
+    # Restore clean state for Part C (also test consume_post_edit WITHOUT old/new hints!).
+    mod.write_text(initial_mod, encoding="utf-8")
+    assert lsp.semantic_request(ws.root, "mod.py", "diagnostics", timeout=2, changed_paths=["mod.py"])["answer"]["items"] == []
+    assert lsp.semantic_request(ws.root, "other.py", "diagnostics", timeout=2)["answer"]["items"] == []
+
+    capture_pre_edit(ws.root, "mod.py", session_id="s-c4-nohint", store=store, ws=ws)
+    mod.write_text("# BREAK_CALLERS\ndef completely_different():\n    return 2\n", encoding="utf-8")
+    res_del = consume_post_edit(ws.root, "mod.py", session_id="s-c4-nohint", store=store, ws=ws)
+    assert res_del is not None
+    assert len(res_del.caller_impact) == 1
+    assert res_del.caller_impact[0]["path"] == "other.py"
+    assert res_del.caller_impact[0]["introducedCount"] == 1
+
+    # Restore clean state for Part D (Codex #4 - edit_transactions.apply_edit_plan).
+    mod.write_text(initial_mod, encoding="utf-8")
+    assert lsp.semantic_request(ws.root, "mod.py", "diagnostics", timeout=2, changed_paths=["mod.py"])["answer"]["items"] == []
+    assert lsp.semantic_request(ws.root, "other.py", "diagnostics", timeout=2)["answer"]["items"] == []
+
+    mod_lines = initial_mod.splitlines()
+    span = anchors.format_span(1, 2, anchors.anchor(mod_lines[0:2]))
+    plan = create_edit_plan(
+        ws,
+        store,
+        {
+            "schema": REQUEST_SCHEMA,
+            "edits": [
+                {
+                    "path": "mod.py",
+                    "span": span,
+                    "replacement": "def renamed_fn():\n    return 1  # BREAK_CALLERS\n",
+                }
+            ],
+        },
+    )
+    receipt = apply_edit_plan(ws, plan)
+    assert receipt["outcome"] == "applied"
+    assert len(receipt["callerImpact"]) == 1
+    assert receipt["callerImpact"][0]["path"] == "other.py"
+    assert receipt["callerImpact"][0]["introducedCount"] == 1
+
+
+

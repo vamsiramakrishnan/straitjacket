@@ -58,6 +58,33 @@ DEFAULT_MAX_CONTEXT_BYTES = 3072
 MAX_CALLER_FILES = 8
 MAX_CALLER_POSITIONS = 8
 MAX_DIAGNOSTICS_PER_CALLER = 4
+MAX_CALLER_SCAN_FILES = 256
+MAX_CALLER_SCAN_FILE_BYTES = 512 * 1024
+
+_LANG_EXTENSIONS: dict[str, frozenset[str]] = {
+    "python": frozenset({".py", ".pyi"}),
+    "typescript": frozenset({".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}),
+    "javascript": frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}),
+    "go": frozenset({".go"}),
+    "rust": frozenset({".rs"}),
+}
+_SKIP_SCAN_DIRS = frozenset({
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".ctx-session-reads",
+})
 
 _LSP_SEVERITY_MAP = {
     1: "error",
@@ -85,6 +112,7 @@ class PreEditBaseline:
     symbols: tuple[dict[str, Any], ...]
     builtin_snapshot: DiagnosticSnapshot | None
     lsp_snapshot: DiagnosticSnapshot | None
+    symbol_callers: dict[str, list[dict[str, Any]]] | None = None
 
 
 @dataclass(frozen=True)
@@ -833,18 +861,196 @@ def diff_public_signatures(
 
 
 # --------------------------------------------------------- 1-hop caller impact
+def collect_pre_edit_lsp_callers(
+    ws: Any,
+    rel: str,
+    positions: Sequence[Sequence[int]],
+    *,
+    exclude_paths: Sequence[str] | None = None,
+    timeout: float = 0.35,
+    max_files: int = MAX_CALLER_FILES,
+) -> list[dict[str, Any]]:
+    """Query warm-only LSP references BEFORE a symbol is removed or renamed.
+
+    Never cold-spawns an LSP server. Returns bounded, workspace-confined
+    ``[{"path": ..., "sites": [...]}]`` entries sorted deterministically.
+    """
+    if not positions or _lsp_disabled() or timeout <= 0:
+        return []
+    from ctx import lsp
+    import time
+
+    sr = getattr(lsp, "semantic_request", None)
+    if sr is None or not _lsp_has_slice1_or_mock():
+        return []
+
+    excluded = {rel}
+    if exclude_paths:
+        excluded.update(str(p) for p in exclude_paths)
+
+    sr_params, sr_has_varkw = _callable_params(sr)
+    deadline = time.monotonic() + float(timeout)
+    by_path: dict[str, set[int]] = {}
+    seen_pos: set[tuple[int, int]] = set()
+    for pos in positions:
+        if not isinstance(pos, (list, tuple)) or len(pos) < 2:
+            continue
+        ln, col = _pos_one(int(pos[0])), _pos_one(int(pos[1]))
+        if (ln, col) in seen_pos:
+            continue
+        seen_pos.add((ln, col))
+        if len(seen_pos) > MAX_CALLER_POSITIONS:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.02:
+            break
+        kwargs: dict[str, Any] = {
+            "line": ln,
+            "col": col,
+            "timeout": min(remaining, 0.25),
+        }
+        if "warm_only" in sr_params or sr_has_varkw:
+            kwargs["warm_only"] = True
+        try:
+            report = sr(Path(ws.root), rel, "references", **kwargs)
+        except Exception:
+            continue
+        if not isinstance(report, dict):
+            continue
+        sites = report.get("answer")
+        if not isinstance(sites, list):
+            continue
+        for row in sites:
+            if not isinstance(row, (list, tuple)) or len(row) < 2:
+                continue
+            cand_rel = safe_workspace_rel(ws.root, str(row[0]), ws=ws)
+            if cand_rel is None or cand_rel in excluded:
+                continue
+            if cand_rel not in by_path:
+                if len(by_path) >= max_files:
+                    continue
+                by_path[cand_rel] = set()
+            if isinstance(row[1], int) and not isinstance(row[1], bool) and row[1] > 0:
+                by_path[cand_rel].add(int(row[1]))
+
+    return [
+        {"path": p, "sites": sorted(lines)[:8]}
+        for p, lines in sorted(by_path.items())[:max_files]
+    ]
+
+
+def find_removed_symbol_callers(
+    ws: Any,
+    rel: str,
+    symbol_names: Sequence[str],
+    *,
+    exclude_paths: Sequence[str] | None = None,
+    max_files: int = MAX_CALLER_FILES,
+) -> list[dict[str, Any]]:
+    """Bounded same-language workspace scan for files referencing removed/renamed symbols.
+
+    Respects workspace confinement, ignore policy, secret-path rules, and refuses
+    symlinks. Candidate files are validated by the language server inside
+    ``caller_diagnostics`` so textual hits without real semantic errors emit
+    zero diagnostics.
+    """
+    from ctx.skeleton import language_for
+
+    valid_names = sorted(
+        {
+            n.strip()
+            for n in symbol_names
+            if isinstance(n, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n.strip())
+        }
+    )
+    if not valid_names or max_files <= 0:
+        return []
+
+    lang = language_for(rel)
+    if lang and lang in _LANG_EXTENSIONS:
+        exts = _LANG_EXTENSIONS[lang]
+    else:
+        suffix = Path(rel).suffix.lower()
+        exts = frozenset({suffix}) if suffix else frozenset()
+    if not exts:
+        return []
+
+    pattern = re.compile(r"\b(?:" + "|".join(re.escape(n) for n in valid_names) + r")\b")
+    excluded = {rel}
+    if exclude_paths:
+        excluded.update(str(p) for p in exclude_paths)
+
+    root = Path(ws.root).resolve()
+    found: list[dict[str, Any]] = []
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _SKIP_SCAN_DIRS
+            and not d.startswith(".")
+            and not (Path(dirpath) / d).is_symlink()
+        )
+        for fname in sorted(filenames):
+            if scanned >= MAX_CALLER_SCAN_FILES or len(found) >= max_files:
+                return found
+            if Path(fname).suffix.lower() not in exts:
+                continue
+            full = Path(dirpath) / fname
+            if full.is_symlink():
+                continue
+            try:
+                cand_rel = full.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if cand_rel in excluded:
+                continue
+            safe_rel = safe_workspace_rel(root, cand_rel, ws=ws)
+            if safe_rel is None or safe_rel in excluded:
+                continue
+            try:
+                st = full.stat()
+            except OSError:
+                continue
+            if st.st_size <= 0 or st.st_size > MAX_CALLER_SCAN_FILE_BYTES:
+                continue
+            scanned += 1
+            try:
+                data = full.read_bytes()
+            except OSError:
+                continue
+            if data.find(b"\x00", 0, 8192) != -1:
+                continue
+            try:
+                source_text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if not pattern.search(source_text):
+                continue
+            sites: list[int] = []
+            for idx, ln in enumerate(source_text.splitlines(), 1):
+                if pattern.search(ln):
+                    sites.append(idx)
+                    if len(sites) >= 8:
+                        break
+            if sites:
+                found.append({"path": safe_rel, "sites": sites})
+    return found
+
+
 def check_caller_impact(
     ws: Any,
     rel: str,
     positions: Sequence[Sequence[int]],
     *,
+    extra_callers: Sequence[Mapping[str, Any] | str] | None = None,
     changed_paths: Sequence[str] | None = None,
     warm_only: bool = True,
     timeout: float = 1.5,
     max_files: int = MAX_CALLER_FILES,
 ) -> tuple[dict[str, Any], ...]:
     """Query 1-hop callers for newly introduced/reported errors on changed exports."""
-    if not positions or _lsp_disabled():
+    if _lsp_disabled():
         return ()
     from ctx import lsp
 
@@ -864,13 +1070,43 @@ def check_caller_impact(
                 clean_positions.append([ln, col])
             if len(clean_positions) >= MAX_CALLER_POSITIONS:
                 break
-    if not clean_positions:
+
+    excluded = {rel}
+    if changed_paths:
+        excluded.update(str(p) for p in changed_paths)
+
+    clean_extras: list[dict[str, Any]] = []
+    seen_extra: set[str] = set()
+    if extra_callers:
+        for item in extra_callers:
+            if isinstance(item, str):
+                raw_p = item
+                raw_sites: Sequence[Any] = ()
+            elif isinstance(item, Mapping) and isinstance(item.get("path"), str):
+                raw_p = item["path"]
+                raw_sites = item.get("sites") or ()
+            else:
+                continue
+            safe_p = safe_workspace_rel(ws.root, raw_p, ws=ws)
+            if safe_p is None or safe_p in excluded or safe_p in seen_extra:
+                continue
+            seen_extra.add(safe_p)
+            sites = sorted(
+                {int(s) for s in raw_sites if isinstance(s, int) and not isinstance(s, bool) and s > 0}
+            )[:8]
+            clean_extras.append({"path": safe_p, "sites": sites})
+            if len(clean_extras) >= max_files:
+                break
+
+    if not clean_positions and not clean_extras:
         return ()
 
     sr_params, sr_has_varkw = _callable_params(sr)
     kwargs: dict[str, Any] = {"timeout": timeout}
     if "positions" in sr_params or sr_has_varkw:
         kwargs["positions"] = clean_positions
+    if clean_extras and ("extra_callers" in sr_params or sr_has_varkw):
+        kwargs["extra_callers"] = clean_extras
     if "max_files" in sr_params or sr_has_varkw:
         kwargs["max_files"] = int(max_files)
     if changed_paths is not None and ("changed_paths" in sr_params or sr_has_varkw):
@@ -887,10 +1123,6 @@ def check_caller_impact(
     answer = report.get("answer")
     if not isinstance(answer, dict) or not isinstance(answer.get("callers"), list):
         return ()
-
-    excluded = {rel}
-    if changed_paths:
-        excluded.update(str(p) for p in changed_paths)
 
     impacts: list[dict[str, Any]] = []
     for entry in answer["callers"]:
@@ -1218,6 +1450,8 @@ def capture_pre_edit(
     ws: Any = None,
     lsp_timeout: float = 0.25,
     persist: bool = True,
+    old_text: str | None = None,
+    new_text: str | None = None,
 ) -> PreEditBaseline | None:
     """Capture bounded pre-edit baseline facts for ``path``.
 
@@ -1299,6 +1533,51 @@ def capture_pre_edit(
         else None
     )
 
+    symbol_callers: dict[str, list[dict[str, Any]]] | None = None
+    if (
+        exists
+        and symbols
+        and lsp_snap is not None
+        and lsp_timeout > 0
+        and new_text is not None
+    ):
+        disappearing: list[dict[str, Any]] = []
+        for sym in symbols:
+            if not sym.get("public"):
+                continue
+            sym_name = str(sym.get("name") or "")
+            if not sym_name or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", sym_name):
+                continue
+            pat = re.compile(r"\b" + re.escape(sym_name) + r"\b")
+            if old_text is not None:
+                if pat.search(old_text) and not pat.search(new_text):
+                    disappearing.append(sym)
+            elif not pat.search(new_text):
+                disappearing.append(sym)
+            if len(disappearing) >= MAX_CALLER_POSITIONS:
+                break
+        if disappearing:
+            import time
+
+            captured: dict[str, list[dict[str, Any]]] = {}
+            deadline = time.monotonic() + min(0.25, float(lsp_timeout))
+            for sym in disappearing:
+                rem = deadline - time.monotonic()
+                if rem <= 0.02:
+                    break
+                pos = [int(sym.get("line", 1)), int(sym.get("col", 1))]
+                callers = collect_pre_edit_lsp_callers(
+                    workspace,
+                    rel,
+                    [pos],
+                    timeout=rem,
+                    max_files=MAX_CALLER_FILES,
+                )
+                if callers:
+                    captured[str(sym["id"])] = callers
+            if captured:
+                symbol_callers = captured
+
     baseline = PreEditBaseline(
         path=rel,
         exists=exists,
@@ -1310,6 +1589,7 @@ def capture_pre_edit(
         symbols=tuple(symbols),
         builtin_snapshot=builtin_snap,
         lsp_snapshot=lsp_snap,
+        symbol_callers=symbol_callers,
     )
 
     if persist:
@@ -1317,7 +1597,7 @@ def capture_pre_edit(
         state = _load_baseline_index(idx_path)
         seq = int(state.get("seq", 0)) + 1
         state["seq"] = seq
-        state["entries"][rel] = {
+        entry_doc: dict[str, Any] = {
             "path": rel,
             "exists": exists,
             "sha256": sha256_hex,
@@ -1330,6 +1610,9 @@ def capture_pre_edit(
             "lspDiagnostics": _snapshot_to_json(lsp_snap),
             "seq": seq,
         }
+        if symbol_callers:
+            entry_doc["symbolCallers"] = symbol_callers
+        state["entries"][rel] = entry_doc
         _save_baseline_index(workspace.root, idx_path, state)
 
     return baseline
@@ -1346,6 +1629,8 @@ def _pop_persisted_baseline(
     if not isinstance(entry, dict):
         return None
     _save_baseline_index(workspace_root, idx_path, state)
+    raw_callers = entry.get("symbolCallers")
+    symbol_callers = raw_callers if isinstance(raw_callers, dict) else None
     return PreEditBaseline(
         path=rel,
         exists=bool(entry.get("exists", False)),
@@ -1357,6 +1642,7 @@ def _pop_persisted_baseline(
         symbols=tuple(entry.get("symbols") or ()),
         builtin_snapshot=_snapshot_from_json(entry.get("builtinDiagnostics")),
         lsp_snapshot=_snapshot_from_json(entry.get("lspDiagnostics")),
+        symbol_callers=symbol_callers,
     )
 
 
@@ -1423,7 +1709,7 @@ def consume_post_edit(
     )
     before_bytes = _load_before_bytes(workspace.root, resolved_baseline, store)
     before_text: str | None = None
-    if before_bytes is not None and b"\x00" not in before_bytes[:8192]:
+    if before_bytes is not None and before_bytes.find(b"\x00", 0, 8192) == -1:
         try:
             before_text = before_bytes.decode("utf-8")
         except UnicodeDecodeError:
@@ -1441,7 +1727,7 @@ def consume_post_edit(
             if target.stat().st_size <= MAX_SNAPSHOT_BYTES:
                 after_bytes = target.read_bytes()
                 after_sha = hashlib.sha256(after_bytes).hexdigest()
-                if b"\x00" not in after_bytes[:8192]:
+                if after_bytes.find(b"\x00", 0, 8192) == -1:
                     try:
                         after_text = after_bytes.decode("utf-8")
                     except UnicodeDecodeError:
@@ -1567,11 +1853,48 @@ def consume_post_edit(
                 for ch in signature_changes
                 if isinstance(ch.get("afterPos"), list) and len(ch["afterPos"]) == 2
             ]
-            if positions:
+            removed_changes = [
+                ch for ch in signature_changes if ch.get("afterPos") is None
+            ]
+            extra_map: dict[str, set[int]] = {}
+            if removed_changes and resolved_baseline.symbol_callers:
+                for ch in removed_changes:
+                    sym_id = str(ch.get("id") or "")
+                    for entry in resolved_baseline.symbol_callers.get(sym_id, ()):
+                        if not isinstance(entry, Mapping):
+                            continue
+                        p = entry.get("path")
+                        if isinstance(p, str) and p:
+                            extra_map.setdefault(p, set()).update(
+                                int(s)
+                                for s in (entry.get("sites") or ())
+                                if isinstance(s, int) and not isinstance(s, bool) and s > 0
+                            )
+            if removed_changes and len(extra_map) < MAX_CALLER_FILES:
+                removed_names = [
+                    str(ch["id"]).rsplit(".", 1)[-1]
+                    for ch in removed_changes
+                    if ch.get("id")
+                ]
+                for entry in find_removed_symbol_callers(
+                    workspace,
+                    rel,
+                    removed_names,
+                    exclude_paths=list(changed_paths) if changed_paths is not None else [rel],
+                    max_files=MAX_CALLER_FILES,
+                ):
+                    p = entry["path"]
+                    extra_map.setdefault(p, set()).update(entry.get("sites") or ())
+            extra_callers = [
+                {"path": p, "sites": sorted(sites)[:8]}
+                for p, sites in sorted(extra_map.items())[:MAX_CALLER_FILES]
+            ]
+            if positions or extra_callers:
                 caller_impact = check_caller_impact(
                     workspace,
                     rel,
                     positions,
+                    extra_callers=extra_callers or None,
                     changed_paths=list(changed_paths) if changed_paths is not None else [rel],
                     warm_only=warm_only,
                     timeout=min(1.5, lsp_timeout),
@@ -1633,10 +1956,12 @@ __all__ = [
     "PreEditBaseline",
     "capture_pre_edit",
     "check_caller_impact",
+    "collect_pre_edit_lsp_callers",
     "compute_diff_and_summary",
     "consume_post_edit",
     "diff_public_signatures",
     "extract_public_symbols",
+    "find_removed_symbol_callers",
     "format_additional_context",
     "format_caller_impact",
     "lsp_snapshot_from_report",

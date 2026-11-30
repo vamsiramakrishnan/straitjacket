@@ -208,23 +208,62 @@ def _utf16_offset(text: str, position: dict[str, Any]) -> int:
     return base + len(content)
 
 
+_INCREMENTAL_DIFF_CELL_CAP = 250_000
+
+
 def compute_incremental_changes(old_text: str, new_text: str) -> list[dict[str, Any]]:
     """Compute minimal reverse-ordered LSP incremental contentChanges (UTF-16)."""
     if old_text == new_text:
         return []
     old_lines = lsp_splitlines(old_text, keepends=True)
     new_lines = lsp_splitlines(new_text, keepends=True)
-    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+
+    old_len = len(old_lines)
+    new_len = len(new_lines)
+    # Trim identical leading and trailing lines in O(N) before running
+    # SequenceMatcher so single edits in large repetitive files stay linear.
+    prefix = 0
+    min_len = min(old_len, new_len)
+    while prefix < min_len and old_lines[prefix] == new_lines[prefix]:
+        prefix += 1
+
+    suffix = 0
+    max_suffix = min_len - prefix
+    while (
+        suffix < max_suffix
+        and old_lines[old_len - 1 - suffix] == new_lines[new_len - 1 - suffix]
+    ):
+        suffix += 1
+
+    old_mid_end = old_len - suffix
+    new_mid_end = new_len - suffix
+    mid_old_len = old_mid_end - prefix
+    mid_new_len = new_mid_end - prefix
+
+    # Bound worst-case O(M*N) diffing on huge repetitive middle spans by
+    # emitting one exact ranged replacement covering the changed span.
+    if mid_old_len * mid_new_len > _INCREMENTAL_DIFF_CELL_CAP:
+        return [{
+            "range": {
+                "start": _line_boundary(old_lines, prefix),
+                "end": _line_boundary(old_lines, old_mid_end),
+            },
+            "text": "".join(new_lines[prefix:new_mid_end]),
+        }]
+
+    mid_old = old_lines[prefix:old_mid_end]
+    mid_new = new_lines[prefix:new_mid_end]
+    matcher = difflib.SequenceMatcher(None, mid_old, mid_new, autojunk=False)
     changes: list[dict[str, Any]] = []
     for tag, i1, i2, j1, j2 in reversed(matcher.get_opcodes()):
         if tag == "equal":
             continue
         changes.append({
             "range": {
-                "start": _line_boundary(old_lines, i1),
-                "end": _line_boundary(old_lines, i2),
+                "start": _line_boundary(old_lines, prefix + i1),
+                "end": _line_boundary(old_lines, prefix + i2),
             },
-            "text": "".join(new_lines[j1:j2]),
+            "text": "".join(mid_new[j1:j2]),
         })
     return changes
 
@@ -263,6 +302,7 @@ class Client:
         self.documents: dict[str, tuple[int, str]] = {}
         self.diagnostics: dict[str, dict] = {}
         self._previous_diagnostics: dict[str, dict] = {}
+        self._pre_change_caller_diagnostics: dict[str, dict[str, dict[str, Any]]] = {}
         self.capabilities: dict = {}
         self._document_seq = 0
         self._server_status: dict | None = None
@@ -469,6 +509,49 @@ class Client:
         raise LspError(f"{method}: no answer from {self.argv[0]} within {budget:g}s")
 
     # ------------------------------------------------------------- documents
+    def _snapshot_other_diagnostics(
+        self,
+        edited_uri: str,
+        pre_snapshot: dict[str, dict[str, Any] | None] | None = None,
+    ) -> None:
+        snap: dict[str, dict[str, Any]] = {}
+        if pre_snapshot is not None:
+            for other_uri, report in pre_snapshot.items():
+                if other_uri == edited_uri or report is None:
+                    continue
+                snap[other_uri] = {
+                    "items": list(report.get("items", [])),
+                    "version": report.get("version"),
+                    "digest": report.get("digest"),
+                    "cached": True,
+                }
+        else:
+            for other_uri in list(self.documents):
+                if other_uri == edited_uri:
+                    continue
+                report = self.cached_diagnostic_report(other_uri)
+                if report is not None:
+                    snap[other_uri] = {
+                        "items": list(report.get("items", [])),
+                        "version": report.get("version"),
+                        "digest": report.get("digest"),
+                        "cached": True,
+                    }
+        if snap:
+            self._pre_change_caller_diagnostics[edited_uri] = snap
+        else:
+            self._pre_change_caller_diagnostics.pop(edited_uri, None)
+
+    def pop_pre_change_caller_diagnostics(self, edited_uri: str) -> dict[str, dict[str, Any]]:
+        """Consume any pre-edit caller diagnostic snapshot recorded for ``edited_uri``."""
+        return self._pre_change_caller_diagnostics.pop(edited_uri, {})
+
+    def forget_document_snapshots(self, uri: str) -> None:
+        """Drop stale pre-change snapshots involving ``uri`` after it changes or closes."""
+        self._pre_change_caller_diagnostics.pop(uri, None)
+        for saved in self._pre_change_caller_diagnostics.values():
+            saved.pop(uri, None)
+
     def open(
         self,
         rel: str,
@@ -476,6 +559,7 @@ class Client:
         *,
         wait_settle: bool = True,
         force_reopen: bool = False,
+        pre_snapshot: dict[str, dict[str, Any] | None] | None = None,
     ) -> str:
         path = (self.root / rel).resolve()
         if not path.is_relative_to(self.root) or not path.is_file():
@@ -487,6 +571,13 @@ class Client:
         previous = self.documents.get(uri)
         if previous and previous[1] == text and not force_reopen:
             return uri
+        if not force_reopen:
+            # Snapshot every other open document's cached diagnostics BEFORE
+            # sending didChange/didOpen so cross-file publishDiagnostics pushed
+            # by the edit cannot overwrite caller baselines.
+            for saved in self._pre_change_caller_diagnostics.values():
+                saved.pop(uri, None)
+            self._snapshot_other_diagnostics(uri, pre_snapshot=pre_snapshot)
         self._diagnosed.discard(uri)
         prev_diag = self.diagnostics.pop(uri, None)
         if prev_diag is not None:
@@ -515,6 +606,7 @@ class Client:
                 self.diagnostics.pop(oldest, None)
                 self._previous_diagnostics.pop(oldest, None)
                 self._diagnosed.discard(oldest)
+                self.forget_document_snapshots(oldest)
             self.notify("textDocument/didOpen", {"textDocument": {
                 "uri": uri, "languageId": _LANGUAGE_IDS.get(language, language), "version": version, "text": text,
             }})
