@@ -7,20 +7,25 @@ expensive and unsafe:
 
 - **Epoch-latched, not per-request.** When window pressure crosses the
   configured threshold, ONE deterministic elision set is frozen (an
-  "epoch"): every tool_result older than ``keep_recent`` tool-results and
-  larger than ``min_block_bytes``. Because the transcript is append-only
-  and the set is frozen by message index, every subsequent request rewrites
-  to a byte-identical prefix — the cache is re-bought once at the smaller
-  size and stays stable. (Measured: per-request rewriting pays ~18× more
-  cache churn than one epoch. evals + docs/LOSSLESS-RESCUE.md.)
-- **Nothing is destroyed.** Every elided block's full bytes are written to
-  ``<state_dir>/elided/<sha256>.txt`` BEFORE the stub replaces it, and the
-  stub carries the hash, the byte count, and the retrieval path. The agent
-  (or a human) can always get the content back. A rescue that cannot
-  persist the bytes does not elide them.
+  "epoch"): old/large tool_results, superseded pre-edit Read tool_results,
+  bulky edit tool_use payloads, and resolved failed edit pairs. Because the
+  transcript is append-only and frozen by block ordinal (along with each
+  ordinal's immutable elision reason), every subsequent request rewrites to
+  a byte-identical prefix — the cache is re-bought once at the smaller size
+  and stays stable. (Measured: per-request rewriting pays ~18× more cache
+  churn than one epoch. evals + docs/LOSSLESS-RESCUE.md.)
+- **Nothing is destroyed.** Every elided tool_result's full bytes are
+  written to ``<state_dir>/elided/<sha256>.txt`` and every elided
+  tool_use.input's canonical JSON is written to
+  ``<state_dir>/elided/<sha256>.json`` (plus ``store.put_blob`` when a CAS
+  store is supplied) BEFORE the stub replaces it, and the stub carries the
+  hash, the byte count, and the retrieval handle. The agent (or a human)
+  can always get the content back. A rescue that cannot persist the bytes
+  does not elide them.
 - **Deterministic and idempotent.** The stub is a pure function of the
-  elided content; applying a plan twice equals applying it once; a longer
-  transcript sharing the epoch prefix rewrites to a byte-identical prefix.
+  elided content (and frozen epoch note); applying a plan twice equals
+  applying it once; a longer transcript sharing the epoch prefix rewrites
+  to a byte-identical prefix.
 - **Explicitly not Tier-0.** The observer's byte-exact invariant is the
   default; rescue only runs when the operator opts in (``--rescue-pct``).
 
@@ -30,21 +35,151 @@ concurrent handler threads agree on the frozen sets.
 
 from __future__ import annotations
 
-from ctx.textutil import clip_redacting  # redaction-aware clips
+from dataclasses import dataclass
+import difflib
 import hashlib
 import json
 import os
+import posixpath
 import re
 import threading
 from pathlib import Path
 from typing import Any
 
 from ctx.sessiondir import LEDGER_DIR_NAME
-from ctx.textutil import short_id
+from ctx.textutil import (
+    PRIVATE_KEY_LINE,
+    clip_redacting,
+    in_line_ranges,
+    private_key_line_ranges,
+    sanitize_for_model,
+    short_id,
+)
 
-DEFAULT_KEEP_RECENT = 6  # most recent tool_results never elided
+DEFAULT_KEEP_RECENT = 6  # most recent tool_results/tool_uses never elided
 DEFAULT_MIN_BLOCK_BYTES = 1024  # small blocks are not worth a stub
+DEFAULT_SUPERSEDED_MIN_BYTES = 512  # lower threshold for superseded pre-edit Reads/edits
+DIFF_PREVIEW_MAX_CHARS = 320  # hard cap on inline unified-diff preview in edit stubs
+HEAD_LINE_MAX = 120  # chars of the elided block's first line kept on the stub
+_WRITE_HINT_MAX = 64  # chars of first/last non-empty line hint in Write stubs
+_MULTI_ENTRY_MIN_BYTES = 200  # compact individual MultiEdit entries at or above this size
+_OLD_STRING_INLINE_KEEP = 140  # tiny old_string is shorter than a stub; keep inline
+_RESCUE_STUB_PREFIX = "[ctx rescue:"
+
 _LOCK = threading.Lock()
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_DEFAULT_REDACTION: Any = None
+
+# Tool classification sets (matched on canonical lowercase tool name).
+_READ_TOOLS = frozenset({
+    "read",
+    "read_file",
+    "readfile",
+    "view_file",
+    "open_file",
+    "cat_file",
+    "file_read",
+    "get_file_contents",
+})
+
+_EDIT_TOOLS = frozenset({
+    "edit",
+    "multiedit",
+    "multi_edit",
+    "write",
+    "writefile",
+    "write_file",
+    "write_to_file",
+    "create_file",
+    "notebookedit",
+    "notebook_edit",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "edit_file",
+    "replace_in_file",
+    "insert_edit_into_file",
+    "apply_patch",
+    "applypatch",
+    "apply_diff",
+    "patch_file",
+    "patch",
+    "ctx_edit",
+    "ctx_edit_apply",
+    "str_replace_editor",
+    "str_replace_based_edit_tool",
+    "text_editor",
+})
+
+_PATCH_TOOLS = frozenset({
+    "apply_patch",
+    "applypatch",
+    "apply_diff",
+    "patch_file",
+    "patch",
+})
+
+_STR_REPLACE_EDITOR_TOOLS = frozenset({
+    "str_replace_editor",
+    "str_replace_based_edit_tool",
+    "text_editor",
+})
+
+_PATH_KEYS = (
+    "file_path",
+    "notebook_path",
+    "path",
+    "TargetFile",
+    "AbsolutePath",
+    "target_file",
+    "filepath",
+    "file",
+    "filename",
+    "Path",
+)
+
+_PARTIAL_READ_KEYS = (
+    "offset",
+    "limit",
+    "StartLine",
+    "EndLine",
+    "start_line",
+    "end_line",
+    "view_range",
+    "line_range",
+    "lines",
+)
+
+_PAIR_KEYS: tuple[tuple[str, str], ...] = (
+    ("old_string", "new_string"),
+    ("old_str", "new_str"),
+    ("TargetContent", "ReplacementContent"),
+    ("old_text", "new_text"),
+    ("search", "replace"),
+)
+
+_CONTENT_KEYS = (
+    "content",
+    "CodeContent",
+    "file_text",
+    "new_source",
+    "replacement",
+    "new_content",
+    "text",
+    "code",
+    "source",
+    "body",
+    "new_str",
+)
+
+_PATCH_KEYS = ("patch", "diff", "input", "content")
+_MULTI_LIST_KEYS = ("edits", "ReplacementChunks")
+
+_CODEX_PATCH_FILE_RE = re.compile(
+    r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$",
+    re.MULTILINE,
+)
+_UNIFIED_PLUS_FILE_RE = re.compile(r"^\+\+\+\s+(?:b/)?([^\t\r\n]+)", re.MULTILINE)
+_UNIFIED_MINUS_FILE_RE = re.compile(r"^---\s+(?:a/)?([^\t\r\n]+)", re.MULTILINE)
 
 
 def _content_text(content: Any) -> str:
@@ -52,6 +187,17 @@ def _content_text(content: Any) -> str:
     if isinstance(content, str):
         return content
     return json.dumps(content, ensure_ascii=False, sort_keys=True)
+
+
+def _canonical_json_bytes(obj: Any) -> bytes:
+    """Deterministic canonical UTF-8 JSON bytes for content addressing."""
+    return json.dumps(
+        obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def _is_rescue_stub(text: Any) -> bool:
+    return isinstance(text, str) and text.startswith(_RESCUE_STUB_PREFIX)
 
 
 def _is_private_state_dir(state_dir: Path) -> bool:
@@ -77,8 +223,49 @@ def _stub_prefix(state_dir: Path) -> str:
     return str(state_dir)
 
 
-HEAD_LINE_MAX = 120  # chars of the elided block's first line kept on the stub
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+def _default_redaction() -> Any:
+    """Cached default ``Redaction`` policy (lazy import avoids import-cycle/startup cost)."""
+    global _DEFAULT_REDACTION
+    if _DEFAULT_REDACTION is None:
+        from ctx.config import Redaction
+
+        _DEFAULT_REDACTION = Redaction()
+    return _DEFAULT_REDACTION
+
+
+def _sanitize_excerpt(text: str) -> str:
+    """Redact interior and edge secrets in any synthesized excerpt placed into
+    a rescue stub. Verbatim bytes are persisted on disk / CAS store BEFORE
+    elision, so redacting stub previews never loses data."""
+    if not text:
+        return text
+    return sanitize_for_model(text, _default_redaction())[0]
+
+
+def _safe_lines(text: str) -> list[str]:
+    """Split ``text`` into lines with any multi-line PEM private-key body masked."""
+    lines = text.splitlines()
+    if "PRIVATE KEY-----" not in text:
+        return lines
+    ranges = private_key_line_ranges(text, policy=_default_redaction())
+    if not ranges:
+        return lines
+    return [
+        PRIVATE_KEY_LINE if in_line_ranges(idx, ranges) else ln
+        for idx, ln in enumerate(lines, 1)
+    ]
+
+
+def _clean_single_line(raw: str, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    line = " ".join(_CONTROL_RE.sub(" ", raw).split())
+    if not line:
+        return ""
+    line = _sanitize_excerpt(line)
+    if len(line) > max_chars:
+        return clip_redacting(line, max(0, max_chars - 1)) + "\u2026"
+    return line
 
 
 def head_line(text: str) -> str:
@@ -94,13 +281,284 @@ def head_line(text: str) -> str:
     on the stub deterministically, no model, no summary. Control characters
     become spaces and runs of whitespace collapse, so the stub stays one
     line whatever the block held."""
-    for raw in text.splitlines():
-        line = " ".join(_CONTROL_RE.sub(" ", raw).split())
+    for raw in _safe_lines(text):
+        line = _clean_single_line(raw, HEAD_LINE_MAX)
         if line:
-            if len(line) > HEAD_LINE_MAX:
-                return clip_redacting(line, HEAD_LINE_MAX - 1) + "\u2026"
             return line
     return ""
+
+
+def _first_and_last_lines(text: str, max_chars: int = _WRITE_HINT_MAX) -> tuple[str, str]:
+    first = ""
+    last = ""
+    lines = _safe_lines(text)
+    for raw in lines:
+        cleaned = _clean_single_line(raw, max_chars)
+        if cleaned:
+            first = cleaned
+            break
+    for raw in reversed(lines):
+        cleaned = _clean_single_line(raw, max_chars)
+        if cleaned:
+            last = cleaned
+            break
+    return first, last
+
+
+def _canonical_tool_name(name: Any) -> str:
+    raw = str(name or "").strip()
+    if raw.startswith("mcp__") and raw.count("__") >= 2:
+        raw = raw.split("__")[-1]
+    elif ":" in raw:
+        raw = raw.rsplit(":", 1)[-1]
+    return raw.lower()
+
+
+def _normalize_path(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip().replace("\\", "/")
+    if not s:
+        return ""
+    if s.startswith("ws:") and "/repo:" in s:
+        s = s.split("/repo:", 1)[1]
+    elif s.startswith("repo:"):
+        s = s[len("repo:"):]
+    s = s.strip()
+    if not s:
+        return ""
+    norm = posixpath.normpath(s)
+    if norm in ("", "."):
+        return ""
+    return norm
+
+
+def _safe_basename(norm_path: str) -> str:
+    base = posixpath.basename(norm_path.rstrip("/")) or norm_path
+    return _clean_single_line(base, 80) or "file"
+
+
+def _extract_patch_paths(text: str) -> list[str]:
+    paths: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: str) -> None:
+        cand = candidate.strip()
+        if not cand or cand == "/dev/null":
+            return
+        norm = _normalize_path(cand)
+        if norm and norm not in seen:
+            seen.add(norm)
+            paths.append(norm)
+
+    for m in _CODEX_PATCH_FILE_RE.finditer(text):
+        _add(m.group(1))
+    if not paths:
+        for m in _UNIFIED_PLUS_FILE_RE.finditer(text):
+            _add(m.group(1))
+        for m in _UNIFIED_MINUS_FILE_RE.finditer(text):
+            _add(m.group(1))
+    return paths
+
+
+def _classify_tool(name: Any, inp: Any) -> tuple[str, bool, bool]:
+    """Return ``(kind, is_mutating_edit, is_partial_read)``.
+
+    ``kind`` is one of ``"read"``, ``"edit"``, or ``"other"``.
+    """
+    canon = _canonical_tool_name(name)
+    if canon in _STR_REPLACE_EDITOR_TOOLS:
+        cmd = str(inp.get("command", "")).strip().lower() if isinstance(inp, dict) else ""
+        if cmd == "view":
+            is_partial = isinstance(inp, dict) and inp.get("view_range") is not None
+            return "read", False, is_partial
+        return "edit", True, False
+    if canon in _READ_TOOLS:
+        is_partial = isinstance(inp, dict) and any(
+            inp.get(k) is not None for k in _PARTIAL_READ_KEYS
+        )
+        return "read", False, is_partial
+    if canon in _EDIT_TOOLS:
+        if canon == "ctx_edit" and isinstance(inp, dict):
+            op = str(inp.get("op", "")).strip().lower()
+            if op in ("plan", "rewrite"):
+                return "edit", False, False
+            if op == "replace":
+                return "edit", inp.get("apply") is True, False
+        return "edit", True, False
+    return "other", False, False
+
+
+def _extract_paths(name: Any, inp: Any) -> list[str]:
+    if not isinstance(inp, dict):
+        return []
+    paths: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        norm = _normalize_path(raw)
+        if norm and norm not in seen:
+            seen.add(norm)
+            paths.append(norm)
+
+    for key in _PATH_KEYS:
+        val = inp.get(key)
+        if isinstance(val, str) and val.strip():
+            _add(val)
+
+    ref_val = inp.get("ref")
+    if isinstance(ref_val, str) and (ref_val.startswith("repo:") or "/repo:" in ref_val):
+        _add(ref_val)
+
+    req_val = inp.get("request")
+    if isinstance(req_val, dict):
+        edits = req_val.get("edits")
+        if isinstance(edits, list):
+            for entry in edits:
+                if isinstance(entry, dict):
+                    _add(entry.get("path"))
+
+    if not paths and _canonical_tool_name(name) in _PATCH_TOOLS:
+        for key in _PATCH_KEYS:
+            val = inp.get(key)
+            if isinstance(val, str) and val:
+                for p in _extract_patch_paths(val):
+                    if p not in seen:
+                        seen.add(p)
+                        paths.append(p)
+                if paths:
+                    break
+
+    return paths
+
+
+def _edit_payload_bytes(name: Any, inp: Any, *, include_small_multi: bool = False) -> int:
+    """UTF-8 byte size of compactable edit payload fields (0 if none or already stubbed)."""
+    if not isinstance(inp, dict):
+        return 0
+    canon = _canonical_tool_name(name)
+
+    # 1. Multi-edit list shapes (MultiEdit, multi_replace_file_content)
+    for list_key in _MULTI_LIST_KEYS:
+        entries = inp.get(list_key)
+        if isinstance(entries, list):
+            total = 0
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                for old_k, new_k in _PAIR_KEYS:
+                    if old_k in entry and new_k in entry:
+                        ov = entry.get(old_k)
+                        nv = entry.get(new_k)
+                        if isinstance(ov, str) and isinstance(nv, str):
+                            if _is_rescue_stub(ov) or _is_rescue_stub(nv):
+                                break
+                            eb = len(ov.encode("utf-8")) + len(nv.encode("utf-8"))
+                            if include_small_multi or eb >= _MULTI_ENTRY_MIN_BYTES:
+                                total += eb
+                        break
+            return total
+
+    # 2. ctx_edit plan request.edits
+    req = inp.get("request")
+    if isinstance(req, dict) and isinstance(req.get("edits"), list):
+        total = 0
+        for entry in req["edits"]:
+            if isinstance(entry, dict):
+                rep = entry.get("replacement")
+                if isinstance(rep, str) and not _is_rescue_stub(rep):
+                    eb = len(rep.encode("utf-8"))
+                    if include_small_multi or eb >= _MULTI_ENTRY_MIN_BYTES:
+                        total += eb
+        return total
+
+    # 3. Single search-replace pair
+    for old_k, new_k in _PAIR_KEYS:
+        if old_k in inp and new_k in inp:
+            ov = inp.get(old_k)
+            nv = inp.get(new_k)
+            if isinstance(ov, str) and isinstance(nv, str):
+                if _is_rescue_stub(ov) or _is_rescue_stub(nv):
+                    return 0
+                return len(ov.encode("utf-8")) + len(nv.encode("utf-8"))
+
+    # 4. Patch tools
+    if canon in _PATCH_TOOLS:
+        for key in _PATCH_KEYS:
+            val = inp.get(key)
+            if isinstance(val, str):
+                return 0 if _is_rescue_stub(val) else len(val.encode("utf-8"))
+
+    # 5. Single-field content writes (Write, write_to_file, NotebookEdit, ctx_edit replace, etc.)
+    for key in _CONTENT_KEYS:
+        val = inp.get(key)
+        if isinstance(val, str):
+            return 0 if _is_rescue_stub(val) else len(val.encode("utf-8"))
+
+    return 0
+
+
+def _is_tool_use_already_compacted(name: Any, inp: Any) -> bool:
+    if not isinstance(inp, dict):
+        return False
+    for list_key in _MULTI_LIST_KEYS:
+        entries = inp.get(list_key)
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict):
+                    for old_k, new_k in _PAIR_KEYS:
+                        if _is_rescue_stub(entry.get(old_k)) or _is_rescue_stub(entry.get(new_k)):
+                            return True
+    req = inp.get("request")
+    if isinstance(req, dict) and isinstance(req.get("edits"), list):
+        for entry in req["edits"]:
+            if isinstance(entry, dict) and _is_rescue_stub(entry.get("replacement")):
+                return True
+    for old_k, new_k in _PAIR_KEYS:
+        if _is_rescue_stub(inp.get(old_k)) or _is_rescue_stub(inp.get(new_k)):
+            return True
+    for key in _PATCH_KEYS:
+        if _is_rescue_stub(inp.get(key)):
+            return True
+    return any(_is_rescue_stub(inp.get(key)) for key in _CONTENT_KEYS)
+
+
+def _ref_location(
+    sha: str,
+    ext: str,
+    prefix: str,
+    *,
+    blob_ref: str | None = None,
+    private: bool = False,
+    read_hint: bool = False,
+) -> str:
+    if blob_ref:
+        return f"preserved verbatim as {blob_ref}; retrieve with `ctx get {blob_ref}`"
+    if private:
+        return (
+            f"preserved verbatim in private rescue archive "
+            f"(elided/{sha}.{ext}); retrieve by sha256:{short_id(sha)}"
+        )
+    tail = "; read that file for any detail" if read_hint else ""
+    return f"preserved verbatim at {prefix}/elided/{sha}.{ext}{tail}"
+
+
+def _format_note_clause(note: str | None) -> str:
+    if not note:
+        return ""
+    if note.startswith("resolved_failed:"):
+        rest = note[len("resolved_failed:"):]
+        tool, _, basename = rest.partition(":")
+        if tool and basename:
+            return f"resolved failed {tool} to {basename}; "
+        return f"resolved failed {rest}; "
+    if note.startswith("superseded_edit:"):
+        basename = note[len("superseded_edit:"):]
+        return f"superseded by later edit to {basename}; "
+    if note.startswith("superseded_read:"):
+        basename = note[len("superseded_read:"):]
+        return f"superseded by later read of {basename}; "
+    return f"{note}; "
 
 
 def stub_for(
@@ -110,9 +568,39 @@ def stub_for(
     *,
     blob_ref: str | None = None,
     private: bool = False,
+    note: str | None = None,
 ) -> str:
-    """The replacement content — pure function of the elided bytes."""
+    """The replacement content — pure function of the elided bytes (and frozen note)."""
     nbytes = len(text.encode("utf-8"))
+    if note:
+        if note.startswith("superseded_edit:"):
+            basename = note[len("superseded_edit:"):]
+            loc = _ref_location(
+                sha, "txt", prefix, blob_ref=blob_ref, private=private, read_hint=True
+            )
+            return (
+                f"[ctx rescue: tool_result elided ({nbytes} bytes, sha256:{short_id(sha)}) — "
+                f"superseded by later edit to {basename}; pre-edit bytes {loc}]"
+            )
+        if note.startswith("superseded_read:"):
+            basename = note[len("superseded_read:"):]
+            loc = _ref_location(
+                sha, "txt", prefix, blob_ref=blob_ref, private=private, read_hint=True
+            )
+            return (
+                f"[ctx rescue: tool_result elided ({nbytes} bytes, sha256:{short_id(sha)}) — "
+                f"superseded by later read of {basename}; prior bytes {loc}]"
+            )
+        if note.startswith("resolved_failed:"):
+            clause = _format_note_clause(note)
+            loc = _ref_location(
+                sha, "txt", prefix, blob_ref=blob_ref, private=private, read_hint=True
+            )
+            return (
+                f"[ctx rescue: tool_result elided ({nbytes} bytes, sha256:{short_id(sha)}) — "
+                f"{clause}error bytes {loc}]"
+            )
+
     head = head_line(text)
     head_part = f'first line: "{head}" — ' if head else ""
     if blob_ref:
@@ -134,21 +622,610 @@ def stub_for(
     )
 
 
-def plan_epoch(messages: list[dict], *, keep_recent: int, min_block_bytes: int) -> list[int]:
-    """Deterministic elision set for an epoch: ordinals (counting tool_result
-    blocks from the start of the transcript) that are old and large. Pure."""
-    sizes: list[tuple[int, int]] = []  # (ordinal, bytes)
-    ordinal = 0
+def _bound_preview_lines(lines: list[str], max_chars: int = DIFF_PREVIEW_MAX_CHARS) -> str:
+    """Join lines with newlines strictly bounded to at most ``max_chars`` characters,
+    with secrets (interior, edge, and multi-line PEM blocks) redacted first."""
+    if not lines or max_chars <= 0:
+        return ""
+    # Mask multi-line PEM blocks in diff/patch hunks before per-line sanitization
+    # so body lines between BEGIN and END PRIVATE KEY can never leak.
+    masked_lines = list(lines)
+    if any("PRIVATE KEY-----" in ln for ln in masked_lines):
+        prefixes = [ln[:1] if ln[:1] in ("+", "-", " ") else "" for ln in masked_lines]
+        stripped = [ln[len(p):] for ln, p in zip(masked_lines, prefixes)]
+        ranges = private_key_line_ranges("\n".join(stripped), policy=_default_redaction())
+        if ranges:
+            masked_lines = [
+                f"{p}{PRIVATE_KEY_LINE}" if in_line_ranges(idx, ranges) else ln
+                for idx, (ln, p) in enumerate(zip(masked_lines, prefixes), 1)
+            ]
+
+    out: list[str] = []
+    used = 0
+    for idx, raw in enumerate(masked_lines):
+        clean = _sanitize_excerpt(_CONTROL_RE.sub(" ", raw))
+        sep = 1 if out else 0
+        rem = max_chars - used - sep
+        if rem <= 0:
+            break
+        more_after = idx < len(masked_lines) - 1
+        if len(clean) <= rem:
+            # Reserve 1 char for ellipsis if we're going to truncate remaining lines
+            if more_after and len(clean) == rem:
+                if rem > 1:
+                    out.append(clip_redacting(clean, rem - 1) + "\u2026")
+                break
+            out.append(clean)
+            used += sep + len(clean)
+        else:
+            if rem > 1:
+                out.append(clip_redacting(clean, rem - 1) + "\u2026")
+            elif not out:
+                out.append("\u2026")
+            break
+    else:
+        return "\n".join(out)
+
+    result = "\n".join(out)
+    if not result.endswith("\u2026"):
+        if len(result) < max_chars:
+            result += "\u2026"
+        else:
+            result = clip_redacting(result, max(0, max_chars - 1)) + "\u2026"
+    return result[:max_chars]
+
+
+def _unified_diff_summary(
+    old_text: str,
+    new_text: str,
+    *,
+    max_chars: int = DIFF_PREVIEW_MAX_CHARS,
+) -> tuple[str, str]:
+    """Deterministic compact unified-diff summary: ``('+N/-M lines', preview<=320)``."""
+    old_lines = old_text.splitlines()
+    new_lines = new_text.splitlines()
+    diff = list(difflib.unified_diff(old_lines, new_lines, lineterm="", n=0))
+    added = sum(1 for ln in diff if ln.startswith("+") and not ln.startswith("+++"))
+    removed = sum(1 for ln in diff if ln.startswith("-") and not ln.startswith("---"))
+    counts = f"+{added}/-{removed} lines"
+    if "PRIVATE KEY-----" in old_text or "PRIVATE KEY-----" in new_text:
+        preview_diff = list(
+            difflib.unified_diff(
+                _safe_lines(old_text), _safe_lines(new_text), lineterm="", n=0
+            )
+        )
+    else:
+        preview_diff = diff
+    body = [ln for ln in preview_diff if not ln.startswith("---") and not ln.startswith("+++")]
+    if not body:
+        return counts, ""
+    return counts, _bound_preview_lines(body, max_chars=max_chars)
+
+
+def _patch_diff_summary(
+    patch_text: str,
+    *,
+    max_chars: int = DIFF_PREVIEW_MAX_CHARS,
+) -> tuple[str, str]:
+    lines = patch_text.splitlines()
+    added = sum(1 for ln in lines if ln.startswith("+") and not ln.startswith("+++"))
+    removed = sum(1 for ln in lines if ln.startswith("-") and not ln.startswith("---"))
+    counts = f"+{added}/-{removed} lines"
+    interesting = [
+        ln
+        for ln in lines
+        if ln.startswith(("*** ", "@@ ", "+", "-"))
+        and not ln.startswith(("+++ ", "--- "))
+    ]
+    preview = _bound_preview_lines(interesting or lines, max_chars=max_chars)
+    return counts, preview
+
+
+def _compact_pair_fields(
+    target: dict[str, Any],
+    old_key: str,
+    new_key: str,
+    *,
+    tool_label: str,
+    sha: str,
+    ref_str: str,
+    note_part: str,
+    force_stub: bool = False,
+) -> bool:
+    old_val = target.get(old_key)
+    new_val = target.get(new_key)
+    if not isinstance(old_val, str) or not isinstance(new_val, str):
+        return False
+    if _is_rescue_stub(old_val) or _is_rescue_stub(new_val):
+        return False
+    if not old_val and not new_val:
+        return False
+
+    counts, preview = _unified_diff_summary(old_val, new_val)
+    old_lines = len(old_val.splitlines())
+    old_bytes = len(old_val.encode("utf-8"))
+    new_lines = len(new_val.splitlines())
+    new_bytes = len(new_val.encode("utf-8"))
+
+    if new_val:
+        header = (
+            f"[ctx rescue: {tool_label} diff ({counts}, {new_lines} lines, {new_bytes} bytes, "
+            f"sha256:{short_id(sha)}) — {note_part}{ref_str}]"
+        )
+        target[new_key] = f"{header}\n{preview}" if preview else header
+        if old_val:
+            if force_stub or old_bytes > _OLD_STRING_INLINE_KEEP:
+                target[old_key] = (
+                    f"[ctx rescue: {tool_label} {old_key} elided ({old_lines} lines, "
+                    f"{old_bytes} bytes, sha256:{short_id(sha)}) — {note_part}{ref_str}]"
+                )
+            else:
+                target[old_key] = _sanitize_excerpt(old_val)
+        return True
+
+    # Pure deletion (old_val non-empty, new_val == "")
+    header = (
+        f"[ctx rescue: {tool_label} diff ({counts}, {old_lines} lines, {old_bytes} bytes, "
+        f"sha256:{short_id(sha)}) — {note_part}{ref_str}]"
+    )
+    target[old_key] = f"{header}\n{preview}" if preview else header
+    return True
+
+
+def _compact_write_field(
+    target: dict[str, Any],
+    field: str,
+    *,
+    tool_label: str,
+    sha: str,
+    ref_str: str,
+    note_part: str,
+) -> bool:
+    val = target.get(field)
+    if not isinstance(val, str) or not val or _is_rescue_stub(val):
+        return False
+    n_lines = len(val.splitlines())
+    n_bytes = len(val.encode("utf-8"))
+    first, last = _first_and_last_lines(val)
+    if first and last and last != first:
+        hint_part = f'head: "{first}"; tail: "{last}" — '
+    elif first:
+        hint_part = f'first line: "{first}" — '
+    else:
+        hint_part = ""
+    target[field] = (
+        f"[ctx rescue: {tool_label} {field} elided ({n_lines} lines, {n_bytes} bytes, "
+        f"sha256:{short_id(sha)}) — {note_part}{hint_part}full content {ref_str}]"
+    )
+    return True
+
+
+def _compact_patch_field(
+    target: dict[str, Any],
+    field: str,
+    *,
+    tool_label: str,
+    sha: str,
+    ref_str: str,
+    note_part: str,
+) -> bool:
+    val = target.get(field)
+    if not isinstance(val, str) or not val or _is_rescue_stub(val):
+        return False
+    n_lines = len(val.splitlines())
+    n_bytes = len(val.encode("utf-8"))
+    counts, preview = _patch_diff_summary(val)
+    header = (
+        f"[ctx rescue: {tool_label} patch elided ({counts}, {n_lines} lines, {n_bytes} bytes, "
+        f"sha256:{short_id(sha)}) — {note_part}{ref_str}]"
+    )
+    target[field] = f"{header}\n{preview}" if preview else header
+    return True
+
+
+def _compact_edit_input(
+    tool_name: str,
+    orig_input: dict[str, Any],
+    sha: str,
+    prefix: str,
+    *,
+    blob_ref: str | None = None,
+    private: bool = False,
+    note: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Return ``(compacted_input, changed)`` preserving schema-valid field types.
+
+    Never mutates ``orig_input`` and never adds or removes keys.
+    """
+    new_inp = dict(orig_input)
+    canon = _canonical_tool_name(tool_name)
+    ref_str = _ref_location(sha, "json", prefix, blob_ref=blob_ref, private=private)
+    note_part = _format_note_clause(note)
+    force_stub = bool(note and note.startswith("resolved_failed:"))
+
+    # 1. Multi-edit list shapes (MultiEdit, multi_replace_file_content)
+    for list_key in _MULTI_LIST_KEYS:
+        entries = new_inp.get(list_key)
+        if isinstance(entries, list):
+            new_entries: list[Any] = []
+            any_changed = False
+            for idx, entry in enumerate(entries):
+                if not isinstance(entry, dict):
+                    new_entries.append(entry)
+                    continue
+                entry_copy = dict(entry)
+                for old_k, new_k in _PAIR_KEYS:
+                    if old_k in entry_copy and new_k in entry_copy:
+                        ov = entry_copy.get(old_k)
+                        nv = entry_copy.get(new_k)
+                        if isinstance(ov, str) and isinstance(nv, str):
+                            entry_bytes = len(ov.encode("utf-8")) + len(nv.encode("utf-8"))
+                            if force_stub or entry_bytes >= _MULTI_ENTRY_MIN_BYTES:
+                                if _compact_pair_fields(
+                                    entry_copy,
+                                    old_k,
+                                    new_k,
+                                    tool_label=f"{tool_name}[{idx}]",
+                                    sha=sha,
+                                    ref_str=ref_str,
+                                    note_part=note_part,
+                                    force_stub=force_stub,
+                                ):
+                                    any_changed = True
+                        break
+                new_entries.append(entry_copy)
+            if any_changed:
+                new_inp[list_key] = new_entries
+            return new_inp, any_changed
+
+    # 2. ctx_edit plan: request.edits[*].replacement
+    req = new_inp.get("request")
+    if isinstance(req, dict) and isinstance(req.get("edits"), list):
+        req_copy = dict(req)
+        new_req_edits: list[Any] = []
+        any_changed = False
+        for idx, entry in enumerate(req["edits"]):
+            if not isinstance(entry, dict):
+                new_req_edits.append(entry)
+                continue
+            entry_copy = dict(entry)
+            rep = entry_copy.get("replacement")
+            if isinstance(rep, str) and (
+                force_stub or len(rep.encode("utf-8")) >= _MULTI_ENTRY_MIN_BYTES
+            ):
+                if _compact_write_field(
+                    entry_copy,
+                    "replacement",
+                    tool_label=f"{tool_name}[{idx}]",
+                    sha=sha,
+                    ref_str=ref_str,
+                    note_part=note_part,
+                ):
+                    any_changed = True
+            new_req_edits.append(entry_copy)
+        if any_changed:
+            req_copy["edits"] = new_req_edits
+            new_inp["request"] = req_copy
+        return new_inp, any_changed
+
+    # 3. Single search-replace pair (Edit, replace_file_content, str_replace_editor str_replace)
+    for old_k, new_k in _PAIR_KEYS:
+        if old_k in new_inp and new_k in new_inp:
+            changed = _compact_pair_fields(
+                new_inp,
+                old_k,
+                new_k,
+                tool_label=tool_name,
+                sha=sha,
+                ref_str=ref_str,
+                note_part=note_part,
+                force_stub=force_stub,
+            )
+            return new_inp, changed
+
+    # 4. Patch tools (apply_patch, apply_diff, patch_file)
+    if canon in _PATCH_TOOLS:
+        for key in _PATCH_KEYS:
+            if isinstance(new_inp.get(key), str):
+                changed = _compact_patch_field(
+                    new_inp,
+                    key,
+                    tool_label=tool_name,
+                    sha=sha,
+                    ref_str=ref_str,
+                    note_part=note_part,
+                )
+                return new_inp, changed
+
+    # 5. Whole-file / single-field writes (Write, write_to_file, NotebookEdit, ctx_edit replace, etc.)
+    for key in _CONTENT_KEYS:
+        if isinstance(new_inp.get(key), str):
+            changed = _compact_write_field(
+                new_inp,
+                key,
+                tool_label=tool_name,
+                sha=sha,
+                ref_str=ref_str,
+                note_part=note_part,
+            )
+            return new_inp, changed
+
+    return new_inp, False
+
+
+# --------------------------------------------------------------- epoch planner
+@dataclass(frozen=True)
+class EpochPlan:
+    """Deterministic frozen elision plan for one rescue epoch."""
+
+    elide_tool_results: tuple[int, ...]
+    elide_tool_uses: tuple[int, ...]
+    result_notes: dict[int, str]
+    tool_use_notes: dict[int, str]
+
+
+@dataclass
+class _ToolUseRec:
+    tu_ordinal: int
+    seq: int
+    tool_id: str
+    name: str
+    kind: str
+    is_mutating_edit: bool
+    is_partial_read: bool
+    paths: list[str]
+    payload_bytes: int
+    any_payload_bytes: int
+    already_compacted: bool
+    paired_tr: _ToolResultRec | None = None
+
+
+@dataclass
+class _ToolResultRec:
+    tr_ordinal: int
+    seq: int
+    tool_use_id: str
+    size_bytes: int
+    is_error: bool
+    already_compacted: bool
+
+
+def plan_epoch_details(
+    messages: list[dict],
+    *,
+    keep_recent: int = DEFAULT_KEEP_RECENT,
+    min_block_bytes: int = DEFAULT_MIN_BLOCK_BYTES,
+    superseded_min_bytes: int = DEFAULT_SUPERSEDED_MIN_BYTES,
+) -> EpochPlan:
+    """Deterministic epoch plan covering:
+
+    1. Old large ``tool_result`` blocks (existing Tier-1 rule).
+    2. Superseded pre-edit / pre-full-read ``Read``/``view_file`` ``tool_result``
+       blocks (lower threshold ``superseded_min_bytes`` = 512).
+    3. Bulky old or superseded edit ``tool_use`` input payloads.
+    4. Resolved failed edit pairs (failed edit ``tool_use`` + ``is_error=True``
+       ``tool_result`` preceding a later successful edit to the same file).
+
+    Pure function of ``messages`` and thresholds.
+    """
+    tool_uses: list[_ToolUseRec] = []
+    tool_results: list[_ToolResultRec] = []
+    tu_by_id: dict[str, _ToolUseRec] = {}
+
+    seq = 0
+    tu_ordinal = 0
+    tr_ordinal = 0
     for msg in messages:
         content = msg.get("content")
-        if isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "tool_result":
-                    text = _content_text(block.get("content", ""))
-                    sizes.append((ordinal, len(text.encode("utf-8"))))
-                    ordinal += 1
-    cutoff = max(0, len(sizes) - keep_recent)
-    return [o for o, n in sizes[:cutoff] if n >= min_block_bytes]
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "tool_use":
+                tid = str(block.get("id") or "")
+                name = str(block.get("name") or "")
+                inp = block.get("input")
+                kind, is_mutating, is_partial = _classify_tool(name, inp)
+                paths = _extract_paths(name, inp) if kind in ("read", "edit") else []
+                payload_bytes = _edit_payload_bytes(name, inp) if kind == "edit" else 0
+                any_payload_bytes = (
+                    _edit_payload_bytes(name, inp, include_small_multi=True)
+                    if kind == "edit"
+                    else 0
+                )
+                already = _is_tool_use_already_compacted(name, inp) if kind == "edit" else False
+                rec = _ToolUseRec(
+                    tu_ordinal=tu_ordinal,
+                    seq=seq,
+                    tool_id=tid,
+                    name=name,
+                    kind=kind,
+                    is_mutating_edit=is_mutating,
+                    is_partial_read=is_partial,
+                    paths=paths,
+                    payload_bytes=payload_bytes,
+                    any_payload_bytes=any_payload_bytes,
+                    already_compacted=already,
+                )
+                tool_uses.append(rec)
+                if tid:
+                    tu_by_id[tid] = rec
+                tu_ordinal += 1
+                seq += 1
+            elif btype == "tool_result":
+                tuid = str(block.get("tool_use_id") or "")
+                text = _content_text(block.get("content", ""))
+                tr_rec = _ToolResultRec(
+                    tr_ordinal=tr_ordinal,
+                    seq=seq,
+                    tool_use_id=tuid,
+                    size_bytes=len(text.encode("utf-8")),
+                    is_error=block.get("is_error") is True,
+                    already_compacted=_is_rescue_stub(text),
+                )
+                tool_results.append(tr_rec)
+                if tuid and tuid in tu_by_id and tu_by_id[tuid].paired_tr is None:
+                    tu_by_id[tuid].paired_tr = tr_rec
+                tr_ordinal += 1
+                seq += 1
+
+    # Latest confirmed successful mutating edit / full read per normalized path
+    latest_success_edit_seq: dict[str, int] = {}
+    latest_success_full_read_seq: dict[str, int] = {}
+    for tu in tool_uses:
+        if tu.paired_tr is None or tu.paired_tr.is_error:
+            continue
+        if tu.kind == "edit" and tu.is_mutating_edit:
+            for p in tu.paths:
+                if tu.seq > latest_success_edit_seq.get(p, -1):
+                    latest_success_edit_seq[p] = tu.seq
+        elif tu.kind == "read" and not tu.is_partial_read:
+            for p in tu.paths:
+                if tu.seq > latest_success_full_read_seq.get(p, -1):
+                    latest_success_full_read_seq[p] = tu.seq
+
+    effective_superseded_min = min(superseded_min_bytes, min_block_bytes)
+    tr_cutoff = max(0, len(tool_results) - keep_recent)
+    tu_cutoff = max(0, len(tool_uses) - keep_recent)
+
+    elide_tr: list[int] = []
+    result_notes: dict[int, str] = {}
+    for tr in tool_results:
+        if tr.already_compacted:
+            continue
+        tu = tu_by_id.get(tr.tool_use_id)
+
+        # 1. Resolved failed edit tool_result
+        if (
+            tu is not None
+            and tu.kind == "edit"
+            and tr.is_error
+            and tu.paths
+            and all(latest_success_edit_seq.get(p, -1) > tu.seq for p in tu.paths)
+        ):
+            elide_tr.append(tr.tr_ordinal)
+            result_notes[tr.tr_ordinal] = (
+                f"resolved_failed:{tu.name}:{_safe_basename(tu.paths[0])}"
+            )
+            continue
+
+        # 2. Superseded pre-edit or pre-full-read Read tool_result
+        if (
+            tu is not None
+            and tu.kind == "read"
+            and not tr.is_error
+            and tu.paths
+            and tr.size_bytes >= effective_superseded_min
+        ):
+            edited_path = next(
+                (p for p in tu.paths if latest_success_edit_seq.get(p, -1) > tu.seq),
+                None,
+            )
+            if edited_path is not None:
+                elide_tr.append(tr.tr_ordinal)
+                result_notes[tr.tr_ordinal] = f"superseded_edit:{_safe_basename(edited_path)}"
+                continue
+            reread_path = next(
+                (p for p in tu.paths if latest_success_full_read_seq.get(p, -1) > tu.seq),
+                None,
+            )
+            if reread_path is not None:
+                elide_tr.append(tr.tr_ordinal)
+                result_notes[tr.tr_ordinal] = f"superseded_read:{_safe_basename(reread_path)}"
+                continue
+
+        # 3. Standard old large tool_result
+        if tr.tr_ordinal < tr_cutoff and tr.size_bytes >= min_block_bytes:
+            elide_tr.append(tr.tr_ordinal)
+
+    elide_tu: list[int] = []
+    tool_use_notes: dict[int, str] = {}
+    for tu in tool_uses:
+        if tu.kind != "edit" or tu.already_compacted or tu.any_payload_bytes <= 0:
+            continue
+
+        # 1. Resolved failed edit tool_use
+        if (
+            tu.paired_tr is not None
+            and tu.paired_tr.is_error
+            and tu.paths
+            and all(latest_success_edit_seq.get(p, -1) > tu.seq for p in tu.paths)
+        ):
+            elide_tu.append(tu.tu_ordinal)
+            tool_use_notes[tu.tu_ordinal] = (
+                f"resolved_failed:{tu.name}:{_safe_basename(tu.paths[0])}"
+            )
+            continue
+
+        if tu.payload_bytes <= 0:
+            continue
+
+        # 2. Superseded bulky edit tool_use (followed by later successful edit to same file(s))
+        if (
+            (tu.paired_tr is None or not tu.paired_tr.is_error)
+            and tu.paths
+            and all(latest_success_edit_seq.get(p, -1) > tu.seq for p in tu.paths)
+            and tu.payload_bytes >= effective_superseded_min
+        ):
+            elide_tu.append(tu.tu_ordinal)
+            continue
+
+        # 3. Old bulky edit tool_use outside keep_recent
+        if tu.tu_ordinal < tu_cutoff and tu.payload_bytes >= min_block_bytes:
+            elide_tu.append(tu.tu_ordinal)
+
+    return EpochPlan(
+        elide_tool_results=tuple(elide_tr),
+        elide_tool_uses=tuple(elide_tu),
+        result_notes=result_notes,
+        tool_use_notes=tool_use_notes,
+    )
+
+
+def plan_epoch(
+    messages: list[dict],
+    *,
+    keep_recent: int,
+    min_block_bytes: int,
+    superseded_min_bytes: int = DEFAULT_SUPERSEDED_MIN_BYTES,
+) -> list[int]:
+    """Deterministic elision set for an epoch: ordinals (counting tool_result
+    blocks from the start of the transcript) that are old and large,
+    superseded pre-edit/pre-read Reads, or resolved failed edit results. Pure."""
+    plan = plan_epoch_details(
+        messages,
+        keep_recent=keep_recent,
+        min_block_bytes=min_block_bytes,
+        superseded_min_bytes=superseded_min_bytes,
+    )
+    return list(plan.elide_tool_results)
+
+
+def _persist_elided_bytes(
+    elided_dir: Path,
+    sha: str,
+    ext: str,
+    raw_bytes: bytes,
+    *,
+    store: Any = None,
+) -> str | None:
+    """Persist raw bytes atomically to ``<elided_dir>/<sha>.<ext>`` and optional
+    CAS ``store`` BEFORE any stub replaces them. Returns ``blob:<short_id>`` or None."""
+    path = elided_dir / f"{sha}.{ext}"
+    if not path.is_file():  # persist BEFORE replacing
+        elided_dir.mkdir(parents=True, exist_ok=True)
+        tmp = elided_dir / f".{sha}.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp.write_bytes(raw_bytes)
+        os.replace(tmp, path)
+    if store is not None:
+        try:
+            blob_id = store.put_blob(raw_bytes)
+            return f"blob:{short_id(blob_id)}"
+        except Exception:
+            return None
+    return None
 
 
 def apply_elision(
@@ -157,14 +1234,25 @@ def apply_elision(
     state_dir: Path,
     *,
     store: Any = None,
+    elide_tool_use: set[int] | None = None,
+    result_notes: dict[int, str] | None = None,
+    tool_use_notes: dict[int, str] | None = None,
 ) -> tuple[list[dict], int]:
-    """Replace the selected tool_result blocks with stubs, persisting each
-    block's full bytes first. Returns (new_messages, blocks_elided). Pure
-    with respect to the transcript: same input -> byte-identical output."""
-    elided_dir = state_dir / "elided"
+    """Replace the selected tool_result and edit tool_use blocks with stubs,
+    persisting each block's verbatim bytes first. Returns
+    ``(new_messages, blocks_elided)``. Pure with respect to the transcript:
+    same input and frozen sets -> byte-identical output and byte-identical
+    prefix as the transcript grows."""
+    elided_dir = Path(state_dir) / "elided"
     is_private = _is_private_state_dir(state_dir)
+    prefix = _stub_prefix(state_dir)
+    tu_set = elide_tool_use or set()
+    tr_notes = result_notes or {}
+    tu_notes = tool_use_notes or {}
+
     out_msgs: list[dict] = []
-    ordinal = 0
+    tr_ordinal = 0
+    tu_ordinal = 0
     n_elided = 0
     for msg in messages:
         content = msg.get("content")
@@ -173,37 +1261,75 @@ def apply_elision(
             continue
         new_content = []
         for block in content:
-            if isinstance(block, dict) and block.get("type") == "tool_result":
-                if ordinal in elide:
+            if not isinstance(block, dict):
+                new_content.append(block)
+                continue
+            btype = block.get("type")
+            if btype == "tool_result":
+                if tr_ordinal in elide:
                     text = _content_text(block.get("content", ""))
-                    raw_bytes = text.encode("utf-8")
-                    sha = hashlib.sha256(raw_bytes).hexdigest()
-                    path = elided_dir / f"{sha}.txt"
-                    if not path.is_file():  # persist BEFORE replacing
-                        elided_dir.mkdir(parents=True, exist_ok=True)
-                        tmp = elided_dir / f".{sha}.tmp"
-                        tmp.write_text(text, encoding="utf-8")
-                        os.replace(tmp, path)
-                    blob_ref: str | None = None
-                    if store is not None:
-                        try:
-                            blob_id = store.put_blob(raw_bytes)
-                            blob_ref = f"blob:{short_id(blob_id)}"
-                        except Exception:
-                            blob_ref = None
-                    new_block = dict(block)
-                    new_block["content"] = stub_for(
-                        text,
-                        sha,
-                        _stub_prefix(state_dir),
-                        blob_ref=blob_ref,
-                        private=is_private,
-                    )
-                    new_content.append(new_block)
-                    n_elided += 1
+                    if _is_rescue_stub(text):
+                        new_content.append(block)
+                    else:
+                        raw_bytes = text.encode("utf-8")
+                        sha = hashlib.sha256(raw_bytes).hexdigest()
+                        blob_ref = _persist_elided_bytes(
+                            elided_dir, sha, "txt", raw_bytes, store=store
+                        )
+                        new_block = dict(block)
+                        new_block["content"] = stub_for(
+                            text,
+                            sha,
+                            prefix,
+                            blob_ref=blob_ref,
+                            private=is_private,
+                            note=tr_notes.get(tr_ordinal),
+                        )
+                        new_content.append(new_block)
+                        n_elided += 1
                 else:
                     new_content.append(block)
-                ordinal += 1
+                tr_ordinal += 1
+            elif btype == "tool_use":
+                if tu_ordinal in tu_set:
+                    name = str(block.get("name") or "")
+                    orig_input = block.get("input")
+                    tu_note = tu_notes.get(tu_ordinal)
+                    force_stub = bool(tu_note and tu_note.startswith("resolved_failed:"))
+                    if (
+                        isinstance(orig_input, dict)
+                        and not _is_tool_use_already_compacted(name, orig_input)
+                        and _edit_payload_bytes(
+                            name, orig_input, include_small_multi=force_stub
+                        )
+                        > 0
+                    ):
+                        raw_bytes = _canonical_json_bytes(orig_input)
+                        sha = hashlib.sha256(raw_bytes).hexdigest()
+                        blob_ref = _persist_elided_bytes(
+                            elided_dir, sha, "json", raw_bytes, store=store
+                        )
+                        compacted_input, changed = _compact_edit_input(
+                            name,
+                            orig_input,
+                            sha,
+                            prefix,
+                            blob_ref=blob_ref,
+                            private=is_private,
+                            note=tu_note,
+                        )
+                        if changed:
+                            new_block = dict(block)
+                            new_block["input"] = compacted_input
+                            new_content.append(new_block)
+                            n_elided += 1
+                        else:
+                            new_content.append(block)
+                    else:
+                        new_content.append(block)
+                else:
+                    new_content.append(block)
+                tu_ordinal += 1
             else:
                 new_content.append(block)
         new_msg = dict(msg)
@@ -212,30 +1338,116 @@ def apply_elision(
     return out_msgs, n_elided
 
 
+def compact_transcript_edits(
+    messages: list[dict],
+    state_dir: Path,
+    *,
+    store: Any = None,
+    keep_recent: int = 4,
+    min_block_bytes: int = DEFAULT_MIN_BLOCK_BYTES,
+    superseded_min_bytes: int = DEFAULT_SUPERSEDED_MIN_BYTES,
+) -> tuple[list[dict], dict[str, int]]:
+    """One-shot pure transcript compaction for explicit checkpoint/handoff
+    boundaries. Does not read or write ``rescue.json``; persists all elided
+    payloads verbatim under ``state_dir/elided/`` (and ``store`` if given).
+
+    Returns ``(compacted_messages, stats)``. Deterministic and idempotent.
+    """
+    bytes_before = len(json.dumps(messages, ensure_ascii=False).encode("utf-8"))
+    plan = plan_epoch_details(
+        messages,
+        keep_recent=keep_recent,
+        min_block_bytes=min_block_bytes,
+        superseded_min_bytes=superseded_min_bytes,
+    )
+    elide_tr = set(plan.elide_tool_results)
+    elide_tu = set(plan.elide_tool_uses)
+    if not elide_tr and not elide_tu:
+        return list(messages), {
+            "blocks_elided": 0,
+            "tool_results_elided": 0,
+            "tool_uses_elided": 0,
+            "superseded_reads_elided": 0,
+            "failed_edits_elided": 0,
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_before,
+            "bytes_saved": 0,
+        }
+
+    new_messages, total_elided = apply_elision(
+        messages,
+        elide_tr,
+        Path(state_dir),
+        store=store,
+        elide_tool_use=elide_tu,
+        result_notes=plan.result_notes,
+        tool_use_notes=plan.tool_use_notes,
+    )
+    bytes_after = len(json.dumps(new_messages, ensure_ascii=False).encode("utf-8"))
+    n_superseded_reads = sum(
+        1
+        for note in plan.result_notes.values()
+        if note.startswith(("superseded_edit:", "superseded_read:"))
+    )
+    n_failed_edits = sum(
+        1 for note in plan.result_notes.values() if note.startswith("resolved_failed:")
+    )
+    n_tr = len(elide_tr)
+    n_tu = max(0, total_elided - n_tr)
+    return new_messages, {
+        "blocks_elided": total_elided,
+        "tool_results_elided": n_tr,
+        "tool_uses_elided": n_tu,
+        "superseded_reads_elided": n_superseded_reads,
+        "failed_edits_elided": n_failed_edits,
+        "bytes_before": bytes_before,
+        "bytes_after": bytes_after,
+        "bytes_saved": max(0, bytes_before - bytes_after),
+    }
+
+
 class RescueState:
     """Epoch bookkeeping shared across proxy handler threads. Epochs only
-    ever accumulate; each freezes an elision set by tool_result ordinal."""
+    ever accumulate; each freezes elision sets by tool_result and edit
+    tool_use ordinal along with immutable per-ordinal notes."""
 
-    def __init__(self, state_dir: Path, threshold_pct: float, *,
-                 keep_recent: int = DEFAULT_KEEP_RECENT,
-                 min_block_bytes: int = DEFAULT_MIN_BLOCK_BYTES,
-                 store: Any = None,
-                 workspace_id: str = "") -> None:
+    def __init__(
+        self,
+        state_dir: Path,
+        threshold_pct: float,
+        *,
+        keep_recent: int = DEFAULT_KEEP_RECENT,
+        min_block_bytes: int = DEFAULT_MIN_BLOCK_BYTES,
+        superseded_min_bytes: int = DEFAULT_SUPERSEDED_MIN_BYTES,
+        store: Any = None,
+        workspace_id: str = "",
+    ) -> None:
         self.state_dir = Path(state_dir)
         self.threshold_pct = float(threshold_pct)
         self.keep_recent = int(keep_recent)
         self.min_block_bytes = int(min_block_bytes)
+        self.superseded_min_bytes = int(superseded_min_bytes)
         self.store = store
         self.workspace_id = workspace_id
         self._path = self.state_dir / "rescue.json"
         self._elide: set[int] = set()
+        self._elide_tool_use: set[int] = set()
+        self._result_notes: dict[int, str] = {}
+        self._tool_use_notes: dict[int, str] = {}
         self._epochs = 0
         self._load()
 
     def _load(self) -> None:
         try:
             doc = json.loads(self._path.read_text(encoding="utf-8"))
-            self._elide = set(int(x) for x in doc.get("elide") or [])
+            self._elide = {int(x) for x in doc.get("elide") or []}
+            self._elide_tool_use = {int(x) for x in doc.get("elide_tool_use") or []}
+            self._result_notes = {
+                int(k): str(v) for k, v in (doc.get("result_notes") or {}).items()
+            }
+            self._tool_use_notes = {
+                int(k): str(v) for k, v in (doc.get("tool_use_notes") or {}).items()
+            }
             self._epochs = int(doc.get("epochs") or 0)
         except Exception:
             pass
@@ -243,14 +1455,21 @@ class RescueState:
     def _save(self) -> None:
         try:
             self.state_dir.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps(
-                    {"epochs": self._epochs, "elide": sorted(self._elide)},
-                    sort_keys=True,
-                ),
-                encoding="utf-8",
-            )
+            tmp = self._path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+            payload: dict[str, Any] = {
+                "epochs": self._epochs,
+                "elide": sorted(self._elide),
+                "elide_tool_use": sorted(self._elide_tool_use),
+            }
+            if self._result_notes:
+                payload["result_notes"] = {
+                    str(k): v for k, v in sorted(self._result_notes.items())
+                }
+            if self._tool_use_notes:
+                payload["tool_use_notes"] = {
+                    str(k): v for k, v in sorted(self._tool_use_notes.items())
+                }
+            tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
             os.replace(tmp, self._path)
         except Exception:
             pass
@@ -271,17 +1490,32 @@ class RescueState:
                     window_pct is not None
                     and window_pct >= self.threshold_pct
                 ):
-                    frozen = plan_epoch(
+                    plan = plan_epoch_details(
                         messages,
                         keep_recent=self.keep_recent,
                         min_block_bytes=self.min_block_bytes,
+                        superseded_min_bytes=self.superseded_min_bytes,
                     )
-                    if not set(frozen) <= self._elide:
-                        self._elide |= set(frozen)
+                    new_tr = set(plan.elide_tool_results) - self._elide
+                    new_tu = set(plan.elide_tool_uses) - self._elide_tool_use
+                    if new_tr or new_tu:
+                        # Freeze notes ONLY for newly-frozen ordinals so already-
+                        # frozen prefix stubs remain byte-identical across epochs.
+                        for o in new_tr:
+                            if o in plan.result_notes:
+                                self._result_notes[o] = plan.result_notes[o]
+                        for o in new_tu:
+                            if o in plan.tool_use_notes:
+                                self._tool_use_notes[o] = plan.tool_use_notes[o]
+                        self._elide |= new_tr
+                        self._elide_tool_use |= new_tu
                         self._epochs += 1
                         self._save()
                 elide = set(self._elide)
-            if not elide:
+                elide_tool_use = set(self._elide_tool_use)
+                result_notes = dict(self._result_notes)
+                tool_use_notes = dict(self._tool_use_notes)
+            if not elide and not elide_tool_use:
                 return body, 0
             active_store = self.store
             owned_store = None
@@ -300,7 +1534,13 @@ class RescueState:
                     active_store = None
             try:
                 new_messages, n = apply_elision(
-                    messages, elide, self.state_dir, store=active_store
+                    messages,
+                    elide,
+                    self.state_dir,
+                    store=active_store,
+                    elide_tool_use=elide_tool_use,
+                    result_notes=result_notes,
+                    tool_use_notes=tool_use_notes,
                 )
             finally:
                 if owned_store is not None:
