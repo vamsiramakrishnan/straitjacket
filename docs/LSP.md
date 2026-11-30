@@ -34,15 +34,21 @@ the TypeScript, Go and Rust combinations listed below.
 
 On POSIX, separate ctx invocations use a private, user-owned Unix socket to reuse
 one server per workspace and configuration. Requests are serialized. Changed
-open files receive versioned `didChange` messages; project file changes produce
-watch notifications and invalidate cached diagnostics. Processes expire after
-120 idle seconds. `CTX_LSP_IDLE_S` sets an idle period capped at 600 seconds.
-`CTX_LSP_REUSE=off` uses one process per call. Non-POSIX systems use that path too.
+open files receive versioned incremental UTF-16 `didChange` hunks when the server
+advertises incremental sync (`textDocumentSync.change == 2`, falling back to full
+text for kind `1`). When ctx already knows which files changed (after `ctx edit`
+or a native edit hook), the broker refreshes only those `changed_paths` and
+preserves warm cached diagnostics for untouched files; generic queries still
+refresh the watched project set. Processes expire after 120 idle seconds.
+`CTX_LSP_IDLE_S` sets an idle period capped at 600 seconds. `CTX_LSP_REUSE=off`
+uses one process per call. Non-POSIX systems use that path too.
 
 The broker caps documents, file sizes, messages, and the watched file set. A
 server failure discards the session; the next request starts a fresh one. Reuse
 does not cache semantic answers. Server configuration/environment and ctx source
 changes select a different session. The socket never accepts executable commands.
+Native edit hooks query the broker strictly in warm-only mode (`warm_only=True`,
+with non-blocking background warmup) so a cold server start never blocks a hook.
 
 Diagnostics count as fresh only when the server reports the current document
 version, or returns a full pull-diagnostic response for the synchronized file.
@@ -56,13 +62,19 @@ replace a project compiler or test run. TypeScript language server 6.0.2 sends
 unversioned diagnostics; ctx reports their freshness as unavailable even when
 the displayed message is useful.
 
-After a ctx-owned edit, available LSP checks join the existing builtin syntax
-checks. The transaction shares an eight-second scheduling allowance, with short
-per-request deadlines; an unavailable check is recorded, never called a passing
-LSP check. Inspect the per-provider receipt: an aggregate clean result can reflect
-the builtin check while another provider is unavailable. Diagnostics describe
-edited files, not a complete project build. Behavioral verification remains
-separate with `ctx edit verify`.
+After a ctx-owned edit (and on native Claude Code / Codex edits when
+`[guard] post_edit_diagnostics = true`, the default), available warm LSP checks
+join the existing builtin syntax checks and compute a line-shift-aware
+**diagnostic delta** (`+introduced / -resolved`, suppressing unchanged
+pre-existing warnings). When a public symbol signature or export changes (checked
+via `ctx.skeleton` / stdlib `ast`), the warm broker checks up to 8 1-hop
+referencing callers and reports only newly broken call sites. Clean edits emit
+zero bytes of extra context. The transaction shares an eight-second scheduling
+allowance, with short per-request deadlines; an unavailable check is recorded,
+never called a passing LSP check. Inspect the per-provider receipt: an aggregate
+clean result can reflect the builtin check while another provider is unavailable.
+Diagnostics describe edited files and bounded 1-hop callers, not a complete
+project build. Behavioral verification remains separate with `ctx edit verify`.
 
 ## Rename and code actions
 
@@ -80,26 +92,33 @@ ctx edit apply action-plan.json
 Planning does not edit source. Code-action indices refer to the response obtained
 while planning, so inspect the preview before applying. Commands, unresolved
 actions, annotations and file create/delete/rename operations are refused. Symbol
-rename edits the contents of existing files. Each target must have been observed
-before the server request, remain inside the workspace and pass current exclusion
+rename edits the contents of existing files and emits minimal anchored hunk spans
+rather than whole-file replacements. Each target must have been observed before
+the server request, remain inside the workspace and pass current exclusion
 policy. Versioned edits must match the session's known version. UTF-16 ranges are
 validated, overlapping edits are refused, and original CRLF bytes are preserved.
 
-Semantic plans seal complete source-file hashes and refuse any changed target,
-including an added import above the old text. They do not use span relocation.
-The observation is limited to existing text files in the target's language, up to
-4096 files and 32 MiB. Other-language edits are refused rather than guessed.
-Multi-file apply uses the existing cooperative CAS transaction: editors that do
-not participate in that protocol can still race a filesystem write.
+Semantic plans seal complete source-file hashes (`exactFiles = true`) and refuse
+any changed target, including an added import above the old text. They do not use
+span relocation. The observation is limited to existing text files in the
+target's language, up to 4096 files and 32 MiB. Other-language edits are refused
+rather than guessed. Multi-file apply uses the existing cooperative CAS
+transaction: editors that do not participate in that protocol can still race a
+filesystem write.
 
 ## Evidence and remaining work
 
-Run the model-free replay with an installed Python server:
+Run the model-free replays:
 
 ```sh
 python -m evals.lsp_edit_loop --output evals/lsp-edit-loop-local.json
-python -m pytest tests/test_lsp.py tests/test_lsp_edit_loop.py -q
+python -m evals.edit_diff_plane --output evals/edit-diff-plane-local.json
+python -m pytest tests/test_lsp.py tests/test_lsp_edit_loop.py tests/test_lsp_incremental.py -q
 ```
+
+See the [Smart LSP & Diff-Only Edit Plane replay](../evals/edit-diff-plane-2026-11-29.md)
+for measured incremental `didChange`, minimal-hunk plan, line-shift diagnostic
+delta, post-edit diff-since-last-read, and epoch-compaction receipts (model-free).
 
 The replay compares three fresh-server lookups with three reused-server lookups,
 checks equal answers, introduces an error, then performs and executes a cross-file

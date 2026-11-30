@@ -1,0 +1,70 @@
+{
+  "schema": "ctx.edit-diff-plane-eval/v1",
+  "scope": "deterministic local replay; no model calls, live agent turns, or provider billing",
+  "agent_turns": null,
+  "provider_cost": null,
+  "source_sha256": {
+    "lsp.py": "498034ae7a5e1e210500f3e730f0fb190862b2e6a497ecf0d5de0c8ba370a608",
+    "lsp_service.py": "fa497b0bd26e7e02faf265e46802312b98d355a88cc5f1a7f1c2aa3847bfa508",
+    "lsp_edits.py": "4a2d7a1b99a907f16f588a400de98a20f8bded18d1be0a0946ce0912fd257278",
+    "edit_expansion.py": "6cc9266039c623287946fcb7a99901107df8bbc33d7740eeb08b3e81d23647a1",
+    "post_edit_diagnostics.py": "ce5141a82da19e58f21d691a55662a2f6c3f0434024d6aa982bfcbfebeef1791",
+    "edit_delta.py": "02b3fda1e45296291c00249317a287c94c0fa1c4f2f981c4228b1f9ea30cad61",
+    "read_delta.py": "0ac12d0088b26659d9416573a11c7051b8470fdbb53e97546c163c78e7775432",
+    "edit_transactions.py": "bca8609e3dd97a8d96340add4f297788d331b049574672feaf3eb397445ef268",
+    "mcp_edits.py": "781fcfa411b2a083c9398a08f76eb2e1870a2fded236a019fae509d144fda220",
+    "rescue.py": "d754791b16936fe0e857ab6567a1d56ff46ef5c6d7cf461bbca1cd5348a3d143",
+    "checkpoint.py": "3a3082de35c2fe866169d6d874520203842a8664704e1fcf6de81642026fecfa",
+    "hook.py": "627ad2f8c132d075b7230cf9e0c17d5f30f9ead39b10977d32074c6ffe4d2aa7"
+  },
+  "source_unchanged": true,
+  "measurements": {
+    "m1_lsp_and_hunks": {
+      "incremental_did_change": {
+        "full_file_bytes": 22895,
+        "incremental_wire_bytes": 117,
+        "reduction_pct": 99.49,
+        "reconstructed_sha256_exact": true
+      },
+      "minimal_hunk_rename_plan": {
+        "whole_file_replacement_bytes": 22935,
+        "minimal_hunk_replacement_bytes": 86,
+        "whole_file_tokens_est": 5733,
+        "minimal_hunk_tokens_est": 21,
+        "reduction_pct": 99.63,
+        "hunk_count": 4
+      }
+    },
+    "m2_diagnostic_delta": {
+      "pre_existing_warnings": 30,
+      "line_shift": 5,
+      "false_positives_from_shift": 0,
+      "full_dump_bytes": 2904,
+      "delta_bytes": 197,
+      "full_dump_tokens_est": 726,
+      "delta_tokens_est": 49,
+      "reduction_pct": 93.22
+    },
+    "m3_read_diff_dedup": {
+      "file_lines": 200,
+      "raw_reread_bytes": 5386,
+      "diff_reread_bytes": 345,
+      "raw_reread_tokens_est": 1346,
+      "diff_reread_tokens_est": 86,
+      "reduction_pct": 93.59,
+      "lossless_blob_verified": true
+    },
+    "m4_epoch_edit_compaction": {
+      "bytes_before": 20747,
+      "bytes_after": 5155,
+      "tokens_before_est": 5186,
+      "tokens_after_est": 1288,
+      "reduction_pct": 75.15,
+      "tool_results_elided": 3,
+      "tool_uses_elided": 4,
+      "prefix_stable_across_growth": true,
+      "verbatim_elided_files": 7
+    }
+  },
+  "passed": true
+}

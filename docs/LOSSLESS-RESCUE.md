@@ -41,23 +41,30 @@ destruction (the quiet-needle drop), and a per-request latency tax.
   rescue ships **disabled by default** (`--rescue-pct 0`), an explicit
   Tier-1 opt-in, so the Tier-0 observer's byte-exact invariant is untouched.
 
-**The mechanism (`ctx.rescue`, v0.10.0):** when proxy-observed window
-fullness crosses the opt-in threshold, one epoch freezes a deterministic
-elision set — every tool_result older than the most recent 6 and larger
-than 1 KiB, identified by ordinal. From then on, every request (the client
-keeps resending the full original transcript; it is never aware) is
-rewritten by the same pure function to a byte-identical prefix. Further
-crossings latch further epochs; sets only grow; state survives restarts.
+**The mechanism (`ctx.rescue`, v0.10.0; edit-aware supersession added 2026-11-29):**
+when proxy-observed window fullness crosses the opt-in threshold, one epoch
+freezes a deterministic elision set covering both `tool_result` ordinals (older
+than the most recent 6 and larger than 1 KiB, plus superseded pre-edit `Read`
+results down to 512 B and resolved failed edit errors) and bulky/superseded edit
+`tool_use` inputs (`Write.content`, `Edit`/`MultiEdit`, `replace_file_content`,
+`apply_patch`, `ctx_edit`). From then on, every request (the client keeps
+resending the full original transcript; it is never aware) is rewritten by the
+same pure function to a byte-identical prefix. Further crossings latch further
+epochs; sets only grow; state survives restarts (`rescue.json` persists both
+`elide` and `elide_tool_use`). For explicit cache-reset handoffs,
+`compact_transcript_edits(...)` runs one-shot compaction and
+`ctx.checkpoint.create_checkpoint(..., edit_diffs=...)` pins compact diff blobs
+against GC.
 
 **No shortcuts, by construction:**
 
-- *Nothing is destroyed*: every elided block's full bytes are persisted to
-  `<state>/elided/<sha256>.txt` **before** the stub exists; the stub carries
-  the hash, byte count, retrieval path, and (v0.38.0) the first line of the
-  block it replaced — a harnessed tool_result opens with its digest header,
-  so the transcript stays a readable index, headlong-style, without a
-  model writing a summary. (Contrast: the rewriting proxy's needle drop
-  left no trace at any price.)
+- *Nothing is destroyed*: every elided `tool_result` (`elided/<sha256>.txt`) and
+  elided `tool_use.input` (`elided/<sha256>.json`, plus `store.put_blob` when a
+  store is attached) is persisted verbatim **before** the stub exists. Edit
+  `tool_use` stubs preserve schema-valid field types and include a bounded
+  unified-diff summary (`+N/-M lines`, capped at 320 chars), while superseded
+  `Read` stubs note the later edit and exact retrieval handle. (Contrast: the
+  rewriting proxy's needle drop left no trace at any price.)
 - *Determinism is the cache strategy*: property-tested — same transcript →
   byte-identical rewrite; grown transcript → byte-identical shared prefix.
 - *Disclosure everywhere*: `rescued: N` on each wire record, a stderr
