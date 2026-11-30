@@ -14,11 +14,18 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
-from ctx.lsp import Client, LspError, _pos, _sites
+from urllib.parse import unquote, urlparse
+
+from ctx.lsp import Client, DEFAULT_TIMEOUT_S, LspError, _pos, _rel_of, _sites
 
 MAX_MESSAGE = 8 * 1024 * 1024
+_SUPPORTED_OPERATIONS = frozenset({
+    'definition', 'references', 'hover', 'diagnostics',
+    'rename', 'actions', 'cached_diagnostics', 'caller_diagnostics',
+})
 
 
 def _read(sock, count):
@@ -33,6 +40,22 @@ def _read(sock, count):
 
 def _receive(sock):
     size = struct.unpack("!I", _read(sock, 4))[0]
+    if size > MAX_MESSAGE:
+        raise LspError("LSP broker message exceeds 8 MiB")
+    return json.loads(_read(sock, size))
+
+
+def _receive_or_eof(sock):
+    """Receive one framed JSON message, or None if the peer closed cleanly with 0 bytes."""
+    header = bytearray()
+    while len(header) < 4:
+        part = sock.recv(4 - len(header))
+        if not part:
+            if not header:
+                return None
+            raise LspError("LSP broker closed the connection")
+        header.extend(part)
+    size = struct.unpack("!I", bytes(header))[0]
     if size > MAX_MESSAGE:
         raise LspError("LSP broker message exceeds 8 MiB")
     return json.loads(_read(sock, size))
@@ -92,32 +115,95 @@ def _address(root: Path, argv: list[str]) -> Path:
     return directory / (key + '.sock')
 
 
-def dispatch(client: Client, request: dict) -> dict:
-    from ctx.skeleton import language_for
+def _is_excluded(ws, rel_asked: str, rel_real: str | None = None) -> bool:
+    from ctx.read_delta import is_secret_or_internal_rel
+
+    if ws.is_ignored(rel_asked) or is_secret_or_internal_rel(rel_asked):
+        return True
+    if rel_real is not None and (ws.is_ignored(rel_real) or is_secret_or_internal_rel(rel_real)):
+        return True
+    return False
+
+
+def _validate_target(root: Path, rel: str):
     from ctx.workspace import WorkspaceError, resolve_workspace
 
-    rel, operation = request['rel'], request['operation']
-    if operation not in {'definition', 'references', 'hover', 'diagnostics', 'rename', 'actions'}:
-        raise LspError('unsupported LSP operation')
-    ws = resolve_workspace(str(client.root))
+    ws = resolve_workspace(str(root))
     try:
         resolved = ws.confine(rel, must_exist=True)
     except WorkspaceError as exc:
         raise LspError(str(exc)) from None
     rel_asked = ws.relativize_as_asked(rel)
     rel_real = ws.relativize(resolved)
-    if ws.is_ignored(rel_asked) or ws.is_ignored(rel_real):
+    if _is_excluded(ws, rel_asked, rel_real):
         raise LspError(f'path excluded by policy: {rel_asked}')
+    return ws, resolved, rel_real
+
+
+def _valid_changed_paths(value) -> list[str] | None:
+    if isinstance(value, list) and value and all(isinstance(p, str) and p for p in value):
+        return value
+    return None
+
+
+def _uri_is_symlink(uri: str) -> bool:
+    if not uri.startswith("file://"):
+        return False
+    try:
+        return Path(unquote(urlparse(uri).path)).is_symlink()
+    except OSError:
+        return True
+
+
+def dispatch(client: Client, request: dict) -> dict:
+    from ctx.skeleton import language_for
+    from ctx.workspace import WorkspaceError
+
+    rel, operation = request['rel'], request['operation']
+    if operation not in _SUPPORTED_OPERATIONS:
+        raise LspError('unsupported LSP operation')
+    ws, resolved, rel_real = _validate_target(client.root, rel)
+
+    if operation == 'cached_diagnostics':
+        uri = resolved.as_uri()
+        report = client.cached_diagnostic_report(uri) if uri in client.documents else None
+        answer = report if report is not None else {'items': [], 'cached': False}
+        return {
+            'answer': answer,
+            'server': Path(client.argv[0]).name,
+            'pid': client._proc.pid if client._proc is not None else None,
+            'versions': {u: v for u, (v, _) in client.documents.items()},
+        }
+
+    # Snapshot warm diagnostics before any refresh when inspecting caller regressions.
+    cached_before: dict[str, dict | None] = {}
+    if operation == 'caller_diagnostics':
+        cached_before = {u: client.cached_diagnostic_report(u) for u in list(client.documents)}
+
     # Refresh documents already known to this server before answering a new query.
-    for uri in list(client.documents):
-        from ctx.lsp import _rel_of
-        opened = _rel_of(uri, client.root)
-        if opened and not ws.is_ignored(opened) and (client.root / opened).is_file():
+    changed_paths = _valid_changed_paths(request.get('changed_paths'))
+    if changed_paths is not None:
+        target_uris: set[str] = set()
+        for raw in changed_paths:
+            try:
+                target_uris.add(ws.confine(raw, must_exist=False).as_uri())
+            except WorkspaceError:
+                continue
+        refresh_uris = [u for u in list(client.documents) if u in target_uris]
+    else:
+        refresh_uris = list(client.documents)
+
+    for open_uri in refresh_uris:
+        opened = _rel_of(open_uri, client.root)
+        if opened and not _is_excluded(ws, opened) and (client.root / opened).is_file():
             client.open(opened, language_for(opened) or '')
         else:
-            client.notify('textDocument/didClose', {'textDocument': {'uri': uri}})
-            del client.documents[uri]
-            client.diagnostics.pop(uri, None)
+            client.notify('textDocument/didClose', {'textDocument': {'uri': open_uri}})
+            del client.documents[open_uri]
+            client.diagnostics.pop(open_uri, None)
+            client._previous_diagnostics.pop(open_uri, None)
+            client._diagnosed.discard(open_uri)
+
     uri = client.open(rel, language_for(rel) or '')
     line, col = request.get('line', 1), request.get('col', 1)
     if type(line) is not int or type(col) is not int or line < 1 or col < 1:
@@ -130,6 +216,88 @@ def dispatch(client: Client, request: dict) -> dict:
         answer = client.hover(uri, line, col)
     elif operation == 'diagnostics':
         answer = client.diagnostic_report(uri)
+    elif operation == 'caller_diagnostics':
+        raw_positions = request.get('positions')
+        if raw_positions is None:
+            positions = [[line, col]]
+        else:
+            if not isinstance(raw_positions, list):
+                raise LspError('caller_diagnostics positions must be a list of [line, col] pairs')
+            positions = []
+            for pair in raw_positions[:8]:
+                if (
+                    not isinstance(pair, (list, tuple))
+                    or len(pair) != 2
+                    or type(pair[0]) is not int
+                    or type(pair[1]) is not int
+                    or pair[0] < 1
+                    or pair[1] < 1
+                ):
+                    raise LspError('caller_diagnostics positions must be positive [line, col] integers')
+                positions.append([pair[0], pair[1]])
+        max_files = request.get('max_files', 8)
+        if type(max_files) is not int or not 1 <= max_files <= 32:
+            raise LspError('caller_diagnostics max_files must be an integer between 1 and 32')
+
+        orig_timeout = client.timeout
+        deadline = time.monotonic() + min(orig_timeout, 2.0)
+        caller_sites: dict[str, set[int]] = {}
+        callers: list[dict] = []
+        try:
+            for pos_line, pos_col in positions:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                client.timeout = max(0.05, remaining)
+                locs = client.references(uri, pos_line, pos_col, include_declaration=False)
+                for loc in locs:
+                    loc_uri = loc['uri']
+                    if _uri_is_symlink(loc_uri):
+                        continue
+                    other_rel = _rel_of(loc_uri, client.root)
+                    if other_rel is None or other_rel == rel_real:
+                        continue
+                    if other_rel not in caller_sites:
+                        if len(caller_sites) >= max_files:
+                            continue
+                        try:
+                            other_path = ws.confine(other_rel, must_exist=True)
+                        except WorkspaceError:
+                            continue
+                        other_real = ws.relativize(other_path)
+                        if (
+                            _is_excluded(ws, other_rel, other_real)
+                            or other_path.is_symlink()
+                            or not other_path.is_file()
+                            or other_path.stat().st_size > 2 * 1024 * 1024
+                        ):
+                            continue
+                        caller_sites[other_rel] = set()
+                    caller_sites[other_rel].add(int(loc['line']))
+
+            for other_rel in sorted(caller_sites):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                client.timeout = max(0.05, remaining)
+                other_path = ws.confine(other_rel, must_exist=True)
+                other_uri = other_path.as_uri()
+                before_report = cached_before.get(other_uri)
+                lang = language_for(other_rel) or ''
+                if other_uri in client.documents:
+                    client.open(other_rel, lang, wait_settle=False, force_reopen=True)
+                else:
+                    client.open(other_rel, lang, wait_settle=False)
+                after_report = client.diagnostic_report(other_uri)
+                callers.append({
+                    'path': other_rel,
+                    'sites': sorted(caller_sites[other_rel]),
+                    'before': before_report,
+                    'after': after_report,
+                })
+        finally:
+            client.timeout = orig_timeout
+        answer = {'callers': callers}
     elif operation == 'rename':
         if not client.capabilities.get('renameProvider'):
             raise LspError('server does not advertise rename support')
@@ -149,17 +317,18 @@ def dispatch(client: Client, request: dict) -> dict:
             if isinstance(target, str) and document.get('version') is not None and target not in client.documents:
                 unopened.add(target)
         if unopened:
-            from ctx.lsp import _rel_of
-            from ctx.workspace import resolve_workspace
-
             if len(client.documents) + len(unopened) > 64:
                 raise LspError('rename needs more than 64 open documents; narrow the workspace')
-            ws = resolve_workspace(str(client.root))
             for target in sorted(unopened):
+                if _uri_is_symlink(target):
+                    raise LspError('rename target is a symlink')
                 target_rel = _rel_of(target, client.root)
-                if target_rel is None or ws.is_ignored(target_rel):
+                if target_rel is None or _is_excluded(ws, target_rel):
                     raise LspError('rename target is outside or excluded from the workspace')
                 path = ws.confine(target_rel, must_exist=True)
+                target_real = ws.relativize(path)
+                if _is_excluded(ws, target_rel, target_real):
+                    raise LspError('rename target is outside or excluded from the workspace')
                 if path.is_symlink():
                     raise LspError('rename target is a symlink')
                 client.open(target_rel, language_for(target_rel) or '')
@@ -174,7 +343,8 @@ def dispatch(client: Client, request: dict) -> dict:
             'textDocument': {'uri': uri}, 'range': {'start': position, 'end': position},
             'context': {'diagnostics': diagnostic.get('diagnostics', []) if current else []}})
     return {'answer': answer, 'server': Path(client.argv[0]).name,
-            'pid': client._proc.pid, 'versions': {u: v for u, (v, _) in client.documents.items()}}
+            'pid': client._proc.pid if client._proc is not None else None,
+            'versions': {u: v for u, (v, _) in client.documents.items()}}
 
 
 def _refresh_project(client: Client, previous: dict | None) -> dict:
@@ -187,6 +357,8 @@ def _refresh_project(client: Client, previous: dict | None) -> dict:
     current = {}
     for name in files:
         path = ws.confine(name, must_exist=True)
+        if _is_excluded(ws, name, ws.relativize(path)):
+            continue
         stat = path.stat()
         current[path.as_uri()] = (stat.st_mtime_ns, stat.st_size)
     if previous is not None:
@@ -197,6 +369,60 @@ def _refresh_project(client: Client, previous: dict | None) -> dict:
             client.diagnostics.clear()
             client._diagnosed.clear()
             client.notify('workspace/didChangeWatchedFiles', {'changes': events})
+    return current
+
+
+def _refresh_project_targeted(client: Client, previous: dict, changed_paths: list[str]) -> dict:
+    from ctx.workspace import WorkspaceError, resolve_workspace
+
+    ws = resolve_workspace(str(client.root))
+    current = dict(previous)
+    events: list[dict] = []
+    changed_uris: set[str] = set()
+    seen_uris: set[str] = set()
+    for raw in changed_paths:
+        if not isinstance(raw, str) or not raw:
+            continue
+        try:
+            path = ws.confine(raw, must_exist=False)
+        except WorkspaceError:
+            continue
+        rel_asked = ws.relativize_as_asked(raw)
+        rel_real = ws.relativize(path)
+        if _is_excluded(ws, rel_asked, rel_real):
+            continue
+        uri = path.as_uri()
+        if uri in seen_uris:
+            continue
+        seen_uris.add(uri)
+        if path.is_file():
+            stat = path.stat()
+            value = (stat.st_mtime_ns, stat.st_size)
+            if uri not in current:
+                events.append({'uri': uri, 'type': 1})
+                changed_uris.add(uri)
+            elif current[uri] != value:
+                events.append({'uri': uri, 'type': 2})
+                changed_uris.add(uri)
+            elif uri in client.documents:
+                try:
+                    if path.read_bytes() != client.documents[uri][1].encode('utf-8'):
+                        events.append({'uri': uri, 'type': 2})
+                        changed_uris.add(uri)
+                except OSError:
+                    pass
+            current[uri] = value
+        elif uri in current:
+            events.append({'uri': uri, 'type': 3})
+            changed_uris.add(uri)
+            del current[uri]
+    if events:
+        for uri in changed_uris:
+            prev_diag = client.diagnostics.pop(uri, None)
+            if prev_diag is not None:
+                client._previous_diagnostics[uri] = prev_diag
+            client._diagnosed.discard(uri)
+        client.notify('workspace/didChangeWatchedFiles', {'changes': events})
     return current
 
 
@@ -211,6 +437,126 @@ def _subprocess_env() -> dict[str, str]:
     if pkg_parent not in parts:
         env["PYTHONPATH"] = os.pathsep.join([pkg_parent, *parts]) if parts else pkg_parent
     return env
+
+
+def _probe_socket(address: Path) -> bool:
+    sock = socket.socket(socket.AF_UNIX)
+    sock.settimeout(0.05)
+    try:
+        sock.connect(str(address))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _pid_alive(pid_file: Path) -> bool:
+    try:
+        st = pid_file.stat()
+        if time.time() - st.st_mtime > 30:
+            return False
+        pid = int(pid_file.read_text(encoding='utf-8').strip())
+    except (OSError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding='utf-8')
+        rparen = stat_txt.rfind(")")
+        if rparen != -1 and stat_txt[rparen + 2 : rparen + 3] == "Z":
+            return False
+    except OSError:
+        pass
+    return True
+
+
+def _reap_proc(proc: subprocess.Popen) -> None:
+    try:
+        proc.wait()
+    except OSError:
+        pass
+
+
+def ensure_warm_background(root: Path, argv: list[str]) -> bool:
+    """Non-blocking warm-up: return True if broker is warm or warming, False otherwise."""
+    if os.name != 'posix' or os.environ.get('CTX_LSP_REUSE', '').lower() in {'off', '0', 'false'}:
+        return False
+    import fcntl
+
+    try:
+        address = _address(root, argv)
+    except (LspError, OSError):
+        return False
+    if _probe_socket(address):
+        return True
+    try:
+        with address.with_suffix('.lock').open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            if _probe_socket(address):
+                return True
+            pid_file = address.with_suffix('.warm.pid')
+            if _pid_alive(pid_file):
+                return True
+            address.unlink(missing_ok=True)
+            proc = subprocess.Popen(
+                [
+                    sys.executable, '-P', '-m', 'ctx.lsp_service',
+                    str(address), str(root.resolve()), json.dumps(argv), '--eager',
+                ],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+                env=_subprocess_env(),
+            )
+            threading.Thread(target=_reap_proc, args=(proc,), daemon=True).start()
+            try:
+                pid_file.write_text(str(proc.pid), encoding='utf-8')
+            except OSError:
+                pass
+            return True
+    except OSError:
+        return False
+
+
+def request_if_warm(
+    root: Path,
+    argv: list[str],
+    payload: dict,
+    timeout: float,
+    *,
+    warm_background: bool = False,
+) -> dict | None:
+    """Send a request only if a warm broker is already listening; never cold-spawn."""
+    if os.name != 'posix' or os.environ.get('CTX_LSP_REUSE', '').lower() in {'off', '0', 'false'}:
+        return None
+    deadline = time.monotonic() + timeout
+    address = _address(root, argv)
+    sock = socket.socket(socket.AF_UNIX)
+    sock.settimeout(max(.01, deadline - time.monotonic()))
+    try:
+        sock.connect(str(address))
+    except (FileNotFoundError, ConnectionRefusedError):
+        sock.close()
+        if warm_background:
+            ensure_warm_background(root, argv)
+        return None
+    except BaseException:
+        sock.close()
+        raise
+    with sock:
+        sock.settimeout(max(.01, deadline - time.monotonic()))
+        _send(sock, {**payload, 'timeout': timeout})
+        result = _receive(sock)
+    if 'error' in result:
+        raise LspError(result['error'])
+    return result
 
 
 def request(root: Path, argv: list[str], payload: dict, timeout: float) -> dict:
@@ -243,6 +589,7 @@ def request(root: Path, argv: list[str], payload: dict, timeout: float) -> dict:
             while True:
                 try:
                     sock = connect()
+                    threading.Thread(target=_reap_proc, args=(proc,), daemon=True).start()
                     break
                 except (FileNotFoundError, ConnectionRefusedError):
                     if proc.poll() is not None or time.monotonic() >= startup_deadline:
@@ -277,17 +624,31 @@ def request(root: Path, argv: list[str], payload: dict, timeout: float) -> dict:
     return result
 
 
-def serve(address: Path, root: Path, argv: list[str]) -> None:
+def serve(address: Path, root: Path, argv: list[str], *, eager: bool = False) -> None:
     client = None
     project = None
+    bound = False
+    pid_file = address.with_suffix('.warm.pid')
     idle = min(600, max(.2, float(os.environ.get('CTX_LSP_IDLE_S', '120'))))
-    last = time.monotonic()
-    with socket.socket(socket.AF_UNIX) as listener:
-        listener.bind(str(address))
-        address.chmod(0o600)
-        listener.listen(8)
-        listener.settimeout(.2)
-        try:
+    try:
+        if eager:
+            try:
+                client = Client(argv, root, timeout=DEFAULT_TIMEOUT_S).__enter__()
+                project = _refresh_project(client, None)
+            except (LspError, OSError, ValueError):
+                return
+        with socket.socket(socket.AF_UNIX) as listener:
+            try:
+                listener.bind(str(address))
+            except OSError:
+                return
+            bound = True
+            address.chmod(0o600)
+            if eager:
+                pid_file.unlink(missing_ok=True)
+            listener.listen(8)
+            listener.settimeout(.2)
+            last = time.monotonic()
             while time.monotonic() - last < idle:
                 try:
                     sock, _ = listener.accept()
@@ -296,16 +657,33 @@ def serve(address: Path, root: Path, argv: list[str]) -> None:
                 with sock:
                     sock.settimeout(5)
                     try:
-                        payload = _receive(sock)
+                        payload = _receive_or_eof(sock)
+                        if payload is None:
+                            continue
                         timeout = float(payload['timeout'])
                         if not 0 < timeout <= 120:
                             raise LspError('timeout must be greater than 0 and at most 120 seconds')
-                        if client is None:
-                            client = Client(argv, root, timeout=timeout).__enter__()
-                            project = None
-                        client.timeout = timeout
-                        project = _refresh_project(client, project)
-                        result = dispatch(client, payload)
+                        operation = payload.get('operation')
+                        if operation == 'cached_diagnostics' and client is None:
+                            _validate_target(root, payload['rel'])
+                            result = {
+                                'answer': {'items': [], 'cached': False},
+                                'server': Path(argv[0]).name,
+                                'pid': None,
+                                'versions': {},
+                            }
+                        else:
+                            if client is None:
+                                client = Client(argv, root, timeout=timeout).__enter__()
+                                project = None
+                            client.timeout = timeout
+                            if operation != 'cached_diagnostics':
+                                changed_paths = _valid_changed_paths(payload.get('changed_paths'))
+                                if project is not None and changed_paths is not None:
+                                    project = _refresh_project_targeted(client, project, changed_paths)
+                                else:
+                                    project = _refresh_project(client, project)
+                            result = dispatch(client, payload)
                         _send(sock, result)
                     except (LspError, OSError, ValueError, KeyError, TypeError) as exc:
                         if client is not None:
@@ -316,11 +694,23 @@ def serve(address: Path, root: Path, argv: list[str]) -> None:
                         except OSError:
                             pass
                 last = time.monotonic()
-        finally:
-            if client is not None:
-                client.__exit__()
+    finally:
+        if client is not None:
+            client.__exit__()
+        if bound:
             address.unlink(missing_ok=True)
+        if eager:
+            try:
+                if pid_file.exists() and pid_file.read_text(encoding='utf-8').strip() == str(os.getpid()):
+                    pid_file.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 if __name__ == '__main__':
-    serve(Path(sys.argv[1]), Path(sys.argv[2]), json.loads(sys.argv[3]))
+    serve(
+        Path(sys.argv[1]),
+        Path(sys.argv[2]),
+        json.loads(sys.argv[3]),
+        eager='--eager' in sys.argv[4:],
+    )

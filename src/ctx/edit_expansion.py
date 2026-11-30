@@ -6,16 +6,17 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 import tempfile
 
-from ctx import anchors, astgrep
-from ctx.edit_transactions import REQUEST_SCHEMA, create_edit_plan, preview_edit_plan
+from ctx import astgrep
+from ctx.edit_transactions import MAX_EDITS, REQUEST_SCHEMA, create_edit_plan, preview_edit_plan
 from ctx.edit_verification import VerificationError, file_digests, read_evidence, validate_verification
+from ctx.lsp_edits import _fit_hunk_budget
 from ctx.store import canonical_json
 
 MAX_FILES = 64
 MAX_BYTES = 8 * 1024 * 1024
 
 
-def _transform(ws, sources, pattern, replacement, language):
+def _transform_with_spans(ws, sources, pattern, replacement, language):
     # The engine reads frozen copies. Offsets must never be interpreted
     # against files an editor changed after ast-grep inspected them.
     with tempfile.TemporaryDirectory(prefix="ctx-expand-") as temp:
@@ -27,7 +28,7 @@ def _transform(ws, sources, pattern, replacement, language):
         isolated = replace(ws, root=root, git=None)
         raw = astgrep._run_astgrep(isolated, ["run", "--pattern", pattern, "--rewrite", replacement,
                                              "--lang", language, "--json=stream", "."])
-    by_file = {}
+    by_file: dict[str, list[tuple[int, int, bytes]]] = {}
     for row in astgrep._parse_stream(raw):
         rel = str(row.get("file", "")).removeprefix("./")
         if rel not in sources:
@@ -50,7 +51,31 @@ def _transform(ws, sources, pattern, replacement, language):
             if len(data) > MAX_BYTES:
                 raise VerificationError("expanded file exceeds byte cap")
         result[rel] = data
-    return result
+    return result, by_file
+
+
+def _transform(ws, sources, pattern, replacement, language):
+    return _transform_with_spans(ws, sources, pattern, replacement, language)[0]
+
+
+def _byte_spans_to_char_spans(
+    data: bytes, byte_spans: list[tuple[int, int, bytes]]
+) -> list[tuple[int, int, str]]:
+    """Convert sorted non-overlapping UTF-8 byte spans into str char spans."""
+    char_spans: list[tuple[int, int, str]] = []
+    prev_byte = 0
+    prev_char = 0
+    for b_start, b_end, repl_bytes in byte_spans:
+        try:
+            prev_char += len(data[prev_byte:b_start].decode("utf-8"))
+            c_start = prev_char
+            prev_char += len(data[b_start:b_end].decode("utf-8"))
+            c_end = prev_char
+        except UnicodeDecodeError as exc:
+            raise VerificationError("structural engine split a UTF-8 character") from exc
+        prev_byte = b_end
+        char_spans.append((c_start, c_end, repl_bytes.decode("utf-8")))
+    return char_spans
 
 
 def plan_expansion(ws, store, verification_ref, *, pattern, replacement, language, glob):
@@ -92,18 +117,19 @@ def plan_expansion(ws, store, verification_ref, *, pattern, replacement, languag
         sources[p] = data
     import hashlib
     expected = {p: "sha256:" + hashlib.sha256(data).hexdigest() for p, data in sources.items()}
-    transformed = _transform(ws, sources, pattern, replacement, language)
-    edits = []
+    transformed, by_file = _transform_with_spans(ws, sources, pattern, replacement, language)
+    file_specs: list[tuple[str, str, list[tuple[int, int, str]]]] = []
     for p, data in sorted(sources.items()):
         if transformed[p] == data:
             continue
-        lines = data.decode("utf-8").splitlines()
-        if not lines:
+        before_text = data.decode("utf-8")
+        if not before_text.splitlines():
             raise VerificationError("cannot expand an empty source")
-        edits.append({"path": p, "span": f"1:{len(lines)}@" + anchors.anchor(lines),
-                      "replacement": transformed[p].decode("utf-8")})
-    if not edits:
+        char_spans = _byte_spans_to_char_spans(data, by_file[p])
+        file_specs.append((p, before_text, char_spans))
+    if not file_specs:
         raise VerificationError("no remaining matches within scope")
+    edits = _fit_hunk_budget(file_specs, total_cap=MAX_EDITS)
     if file_digests(ws, paths) != expected:
         raise VerificationError("source changed while computing expansion")
     planned = create_edit_plan(ws, store, {"schema": REQUEST_SCHEMA, "edits": edits})
