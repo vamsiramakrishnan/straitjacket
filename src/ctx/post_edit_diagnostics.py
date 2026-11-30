@@ -140,7 +140,7 @@ class DiagnosticDelta:
             "preExistingCount": len(self.pre_existing),
         }
         if self.source:
-            doc["source"] = str(self.source)[:80]
+            doc["source"] = clip_redacting(str(self.source), 80)
         if self.introduced:
             shown = self.introduced[:max_items]
             doc["introduced"] = [_diagnostic_doc(item) for item in shown]

@@ -1264,7 +1264,7 @@ def capture_pre_edit(
                 return None
             size_bytes = len(raw)
             sha256_hex = hashlib.sha256(raw).hexdigest()
-            if b"\x00" not in raw[:8192]:
+            if raw.find(b"\x00", 0, 8192) == -1:
                 try:
                     text = raw.decode("utf-8")
                 except UnicodeDecodeError:
