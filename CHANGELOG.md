@@ -6,6 +6,13 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-11-30 (PyPI release)
+
+First major release of `ctx-harness`, establishing clean semantic versioning above
+the historical `0.x` PyPI releases (`0.44.0` / `0.45.0`) with the frictionless
+two-command onboarding (`uv tool install 'ctx-harness[full]'` and
+`ctx setup --global && ctx tools install --auto`).
+
 ## [0.45.0] - 2026-11-30 (PyPI release)
 
 Bumps the package version above the historical 0.44.0 PyPI release so plain
