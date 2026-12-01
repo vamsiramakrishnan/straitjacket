@@ -5339,9 +5339,13 @@ def _rewrite_stays_in_workspace(decision, payload, ws_root):
     outside the workspace there is nowhere inside it to run: the call is left
     untouched for the host, and the output gate bounds what it prints."""
     try:
-        rw = decision.get("_rewrite") if isinstance(decision, dict) else None
-        if not (isinstance(rw, dict) and "command" in rw) or not ws_root:
+        if not isinstance(decision, dict) or not ws_root:
             return decision
+        rw = decision.get("rewrite")
+        if not (isinstance(rw, dict) and "command" in rw):
+            rw = decision.get("_rewrite")
+            if not (isinstance(rw, dict) and "command" in rw):
+                return decision
         cwd = payload.get("cwd") or (payload.get("tool_input") or {}).get("cwd")
         if not cwd:
             return decision
@@ -5349,7 +5353,7 @@ def _rewrite_stays_in_workspace(decision, payload, ws_root):
         top = os.path.realpath(ws_root)
         if here == top or here.startswith(top.rstrip(os.sep) + os.sep):
             return decision
-        return dict(DECISION_ALLOW)
+        return _untouched(decision, ws_root)
     except Exception:
         return decision
 
@@ -5544,9 +5548,33 @@ _VERB_FLAGS: dict[str, dict[str, bool]] = {
     "view": {"--fit": True, "--grid": True, "--cell": True, "--region": True, "--at": True,
              "--range": True, "--every": True, "--count": True, "--sheet": False,
              "--scenes": False, "--subs": False, "--json": False},
+    "map": {"--budget": True, "--focus": True},
+    "def": {},
+    "refs": {"--path": True},
+    "q": {"--trace": False},
 }
 #: Flags that make a run-handle read touch the workspace instead.
 _PATH_FLAGS = frozenset({"--symbol", "--glob", "--scope"})
+#: Query pipeline stage flags whose values carry workspace paths/globs.
+_Q_PATH_FLAGS = frozenset({"--glob", "--exclude", "--path", "--scope", "--file"})
+#: Query pipeline stage flags whose values are non-path scalars (e.g. JSON pointers).
+_Q_NON_PATH_VALUE_FLAGS = frozenset(
+    {"--context", "--depth", "--max", "--buckets", "--ext", "--pointer", "--intent"}
+)
+#: Allowed MCP ``selector`` keys for ``get`` (mirrors ``_VERB_FLAGS["get"]``).
+_MCP_GET_SELECTOR_KEYS = frozenset(
+    {"lines", "bytes", "records", "jsonPointer", "part", "span", "hashlines", "symbol"}
+)
+#: Allowed MCP ``options`` keys per self-approvable op (mirrors ``_VERB_FLAGS``).
+_MCP_OP_OPTION_KEYS: dict[str, frozenset[str]] = {
+    "get": frozenset(),
+    "search": frozenset({"fixed", "all", "context", "glob", "scope", "maxMatches"}),
+    "stats": frozenset({"scope"}),
+    "map": frozenset({"budget", "focus"}),
+    "def": frozenset({"target"}),
+    "refs": frozenset({"symbol", "path"}),
+    "q": frozenset({"pipeline"}),
+}
 
 
 def _ctx_words(command: str) -> list[str] | None:
@@ -5612,15 +5640,145 @@ def _printed_read_kind(verb: str, args: list[str]) -> str | None:
     return _printed_read(verb, args)[0]
 
 
+def _def_target_path(target: str) -> str | None:
+    """Extract the path/ref component from a ``ctx def`` target, or None on
+    foreign/malformed refs."""
+    if not isinstance(target, str) or not target:
+        return None
+    if target.startswith("ws:"):
+        return None
+    if target.startswith("repo:"):
+        rest = target[5:]
+        if " --symbol " in rest:
+            rest = rest.split(" --symbol ", 1)[0].strip()
+        path_part = rest.rsplit(":", 1)[0] if ":" in rest else rest
+        return "repo:" + path_part
+    if _HANDLE_PREFIX_RE.match(target) and not _ANY_HANDLE_RE.fullmatch(target):
+        return None
+    if ":" in target:
+        prefix = target.split(":", 1)[0]
+        if target.startswith(("/", "~", ".")) or "/" in prefix:
+            return target.rsplit(":", 1)[0]
+        return target  # unknown scheme — rejected by _leaves_workspace
+    return target
+
+
+def _split_query_stages(pipeline: str) -> list[str] | None:
+    """Split a ``ctx q`` pipeline on unquoted ``|``; None on unterminated
+    quotes or empty stages."""
+    stages: list[str] = []
+    cur: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(pipeline)
+    while i < n:
+        c = pipeline[i]
+        if c == "\\" and quote != "'":
+            if i + 1 >= n:
+                return None
+            cur.append(c)
+            cur.append(pipeline[i + 1])
+            i += 2
+            continue
+        if quote is not None:
+            cur.append(c)
+            if c == quote:
+                quote = None
+            i += 1
+            continue
+        if c in ("'", '"'):
+            quote = c
+            cur.append(c)
+            i += 1
+            continue
+        if c == "|":
+            stage = "".join(cur).strip()
+            if not stage:
+                return None
+            stages.append(stage)
+            cur.clear()
+            i += 1
+            continue
+        cur.append(c)
+        i += 1
+    if quote is not None:
+        return None
+    tail = "".join(cur).strip()
+    if not tail:
+        return None
+    stages.append(tail)
+    return stages
+
+
+def _query_pipeline_targets(pipeline: str) -> list[str] | None:
+    """Extract path/ref/glob targets from a ``ctx q`` pipeline, or None when
+    the pipeline cannot be lexed cleanly or names a foreign workspace."""
+    stages = _split_query_stages(pipeline)
+    if not stages:
+        return None
+    targets: list[str] = []
+    for stage in stages:
+        try:
+            tokens = shlex.split(stage, comments=False)
+        except ValueError:
+            return None
+        if not tokens:
+            return None
+        head = tokens[0]
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok.startswith("--"):
+                name, eq, val = tok.partition("=")
+                if name in _Q_PATH_FLAGS:
+                    if not eq:
+                        i += 1
+                        if i >= len(tokens):
+                            return None
+                        val = tokens[i]
+                    if val.startswith("ws:"):
+                        return None
+                    targets.append(val)
+                elif name in _Q_NON_PATH_VALUE_FLAGS:
+                    if not eq:
+                        i += 1
+                        if i >= len(tokens):
+                            return None
+                i += 1
+                continue
+            if tok.startswith("ws:"):
+                return None
+            if tok.startswith(("file:", "!file:")):
+                p = tok.split(":", 1)[1]
+                if p.startswith("ws:"):
+                    return None
+                if p:
+                    targets.append(p)
+                i += 1
+                continue
+            if head == "records":
+                targets.append(tok)
+                i += 1
+                continue
+            if (
+                tok.startswith(("repo:", "file://", "/", "~"))
+                or ".." in tok.replace("\\", "/").split("/")
+            ):
+                targets.append(tok)
+            i += 1
+    return targets
+
+
 def _printed_read(verb: str, args: list[str]) -> tuple[str | None, list[str]]:
     """``(kind, targets)``. Arguments are classified by POSITION, from each
     verb's own parser (cli.py): a flag's value is never a target, whatever it
     looks like (``--lines 1:40``, ``--json-pointer /a/b``). ``targets`` are
-    the arguments that name what is read (the ref, a ``--glob``), which the
-    caller checks for leaving the workspace."""
+    the arguments that name what is read (the ref, a ``--glob``/``--scope``/
+    ``--path``/``--focus``, or query pipeline targets), which the caller checks
+    for leaving the workspace."""
     flags = _VERB_FLAGS.get(verb)
     if flags is None:
-        return ("path" if verb in ("q", "map", "def", "refs") else None), []
+        return None, []
     pos: list[str] = []
     used: set[str] = set()
     values: dict[str, str] = {}
@@ -5647,7 +5805,11 @@ def _printed_read(verb: str, args: list[str]) -> tuple[str | None, list[str]]:
         elif a.startswith("-"):
             return None, []
         else:
-            if _HANDLE_PREFIX_RE.match(a) and not _ANY_HANDLE_RE.fullmatch(a):
+            if (
+                verb not in ("q", "def")
+                and _HANDLE_PREFIX_RE.match(a)
+                and not _ANY_HANDLE_RE.fullmatch(a)
+            ):
                 return None, []  # looks like a handle and is not one
             pos.append(a)
         i += 1
@@ -5660,8 +5822,28 @@ def _printed_read(verb: str, args: list[str]) -> tuple[str | None, list[str]]:
     if verb == "diff":
         return ("store" if len(pos) == 2 and all(_RUN_HANDLE_RE.fullmatch(a) for a in pos)
                 else None), []
+    if verb == "map":
+        if pos:
+            return None, []
+        return "path", ([values["--focus"]] if "--focus" in values else [])
+    if verb == "def":
+        if len(pos) != 1:
+            return None, []
+        target = _def_target_path(pos[0])
+        return ("path", [target]) if target is not None else (None, [])
+    if verb == "refs":
+        if len(pos) != 1:
+            return None, []
+        if pos[0].startswith(("ws:", "/", "~")) or ".." in pos[0].replace("\\", "/").split("/"):
+            return None, []
+        return "path", ([values["--path"]] if "--path" in values else [])
+    if verb == "q":
+        if len(pos) != 1:
+            return None, []
+        q_targets = _query_pipeline_targets(pos[0])
+        return ("path", q_targets) if q_targets is not None else (None, [])
     if verb == "stats" and not pos:
-        return "path", []  # the default is the whole repo
+        return "path", ([values["--scope"]] if "--scope" in values else [])
     if not pos or (verb in ("get", "view", "stats") and len(pos) != 1):
         return None, []
     ref = pos[0]
@@ -5669,8 +5851,130 @@ def _printed_read(verb: str, args: list[str]) -> tuple[str | None, list[str]]:
         return None, []
     if _RUN_HANDLE_RE.fullmatch(ref) and not (used & _PATH_FLAGS):
         return "store", []
-    targets = [ref] + ([values["--glob"]] if "--glob" in values else [])
+    targets = [ref] + [values[k] for k in ("--glob", "--scope") if k in values]
     return "path", targets
+
+
+def _mcp_self_approved_target(
+    ti: dict[str, Any], ws_root: str | None
+) -> tuple[str | None, list[str]]:
+    """Classify an MCP ``ctx`` call identically to :func:`_printed_read`.
+
+    Rejects foreign/aliased ``workspace`` parameters, validates ``options`` and
+    ``selector`` keys against ``_VERB_FLAGS``/``_PATH_FLAGS``, demotes
+    ``store`` to ``path`` whenever a path-bearing option/selector is set, and
+    extracts all path/ref targets for ``_leaves_workspace`` checking."""
+    verb = ti.get("op")
+    if not isinstance(verb, str) or verb not in _MCP_OP_OPTION_KEYS:
+        return None, []
+    ws_arg = ti.get("workspace")
+    if ws_arg is not None and ws_arg != "":
+        if not isinstance(ws_arg, str) or not ws_root or not os.path.isabs(ws_arg):
+            return None, []
+        if os.path.realpath(ws_arg) != os.path.realpath(ws_root):
+            return None, []
+    raw_opts = ti.get("options")
+    if raw_opts is not None and not isinstance(raw_opts, dict):
+        return None, []
+    opts: dict[str, Any] = raw_opts or {}
+    if not set(opts) <= _MCP_OP_OPTION_KEYS[verb]:
+        return None, []
+    raw_sel = ti.get("selector")
+    if raw_sel is not None and not isinstance(raw_sel, dict):
+        return None, []
+    sel: dict[str, Any] = raw_sel or {}
+    if verb != "get" and sel:
+        return None, []
+    if verb == "get" and not set(sel) <= _MCP_GET_SELECTOR_KEYS:
+        return None, []
+    raw_ref = ti.get("ref")
+    if raw_ref is not None and not isinstance(raw_ref, str):
+        return None, []
+    if raw_ref and raw_ref.startswith("ws:"):
+        return None, []
+
+    if verb == "get":
+        if not raw_ref:
+            return None, []
+        if _HANDLE_PREFIX_RE.match(raw_ref) and not _ANY_HANDLE_RE.fullmatch(raw_ref):
+            return None, []
+        span_val = sel.get("span")
+        if span_val is not None and (
+            not isinstance(span_val, str) or not _SPAN_ID_RE.fullmatch(span_val)
+        ):
+            return None, []
+        sym_val = sel.get("symbol")
+        if sym_val is not None and not isinstance(sym_val, str):
+            return None, []
+        if _RUN_HANDLE_RE.fullmatch(raw_ref) and not sym_val:
+            return "store", []
+        return "path", [raw_ref]
+
+    if verb == "search":
+        ref = raw_ref or "repo:"
+        if _HANDLE_PREFIX_RE.match(ref) and not _ANY_HANDLE_RE.fullmatch(ref):
+            return None, []
+        glob_val = opts.get("glob")
+        scope_val = opts.get("scope")
+        for v in (glob_val, scope_val):
+            if v is not None and not isinstance(v, str):
+                return None, []
+        has_path_opt = bool(glob_val or scope_val)
+        if _RUN_HANDLE_RE.fullmatch(ref) and not has_path_opt:
+            return "store", []
+        targets = [ref] + [v for v in (glob_val, scope_val) if v]
+        return "path", targets
+
+    if verb == "stats":
+        ref = raw_ref or "repo:"
+        if _HANDLE_PREFIX_RE.match(ref) and not _ANY_HANDLE_RE.fullmatch(ref):
+            return None, []
+        scope_val = opts.get("scope")
+        if scope_val is not None and not isinstance(scope_val, str):
+            return None, []
+        if _RUN_HANDLE_RE.fullmatch(ref) and not scope_val:
+            return "store", []
+        return "path", [ref] + ([scope_val] if scope_val else [])
+
+    if verb == "map":
+        focus_val = opts.get("focus")
+        if focus_val is not None and not isinstance(focus_val, str):
+            return None, []
+        targets = ([raw_ref] if raw_ref else []) + ([focus_val] if focus_val else [])
+        return "path", targets
+
+    if verb == "def":
+        raw_target = opts.get("target") or raw_ref or ""
+        if not isinstance(raw_target, str) or not raw_target:
+            return None, []
+        target = _def_target_path(raw_target)
+        return ("path", [target]) if target is not None else (None, [])
+
+    if verb == "refs":
+        sym_val = opts.get("symbol")
+        if sym_val is not None and not isinstance(sym_val, str):
+            return None, []
+        if sym_val and (
+            sym_val.startswith(("ws:", "/", "~"))
+            or ".." in sym_val.replace("\\", "/").split("/")
+        ):
+            return None, []
+        path_val = opts.get("path")
+        if path_val is not None and not isinstance(path_val, str):
+            return None, []
+        targets = ([raw_ref] if raw_ref else []) + ([path_val] if path_val else [])
+        return "path", targets
+
+    if verb == "q":
+        pipeline = opts.get("pipeline")
+        if not isinstance(pipeline, str) or not pipeline.strip():
+            return None, []
+        q_targets = _query_pipeline_targets(pipeline)
+        if q_targets is None:
+            return None, []
+        return "path", ([raw_ref] if raw_ref else []) + q_targets
+
+    return None, []
 
 
 def _leaves_workspace(args: list[str], ws_root: str | None, cwd: str | None) -> bool:
@@ -5710,13 +6014,9 @@ def _ctx_self_approved(payload: dict[str, Any], ws_root: str | None = None) -> b
         if _is_ctx_mcp_tool(name):
             if not isinstance(ti, dict):
                 return False
-            verb = str(ti.get("op") or "")
-            if verb not in ("get", "search", "stats", "map", "def", "refs", "q"):
+            kind, args = _mcp_self_approved_target(ti, ws_root)
+            if kind is None:
                 return False
-            ref = str(ti.get("ref") or ("repo:" if verb in ("search", "stats") else ""))
-            args = [ref] if ref else []
-            kind = "store" if (verb in ("get", "search", "stats")
-                               and _RUN_HANDLE_RE.fullmatch(ref)) else "path"
             command = None
         elif name == "Bash":
             # Blanks and newlines only: see _ctx_words on other whitespace.

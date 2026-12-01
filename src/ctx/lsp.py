@@ -393,30 +393,44 @@ class Client:
             return
         try:
             if p.poll() is None:
-                if os.name == 'posix':
-                    os.killpg(p.pid, signal.SIGTERM)
-                else:
-                    p.terminate()
+                try:
+                    if os.name == 'posix':
+                        os.killpg(p.pid, signal.SIGTERM)
+                    else:
+                        p.terminate()
+                except OSError:
+                    pass
                 try:
                     p.wait(timeout=2)
                 except subprocess.TimeoutExpired:
-                    if os.name == 'posix':
-                        os.killpg(p.pid, signal.SIGKILL)
-                    else:
-                        p.kill()
-                    p.wait(timeout=2)
-        except OSError:
-            pass
-        if os.name == 'posix':
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        self._dead.set()
-        for stream in (p.stdin, p.stdout):
-            if stream:
-                stream.close()
-        self._proc = None
+                    if p.poll() is None:
+                        try:
+                            if os.name == 'posix':
+                                os.killpg(p.pid, signal.SIGKILL)
+                            else:
+                                p.kill()
+                        except OSError:
+                            pass
+                        try:
+                            p.wait(timeout=2)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                except OSError:
+                    pass
+            if os.name == 'posix' and p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        finally:
+            self._dead.set()
+            for stream in (p.stdin, p.stdout, p.stderr):
+                if stream:
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
+            self._proc = None
 
     # ------------------------------------------------------------- framing
     def _send(self, payload: dict[str, Any]) -> None:

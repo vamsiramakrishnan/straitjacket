@@ -50,10 +50,15 @@ def _event(root: Path, state: dict, kind: str, **data) -> None:
         from ctx.relay import publish
 
         try:
-            publish(root.parents[3], topic="task", selector=state["task_id"],
+            ws_root = (
+                root.parents[3]
+                if len(root.parents) > 3
+                else (root.parents[-1] if root.parents else root)
+            )
+            publish(ws_root, topic="task", selector=state["task_id"],
                     origin="agy", ref=f"repo:.ctx/collab/sessions/{root.name}/state.json",
                     note=f"Native agy turn {root.name}: {state['status']}; task verification still required.")
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, IndexError) as exc:
             state["notification_error"] = str(exc)
             _write(root / "state.json", state)
 

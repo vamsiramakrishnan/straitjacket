@@ -158,11 +158,24 @@ def test_rewrite_from_outside_the_workspace_is_left_alone(tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()
     (ws / "ctx.toml").write_text("version = 1\n")
-    decision = {"decision": "deny", "_rewrite": {"command": "ctx run -- x"}}
-    payload = {"cwd": str(tmp_path)}
-    assert hook._rewrite_stays_in_workspace(decision, payload, str(ws)) == {"decision": "allow"}
-    payload = {"cwd": str(ws)}
-    assert hook._rewrite_stays_in_workspace(decision, payload, str(ws)) is decision
+    for decision in (
+        {"decision": "deny", "_rewrite": {"command": "ctx run -- x"}},
+        {
+            "decision": "allow",
+            "rewrite": {
+                "command": "ctx run -- x",
+                "updatedInput": {"command": "ctx run -- x"},
+                "reason": "bounded",
+            },
+        },
+    ):
+        payload = {"cwd": str(tmp_path)}
+        left_alone = hook._rewrite_stays_in_workspace(decision, payload, str(ws))
+        assert left_alone["decision"] == "allow"
+        assert "rewrite" not in left_alone and "_rewrite" not in left_alone
+        assert left_alone.get("_permission") == "none"
+        payload = {"cwd": str(ws)}
+        assert hook._rewrite_stays_in_workspace(decision, payload, str(ws)) is decision
 
 
 # ------------------------------------------------------------------- shell

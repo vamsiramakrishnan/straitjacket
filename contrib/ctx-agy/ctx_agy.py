@@ -145,9 +145,9 @@ def make_tools(root: pathlib.Path, *, timeout=600.0, profile="command-output", s
 
 async def run(prompt: str, root: pathlib.Path, model: str, timeout: float,
               contain: bool, profile="command-output", usage_semantics="unknown", evidence_output=None,
-              result_format="compact", navigation=True, composition=True, task_id=None, context_epoch=None) -> dict:
+              result_format="compact", navigation=True, composition=True, task_id=None, context_epoch=None,
+              policies=None) -> dict:
     from google.antigravity import Agent, CapabilitiesConfig, LocalAgentConfig
-    from google.antigravity.hooks import policy
     from google.antigravity.types import BuiltinTools
     from ctx.sdk import ToolSession
     from ctx.tooltelemetry import usage_record
@@ -166,7 +166,10 @@ async def run(prompt: str, root: pathlib.Path, model: str, timeout: float,
         workspaces=[str(root)],
         tools=tools,
         capabilities=CapabilitiesConfig(disabled_tools=disabled),
-        policies=[policy.allow_all()],
+        # Keep the SDK's default human-in-the-loop confirmation policies active
+        # for shell-executing tools (run_command, ctx_repair); callers may pass
+        # explicitly narrowed policies if desired.
+        policies=list(policies) if policies is not None else [],
         system_instructions=system_instructions(navigation=navigation, composition=composition) if contain else None,
         app_data_dir=str(root / ".agdata"),
     )

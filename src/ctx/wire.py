@@ -57,9 +57,7 @@ def is_cx1(text: str) -> bool:
     """Return True when ``text`` starts with the exact ``CX1/1`` header line."""
     if not isinstance(text, str) or not text:
         return False
-    nl = text.find("\n")
-    first = (text if nl == -1 else text[:nl]).removesuffix("\r")
-    return first == WIRE_VERSION
+    return text.split("\n", 1)[0].removesuffix("\r") == WIRE_VERSION
 
 
 def resolve_wire_mode(

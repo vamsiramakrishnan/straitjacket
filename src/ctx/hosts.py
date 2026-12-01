@@ -26,6 +26,7 @@ Honesty rules, mirroring the rest of the project:
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass

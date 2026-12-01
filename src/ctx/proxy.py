@@ -546,7 +546,9 @@ class _RelayHandler(BaseHTTPRequestHandler):
         while len(out) < n:
             piece = self.rfile.read(n - len(out))
             if not piece:
-                break
+                raise EOFError(
+                    f"unexpected EOF while reading request body ({len(out)}/{n} bytes)"
+                )
             out += piece
         return bytes(out)
 
