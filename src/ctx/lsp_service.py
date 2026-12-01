@@ -350,7 +350,7 @@ def _dispatch_shadow_diagnostics(client: Client, request: dict) -> dict:
             else:
                 reserve = 0.35 if has_caller_work else 0.0
                 avail = max(0.05, remaining * (1.0 - reserve))
-                per_file_timeout = max(0.05, avail / max(1, remaining_files))
+                per_file_timeout = max(0.05, avail / remaining_files)
                 after_report = client.diagnostic_report(target.uri, timeout=per_file_timeout)
             remaining_files -= 1
             file_results[target.rel] = {

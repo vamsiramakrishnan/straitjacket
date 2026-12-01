@@ -6,6 +6,51 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-01 (PyPI release)
+
+Security, prompt-boundary, and reliability hardening release:
+
+- **Antigravity SDK HITL Policy Safety** (`contrib/ctx-agy/ctx_agy.py`):
+  - Removed unconditional `policy.allow_all()` from `LocalAgentConfig` so shell-executing
+    tools (`run_command`, `ctx_repair`) preserve SDK human-in-the-loop confirmation by
+    default, while allowing callers to pass explicitly scoped `policies`.
+- **Self-Approval & Shell Permission Hardening** (`src/ctx/hook.py`, `src/ctx/ccperm.py`):
+  - Hardened `_ctx_self_approved` and `_printed_read` to reject foreign/aliased MCP
+    `workspace` parameters, validate MCP `options`/`selector` keys against `_VERB_FLAGS`
+    and `_PATH_FLAGS` (demoting `store` to `path` whenever path-bearing options are
+    present), and extract/check workspace path targets for Bash and MCP `q`, `map`, `def`,
+    and `refs` instead of returning `[]`.
+  - Fixed `_rewrite_stays_in_workspace` to inspect the post-`_apply_rewrite` `rewrite`
+    field (returning `_untouched(decision, ws_root)` when `cwd` is outside `ws_root`).
+  - Replaced raw regex splitting in `ccperm.liberal_segments` and `ccperm._file_args`
+    with quote-aware `shsplit.split_segments` and POSIX `shlex` redirect extraction so
+    quoted metacharacters (e.g. `cat "/outside/a;b"`) remain intact and unparseable
+    quoting fails closed with `"ask"`.
+- **Code Reference Secret/Ignore Enforcement** (`src/ctx/codeverbs.py`):
+  - Enforced `ws.is_ignored(...)`, `is_credential_file(...)`, and private-key line masking
+    in `_jedi_refs` and `cmd_refs`, snapshotting files before emitting source lines so
+    policy-excluded or unreadable files are dropped rather than returned unredacted.
+- **Cross-Section Prompt Boundary Escaping** (`src/ctx/orchestrator.py`,
+  `src/ctx/digest/decision_client.py`, `src/ctx/collab.py`):
+  - Passed sibling `extra_escape_tags` to all multi-section `wrap_untrusted(...)` calls in
+    `route_task`, `_node_prompt`, `DecisionClient.score`, and `handoff_packet`.
+- **Runtime Reliability & Logic Fixes** (`src/ctx/collab_sessions.py`, `src/ctx/proxy.py`,
+  `src/ctx/lsp.py`, `src/ctx/query.py`, `src/ctx/controllers/investigation.py`,
+  `src/ctx/global_setup.py`, `src/ctx/digest/intakeprof.py`):
+  - Guarded shallow session roots (`len(root.parents) <= 3`) in `collab_sessions._event`.
+  - Raised `EOFError` on truncated client request bodies in `proxy._RelayHandler._read_exact`
+    instead of forwarding partial payloads upstream with the original `Content-Length`.
+  - Checked `p.poll() is None` before `os.killpg` in `lsp.Client.close` and moved
+    `self._dead.set()`, `stdin`/`stdout`/`stderr` cleanup, and `self._proc = None` into
+    `finally` with `OSError` guards.
+  - Replaced fragile `files_seen[-1]` check in `query._stage_history` with a bounded
+    `tracked_files` set so interleaved hits enforce `HISTORY_FILE_CAP` consistently.
+  - Caught `InvestigationError` in `controllers/investigation.py:run` so invalid operator
+    or repair preconditions record `"action.refused"` instead of aborting as `"interrupted"`.
+  - Refused symlink traversal via `write_safely` in `global_setup.apply_git_exclude`,
+    fixed missing `import os` in `hosts.antigravity_cloud_vm_path`, added `-P` isolation
+    to `tools_install` `pip` fallback, and cleaned up minor identifier typos in `intakeprof.py`.
+
 ## [1.1.0] - 2026-11-30 (PyPI release)
 
 - **Precomputed Depth-3 Reach Index** (`src/ctx/callgraph.py`, `ctx.callgraph/v2.4`):

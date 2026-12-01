@@ -720,16 +720,18 @@ def _stage_history(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
 
     by_line = "--line" in args
     cache: dict[tuple[str, int | None], object] = {}
-    files_seen: list[str] = []
+    tracked_files: set[str] = set()
+    all_files: set[str] = set()
     rows = []
     for r in stream.rows:
         rel = str(r.get("file", ""))
         key = (rel, int(r["line"]) if by_line and r.get("line") else None)
-        if rel not in files_seen:
-            files_seen.append(rel)
-        if len(files_seen) > HISTORY_FILE_CAP and rel == files_seen[-1] and rel not in {k[0] for k in cache}:
-            rows.append(dict(r))
-            continue
+        all_files.add(rel)
+        if rel not in tracked_files:
+            if len(tracked_files) >= HISTORY_FILE_CAP:
+                rows.append(dict(r))
+                continue
+            tracked_files.add(rel)
         if key not in cache:
             cache[key] = searchq.last_change(qc.ws, rel, line=key[1])
         c = cache[key]
@@ -738,8 +740,8 @@ def _stage_history(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
             row.update({"commit": c.sha, "date": c.date, "author": c.author, "subject": c.subject})
         rows.append(row)
     out = Stream(stream.kind, rows, omitted=stream.omitted, groups=stream.groups)
-    if len(files_seen) > HISTORY_FILE_CAP:
-        out.note = f"history annotated the first {HISTORY_FILE_CAP} files of {len(files_seen)}"
+    if len(all_files) > HISTORY_FILE_CAP:
+        out.note = f"history annotated the first {HISTORY_FILE_CAP} files of {len(all_files)}"
     return out
 
 

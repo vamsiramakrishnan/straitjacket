@@ -351,7 +351,7 @@ def run(ws, store, task_id, *, worker=None, retry_failed=False):
                             state["probe_count"] += 1
                         if name == "semantic.map" and result["meta"]["status"] != "complete":
                             raise ExecutionPaused("semantic_analysis_incomplete")
-                except (ValueError, KeyError, TypeError, OpError) as exc:
+                except (ValueError, KeyError, TypeError, OpError, InvestigationError) as exc:
                     # Invalid actions become bounded observations; the host can
                     # correct them in a new, charged decision. No action executes
                     # after a failed contract check.

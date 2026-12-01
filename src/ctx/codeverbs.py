@@ -208,6 +208,25 @@ def _within_root(ws: Workspace, module_path: object) -> str | None:
         return None
 
 
+def _allowed_ref_path(ws: Workspace, rel: str) -> bool:
+    """True only when ``rel`` resolves to a regular file inside ``ws`` that
+    passes both workspace ignore rules and credential-file exclusions."""
+    from ctx.secretpaths import is_credential_file
+
+    try:
+        full = ws.confine(rel, must_exist=True)
+    except Exception:
+        return False
+    if not full.is_file():
+        return False
+    asked = ws.relativize_as_asked(rel)
+    resolved = ws.relativize(full)
+    for candidate in (asked, resolved):
+        if ws.is_ignored(candidate) or is_credential_file(candidate):
+            return False
+    return True
+
+
 # ----------------------------------------------------------------- target
 def _parse_target(target: str) -> tuple[str, str]:
     """``repo:path/file.py:Symbol.dotted`` or ``repo:path/file.py --symbol
@@ -377,12 +396,16 @@ def _jedi_refs(ws: Workspace, symbol: str) -> tuple[list[tuple[str, int, str]], 
     textual fallback (no definition found, engine trouble)."""
     import jedi
 
+    from ctx.textutil import PRIVATE_KEY_LINE, in_line_ranges, private_key_line_ranges
+
     project = jedi.Project(str(ws.root))
-    defs = [
-        n
-        for n in project.search(symbol)
-        if n.line is not None and _within_root(ws, n.module_path) is not None
-    ]
+    defs = []
+    for n in project.search(symbol):
+        if n.line is None:
+            continue
+        def_rel = _within_root(ws, n.module_path)
+        if def_rel is not None and _allowed_ref_path(ws, def_rel):
+            defs.append(n)
     if not defs:
         raise RetrievalError(f"no definition found for {symbol!r}")
     defs.sort(key=lambda n: (str(n.module_path), n.line or 0, n.column or 0))
@@ -392,11 +415,11 @@ def _jedi_refs(ws: Workspace, symbol: str) -> tuple[list[tuple[str, int, str]], 
     refs = script.get_references(d.line, d.column, include_builtins=False)
 
     sites: list[tuple[str, int, str]] = []
-    texts: dict[str, list[str]] = {}
+    texts: dict[str, tuple[list[str], list[tuple[int, int]]]] = {}
     scanned = 0
     for r in refs:
         rel = _within_root(ws, r.module_path)
-        if rel is None or r.line is None:
+        if rel is None or r.line is None or not _allowed_ref_path(ws, rel):
             continue
         if rel not in texts:
             try:
@@ -404,9 +427,14 @@ def _jedi_refs(ws: Workspace, symbol: str) -> tuple[list[tuple[str, int, str]], 
             except OSError:
                 continue
             scanned += len(raw)
-            texts[rel] = raw.decode("utf-8", "replace").splitlines()
-        lines = texts[rel]
-        text = lines[r.line - 1] if 0 < r.line <= len(lines) else ""
+            decoded = raw.decode("utf-8", "replace")
+            key_ranges = private_key_line_ranges(decoded, policy=ws.config.redaction)
+            texts[rel] = (decoded.splitlines(), key_ranges)
+        lines, key_ranges = texts[rel]
+        if in_line_ranges(r.line, key_ranges):
+            text = PRIVATE_KEY_LINE
+        else:
+            text = lines[r.line - 1] if 0 < r.line <= len(lines) else ""
         sites.append((rel, r.line, text.rstrip()))
     return sites, scanned
 
@@ -585,6 +613,7 @@ def cmd_refs(
     cap = budget.max_matches
 
     sites, label = resolve_refs(store, ws, symbol)
+    sites = [s for s in sites if _allowed_ref_path(ws, s[0])]
 
     if scope_path:
         pfx = scope_path.strip("/")
@@ -594,7 +623,28 @@ def cmd_refs(
     for rel, line, text in sites:
         uniq.setdefault((rel, line), text)
     ordered = sorted(uniq.items())
-    shown = ordered[:cap]
+
+    # Snapshot every candidate file BEFORE emitting source lines so policy-
+    # excluded or unreadable files are dropped rather than leaked unredacted.
+    shown_candidates = ordered[:cap]
+    verified_rels: set[str] = set()
+    rejected_rels: set[str] = set()
+    snapshot_note: list[str] = []
+    for rel in sorted({rel for (rel, _), _ in shown_candidates}):
+        try:
+            snap = snapshot_file(store, ws, rel)
+            verified_rels.add(rel)
+            snapshot_note.append(
+                f"  {rel} → snapshot:{short_id(snap['id'])}"
+            )
+        except Exception:
+            rejected_rels.add(rel)
+
+    if rejected_rels:
+        ordered = [item for item in ordered if item[0][0] not in rejected_rels]
+        shown = [item for item in shown_candidates if item[0][0] in verified_rels]
+    else:
+        shown = shown_candidates
     truncated = len(ordered) > len(shown)
 
     scope_note = f" · path {scope_path}" if scope_path else ""
@@ -607,15 +657,6 @@ def cmd_refs(
         + (" · truncated" if truncated else "")
     )
 
-    snapshot_note: list[str] = []
-    for rel in sorted({rel for (rel, _), _ in shown}):
-        try:
-            snap = snapshot_file(store, ws, rel)
-            snapshot_note.append(
-                f"  {rel} → snapshot:{short_id(snap['id'])}"
-            )
-        except Exception:
-            pass
     if snapshot_note:
         out.append("snapshots:")
         out.extend(snapshot_note)

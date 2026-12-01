@@ -38,7 +38,7 @@ TOOL_CATALOG: tuple[ToolSpec, ...] = (
         installers=(
             ("uv", ("uv", "tool", "install", "ast-grep-cli")),
             ("pipx", ("pipx", "install", "ast-grep-cli")),
-            ("python3", (sys.executable, "-m", "pip", "install", "ast-grep-cli")),
+            ("python3", (sys.executable, "-P", "-m", "pip", "install", "ast-grep-cli")),
         ),
         note="enables ast.rewrite.preview / ast.rewrite.apply",
     ),

@@ -160,11 +160,20 @@ class DecisionClient:
             raise PickerError("missing key")
         ids = [f"m{i:03d}" for i in range(len(candidates))]
         allowed_ids = frozenset(ids)
+        score_tags = ("untrusted_command", "untrusted_intent", "untrusted_excerpt")
         safe_cmd = wrap_untrusted(
-            "untrusted_command", command, max_chars=MAX_COMMAND_CHARS, inline=True
+            "untrusted_command",
+            command,
+            max_chars=MAX_COMMAND_CHARS,
+            inline=True,
+            extra_escape_tags=score_tags,
         )
         safe_intent = wrap_untrusted(
-            "untrusted_intent", intent, max_chars=MAX_INTENT_CHARS, inline=True
+            "untrusted_intent",
+            intent,
+            max_chars=MAX_INTENT_CHARS,
+            inline=True,
+            extra_escape_tags=score_tags,
         )
         body = json.dumps({
             "model": self.model,
@@ -189,6 +198,7 @@ class DecisionClient:
                             "untrusted_excerpt",
                             text,
                             max_chars=MAX_CANDIDATE_CHARS,
+                            extra_escape_tags=score_tags,
                         )
                         + _SANDWICH_TRAILER
                     ),

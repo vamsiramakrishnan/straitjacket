@@ -449,6 +449,9 @@ def apply_git_exclude(workspace_root: Path) -> str | None:
     if git_dir is None:
         return None
     exclude_path = git_dir / "info" / "exclude"
+    refusal = _symlink_refusal(exclude_path, git_dir)
+    if refusal is not None:
+        raise UnsafeWrite(refusal)
     exclude_path.parent.mkdir(parents=True, exist_ok=True)
     existing = exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
     existing_lines = {line.strip() for line in existing.splitlines()}
@@ -462,5 +465,5 @@ def apply_git_exclude(workspace_root: Path) -> str | None:
         chunk += f"{_GIT_EXCLUDE_MARKER}\n"
     for entry in missing:
         chunk += f"{entry}\n"
-    exclude_path.write_text(existing + chunk, encoding="utf-8")
+    write_safely(exclude_path, existing + chunk, root=git_dir)
     return f"git exclude: {exclude_path} (+{len(missing)} entries)"

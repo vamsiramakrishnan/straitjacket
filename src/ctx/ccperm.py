@@ -141,13 +141,17 @@ def _param_rule(spec: str | None):
 
 
 # ---------------------------------------------------------------- the command
-def _words(text: str) -> list[str]:
+def _words_checked(text: str) -> tuple[list[str], bool]:
     try:
         import shlex
 
-        return shlex.split(text, comments=False)
+        return shlex.split(text, comments=False), True
     except ValueError:
-        return text.split()
+        return text.split(), False
+
+
+def _words(text: str) -> list[str]:
+    return _words_checked(text)[0]
 
 
 def _uncomment(text: str) -> str:
@@ -157,6 +161,24 @@ def _uncomment(text: str) -> str:
         return " ".join(shlex.split(text, comments=True))
     except ValueError:
         return text.split("#", 1)[0]
+
+
+def _split_command_checked(command: str) -> tuple[list[str], bool]:
+    """Quote-aware split via ``ctx.shsplit.split_segments`` with conservative
+    fallback on unparseable shell syntax (returning ``parse_ok = False``)."""
+    from ctx import shsplit
+
+    segs = shsplit.split_segments(command)
+    if segs is not None:
+        return segs, True
+    # Unparseable quoting or unsupported syntax: still extract naive fragments
+    # so explicit deny rules keep higher precedence than the fail-closed ask.
+    pieces = [
+        p.strip()
+        for p in re.split(r"\|&|&&|\|\||[;|&\n(){}`]|\$\(|<\(|>\(", command)
+        if p.strip()
+    ]
+    return pieces, False
 
 
 _REDIRECT = re.compile(r"^(?:\d*>>?|\d*<|&>>?|\d*>&\d*|<<<?)(.*)$")
@@ -202,22 +224,24 @@ def _strip(words: list[str]) -> list[str]:
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 
 
-def liberal_segments(command: str, _depth: int = 0) -> list[str]:
-    """Every piece a deny or ask rule could apply to: subcommands split on
-    every operator and nesting construct, raw and with wrappers stripped.
-
-    Safe direction beyond the documented matching: a path-qualified program
-    also appears under its bare name (``/usr/bin/rm`` as ``rm``), and the
-    script of ``bash -c '...'`` is searched as a command of its own, so a rule
-    on the program still catches it there."""
-    pieces = re.split(r"\|&|&&|\|\||[;|&\n(){}`]|\$\(|<\(|>\(", command)
+def _liberal_segments_checked(
+    command: str, _depth: int = 0
+) -> tuple[list[str], list[str], bool]:
+    """Return ``(match_segments, raw_segments, parse_ok)`` using quote-aware
+    splitting so quoted metacharacters stay inside their argument."""
+    pieces, parse_ok = _split_command_checked(command)
     out: list[str] = []
+    raw_segs: list[str] = []
     for piece in pieces:
         piece = piece.strip()
         if not piece:
             continue
+        raw_segs.append(piece)
         out.append(piece)
-        for words in (_words(piece), _words(_uncomment(piece))):
+        w_raw, w_ok = _words_checked(piece)
+        if not w_ok:
+            parse_ok = False
+        for words in (w_raw, _words(_uncomment(piece))):
             words = _no_redirects(words)
             if words:
                 out.append(" ".join(words))
@@ -232,10 +256,27 @@ def liberal_segments(command: str, _depth: int = 0) -> list[str]:
                     if prog in _SHELLS and _depth < 3:
                         for i, w in enumerate(stripped[1:-1], 1):
                             if w.startswith("-") and "c" in w[1:]:
-                                out.extend(liberal_segments(stripped[i + 1], _depth + 1))
+                                sub_out, sub_raw, sub_ok = _liberal_segments_checked(
+                                    stripped[i + 1], _depth + 1
+                                )
+                                out.extend(sub_out)
+                                raw_segs.extend(sub_raw)
+                                parse_ok = parse_ok and sub_ok
                                 break
     out.append(command.strip())
-    return out
+    return out, raw_segs, parse_ok
+
+
+def liberal_segments(command: str, _depth: int = 0) -> list[str]:
+    """Every piece a deny or ask rule could apply to: subcommands split on
+    every operator and nesting construct (quote-aware), raw and with wrappers
+    stripped.
+
+    Safe direction beyond the documented matching: a path-qualified program
+    also appears under its bare name (``/usr/bin/rm`` as ``rm``), and the
+    script of ``bash -c '...'`` is searched as a command of its own, so a rule
+    on the program still catches it there."""
+    return _liberal_segments_checked(command, _depth)[0]
 
 
 def strict_segments(command: str) -> list[list[str]] | None:
@@ -529,21 +570,82 @@ def _rule_hits(rule: str, segments: list[str], file_args: list[str], tool_input:
     return False
 
 
-def _file_args(command: str) -> list[str]:
-    out = []
-    for piece in re.split(r"\|&|&&|\|\||[;|&\n(){}`]|\$\(|<\(|>\(", command):
-        words = _strip(_words(piece.strip()))
-        if words and os.path.basename(words[0]) in _FILE_COMMANDS:
-            for w in words[1:]:
-                if not w.startswith("-"):
-                    out.append(w.split(":", 1)[1] if w.startswith("repo:") else w)
-                elif "=" in w:
-                    out.append(w.split("=", 1)[1])  # --files0-from=.env
-                elif len(w) > 2 and not w.startswith("--"):
-                    out.append(w[2:])  # -f.env (liberal: refusal only)
+_REDIR_FILE_OPS = frozenset({"<", ">", ">>", "<>", ">|", "&>", "&>>"})
+_REDIR_FD_OPS = frozenset({">&", "<&"})
+_REDIR_DATA_OPS = frozenset({"<<", "<<-", "<<<"})
+
+
+def _extract_segment_files(piece: str) -> tuple[list[str], bool]:
+    """Quote-aware extraction of file arguments and redirection targets from
+    one shell simple command. Returns ``(paths, parse_ok)``."""
+    import shlex
+
+    out: list[str] = []
+    cmd_words: list[str] = []
+    try:
+        lx = shlex.shlex(piece, posix=True, punctuation_chars="<>")
+        lx.whitespace_split = True
+        lx.commenters = ""
+        tokens = list(lx)
+        parse_ok = True
+    except ValueError:
+        tokens = piece.split()
+        parse_ok = False
+
+    if parse_ok:
+        i = 0
+        n = len(tokens)
+        while i < n:
+            tok = tokens[i]
+            if tok.isdigit() and i + 1 < n and tokens[i + 1] in (
+                _REDIR_FILE_OPS | _REDIR_FD_OPS
+            ):
+                i += 1
+                continue
+            if tok in _REDIR_DATA_OPS:
+                i += 2
+                continue
+            if tok in _REDIR_FD_OPS:
+                i += 2
+                continue
+            if tok in _REDIR_FILE_OPS:
+                if i + 1 < n:
+                    target = tokens[i + 1]
+                    if not target.startswith("&"):
+                        out.append(target)
+                i += 2
+                continue
+            cmd_words.append(tok)
+            i += 1
+    else:
+        cmd_words = _no_redirects(tokens)
         for m in re.finditer(r"[<>]\s*([^\s<>|;&]+)", piece):
             out.append(m.group(1))
-    return out
+
+    words = _strip(cmd_words)
+    if words and os.path.basename(words[0]) in _FILE_COMMANDS:
+        for w in words[1:]:
+            if not w.startswith("-"):
+                out.append(w.split(":", 1)[1] if w.startswith("repo:") else w)
+            elif "=" in w:
+                out.append(w.split("=", 1)[1])  # --files0-from=.env
+            elif len(w) > 2 and not w.startswith("--"):
+                out.append(w[2:])  # -f.env (liberal: refusal only)
+    return out, parse_ok
+
+
+def _file_args_checked(command: str) -> tuple[list[str], bool]:
+    pieces, parse_ok = _split_command_checked(command)
+    out: list[str] = []
+    for piece in pieces:
+        seg_files, seg_ok = _extract_segment_files(piece.strip())
+        out.extend(seg_files)
+        parse_ok = parse_ok and seg_ok
+    return out, parse_ok
+
+
+def _file_args(command: str) -> list[str]:
+    return _file_args_checked(command)[0]
 
 
 def _inside(arg: str) -> bool:
@@ -599,14 +701,22 @@ def refusal_verdict(command: str, payload: dict, root: str | None, rules: dict |
         return "ask", "command too long to analyse"
     if rules is None:
         rules = cached_rules(root, cwd)
-    segments = liberal_segments(command)
-    files = list(dict.fromkeys(a for s in segments for a in _file_args(s)))
+    segments, raw_segments, parse_ok = _liberal_segments_checked(command)
+    files_all: list[str] = []
+    files_ok = True
+    for s in raw_segments:
+        seg_files, seg_ok = _extract_segment_files(s)
+        files_all.extend(seg_files)
+        files_ok = files_ok and seg_ok
+    files = list(dict.fromkeys(files_all))
     if any(_rule_hits(r, segments, files, tool_input, cwd) for r in rules["deny"]):
         return "deny", "deny rule"
     if rules.get("block_outside") and any(_outside(f, cwd, root) for f in files):
         return "deny", "blockReadsOutsideWorkingDirectories"
     if any(_rule_hits(r, segments, files, tool_input, cwd) for r in rules["ask"]):
         return "ask", "ask rule"
+    if not parse_ok or not files_ok:
+        return "ask", "unparseable shell quoting or syntax"
     if rules["unknown"]:
         return "none", "; ".join(rules["reasons"]) or "unknown source"
     return "none", "no visible rule refuses it"

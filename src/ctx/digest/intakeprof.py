@@ -392,11 +392,11 @@ class ChunkMapProfile(Profile):
         if partial:
             tail_text, tail_cmd = unmapped_tail(
                 text, chunks, view.lines, view.bytes, handle, budgets)
-            upto = "part of L1" if mapped_lines == 1 and not text.endswith("\n") else (
+            mapped_range = "part of L1" if mapped_lines == 1 and not text.endswith("\n") else (
                 f"L1-L{fmt_int(mapped_lines)}" + ("" if text.endswith("\n") else " (last one partly)"))
             coverage = (
                 f"coverage: {{shown}}/{fmt_int(n)} chunks listed · mapped: bytes "
-                f"1-{fmt_int(mapped_bytes)} = {upto} (parse cap "
+                f"1-{fmt_int(mapped_bytes)} = {mapped_range} (parse cap "
                 f"{fmt_bytes(MAX_PARSE_BYTES)}) · {tail_text}"
             )
         else:
