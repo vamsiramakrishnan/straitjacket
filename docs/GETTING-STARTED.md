@@ -40,6 +40,16 @@ unacceptable.
 
 ## Install
 
+One-line install (auto-detects `uv`, `pipx`, or `python3 -m pip`, installs `ctx-harness[full]`, and runs global setup + companion tool detection):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vamsiramakrishnan/straitjacket/main/scripts/install.sh | sh
+# preview first without writing:
+curl -fsSL https://raw.githubusercontent.com/vamsiramakrishnan/straitjacket/main/scripts/install.sh | sh -s -- --dry-run
+```
+
+Or run the two steps manually:
+
 ```bash
 uv tool install 'ctx-harness[full]'
 ctx setup --global && ctx tools install --auto

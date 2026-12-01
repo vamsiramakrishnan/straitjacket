@@ -49,7 +49,6 @@ GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         "You run these",
         (
             ("setup", "detect, configure, and verify your coding agents — one command"),
-            ("tools", "inspect and install companion CLI tools (ast-grep, semgrep, LSPs, SCIP)"),
             ("doctor", "check it is working: hooks, storage, which agents are set up"),
             ("gain", "see what it has kept out of your context, and what that saved"),
         ),
@@ -104,6 +103,7 @@ AGENT_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("impact", "what breaks if this symbol changes"),
             ("impls", "what implements or extends this type"),
             ("cycles", "circular imports, or mutual recursion"),
+            ("contracts", "discover and match HTTP, gRPC, GraphQL, topic and env API contracts across repos"),
             ("diag", "lint and type errors as a short digest"),
         ),
     ),
@@ -141,6 +141,7 @@ AGENT_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         "Upkeep and internals",
         (
             ("init", "create ctx.toml and .ctxignore in this repo"),
+            ("tools", "inspect and install companion CLI tools (ast-grep, semgrep, LSPs, SCIP)"),
             ("policy", "the steering rules ctx compiled from your own history"),
             ("replay", "replay recorded sessions to measure what ctx would have saved"),
             ("gc", "delete artifacts past their retention window"),

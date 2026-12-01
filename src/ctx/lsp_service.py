@@ -5,6 +5,7 @@ Only the owning OS user can connect. No network listener or model call is used.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -22,9 +23,13 @@ from urllib.parse import unquote, urlparse
 from ctx.lsp import Client, DEFAULT_TIMEOUT_S, LspError, _pos, _rel_of, _sites
 
 MAX_MESSAGE = 8 * 1024 * 1024
+_SHADOW_MAX_FILES = 32
+_SHADOW_MAX_FILE_BYTES = 2 * 1024 * 1024
+_SHADOW_MAX_TOTAL_BYTES = 4 * 1024 * 1024
 _SUPPORTED_OPERATIONS = frozenset({
     'definition', 'references', 'hover', 'diagnostics',
     'rename', 'actions', 'cached_diagnostics', 'caller_diagnostics',
+    'shadow_diagnostics',
 })
 
 
@@ -155,13 +160,432 @@ def _uri_is_symlink(uri: str) -> bool:
         return True
 
 
+@dataclass(frozen=True, slots=True)
+class _ShadowTarget:
+    rel: str
+    path: Path
+    uri: str
+    language: str
+    shadow_text: str
+    was_open: bool
+    orig_version: int | None
+    orig_text: str | None
+    cached_before: dict | None
+
+
+def _dispatch_shadow_diagnostics(client: Client, request: dict) -> dict:
+    from ctx.read_delta import safe_workspace_rel
+    from ctx.skeleton import language_for
+    from ctx.workspace import WorkspaceError
+
+    raw_rel = request.get('rel')
+    if raw_rel is not None:
+        _validate_target(client.root, raw_rel)
+
+    raw_files = request.get('files')
+    if not isinstance(raw_files, list) or not raw_files:
+        raise LspError('shadow_diagnostics requires a non-empty files list')
+    if len(raw_files) > _SHADOW_MAX_FILES:
+        raise LspError(f'shadow_diagnostics exceeds the {_SHADOW_MAX_FILES}-file limit')
+
+    max_caller_files = request.get('max_caller_files', 8)
+    if type(max_caller_files) is not int or not 0 <= max_caller_files <= 32:
+        raise LspError('shadow_diagnostics max_caller_files must be an integer between 0 and 32')
+
+    raw_timeout = request.get('timeout', 3.0)
+    if (
+        isinstance(raw_timeout, bool)
+        or not isinstance(raw_timeout, (int, float))
+        or not 0 < float(raw_timeout) <= 120
+    ):
+        raise LspError('timeout must be greater than 0 and at most 120 seconds')
+    budget = min(float(raw_timeout), float(client.timeout))
+
+    # Validate every target before mutating any client state.
+    validated_specs: list[tuple[str, Path, str, str, str]] = []
+    seen_uris: set[str] = set()
+    total_shadow_bytes = 0
+    ws = None
+    for entry in raw_files:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get('path'), str)
+            or not entry['path']
+            or not isinstance(entry.get('text'), str)
+        ):
+            raise LspError('shadow_diagnostics file entries require path and text strings')
+        raw_path = entry['path']
+        shadow_text = entry['text']
+        ws, resolved, rel_real = _validate_target(client.root, raw_path)
+        rel_asked = ws.relativize_as_asked(raw_path)
+        if rel_asked != rel_real or (client.root / rel_asked).is_symlink() or resolved.is_symlink():
+            raise LspError(f'shadow target is a symlink: {rel_asked}')
+        if not resolved.is_file():
+            raise LspError(f'shadow target is not a file: {rel_real}')
+        if resolved.stat().st_size > _SHADOW_MAX_FILE_BYTES:
+            raise LspError(f'shadow target exceeds the 2 MiB LSP limit: {rel_real}')
+        text_bytes = len(shadow_text.encode('utf-8'))
+        if text_bytes > _SHADOW_MAX_FILE_BYTES:
+            raise LspError(f'shadow text exceeds the 2 MiB LSP limit: {rel_real}')
+        total_shadow_bytes += text_bytes
+        if total_shadow_bytes > _SHADOW_MAX_TOTAL_BYTES:
+            raise LspError('shadow_diagnostics exceeds the 4 MiB total shadow limit')
+        uri = resolved.as_uri()
+        if uri in seen_uris:
+            raise LspError(f'duplicate shadow target: {rel_real}')
+        seen_uris.add(uri)
+        validated_specs.append((rel_real, resolved, uri, language_for(rel_real) or '', shadow_text))
+
+    assert ws is not None
+
+    # Validate optional caller queries before mutating client state.
+    raw_caller_positions = request.get('caller_positions')
+    parsed_caller_positions: list[tuple[str, Path, str, int, int]] = []
+    seen_pos: set[tuple[str, int, int]] = set()
+    if raw_caller_positions is not None:
+        if not isinstance(raw_caller_positions, list):
+            raise LspError('shadow_diagnostics caller_positions must be a list')
+        for entry in raw_caller_positions:
+            if len(parsed_caller_positions) >= 8:
+                break
+            if (
+                not isinstance(entry, dict)
+                or not isinstance(entry.get('path'), str)
+                or not entry['path']
+            ):
+                raise LspError('shadow_diagnostics caller_positions entries require a path')
+            p_ws, p_resolved, p_rel = _validate_target(client.root, entry['path'])
+            p_asked = p_ws.relativize_as_asked(entry['path'])
+            if p_asked != p_rel or (client.root / p_asked).is_symlink() or p_resolved.is_symlink():
+                raise LspError(f'caller position target is a symlink: {p_asked}')
+            p_uri = p_resolved.as_uri()
+            p_lang = language_for(p_rel) or ''
+            if 'positions' in entry:
+                raw_pairs = entry.get('positions')
+                if not isinstance(raw_pairs, list):
+                    raise LspError('caller_positions positions must be a list of [line, col] pairs')
+                for pair in raw_pairs:
+                    if len(parsed_caller_positions) >= 8:
+                        break
+                    if (
+                        not isinstance(pair, (list, tuple))
+                        or len(pair) != 2
+                        or type(pair[0]) is not int
+                        or type(pair[1]) is not int
+                        or pair[0] < 1
+                        or pair[1] < 1
+                    ):
+                        raise LspError('caller_positions must use positive [line, col] integers')
+                    key = (p_uri, pair[0], pair[1])
+                    if key not in seen_pos:
+                        seen_pos.add(key)
+                        parsed_caller_positions.append((p_uri, p_resolved, p_lang, pair[0], pair[1]))
+            else:
+                ln, col = entry.get('line'), entry.get('col')
+                if type(ln) is not int or type(col) is not int or ln < 1 or col < 1:
+                    raise LspError('caller_positions entries require positive integer line and col')
+                key = (p_uri, ln, col)
+                if key not in seen_pos:
+                    seen_pos.add(key)
+                    parsed_caller_positions.append((p_uri, p_resolved, p_lang, ln, col))
+
+    raw_extra_callers = request.get('extra_callers')
+    if raw_extra_callers is not None and not isinstance(raw_extra_callers, list):
+        raise LspError('shadow_diagnostics extra_callers must be a list')
+
+    # Snapshot pre-shadow client state before pushing any overlay.
+    pre_existing_open_uris: set[str] = set(client.documents.keys())
+    pre_cached_all: dict[str, dict | None] = {
+        u: client.cached_diagnostic_report(u) for u in pre_existing_open_uris
+    }
+    targets: list[_ShadowTarget] = []
+    for rel_real, resolved, uri, lang, shadow_text in validated_specs:
+        prev = client.documents.get(uri)
+        targets.append(
+            _ShadowTarget(
+                rel=rel_real,
+                path=resolved,
+                uri=uri,
+                language=lang,
+                shadow_text=shadow_text,
+                was_open=prev is not None,
+                orig_version=prev[0] if prev is not None else None,
+                orig_text=prev[1] if prev is not None else None,
+                cached_before=pre_cached_all.get(uri),
+            )
+        )
+
+    shadow_target_rels = {t.rel for t in targets}
+    shadow_target_uris = {t.uri for t in targets}
+    opened_shadow_targets: list[_ShadowTarget] = []
+    shadow_opened_caller_uris: list[str] = []
+    file_results: dict[str, dict] = {}
+    caller_rows: list[dict] = []
+
+    orig_timeout = client.timeout
+    deadline = time.monotonic() + budget
+    has_caller_work = bool((parsed_caller_positions or raw_extra_callers) and max_caller_files > 0)
+
+    try:
+        # Push shadow content for ALL files together (zero disk writes, zero didSave/didChangeWatchedFiles).
+        for target in targets:
+            if client._dead.is_set():
+                raise LspError('LSP server exited during shadow overlay')
+            opened_shadow_targets.append(target)
+            client.open_text(
+                target.path,
+                target.shadow_text,
+                language=target.language,
+                wait_settle=False,
+                evict=False,
+                record_snapshots=False,
+            )
+
+        # Collect version-checked diagnostics for every shadowed file within deadline.
+        remaining_files = len(targets)
+        for target in targets:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                after_report = {'items': [], 'fresh': False, 'reason': 'shadow diagnostic timeout'}
+            else:
+                reserve = 0.35 if has_caller_work else 0.0
+                avail = max(0.05, remaining * (1.0 - reserve))
+                per_file_timeout = max(0.05, avail / max(1, remaining_files))
+                after_report = client.diagnostic_report(target.uri, timeout=per_file_timeout)
+            remaining_files -= 1
+            file_results[target.rel] = {
+                'before': target.cached_before,
+                'after': after_report,
+            }
+
+        # Collect 1-hop caller diagnostics while the shadow overlay is active.
+        if has_caller_work:
+            caller_sites: dict[str, set[int]] = {}
+            for pos_uri, pos_path, pos_lang, pos_line, pos_col in parsed_caller_positions:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.02:
+                    break
+                if pos_uri not in client.documents:
+                    try:
+                        pos_text = pos_path.read_bytes().decode('utf-8')
+                    except (OSError, UnicodeDecodeError):
+                        continue
+                    if pos_uri not in pre_existing_open_uris and pos_uri not in shadow_opened_caller_uris:
+                        shadow_opened_caller_uris.append(pos_uri)
+                    client.open_text(
+                        pos_path,
+                        pos_text,
+                        language=pos_lang,
+                        wait_settle=False,
+                        evict=False,
+                        record_snapshots=False,
+                    )
+                client.timeout = max(0.05, remaining)
+                locs = client.references(pos_uri, pos_line, pos_col, include_declaration=False)
+                for loc in locs:
+                    loc_uri = loc['uri']
+                    if _uri_is_symlink(loc_uri):
+                        continue
+                    other_rel = _rel_of(loc_uri, client.root)
+                    if other_rel is None or other_rel in shadow_target_rels:
+                        continue
+                    try:
+                        other_path = ws.confine(other_rel, must_exist=True)
+                    except WorkspaceError:
+                        continue
+                    other_real = ws.relativize(other_path)
+                    if other_real in shadow_target_rels or other_real != other_rel:
+                        continue
+                    if other_real not in caller_sites:
+                        if len(caller_sites) >= max_caller_files:
+                            continue
+                        if (
+                            _is_excluded(ws, other_rel, other_real)
+                            or other_path.is_symlink()
+                            or not other_path.is_file()
+                            or other_path.stat().st_size > _SHADOW_MAX_FILE_BYTES
+                        ):
+                            continue
+                        caller_sites[other_real] = set()
+                    caller_sites[other_real].add(int(loc['line']))
+
+            if raw_extra_callers:
+                for entry in raw_extra_callers[:32]:
+                    if isinstance(entry, str):
+                        cand_raw = entry
+                        cand_sites: list[int] = []
+                    elif isinstance(entry, dict) and isinstance(entry.get('path'), str):
+                        cand_raw = entry['path']
+                        raw_sites = entry.get('sites') or []
+                        cand_sites = (
+                            [s for s in raw_sites[:8] if type(s) is int and s > 0]
+                            if isinstance(raw_sites, list)
+                            else []
+                        )
+                    else:
+                        continue
+                    safe_rel = safe_workspace_rel(client.root, cand_raw, ws=ws)
+                    if safe_rel is None or safe_rel in shadow_target_rels:
+                        continue
+                    if (client.root / safe_rel).is_symlink():
+                        continue
+                    try:
+                        other_path = ws.confine(safe_rel, must_exist=True)
+                    except WorkspaceError:
+                        continue
+                    other_real = ws.relativize(other_path)
+                    if other_real in shadow_target_rels or other_real != safe_rel:
+                        continue
+                    if other_real not in caller_sites:
+                        if len(caller_sites) >= max_caller_files:
+                            continue
+                        if (
+                            _is_excluded(ws, safe_rel, other_real)
+                            or other_path.is_symlink()
+                            or not other_path.is_file()
+                            or other_path.stat().st_size > _SHADOW_MAX_FILE_BYTES
+                        ):
+                            continue
+                        caller_sites[other_real] = set()
+                    caller_sites[other_real].update(cand_sites)
+
+            for other_rel in sorted(caller_sites):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.02:
+                    break
+                other_path = ws.confine(other_rel, must_exist=True)
+                other_uri = other_path.as_uri()
+                try:
+                    other_bytes = other_path.read_bytes()
+                    other_text = other_bytes.decode('utf-8')
+                except (OSError, UnicodeDecodeError):
+                    continue
+                before_report = pre_cached_all.get(other_uri)
+                if before_report is not None:
+                    disk_digest = hashlib.sha256(other_bytes).hexdigest()
+                    if before_report.get('digest') != disk_digest:
+                        before_report = None
+                other_lang = language_for(other_rel) or ''
+                was_caller_open = other_uri in pre_existing_open_uris
+                if not was_caller_open and other_uri not in shadow_opened_caller_uris:
+                    shadow_opened_caller_uris.append(other_uri)
+                client.open_text(
+                    other_path,
+                    other_text,
+                    language=other_lang,
+                    wait_settle=False,
+                    evict=False,
+                    force_reopen=was_caller_open,
+                    record_snapshots=False,
+                )
+                after_report = client.diagnostic_report(
+                    other_uri,
+                    timeout=max(0.05, deadline - time.monotonic()),
+                )
+                caller_rows.append({
+                    'path': other_rel,
+                    'sites': sorted(caller_sites[other_rel]),
+                    'before': before_report,
+                    'after': after_report,
+                })
+    finally:
+        client.timeout = orig_timeout
+        restore_error: Exception | None = None
+        restored_open: list[str] = []
+        try:
+            # 1. Close every caller URI opened solely during shadow.
+            for caller_uri in reversed(shadow_opened_caller_uris):
+                try:
+                    client.close_uri(caller_uri)
+                except Exception as exc:
+                    if restore_error is None:
+                        restore_error = exc
+
+            # 2. Close shadow-only targets first so restored pre-existing docs
+            #    revert against clean disk state rather than other shadows.
+            for target in reversed(opened_shadow_targets):
+                if target.was_open:
+                    continue
+                try:
+                    if target.uri in client.documents:
+                        client.close_uri(target.uri)
+                except Exception as exc:
+                    if restore_error is None:
+                        restore_error = exc
+
+            # 3. Restore previously-open shadowed targets with monotone versions.
+            was_open_targets = [t for t in opened_shadow_targets if t.was_open]
+            for target in was_open_targets:
+                try:
+                    assert target.orig_text is not None
+                    current_doc = client.documents.get(target.uri)
+                    if current_doc == (target.orig_version, target.orig_text):
+                        restored_open.append(target.uri)
+                        continue
+                    client.open_text(
+                        target.path,
+                        target.orig_text,
+                        language=target.language,
+                        wait_settle=False,
+                        evict=False,
+                        record_snapshots=False,
+                    )
+                    restored_open.append(target.uri)
+                except Exception as exc:
+                    if restore_error is None:
+                        restore_error = exc
+
+            # 4. Clear diagnostics for restored & pre-existing open URIs, taint
+            #    restored versions so subsequent diagnostics/actions force a
+            #    fresh reopen instead of stalling after a popped fast-LSP
+            #    restore publish, guard against late cross-file shadow
+            #    publishDiagnostics, and scrub _pre_change_caller_diagnostics.
+            with client._state_lock:
+                for r_uri in restored_open:
+                    client.diagnostics.pop(r_uri, None)
+                    client._diagnosed.discard(r_uri)
+                    doc = client.documents.get(r_uri)
+                    if doc is not None:
+                        prev_taint = client._tainted_versions.get(r_uri, 0)
+                        client._tainted_versions[r_uri] = max(doc[0], prev_taint)
+                for other_uri in pre_existing_open_uris:
+                    if other_uri in shadow_target_uris:
+                        continue
+                    client.diagnostics.pop(other_uri, None)
+                    client._diagnosed.discard(other_uri)
+                    doc = client.documents.get(other_uri)
+                    if doc is not None:
+                        prev_taint = client._tainted_versions.get(other_uri, 0)
+                        client._tainted_versions[other_uri] = max(doc[0], prev_taint)
+                for s_uri in shadow_target_uris:
+                    client._pre_change_caller_diagnostics.pop(s_uri, None)
+                    for saved in client._pre_change_caller_diagnostics.values():
+                        saved.pop(s_uri, None)
+        except Exception as exc:
+            if restore_error is None:
+                restore_error = exc
+
+        if restore_error is not None or client._dead.is_set():
+            raise LspError('shadow overlay restore failed') from restore_error
+
+    return {
+        'answer': {'files': file_results, 'callers': caller_rows},
+        'server': Path(client.argv[0]).name,
+        'pid': client._proc.pid if client._proc is not None else None,
+        'versions': {u: v for u, (v, _) in client.documents.items()},
+    }
+
+
 def dispatch(client: Client, request: dict) -> dict:
     from ctx.skeleton import language_for
     from ctx.workspace import WorkspaceError
 
-    rel, operation = request['rel'], request['operation']
+    operation = request['operation']
     if operation not in _SUPPORTED_OPERATIONS:
         raise LspError('unsupported LSP operation')
+    if operation == 'shadow_diagnostics':
+        return _dispatch_shadow_diagnostics(client, request)
+    rel = request['rel']
     ws, resolved, rel_real = _validate_target(client.root, rel)
 
     if operation == 'cached_diagnostics':
@@ -206,14 +630,13 @@ def dispatch(client: Client, request: dict) -> dict:
         if opened and not _is_excluded(ws, opened) and (client.root / opened).is_file():
             client.open(opened, language_for(opened) or '', pre_snapshot=pre_refresh_cached)
         else:
-            client.notify('textDocument/didClose', {'textDocument': {'uri': open_uri}})
-            del client.documents[open_uri]
-            client.diagnostics.pop(open_uri, None)
-            client._previous_diagnostics.pop(open_uri, None)
-            client._diagnosed.discard(open_uri)
-            client.forget_document_snapshots(open_uri)
+            client.close_uri(open_uri)
 
     uri = client.open(rel, language_for(rel) or '', pre_snapshot=pre_refresh_cached)
+    if operation in {"diagnostics", "actions"}:
+        tainted_ver = client._tainted_versions.get(uri)
+        if tainted_ver is not None and client.documents.get(uri, (0, ''))[0] <= tainted_ver:
+            uri = client.open(rel, language_for(rel) or '', wait_settle=False, force_reopen=True)
     if operation == 'caller_diagnostics':
         # Discard any snapshot created by this caller_diagnostics refresh itself;
         # cached_before already holds the pre-refresh baseline for this call.
@@ -746,7 +1169,7 @@ def serve(address: Path, root: Path, argv: list[str], *, eager: bool = False) ->
                                 client = Client(argv, root, timeout=timeout).__enter__()
                                 project = None
                             client.timeout = timeout
-                            if operation != 'cached_diagnostics':
+                            if operation not in {'cached_diagnostics', 'shadow_diagnostics'}:
                                 changed_paths = _valid_changed_paths(payload.get('changed_paths'))
                                 if project is not None and changed_paths is not None:
                                     project = _refresh_project_targeted(client, project, changed_paths)

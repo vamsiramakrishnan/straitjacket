@@ -104,6 +104,7 @@ EXEMPT = {
     "coverage": "host/tool coverage table",
     "orchestrate": "spawns agents (not run in tests); its status text passes model_visible",
     "setup": "host installation",
+    "tools": "companion CLI tool status and installation; prints tool paths, no workspace content",
     "replay": "reads host transcripts, not this workspace or its artifacts",
     "wrap": "host launcher",
     "agent": "runs a model-hosted agent; not run in tests",
@@ -215,13 +216,15 @@ def _cases(e):
         "pack": ["pack", "target_function helper"],
         "pack --json": ["pack", "--json", "target_function helper"],
         "compress": ["compress", "app.py", "--query", "helper target_function"],
+        "contracts": ["contracts"],
+        "contracts --json": ["contracts", "--json"],
     }
 
 
 #: cases whose output legitimately quotes no source text (counts, shapes)
 NO_CONTENT_EXPECTED = {"diff", "stats repo", "stats run", "cycles", "diag", "map",
                        "search repo key", "search run key", "get repo in key", "get run in key",
-                       "q search key", "stats repo outline"}
+                       "q search key", "stats repo outline", "contracts", "contracts --json"}
 
 
 @pytest.mark.parametrize("name", sorted(_cases({"run_a": "run:x", "run_b": "run:y"})))

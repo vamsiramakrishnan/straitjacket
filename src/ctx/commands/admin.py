@@ -21,8 +21,7 @@ def cmd_init(ws, ns) -> int:
 
 
 def cmd_doctor(ws, ns) -> int:
-    import json as _json
-
+    from ctx.commands.emit import emit_structured
     from ctx.installer import doctor_checks, doctor_report
     from ctx.workspace import _git_common_repo_root
 
@@ -41,7 +40,7 @@ def cmd_doctor(ws, ns) -> int:
                 for name, item_ok, detail in checks
             ],
         }
-        print(_json.dumps(doc, indent=2, sort_keys=True))
+        print(emit_structured(doc, ns=ns, indent=2, sort_keys=True))
         return 0 if ok else 1
 
     report = doctor_report(ws, antigravity=ns.antigravity)
@@ -159,33 +158,236 @@ def cmd_debt(ws, ns) -> int:
     return 0
 
 
+def _is_non_byte_plan_receipt(ev: dict) -> bool:
+    """True for resolver.py `op == "plan"` receipts that carry no byte counts."""
+    return (
+        str(ev.get("op") or "?") == "plan"
+        and "raw_bytes" not in ev
+        and "emitted_bytes" not in ev
+    )
+
+
+def _local_midnight_epoch(now: float) -> float:
+    import datetime as _dt
+
+    dt = _dt.datetime.fromtimestamp(now)
+    return dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
+_MAX_GAIN_BYTES = 10**18
+
+
+def _parse_ts(value) -> float | None:
+    import math as _math
+
+    if isinstance(value, bool) or value is None:
+        return None
+    if not isinstance(value, (int, float, str)):
+        return None
+    try:
+        val = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return val if _math.isfinite(val) else None
+
+
+def _parse_byte_count(value) -> int | None:
+    import math as _math
+
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 <= value <= _MAX_GAIN_BYTES else None
+    if isinstance(value, float):
+        if not _math.isfinite(value) or value < 0 or value > _MAX_GAIN_BYTES:
+            return None
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return parsed if 0 <= parsed <= _MAX_GAIN_BYTES else None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        try:
+            parsed = int(s)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return parsed if 0 <= parsed <= _MAX_GAIN_BYTES else None
+    return None
+
+
+def _render_bar(pct: float, width: int = 16) -> str:
+    clamped = max(0.0, min(100.0, float(pct)))
+    filled = max(0, min(width, round(clamped * width / 100.0)))
+    return "█" * filled + "░" * (width - filled)
+
+
+def _finalize_gain_bucket(
+    events: int,
+    raw_bytes: int,
+    emitted_bytes: int,
+    rate_in: float,
+    rate_cached: float,
+) -> dict:
+    saved_bytes = max(0, raw_bytes - emitted_bytes)
+    saved_pct = round((saved_bytes / raw_bytes) * 100.0, 1) if raw_bytes > 0 else 0.0
+    est_tokens_saved = saved_bytes // 4
+    return {
+        "events": events,
+        "raw_bytes": raw_bytes,
+        "emitted_bytes": emitted_bytes,
+        "saved_bytes": saved_bytes,
+        "saved_pct": saved_pct,
+        "est_tokens_saved": est_tokens_saved,
+        "est_spend_avoided_usd": round(est_tokens_saved * rate_in / 1e6, 4),
+        "est_spend_avoided_cached_usd": round(est_tokens_saved * rate_cached / 1e6, 4),
+    }
+
+
+def _load_telemetry_entries(path) -> list[dict]:
+    import json as _json
+
+    if not path.is_file():
+        return []
+    entries: list[dict] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            ev = _json.loads(line)
+        except _json.JSONDecodeError:
+            continue
+        if isinstance(ev, dict):
+            entries.append(ev)
+    return entries
+
+
+def _summarize_gain_events(
+    entries,
+    *,
+    now: float | None = None,
+    price=None,
+    model: str | None = None,
+) -> dict:
+    """Aggregate byte-bearing telemetry rows into Today / Last 7 days / All time
+    windows and per-verb totals with dual input/cache-read USD bounds."""
+    import time as _time
+
+    from ctx import pricing
+
+    ref_now = _time.time() if now is None else float(now)
+    midnight_ts = _local_midnight_epoch(ref_now)
+    cutoff_7d = ref_now - 7 * 86400
+    max_window_ts = ref_now + 3600.0
+
+    resolved_price = price if price is not None else pricing.price_for(model or "")
+    rate_in = float(resolved_price.input)
+    rate_cached = float(resolved_price.cache_read)
+
+    win_acc = {
+        "today": {"events": 0, "raw": 0, "emitted": 0},
+        "last_7d": {"events": 0, "raw": 0, "emitted": 0},
+        "all_time": {"events": 0, "raw": 0, "emitted": 0},
+    }
+    per_op: dict[str, dict[str, int]] = {}
+
+    for ev in entries:
+        if not isinstance(ev, dict) or _is_non_byte_plan_receipt(ev):
+            continue
+        raw = _parse_byte_count(ev.get("raw_bytes"))
+        emitted = _parse_byte_count(ev.get("emitted_bytes"))
+        if raw is None or emitted is None:
+            continue
+        op = str(ev.get("op") or "?")
+        op_slot = per_op.setdefault(op, {"events": 0, "raw": 0, "emitted": 0})
+        op_slot["events"] += 1
+        op_slot["raw"] += raw
+        op_slot["emitted"] += emitted
+
+        all_slot = win_acc["all_time"]
+        all_slot["events"] += 1
+        all_slot["raw"] += raw
+        all_slot["emitted"] += emitted
+
+        ts = _parse_ts(ev.get("ts"))
+        if ts is not None and ts <= max_window_ts:
+            if ts >= cutoff_7d:
+                slot_7d = win_acc["last_7d"]
+                slot_7d["events"] += 1
+                slot_7d["raw"] += raw
+                slot_7d["emitted"] += emitted
+            if ts >= midnight_ts:
+                slot_today = win_acc["today"]
+                slot_today["events"] += 1
+                slot_today["raw"] += raw
+                slot_today["emitted"] += emitted
+
+    windows = {
+        key: _finalize_gain_bucket(
+            acc["events"], acc["raw"], acc["emitted"], rate_in, rate_cached
+        )
+        for key, acc in win_acc.items()
+    }
+    all_time = windows["all_time"]
+    total_raw = all_time["raw_bytes"]
+    total_emitted = all_time["emitted_bytes"]
+    ratio_total = total_raw / max(1, total_emitted) if all_time["events"] > 0 else 0.0
+
+    by_verb: dict[str, dict] = {}
+    for op, s in sorted(per_op.items()):
+        bucket = _finalize_gain_bucket(
+            s["events"], s["raw"], s["emitted"], rate_in, rate_cached
+        )
+        bucket["compression_ratio"] = round(s["raw"] / max(1, s["emitted"]), 2)
+        by_verb[op] = bucket
+
+    return {
+        "events": all_time["events"],
+        "raw_bytes": total_raw,
+        "emitted_bytes": total_emitted,
+        "saved_bytes": all_time["saved_bytes"],
+        "saved_pct": all_time["saved_pct"],
+        "compression_ratio": round(ratio_total, 2),
+        "est_tokens_saved": all_time["est_tokens_saved"],
+        "est_spend_avoided_usd": all_time["est_spend_avoided_usd"],
+        "est_spend_avoided_cached_usd": all_time["est_spend_avoided_cached_usd"],
+        "model": model or None,
+        "rate_per_mtok_in": rate_in,
+        "rate_per_mtok_cache_read": rate_cached,
+        "windows": windows,
+        "by_verb": by_verb,
+    }
+
+
 def cmd_gain(ws, ns=None) -> int:
     """Cumulative containment savings, made legible (rtk's `gain` lesson:
     the metric users can watch is the metric that keeps the harness on)."""
     import json as _json
 
+    from ctx import pricing
+    from ctx.engagement import session_model
     from ctx.store import Store
 
     as_json = bool(getattr(ns, "as_json", False)) if ns is not None else False
+    verbose = bool(getattr(ns, "verbose", False)) if ns is not None else False
     store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     try:
         path = store.audit_dir / "telemetry.jsonl"
-        per_op: dict[str, dict[str, int]] = {}
-        if path.is_file():
-            for line in path.read_text(encoding="utf-8").splitlines():
-                try:
-                    ev = _json.loads(line)
-                except _json.JSONDecodeError:
-                    continue
-                op = str(ev.get("op") or "?")
-                slot = per_op.setdefault(op, {"events": 0, "raw": 0, "emitted": 0})
-                slot["events"] += 1
-                slot["raw"] += int(ev.get("raw_bytes", 0))
-                slot["emitted"] += int(ev.get("emitted_bytes", 0))
-        if not per_op:
+        entries = _load_telemetry_entries(path)
+        model = session_model(ws.root)
+        price = pricing.price_for(model or "", workspace_root=ws.root)
+        summary = _summarize_gain_events(entries, price=price, model=model)
+
+        if summary["events"] == 0:
             if as_json:
+                from ctx.commands.emit import emit_structured
+
                 print(
-                    _json.dumps(
+                    emit_structured(
                         {
                             "schema": "ctx.gain/v1",
                             "workspace_id": ws.workspace_id,
@@ -195,9 +397,14 @@ def cmd_gain(ws, ns=None) -> int:
                             "compression_ratio": 0.0,
                             "est_tokens_saved": 0,
                             "est_spend_avoided_usd": 0.0,
+                            "est_spend_avoided_cached_usd": 0.0,
                             "model": None,
+                            "rate_per_mtok_in": summary["rate_per_mtok_in"],
+                            "rate_per_mtok_cache_read": summary["rate_per_mtok_cache_read"],
+                            "windows": summary["windows"],
                             "by_verb": {},
                         },
+                        ns=ns,
                         indent=2,
                         sort_keys=True,
                     )
@@ -217,44 +424,27 @@ def cmd_gain(ws, ns=None) -> int:
                 file=sys.stderr,
             )
             return 1
-        total_events = sum(s["events"] for s in per_op.values())
-        total_raw = sum(s["raw"] for s in per_op.values())
-        total_emitted = sum(s["emitted"] for s in per_op.values())
-        ratio_total = total_raw / max(1, total_emitted)
-        saved_tok = max(0, (total_raw - total_emitted) // 4)
-        from ctx import pricing
-        from ctx.engagement import session_model
-
-        model = session_model(ws.root)
-        if model:
-            rate = float(pricing.price_for(model, workspace_root=ws.root).input)
-        else:
-            rate = float((pricing.load_table(ws.root).get("fallback") or {}).get("in", 3.0))
-        spend_usd = saved_tok * rate / 1e6
 
         if as_json:
+            from ctx.commands.emit import emit_structured
+
             doc = {
                 "schema": "ctx.gain/v1",
                 "workspace_id": ws.workspace_id,
-                "events": total_events,
-                "raw_bytes": total_raw,
-                "emitted_bytes": total_emitted,
-                "compression_ratio": round(ratio_total, 2),
-                "est_tokens_saved": saved_tok,
-                "est_spend_avoided_usd": round(spend_usd, 4),
-                "model": model or None,
-                "rate_per_mtok_in": rate,
-                "by_verb": {
-                    op: {
-                        "events": s["events"],
-                        "raw_bytes": s["raw"],
-                        "emitted_bytes": s["emitted"],
-                        "compression_ratio": round(s["raw"] / max(1, s["emitted"]), 2),
-                    }
-                    for op, s in sorted(per_op.items())
-                },
+                "events": summary["events"],
+                "raw_bytes": summary["raw_bytes"],
+                "emitted_bytes": summary["emitted_bytes"],
+                "compression_ratio": summary["compression_ratio"],
+                "est_tokens_saved": summary["est_tokens_saved"],
+                "est_spend_avoided_usd": summary["est_spend_avoided_usd"],
+                "est_spend_avoided_cached_usd": summary["est_spend_avoided_cached_usd"],
+                "model": summary["model"],
+                "rate_per_mtok_in": summary["rate_per_mtok_in"],
+                "rate_per_mtok_cache_read": summary["rate_per_mtok_cache_read"],
+                "windows": summary["windows"],
+                "by_verb": summary["by_verb"],
             }
-            print(_json.dumps(doc, indent=2, sort_keys=True))
+            print(emit_structured(doc, ns=ns, indent=2, sort_keys=True))
             return 0
 
         # Byte sizes go through the one shared formatter (`1.4 MiB`), the same
@@ -262,16 +452,25 @@ def cmd_gain(ws, ns=None) -> int:
         # `{n:,} bytes` by hand.
         from ctx.textutil import fmt_bytes
 
+        total_raw = summary["raw_bytes"]
+        total_emitted = summary["emitted_bytes"]
+        ratio_total = total_raw / max(1, total_emitted)
+        saved_tok = summary["est_tokens_saved"]
+        rate = summary["rate_per_mtok_in"]
+        cache_rate = summary["rate_per_mtok_cache_read"]
+        spend_usd = saved_tok * rate / 1e6
+        cached_usd = saved_tok * cache_rate / 1e6
+
         print(f"[ctx gain · workspace {ws.workspace_id[:12]}]")
         print(
             f"contained: {fmt_bytes(total_raw)} raw -> {fmt_bytes(total_emitted)} emitted "
-            f"({ratio_total:.1f}x)"
+            f"({ratio_total:.1f}x · {summary['saved_pct']:.1f}% saved)"
         )
         print(f"est tokens kept out of context: {saved_tok:,}")
         if model:
             print(
-                f"est spend avoided (input-priced): ~${spend_usd:.2f} "
-                f"({model} @ ${rate:g}/Mtok in)"
+                f"est spend avoided (input-priced): ~${spend_usd:.2f} in / ~${cached_usd:.2f} cached "
+                f"({model} @ ${rate:g}/Mtok in, ${cache_rate:g}/Mtok cached)"
             )
         else:
             # No session model recorded yet. A min-to-max sweep of the whole price
@@ -279,17 +478,46 @@ def cmd_gain(ws, ns=None) -> int:
             # number at the table's mid-tier fallback, name the assumption, and say
             # how to make it exact.
             print(
-                f"est spend avoided (input-priced): ~${spend_usd:.2f} "
-                f"(assuming ${rate:g}/Mtok in — no model seen yet; "
+                f"est spend avoided (input-priced): ~${spend_usd:.2f} in / ~${cached_usd:.2f} cached "
+                f"(assuming ${rate:g}/Mtok in, ${cache_rate:g}/Mtok cached — no model seen yet; "
                 f"run under `ctx wrap` for your real rate)"
             )
-        print("by verb:")
-        for op, s in sorted(per_op.items(), key=lambda kv: -kv[1]["raw"]):
-            ratio = s["raw"] / max(1, s["emitted"])
+
+        print("windows:")
+        for key, label in (
+            ("today", "Today"),
+            ("last_7d", "Last 7 days"),
+            ("all_time", "All time"),
+        ):
+            w = summary["windows"][key]
+            bar = _render_bar(w["saved_pct"], width=16)
+            w_in = w["est_tokens_saved"] * rate / 1e6
+            w_cached = w["est_tokens_saved"] * cache_rate / 1e6
+            ev_word = "event" if w["events"] == 1 else "events"
             print(
-                f"  {op:7s} {s['events']:>5,} events · {fmt_bytes(s['raw']):>12} -> "
-                f"{fmt_bytes(s['emitted']):>10} ({ratio:.1f}x)"
+                f"  {label:<11s}  {bar}  {w['saved_pct']:>5.1f}%  "
+                f"{w['est_tokens_saved']:>9,} tok  "
+                f"(${w_in:.2f} in / ${w_cached:.2f} cached · {w['events']:,} {ev_word})"
             )
+        print("note: ~4 B/tok heuristic; hot-cache savings use cache-read rate")
+
+        print("by verb:")
+        for op, s in sorted(summary["by_verb"].items(), key=lambda kv: -kv[1]["raw_bytes"]):
+            ratio = s["raw_bytes"] / max(1, s["emitted_bytes"])
+            if verbose:
+                v_in = s["est_tokens_saved"] * rate / 1e6
+                v_cached = s["est_tokens_saved"] * cache_rate / 1e6
+                print(
+                    f"  {op:7s} {s['events']:>5,} events · {fmt_bytes(s['raw_bytes']):>12} -> "
+                    f"{fmt_bytes(s['emitted_bytes']):>10} ({ratio:.1f}x · {s['saved_pct']:>5.1f}%) · "
+                    f"{s['est_tokens_saved']:,} tok · "
+                    f"${v_in:.2f} in / ${v_cached:.2f} cached"
+                )
+            else:
+                print(
+                    f"  {op:7s} {s['events']:>5,} events · {fmt_bytes(s['raw_bytes']):>12} -> "
+                    f"{fmt_bytes(s['emitted_bytes']):>10} ({ratio:.1f}x)"
+                )
         return 0
     finally:
         store.close()

@@ -41,27 +41,64 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write('{"decision":"allow"}\n')
         return 0
 
+    leading, rest = _peel_leading_global_flags(args)
+
     # ------------------------------------------------- statusline fast path
     # `ctx statusline <host>` is invoked by a host's status-line command on
     # every render, so it stays off the full-CLI path: read one JSON payload
     # on stdin, print one line, never raise (a status line must not break the
     # host REPL). `ctx statusline codex --rollout <path>` summarises a Codex
     # session rollout instead (Codex's bar is fixed built-in items).
-    if args and args[0] == "statusline":
-        return _statusline_main(args[1:])
+    if rest and rest[0] == "statusline":
+        sl_args: list[str] = []
+        i = 0
+        while i < len(leading):
+            tok = leading[i]
+            if tok == "--workspace":
+                sl_args.append(tok)
+                sl_args.append(leading[i + 1])
+                i += 2
+            elif tok.startswith("--workspace="):
+                sl_args.append(tok)
+                i += 1
+            elif tok == "--wire":
+                if leading[i + 1] not in ("default", "cx1"):
+                    print(
+                        f"ctx: argument --wire: invalid choice: {leading[i + 1]!r} "
+                        "(choose from 'default', 'cx1')",
+                        file=sys.stderr,
+                    )
+                    return 2
+                i += 2
+            elif tok.startswith("--wire="):
+                val = tok.split("=", 1)[1]
+                if val not in ("default", "cx1"):
+                    print(
+                        f"ctx: argument --wire: invalid choice: {val!r} "
+                        "(choose from 'default', 'cx1')",
+                        file=sys.stderr,
+                    )
+                    return 2
+                i += 1
+            else:
+                i += 1
+        sl_args.extend(rest[1:])
+        return _statusline_main(sl_args)
 
     # ------------------------------------------------- surface gateway fast path
     # `ctx surface gateway` runs the progressive-disclosure MCP server (stdio);
     # it must not parse the full CLI, exactly like `ctx mcp`.
-    if len(args) >= 2 and args[0] == "surface" and args[1] == "gateway":
+    if len(rest) >= 2 and rest[0] == "surface" and rest[1] == "gateway":
         import os
 
         from ctx.surface_gateway import serve_gateway
 
         ws = None
-        if "--workspace" in args:
-            i = args.index("--workspace")
-            ws = args[i + 1] if i + 1 < len(args) else None
+        for idx, tok in enumerate(args):
+            if tok == "--workspace" and idx + 1 < len(args):
+                ws = args[idx + 1]
+            elif tok.startswith("--workspace="):
+                ws = tok.split("=", 1)[1] or None
         # --backends <file>: a per-session backend snapshot (from `ctx wrap
         # --surface <profile>`); reveal state then stays in memory.
         backends = None
@@ -78,20 +115,47 @@ def main(argv: list[str] | None = None) -> int:
 
         return supervise_main(args[2])
 
-    if args and args[0] == "mcp":
-        return _mcp_main(args[1:])
+    if rest and rest[0] == "mcp":
+        return _mcp_main([*leading, *rest[1:]])
 
     return _main_slow(args)
 
 
+def _peel_leading_global_flags(args: list[str]) -> tuple[list[str], list[str]]:
+    """Peel leading global flags (``--workspace``, ``--wire``, ``--compact``)
+    from ``args`` without importing any modules."""
+    leading: list[str] = []
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok in ("--workspace", "--wire"):
+            if i + 1 >= n:
+                break
+            leading.append(tok)
+            leading.append(args[i + 1])
+            i += 2
+        elif tok.startswith("--workspace=") or tok.startswith("--wire="):
+            leading.append(tok)
+            i += 1
+        elif tok == "--compact":
+            leading.append(tok)
+            i += 1
+        else:
+            break
+    return leading, args[i:]
+
+
 _MCP_USAGE = (
-    "usage: ctx mcp [--bounded-only] [--workspace PATH] [--lock-workspace] [--with-edits]\n"
+    "usage: ctx mcp [--bounded-only] [--workspace PATH] [--lock-workspace] [--with-edits] [--wire default|cx1] [--compact]\n"
     "\n"
     "Serve the bounded MCP retrieval server over stdio (JSON-RPC 2.0).\n"
     "  --bounded-only    serve observe-class retrieval ops only (default)\n"
     "  --workspace PATH  pin server to PATH (rejects arguments.workspace overrides)\n"
     "  --lock-workspace  pin server to current working directory\n"
     "  --with-edits      also expose ctx_edit anchored edit tool (requires --workspace)\n"
+    "  --wire MODE       structured wire format: default (JSON) or cx1 (CX1/1 compact)\n"
+    "  --compact         shorthand for --wire cx1\n"
 )
 
 _STATUSLINE_USAGE = (
@@ -107,6 +171,8 @@ def _mcp_main(rest: list[str]) -> int:
     bounded_only = False
     with_edits = False
     lock_workspace = False
+    explicit_wire: str | None = None
+    compact_flag = False
     i = 0
     while i < len(rest):
         tok = rest[i]
@@ -121,6 +187,24 @@ def _mcp_main(rest: list[str]) -> int:
             i += 1
         elif tok == "--lock-workspace":
             lock_workspace = True
+            i += 1
+        elif tok == "--compact":
+            compact_flag = True
+            i += 1
+        elif tok == "--wire":
+            if i + 1 >= len(rest) or rest[i + 1] not in ("default", "cx1"):
+                print("ctx mcp: --wire requires 'default' or 'cx1'", file=sys.stderr)
+                sys.stderr.write(_MCP_USAGE)
+                return 2
+            explicit_wire = rest[i + 1]
+            i += 2
+        elif tok.startswith("--wire="):
+            wire_val = tok.split("=", 1)[1]
+            if wire_val not in ("default", "cx1"):
+                print("ctx mcp: --wire requires 'default' or 'cx1'", file=sys.stderr)
+                sys.stderr.write(_MCP_USAGE)
+                return 2
+            explicit_wire = wire_val
             i += 1
         elif tok == "--workspace":
             if i + 1 >= len(rest) or not rest[i + 1]:
@@ -141,6 +225,24 @@ def _mcp_main(rest: list[str]) -> int:
             sys.stderr.write(_MCP_USAGE)
             return 2
 
+    # Explicit --wire takes precedence over --compact (matching resolve_wire_mode).
+    wire: str | None = (
+        explicit_wire
+        if explicit_wire is not None
+        else ("cx1" if compact_flag else None)
+    )
+    if wire is None:
+        import os
+
+        if os.environ.get("CTX_WIRE", "").strip():
+            from ctx.wire import resolve_wire_mode
+
+            try:
+                resolve_wire_mode()
+            except ValueError as exc:
+                print(f"ctx: {exc}", file=sys.stderr)
+                return 2
+
     from ctx.mcp import serve
 
     return serve(
@@ -148,6 +250,7 @@ def _mcp_main(rest: list[str]) -> int:
         workspace=workspace,
         with_edits=with_edits,
         lock_workspace=lock_workspace,
+        wire=wire,
     )
 
 
@@ -292,6 +395,7 @@ _COMMANDS: dict[str, tuple[str, str, bool]] = {
     "impact": ("retrieve", "cmd_impact", True),
     "impls": ("retrieve", "cmd_impls", True),
     "cycles": ("retrieve", "cmd_cycles", True),
+    "contracts": ("contracts", "cmd_contracts", True),
     "q": ("retrieve", "cmd_q", True),
     "pack": ("retrieve", "cmd_pack", True),
     "capsule": ("retrieve", "cmd_capsule", True),
@@ -319,7 +423,7 @@ _COMMANDS: dict[str, tuple[str, str, bool]] = {
     "task": ("hosts", "cmd_task", True),
     "relay": ("hosts", "cmd_relay", True),
     "setup": ("hosts", "cmd_setup", False),
-    "tools": ("tools", "cmd_tools", False),
+    "tools": ("tools", "cmd_tools", True),
     "replay": ("history", "cmd_replay", False),
     "wrap": ("hosts", "cmd_wrap", False),
     "agent": ("hosts", "cmd_agent", True),
@@ -363,6 +467,20 @@ def _main_slow(args: list[str]) -> int:
 
     parser = _build_parser()
     ns = parser.parse_args(args)
+
+    import os
+
+    if os.environ.get("CTX_WIRE", "").strip():
+        from ctx.wire import resolve_wire_mode
+
+        try:
+            resolve_wire_mode(
+                getattr(ns, "wire", None),
+                compact=bool(getattr(ns, "compact", False)),
+            )
+        except ValueError as exc:
+            print(f"ctx: {exc}", file=sys.stderr)
+            return 2
 
     from ctx.workspace import WorkspaceError, resolve_workspace
 
@@ -447,6 +565,26 @@ def _handler_for(cmd: str):
     return getattr(import_module("ctx.commands." + module), func), wants_workspace
 
 
+def _first_command_token(args: list[str]) -> str | None:
+    """Locate the subcommand token after skipping leading global flags."""
+    value_flags = {"--workspace", "--wire"}
+    bool_flags = {"--compact"}
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in value_flags:
+            i += 2
+            continue
+        if any(tok.startswith(f + "=") for f in value_flags) or tok in bool_flags:
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok
+    return None
+
+
 def _front_door(args: list[str]):
     """The human surface, answered before argparse: bare/`help` invocations
     and misspelled commands. Returns an exit code when it handled the call,
@@ -456,19 +594,20 @@ def _front_door(args: list[str]):
     # argparse would print all 34 commands in source order as one wall. Show a
     # grouped, plain-English path instead; `help --all` still reveals everything.
     _flags = {a for a in args if a.startswith("-")}
-    _positional = [a for a in args if not a.startswith("-")]
+    first_cmd = _first_command_token(args)
     _wants_all = "--all" in _flags or "--help-all" in _flags
-    if not args or args[0] in ("help", "-h", "--help", "--help-all"):
-        # `ctx run --help` must still reach argparse; only a bare help asks here.
-        if not _positional or _positional[0] == "help":
-            print(cliux.render_help(show_all=_wants_all))
-            return 0
+    if (
+        not args
+        or first_cmd == "help"
+        or (first_cmd is None and any(f in _flags for f in ("-h", "--help", "--help-all")))
+    ):
+        # `ctx run --help` must still reach argparse; only bare/global help asks here.
+        print(cliux.render_help(show_all=_wants_all))
+        return 0
     # `ctx summarise` should suggest a command, not dump the whole list twice.
-    if _positional and _positional[0] not in cliux.all_commands():
-        first = _positional[0]
-        if not (args and args[0] == "--workspace"):  # --workspace PATH cmd
-            print(cliux.did_you_mean(first), file=sys.stderr)
-            return 2
+    if first_cmd is not None and first_cmd not in cliux.all_commands():
+        print(cliux.did_you_mean(first_cmd), file=sys.stderr)
+        return 2
     return None
 
 
@@ -508,6 +647,25 @@ def _build_parser():
         "--workspace", metavar="PATH",
         help="repo to work in (default: the git root above the current directory)",
     )
+    parser.add_argument(
+        "--wire", choices=("default", "cx1"), default=None,
+        help="structured wire format: default (JSON) or cx1 (CX1/1 compact lossless)",
+    )
+    parser.add_argument(
+        "--compact", action="store_true", default=False,
+        help="shorthand for --wire cx1 on structured outputs",
+    )
+
+    def _add_wire_flags(p) -> None:
+        p.add_argument(
+            "--wire", choices=("default", "cx1"), default=argparse.SUPPRESS,
+            help="structured wire format: default (JSON) or cx1 (CX1/1 compact lossless)",
+        )
+        p.add_argument(
+            "--compact", action="store_true", default=argparse.SUPPRESS,
+            help="shorthand for --wire cx1",
+        )
+
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_semantic = sub.add_parser("semantic", help="explicit model analysis over selected evidence")
@@ -568,6 +726,10 @@ def _build_parser():
         "--dry-run", action="store_true",
         help="preview --global changes without writing files",
     )
+    p_setup.add_argument(
+        "--force", action="store_true",
+        help="overwrite an existing unmanaged global SKILL.md during --global setup",
+    )
 
     p_tools = sub.add_parser(
         "tools", prog="ctx tools",
@@ -592,6 +754,7 @@ def _build_parser():
     p_run.add_argument("--shell", action="store_true", help="run one string through the shell")
     p_run.add_argument("--json", action="store_true",
                        help="one ctx.command-result/v1 object with typed command status and bounded output")
+    _add_wire_flags(p_run)
     p_run.add_argument(
         "--passthrough", action="store_true",
         help="hook mode: exit with the wrapped command's own status, and when the "
@@ -736,21 +899,49 @@ def _build_parser():
     )
     p_edit_plan.add_argument("file", help="workspace-relative ctx.edit-request/v1 JSON")
     p_edit_plan.add_argument("--out", required=True, help="workspace-relative plan JSON path")
-    for edit_cmd in ("preview", "apply"):
-        p_edit_action = edit_sub.add_parser(
-            edit_cmd, help=f"{edit_cmd} a sealed ctx.edit-plan/v1 JSON"
-        )
-        p_edit_action.add_argument("file", help="workspace-relative plan JSON path")
-        p_edit_action.add_argument(
-            "--receipt", help="also write the safe receipt to this workspace-relative path"
-        )
+    p_edit_preview = edit_sub.add_parser(
+        "preview", help="preview a sealed ctx.edit-plan/v1 JSON"
+    )
+    p_edit_preview.add_argument("file", help="workspace-relative plan JSON path")
+    p_edit_preview.add_argument(
+        "--receipt", help="also write the safe receipt to this workspace-relative path"
+    )
+    p_edit_preview.add_argument(
+        "--speculative", action="store_true",
+        help="run shadow in-memory syntax, LSP diagnostic, and caller impact preview without touching disk",
+    )
+    p_edit_preview.add_argument(
+        "--warm-only", action="store_true",
+        help="with --speculative, query only already-warm LSP brokers (never cold-spawn)",
+    )
+    p_edit_preview.add_argument(
+        "--timeout", type=float, default=4.0,
+        help="shadow LSP timeout in seconds for --speculative preview (default 4.0)",
+    )
+    _add_wire_flags(p_edit_preview)
+
+    p_edit_apply = edit_sub.add_parser(
+        "apply", help="apply a sealed ctx.edit-plan/v1 JSON"
+    )
+    p_edit_apply.add_argument("file", help="workspace-relative plan JSON path")
+    p_edit_apply.add_argument(
+        "--receipt", help="also write the safe receipt to this workspace-relative path"
+    )
+    _add_wire_flags(p_edit_apply)
 
     p_replace = edit_sub.add_parser("replace", help="preview or apply one anchored span")
     p_replace.add_argument("ref", help="snapshot:id, repo:path, or workspace-relative path")
     p_replace.add_argument("--lines", required=True, help="A:B@anchor, or A:B with an immutable snapshot")
     p_replace.add_argument("--replacement-file", required=True, help="UTF-8 replacement file")
     p_replace.add_argument("--apply", action="store_true", help="apply instead of preview")
+    p_replace.add_argument("--speculative", action="store_true",
+                           help="run shadow syntax/LSP/caller preview without touching disk")
+    p_replace.add_argument("--warm-only", action="store_true",
+                           help="with --speculative, use only already-warm LSP brokers")
+    p_replace.add_argument("--timeout", type=float, default=4.0,
+                           help="shadow LSP timeout in seconds for --speculative preview")
     p_replace.add_argument("--receipt", help="write the full receipt to this path")
+    _add_wire_flags(p_replace)
 
     p_verify = edit_sub.add_parser("verify", help="verify an apply receipt against exact bytes")
     p_verify.add_argument("ref", help="blob: apply receipt")
@@ -844,6 +1035,8 @@ def _build_parser():
 
     p_gain = sub.add_parser("gain", help="cumulative token/cost savings from telemetry")
     p_gain.add_argument("--json", action="store_true", dest="as_json", help="emit structured JSON")
+    p_gain.add_argument("-v", "--verbose", action="store_true", help="show per-verb token and USD breakdown")
+    _add_wire_flags(p_gain)
 
     p_prune = sub.add_parser(
         "prune",
@@ -1090,6 +1283,7 @@ def _build_parser():
     p_pack.add_argument("--no-history", action="store_true", dest="no_history",
                         help="skip the git history signal")
     p_pack.add_argument("--json", action="store_true", dest="as_json", help="machine-readable pack")
+    _add_wire_flags(p_pack)
 
     p_cap = sub.add_parser(
         "capsule", help="evidence that travels: pack cited handles into one verifiable file"
@@ -1154,6 +1348,24 @@ def _build_parser():
     p_impls = sub.add_parser("impls", help="what implements/extends this type (hierarchy)")
     p_impls.add_argument("symbol", help="type name or dotted qualified name")
     p_impls.add_argument("--depth", type=int, default=6, help="max subtype hops (≤6)")
+
+    p_contracts = sub.add_parser(
+        "contracts", help="discover and match HTTP, gRPC, GraphQL, topic and env API contracts across repos"
+    )
+    p_contracts.add_argument(
+        "--repo", dest="repos", action="append", default=[], metavar="PATH",
+        help="extra repository path to scan alongside this workspace and its aliases (repeatable)",
+    )
+    p_contracts.add_argument(
+        "--kind", action="append", default=[],
+        choices=("http", "grpc", "graphql", "topic", "env"),
+        help="filter by contract kind (repeatable)",
+    )
+    p_contracts.add_argument("--orphans", action="store_true", help="show only unmatched providers or consumers")
+    p_contracts.add_argument("--cross-repo", action="store_true", help="show only contracts matched across different repos")
+    p_contracts.add_argument("--no-aliases", action="store_true", help="do not automatically scan [aliases] repos")
+    p_contracts.add_argument("--json", action="store_true", dest="as_json", help="emit structured JSON")
+    _add_wire_flags(p_contracts)
 
     p_q = sub.add_parser(
         "q", help="total pipeline algebra: '<stage> | <stage> | …' over typed streams"
@@ -1276,6 +1488,7 @@ def _build_parser():
     p_doctor = sub.add_parser("doctor", help="validate installation and store health")
     p_doctor.add_argument("--antigravity", action="store_true")
     p_doctor.add_argument("--json", action="store_true", dest="as_json", help="emit structured JSON")
+    _add_wire_flags(p_doctor)
 
     p_gc = sub.add_parser("gc", help="mark-and-sweep expired artifacts")
     p_gc.add_argument("--retention-days", type=int, dest="retention_days")

@@ -183,8 +183,19 @@ def install_antigravity_statusline(exe: str, *, settings_path: Path | None = Non
         if existing.get("statusLine"):
             return f"statusLine already set in {path}; left unchanged"
         merged = dict(existing)
+        cmd_prefix = shlex.quote(exe)
+        try:
+            parts = shlex.split(exe)
+        except ValueError:
+            parts = []
+        if (
+            len(parts) in (3, 4)
+            and parts[1:] in (["-m", "ctx"], ["-P", "-m", "ctx"])
+            and os.path.basename(parts[0]).startswith("python")
+        ):
+            cmd_prefix = shlex.join(parts)
         merged["statusLine"] = {
-            "command": f"{exe} statusline antigravity",
+            "command": f"{cmd_prefix} statusline antigravity",
             "enabled": True,
         }
         import os as _os

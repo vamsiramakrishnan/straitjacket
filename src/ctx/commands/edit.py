@@ -82,11 +82,20 @@ def cmd_edit(ws, ns) -> int:
             replacement_path = ws.confine(ns.replacement_file, must_exist=True)
             if ws.is_ignored(ws.relativize(replacement_path)):
                 raise EditTransactionError("replacement file excluded by policy")
-            result = replace_span(ws, store, ns.ref, ns.lines,
-                                  replacement_path.read_text(encoding="utf-8"), apply=ns.apply)
+            result = replace_span(
+                ws,
+                store,
+                ns.ref,
+                ns.lines,
+                replacement_path.read_text(encoding="utf-8"),
+                apply=ns.apply,
+                speculative=bool(getattr(ns, "speculative", False)),
+                warm_only=bool(getattr(ns, "warm_only", False)),
+                timeout=float(getattr(ns, "timeout", 4.0) or 4.0),
+            )
             if ns.receipt:
                 write_json(_confine_output_path(ws, ns.receipt), result)
-            _emit_result(ws, store, result)
+            _emit_result(ws, store, result, ns=ns)
             return 0
         if ns.edit_cmd in {"preview", "apply"} and ns.file.startswith("blob:"):
             from ctx.edit_verification import read_evidence
@@ -104,12 +113,19 @@ def cmd_edit(ws, ns) -> int:
             )
             return 0
         if ns.edit_cmd == "preview":
-            result = preview_edit_plan(ws, store, value)
+            result = preview_edit_plan(
+                ws,
+                store,
+                value,
+                speculative=bool(getattr(ns, "speculative", False)),
+                warm_only=bool(getattr(ns, "warm_only", False)),
+                timeout=float(getattr(ns, "timeout", 4.0) or 4.0),
+            )
         else:
             result = apply_edit_plan(ws, value)
         if ns.receipt:
             write_json(_confine_output_path(ws, ns.receipt), result)
-        _emit_result(ws, store, result)
+        _emit_result(ws, store, result, ns=ns)
         return 0
     except (VerificationError, RewriteError, EngineMissing) as e:
         print(f"ctx edit: {e}", file=sys.stderr)
@@ -130,18 +146,30 @@ def cmd_edit(ws, ns) -> int:
 __all__ = ["cmd_edit"]
 
 
-def _emit_result(ws, store, result):
+def _emit_result(ws, store, result, *, ns=None):
     """Preserve full receipts; bound only their model-visible projection."""
     import json
     from ctx.store import canonical_json
-    from ctx.textutil import estimate_tokens, sanitize_for_model
+    from ctx.textutil import estimate_tokens, redact_strings, sanitize_for_model
+    from ctx.wire import encode_cx1, resolve_wire_mode
 
+    mode = resolve_wire_mode(
+        getattr(ns, "wire", None) if ns is not None else None,
+        compact=bool(getattr(ns, "compact", False)) if ns is not None else False,
+    )
     raw = canonical_json(result)
-    text, _ = sanitize_for_model(raw.decode("utf-8"), ws.config.redaction)
+    if mode == "cx1":
+        safe_obj = redact_strings(result, ws.config.redaction)
+        text = encode_cx1(safe_obj, sort_keys=True)
+    else:
+        text, _ = sanitize_for_model(raw.decode("utf-8"), ws.config.redaction)
     if estimate_tokens(len(text.encode("utf-8"))) > ws.config.budgets.result_tokens:
         ref = "blob:" + store.put_blob(raw)
         compact = {"outcome": result.get("outcome"), "receiptRef": ref,
                    "omittedBytes": len(raw), "files": len(result.get("files", [])),
                    "next": f"ctx get {ref}"}
-        text = json.dumps(compact, sort_keys=True, separators=(",", ":"))
+        if mode == "cx1":
+            text = encode_cx1(compact, sort_keys=True)
+        else:
+            text = json.dumps(compact, sort_keys=True, separators=(",", ":"))
     print(text)

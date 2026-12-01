@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
-from ctx.tools_install import (
-    TOOL_CATALOG,
-    install_tools,
-    render_status_table,
-    select_tools,
-)
-from ctx.workspace import resolve_workspace
 
+def cmd_tools(ws, ns) -> int:
+    from ctx.tools_install import (
+        TOOL_CATALOG,
+        install_tools,
+        render_status_table,
+        select_tools,
+    )
 
-def cmd_tools(ns) -> int:
-    ws = resolve_workspace(getattr(ns, "workspace", None))
     action = getattr(ns, "tools_action", "status") or "status"
     if action == "status":
         print(render_status_table(TOOL_CATALOG))

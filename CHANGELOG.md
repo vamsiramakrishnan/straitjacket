@@ -6,6 +6,53 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-11-30 (PyPI release)
+
+- **Precomputed Depth-3 Reach Index** (`src/ctx/callgraph.py`, `ctx.callgraph/v2.4`):
+  - Precomputes scoped reverse-edge depth 1–3 caller reach (capped at 256 callers per
+    seed with exact BFS fallback for larger hubs) and caches it in the existing per-workspace
+    callgraph store (zero daemon).
+  - Turns `ctx impact --depth 1..3` into `O(seeds × reach)` dict lookups with exact
+    mathematical parity against full BFS (measured on this repo: 5,336 indexed nodes,
+    0/120 parity mismatches, 0.12 ms vs 3.78 ms full BFS).
+- **Cross-Repo API Contracts** (`src/ctx/api_contracts.py`, `ctx contracts`):
+  - Discovers and normalizes HTTP routes (`http::METHOD::/path/{param}`), gRPC RPCs
+    (`grpc::Service.Method`), GraphQL operations (`graphql::Type.field`), pub/sub topics
+    (`topic::name`), and environment variable contracts (`env::KEY`, template files & code
+    only — raw `.env` files are excluded and values are never read or emitted).
+  - Scans the current workspace, configured `[aliases]` repos, and repeatable `--repo PATH`
+    arguments (deduplicating nested subdirectories), classifying `cross_repo`, `matched`,
+    `orphan_provider`, and `orphan_consumer` contracts with redaction before path normalization
+    and linear-time regexes.
+- **Speculative Edit Previews & Atomic Shadow LSP Overlay** (`src/ctx/lsp.py`,
+  `src/ctx/lsp_service.py`, `src/ctx/edit_transactions.py`, `ctx edit preview --speculative`,
+  `ctx edit replace --speculative`):
+  - Evaluates planned edits entirely in memory (zero disk writes, zero `didSave` or watch
+    events, zero persisted diagnostic receipts) using Tier 1 builtin syntax + public-signature
+    diffing and Tier 2 atomic `shadow_diagnostics` over the reused LSP broker.
+  - Restores previously open documents with monotone LSP versions, closes shadow-opened
+    documents, taints/invalidates cross-file diagnostic caches, and fails closed (tearing
+    down the broker client) on any restoration error.
+- **Lossless `CX1/1` Compact Wire Format** (`src/ctx/wire.py`, `--wire cx1`, `--compact`,
+  `CTX_WIRE=cx1`, `ctx mcp --wire cx1`, `evals/wire_cx1_bench.py`):
+  - Pure-stdlib, deterministic, type-exact round-trippable wire format (`CX1/1`) with
+    `@tbl` tabular compression and symmetric `MAX_DEPTH = 128` safety bound.
+  - Opt-in on structured CLI commands (`gain`, `doctor`, `contracts`, `pack`, `run --json`,
+    `edit`) and MCP `pack` without adding any MCP tools or changing `TOOL_SCHEMA` / prefix
+    hashes. Measured across 7 representative `ctx` payloads: 58.1% smaller than pretty JSON
+    and 39.5% smaller than compact JSON (7/7 lossless round-trip; non-tabular nested dicts
+    can be slightly larger than compact JSON).
+- **Upgraded `ctx gain` Dashboard, Safe Global Skill Preservation & One-Line Installer**
+  (`src/ctx/commands/admin.py`, `src/ctx/global_setup.py`, `scripts/install.sh`):
+  - `ctx gain` now renders `Today`, `Last 7 days`, and `All time` 16-block bar charts with
+    honest dual-bound USD avoided (uncached input ceiling + hot-cache-read floor), filters
+    non-byte `plan` receipts, tolerates hostile/corrupt telemetry lines, and adds `-v`/`--verbose`.
+  - `ctx setup --global` preserves existing unmanaged `~/.gemini/skills/ctx-harness/SKILL.md`
+    unless `--force` is passed, fails closed on malformed JSON/TOML and symlinks, quotes
+    executables safely, and strips only ctx-owned Antigravity hooks.
+  - Added portable POSIX one-line installer `scripts/install.sh` (`uv` → `pipx` → `pip`,
+    validating `--version` / `--extra` and running `ctx setup --global && ctx tools install --auto`).
+
 ## [1.0.0] - 2026-11-30 (PyPI release)
 
 First major release of `ctx-harness`, establishing clean semantic versioning above

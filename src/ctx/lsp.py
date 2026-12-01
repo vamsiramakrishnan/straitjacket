@@ -295,6 +295,7 @@ class Client:
         self._proc: subprocess.Popen | None = None
         self._seq = 0
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._responses: dict[int, dict[str, Any]] = {}
         self._reader: threading.Thread | None = None
         self._dead = threading.Event()
@@ -303,6 +304,7 @@ class Client:
         self.diagnostics: dict[str, dict] = {}
         self._previous_diagnostics: dict[str, dict] = {}
         self._pre_change_caller_diagnostics: dict[str, dict[str, dict[str, Any]]] = {}
+        self._tainted_versions: dict[str, int] = {}
         self.capabilities: dict = {}
         self._document_seq = 0
         self._server_status: dict | None = None
@@ -463,12 +465,19 @@ class Client:
                 elif isinstance(msg, dict) and msg.get("method") == "textDocument/publishDiagnostics":
                     params = msg.get("params") or {}
                     uri = str(params.get("uri") or "")
-                    doc = self.documents.get(uri)
-                    if doc is not None:
-                        pub_ver = params.get("version")
-                        if pub_ver is None or (type(pub_ver) is int and pub_ver >= doc[0]):
-                            self._diagnosed.add(uri)
-                            self.diagnostics[uri] = params
+                    with self._state_lock:
+                        doc = self.documents.get(uri)
+                        if doc is not None:
+                            pub_ver = params.get("version")
+                            tainted = self._tainted_versions.get(uri)
+                            if tainted is not None and (
+                                pub_ver is None
+                                or (type(pub_ver) is int and pub_ver <= tainted)
+                            ):
+                                pass
+                            elif pub_ver is None or (type(pub_ver) is int and pub_ver >= doc[0]):
+                                self._diagnosed.add(uri)
+                                self.diagnostics[uri] = params
                 elif isinstance(msg, dict) and "id" in msg and "method" in msg:
                     # A server→client request: answer so the server never
                     # blocks on us. workspace/configuration wants one entry
@@ -552,6 +561,110 @@ class Client:
         for saved in self._pre_change_caller_diagnostics.values():
             saved.pop(uri, None)
 
+    def close_uri(self, uri: str) -> None:
+        """Close ``uri`` on the server (if open) and purge all client state for it."""
+        with self._state_lock:
+            was_open = self.documents.pop(uri, None) is not None
+            self.diagnostics.pop(uri, None)
+            self._previous_diagnostics.pop(uri, None)
+            self._diagnosed.discard(uri)
+            self._tainted_versions.pop(uri, None)
+            self._pre_change_caller_diagnostics.pop(uri, None)
+            self.forget_document_snapshots(uri)
+        try:
+            if was_open:
+                self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+        finally:
+            with self._state_lock:
+                self.diagnostics.pop(uri, None)
+                self._previous_diagnostics.pop(uri, None)
+                self._diagnosed.discard(uri)
+                self._tainted_versions.pop(uri, None)
+                self._pre_change_caller_diagnostics.pop(uri, None)
+                self.forget_document_snapshots(uri)
+
+    def open_text(
+        self,
+        path: Path,
+        text: str,
+        *,
+        wait_settle: bool = True,
+        timeout: float | None = None,
+        evict: bool = True,
+        force_reopen: bool = False,
+        language: str | None = None,
+        pre_snapshot: dict[str, dict[str, Any] | None] | None = None,
+        record_snapshots: bool = True,
+    ) -> tuple[str, int]:
+        """Open or update an in-memory LSP document buffer at ``path`` without writing disk."""
+        raw_path = Path(path)
+        resolved = (raw_path if raw_path.is_absolute() else (self.root / raw_path)).resolve()
+        if not resolved.is_relative_to(self.root) or resolved.is_dir():
+            raise LspError("document must be a file inside the workspace")
+        if len(text.encode("utf-8")) > 2 * 1024 * 1024:
+            raise LspError("document exceeds the 2 MiB LSP limit")
+        uri = resolved.as_uri()
+        previous = self.documents.get(uri)
+        if previous and previous[1] == text and not force_reopen:
+            return uri, previous[0]
+        if previous and not force_reopen:
+            sync = self.capabilities.get("textDocumentSync", 0)
+            kind = sync.get("change", 0) if isinstance(sync, dict) else sync
+            if isinstance(kind, bool) or kind not in (1, 2):
+                raise LspError("server does not support document changes")
+        else:
+            kind = None
+        if language is None:
+            from ctx.skeleton import language_for
+
+            rel = resolved.relative_to(self.root).as_posix()
+            language = language_for(rel) or ""
+        if record_snapshots and not force_reopen:
+            # Snapshot every other open document's cached diagnostics BEFORE
+            # sending didChange/didOpen so cross-file publishDiagnostics pushed
+            # by the edit cannot overwrite caller baselines.
+            for saved in self._pre_change_caller_diagnostics.values():
+                saved.pop(uri, None)
+            self._snapshot_other_diagnostics(uri, pre_snapshot=pre_snapshot)
+        with self._state_lock:
+            self._diagnosed.discard(uri)
+            prev_diag = self.diagnostics.pop(uri, None)
+            if prev_diag is not None and record_snapshots:
+                self._previous_diagnostics[uri] = prev_diag
+            self._document_seq += 1
+            version = self._document_seq
+            self.documents[uri] = (version, text)
+            self._tainted_versions.pop(uri, None)
+        if previous and not force_reopen:
+            if kind == 2:
+                changes = compute_incremental_changes(previous[1], text)
+            else:
+                changes = [{"text": text}]
+            self.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": version},
+                                                    "contentChanges": changes})
+        else:
+            if previous and force_reopen:
+                self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+            elif evict and len(self.documents) > 64:
+                oldest = next(iter(self.documents))
+                self.close_uri(oldest)
+            self.notify("textDocument/didOpen", {"textDocument": {
+                "uri": uri, "languageId": _LANGUAGE_IDS.get(language, language), "version": version, "text": text,
+            }})
+        # Let the server settle before the question. A server applies the
+        # settings it asked for asynchronously after `initialized`; asked
+        # too early, pyright answered references from the open file only
+        # (2 sites) where a second later it answered from the workspace
+        # (32 sites in 6 files). Its diagnostics for the opened document are
+        # the signal that settings are applied and the file is analyzed;
+        # a server that never publishes costs at most the settle budget.
+        if wait_settle:
+            budget = self.timeout if timeout is None else float(timeout)
+            deadline = time.monotonic() + min(budget, max(0, settle_seconds()))
+            while time.monotonic() < deadline and uri not in self._diagnosed and not self._dead.is_set():
+                time.sleep(0.02)
+        return uri, version
+
     def open(
         self,
         rel: str,
@@ -567,60 +680,14 @@ class Client:
         if path.stat().st_size > 2 * 1024 * 1024:
             raise LspError("document exceeds the 2 MiB LSP limit")
         text = path.read_bytes().decode("utf-8")
-        uri = path.as_uri()
-        previous = self.documents.get(uri)
-        if previous and previous[1] == text and not force_reopen:
-            return uri
-        if not force_reopen:
-            # Snapshot every other open document's cached diagnostics BEFORE
-            # sending didChange/didOpen so cross-file publishDiagnostics pushed
-            # by the edit cannot overwrite caller baselines.
-            for saved in self._pre_change_caller_diagnostics.values():
-                saved.pop(uri, None)
-            self._snapshot_other_diagnostics(uri, pre_snapshot=pre_snapshot)
-        self._diagnosed.discard(uri)
-        prev_diag = self.diagnostics.pop(uri, None)
-        if prev_diag is not None:
-            self._previous_diagnostics[uri] = prev_diag
-        self._document_seq += 1
-        version = self._document_seq
-        self.documents[uri] = (version, text)
-        if previous and not force_reopen:
-            sync = self.capabilities.get("textDocumentSync", 0)
-            kind = sync.get("change", 0) if isinstance(sync, dict) else sync
-            if kind not in (1, 2):
-                raise LspError("server does not support document changes")
-            if kind == 2:
-                changes = compute_incremental_changes(previous[1], text)
-            else:
-                changes = [{"text": text}]
-            self.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": version},
-                                                    "contentChanges": changes})
-        else:
-            if previous and force_reopen:
-                self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
-            elif len(self.documents) > 64:
-                oldest = next(iter(self.documents))
-                self.notify("textDocument/didClose", {"textDocument": {"uri": oldest}})
-                del self.documents[oldest]
-                self.diagnostics.pop(oldest, None)
-                self._previous_diagnostics.pop(oldest, None)
-                self._diagnosed.discard(oldest)
-                self.forget_document_snapshots(oldest)
-            self.notify("textDocument/didOpen", {"textDocument": {
-                "uri": uri, "languageId": _LANGUAGE_IDS.get(language, language), "version": version, "text": text,
-            }})
-        # Let the server settle before the question. A server applies the
-        # settings it asked for asynchronously after `initialized`; asked
-        # too early, pyright answered references from the open file only
-        # (2 sites) where a second later it answered from the workspace
-        # (32 sites in 6 files). Its diagnostics for the opened document are
-        # the signal that settings are applied and the file is analyzed;
-        # a server that never publishes costs at most the settle budget.
-        if wait_settle:
-            deadline = time.monotonic() + min(self.timeout, max(0, settle_seconds()))
-            while time.monotonic() < deadline and uri not in self._diagnosed and not self._dead.is_set():
-                time.sleep(0.02)
+        uri, _ = self.open_text(
+            path,
+            text,
+            language=language,
+            wait_settle=wait_settle,
+            force_reopen=force_reopen,
+            pre_snapshot=pre_snapshot,
+        )
         return uri
 
     def reopen(self, rel: str, language: str, *, wait_settle: bool = False) -> str:
@@ -628,47 +695,61 @@ class Client:
         return self.open(rel, language, wait_settle=wait_settle, force_reopen=True)
 
     def cached_diagnostic_report(self, uri: str) -> dict | None:
-        entry = self.documents.get(uri)
-        if entry is None:
-            return None
-        version, text = entry
-        report = self.diagnostics.get(uri)
-        if report is None:
-            return None
-        report_version = report.get("version")
-        if report_version is not None and report_version != version:
-            return None
-        return {
-            "items": report.get("diagnostics", []),
-            "version": report_version,
-            "digest": hashlib.sha256(text.encode()).hexdigest(),
-            "cached": True,
-        }
+        with self._state_lock:
+            entry = self.documents.get(uri)
+            if entry is None:
+                return None
+            version, text = entry
+            tainted = self._tainted_versions.get(uri)
+            if tainted is not None and version <= tainted:
+                return None
+            report = self.diagnostics.get(uri)
+            if report is None:
+                return None
+            report_version = report.get("version")
+            if report_version is not None and report_version != version:
+                return None
+            return {
+                "items": list(report.get("diagnostics", [])),
+                "version": report_version,
+                "digest": hashlib.sha256(text.encode()).hexdigest(),
+                "cached": True,
+            }
 
-    def diagnostic_report(self, uri: str) -> dict:
+    def diagnostic_report(self, uri: str, timeout: float | None = None) -> dict:
         version, text = self.documents[uri]
+        budget = self.timeout if timeout is None else float(timeout)
         if self.capabilities.get("diagnosticProvider"):
-            report = self.request("textDocument/diagnostic", {"textDocument": {"uri": uri}})
+            if timeout is None:
+                report = self.request("textDocument/diagnostic", {"textDocument": {"uri": uri}})
+            else:
+                report = self.request(
+                    "textDocument/diagnostic",
+                    {"textDocument": {"uri": uri}},
+                    timeout=budget,
+                )
             if report.get("kind") == "full":
                 # Servers may split native pull diagnostics and compiler push
                 # diagnostics. An empty pull result must not erase fresh errors.
                 items = list(report.get("items", []))
-                pushed = self.diagnostics.get(uri, {})
-                if pushed.get('version') == version:
-                    for item in pushed.get('diagnostics', []):
-                        if item not in items:
-                            items.append(item)
-                self.diagnostics[uri] = {"version": version, "diagnostics": list(items)}
+                with self._state_lock:
+                    pushed = self.diagnostics.get(uri, {})
+                    if pushed.get('version') == version:
+                        for item in pushed.get('diagnostics', []):
+                            if item not in items:
+                                items.append(item)
+                    self.diagnostics[uri] = {"version": version, "diagnostics": list(items)}
                 return {"items": items, "version": version,
                         "digest": hashlib.sha256(text.encode()).hexdigest(), "fresh": True}
-        deadline = time.monotonic() + self.timeout
+        deadline = time.monotonic() + budget
         while time.monotonic() < deadline and not self._dead.is_set():
-            report = self.diagnostics.get(uri)
+            with self._state_lock:
+                report = self.diagnostics.get(uri)
             if report and report.get("version") == version:
-                return {"items": report.get("diagnostics", []), "version": version,
+                return {"items": list(report.get("diagnostics", [])), "version": version,
                         "digest": hashlib.sha256(text.encode()).hexdigest(), "fresh": True}
             if report and report.get("version") is None:
-                return {"items": report.get("diagnostics", []), "fresh": False,
+                return {"items": list(report.get("diagnostics", [])), "fresh": False,
                         "reason": "server omitted diagnostic version"}
             time.sleep(0.02)
         return {"items": [], "fresh": False, "reason": "no current diagnostic report"}
@@ -804,7 +885,7 @@ def semantic_request(
         if reuse:
             return request(Path(root), argv, payload, timeout)
         with Client(argv, root, timeout=timeout) as client:
-            return dispatch(client, payload)
+            return dispatch(client, {**payload, 'timeout': timeout})
     except (OSError, ValueError) as exc:
         raise LspError(str(exc)) from exc
 

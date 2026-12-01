@@ -27,6 +27,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import math
 import os
 import tempfile
 from dataclasses import dataclass
@@ -464,10 +465,455 @@ def _aggregate_delta_doc(file_deltas: dict[str, Any]) -> dict[str, Any]:
     return doc
 
 
+def _validate_preview_timeout(timeout: float) -> float:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout < 0
+    ):
+        raise EditTransactionError("timeout must be a finite non-negative number")
+    return min(120.0, float(timeout))
+
+
+def _speculative_preview_fields(
+    ws: Workspace,
+    prepared: list[_PreparedFile],
+    *,
+    warm_only: bool,
+    timeout: float,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Evaluate a prepared edit plan speculatively without touching disk."""
+    import time
+
+    from ctx import lsp
+    from ctx.edit_delta import (
+        MAX_DIAGNOSTICS_PER_CALLER,
+        _diagnostics_from_lsp_items,
+        collect_pre_edit_lsp_callers,
+        compute_diff_and_summary,
+        diff_public_signatures,
+        extract_public_symbols,
+        merge_diagnostic_deltas,
+        merge_removed_symbol_callers,
+    )
+    from ctx.post_edit_diagnostics import (
+        DiagnosticBaseline,
+        DiagnosticDelta,
+        DiagnosticSnapshot,
+        _diagnostic_doc,
+        builtin_syntax_snapshot_from_bytes,
+        compute_diagnostic_delta,
+    )
+    from ctx.read_delta import safe_workspace_rel
+    from ctx.skeleton import language_for
+
+    before_texts: dict[str, str] = {}
+    after_texts: dict[str, str] = {}
+    before_shas: dict[str, str] = {}
+    after_shas: dict[str, str] = {}
+    file_diff_summaries: dict[str, dict[str, int]] = {}
+    builtin_deltas: dict[str, DiagnosticDelta | None] = {}
+    sig_changes_by_path: dict[str, list[dict[str, Any]]] = {}
+    all_signature_changes: list[dict[str, Any]] = []
+
+    # Tier 1 (always on, pure in-memory): diff summary, builtin syntax delta,
+    # and public symbol signature diff.
+    for item in prepared:
+        b_text = item.before.decode("utf-8")
+        a_text = item.after.decode("utf-8")
+        b_sha = _sha(item.before).removeprefix("sha256:")
+        a_sha = _sha(item.after).removeprefix("sha256:")
+        before_texts[item.rel] = b_text
+        after_texts[item.rel] = a_text
+        before_shas[item.rel] = b_sha
+        after_shas[item.rel] = a_sha
+
+        try:
+            _, diff_summary = compute_diff_and_summary(b_text, a_text, item.rel)
+        except Exception:
+            diff_summary = {"linesAdded": 0, "linesRemoved": 0, "hunks": 0}
+        file_diff_summaries[item.rel] = diff_summary
+
+        pre_b = builtin_syntax_snapshot_from_bytes(item.rel, item.before)
+        after_b = builtin_syntax_snapshot_from_bytes(item.rel, item.after)
+        if after_b.available:
+            b_baseline = DiagnosticBaseline(
+                path=item.rel,
+                document_digest=b_sha,
+                diagnostics=pre_b.diagnostics if pre_b.available else (),
+                baseline_available=pre_b.available,
+                before_text_lines=tuple(b_text.splitlines()),
+            )
+            builtin_deltas[item.rel] = compute_diagnostic_delta(
+                after_b,
+                b_baseline,
+                before_text=b_text,
+                after_text=a_text,
+                path=item.rel,
+            )
+        else:
+            builtin_deltas[item.rel] = None
+
+        has_syntax_err = after_b.available and any(
+            str(d.severity).lower() == "error" for d in after_b.diagnostics
+        )
+        before_syms = extract_public_symbols(b_text, item.rel)
+        if not has_syntax_err:
+            after_syms = extract_public_symbols(a_text, item.rel)
+            sig_changes = diff_public_signatures(before_syms, after_syms)
+        else:
+            sig_changes = []
+        sig_changes_by_path[item.rel] = sig_changes
+        for ch in sig_changes:
+            all_signature_changes.append({"path": item.rel, **ch})
+
+    # Tier 2 (shadow LSP overlay): group planned files by language and evaluate
+    # all files in each language group together in memory.
+    limitations: list[str] = []
+    lsp_deltas: dict[str, DiagnosticDelta] = {}
+    caller_impact_by_path: dict[str, dict[str, Any]] = {}
+    has_caller_error = False
+
+    changed_paths = [item.rel for item in prepared]
+    changed_paths_set = set(changed_paths)
+    by_lang: dict[str | None, list[_PreparedFile]] = {}
+    for item in prepared:
+        by_lang.setdefault(language_for(item.rel), []).append(item)
+
+    lsp_enabled = os.environ.get("CTX_LSP", "").strip().lower() not in {"off", "0", "false"}
+    effective_timeout = _validate_preview_timeout(timeout)
+    deadline = time.monotonic() + effective_timeout
+
+    if not lsp_enabled:
+        limitations.append("LSP checks disabled via CTX_LSP")
+    else:
+        for lang, group in sorted(by_lang.items(), key=lambda kv: kv[0] or ""):
+            if lang is None:
+                limitations.append("no language server for unsupported file type")
+                continue
+            argv = lsp.server_for(lang)
+            if argv is None:
+                limitations.append(f"no language server available for {lang}")
+                continue
+            server_name = Path(argv[0]).name
+            if lang == "rust" or "rust-analyzer" in server_name:
+                limitations.append(
+                    "rust-analyzer cargo check runs on saved disk files only; "
+                    "unsaved shadow buffers reflect in-memory analysis only"
+                )
+            total_group_bytes = sum(len(item.after) for item in group)
+            if (
+                len(group) > 32
+                or total_group_bytes > 4 * 1024 * 1024
+                or any(len(item.after) > 2 * 1024 * 1024 for item in group)
+            ):
+                limitations.append(f"shadow LSP skipped for {lang}: exceeds shadow overlay limits")
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.05:
+                limitations.append(f"shadow LSP timeout budget exhausted for {lang}")
+                continue
+
+            group_caller_positions: list[dict[str, Any]] = []
+            seen_pos: set[tuple[str, int, int]] = set()
+            extra_by_path: dict[str, set[int]] = {}
+            for item in group:
+                sig_changes = sig_changes_by_path.get(item.rel) or []
+                if not sig_changes:
+                    continue
+                for ch in sig_changes:
+                    after_pos = ch.get("afterPos")
+                    if isinstance(after_pos, list) and len(after_pos) == 2:
+                        ln, col = int(after_pos[0]), int(after_pos[1])
+                        key = (item.rel, ln, col)
+                        if key not in seen_pos and len(group_caller_positions) < 8:
+                            seen_pos.add(key)
+                            group_caller_positions.append(
+                                {"path": item.rel, "line": ln, "col": col}
+                            )
+                removed_changes = [ch for ch in sig_changes if ch.get("afterPos") is None]
+                if removed_changes:
+                    removed_positions = [
+                        ch["beforePos"]
+                        for ch in removed_changes
+                        if isinstance(ch.get("beforePos"), list) and len(ch["beforePos"]) == 2
+                    ]
+                    rem_now = max(0.0, deadline - time.monotonic())
+                    captured: list[dict[str, Any]] = []
+                    if removed_positions and rem_now > 0.05:
+                        try:
+                            captured = collect_pre_edit_lsp_callers(
+                                ws,
+                                item.rel,
+                                removed_positions,
+                                exclude_paths=changed_paths,
+                                timeout=min(0.35, rem_now * 0.25),
+                            )
+                        except Exception:
+                            captured = []
+                    try:
+                        merged_removed = merge_removed_symbol_callers(
+                            ws,
+                            item.rel,
+                            removed_changes,
+                            captured_callers=captured,
+                            exclude_paths=changed_paths,
+                            scan_timeout_s=min(0.25, max(0.05, rem_now * 0.2)),
+                        )
+                    except Exception:
+                        merged_removed = []
+                    for entry in merged_removed:
+                        epath = entry.get("path")
+                        if not isinstance(epath, str) or not epath:
+                            continue
+                        sites = extra_by_path.setdefault(epath, set())
+                        sites.update(
+                            int(s)
+                            for s in (entry.get("sites") or ())
+                            if isinstance(s, int) and not isinstance(s, bool) and s > 0
+                        )
+
+            group_extra_callers = [
+                {"path": p, "sites": sorted(sites)[:8]}
+                for p, sites in sorted(extra_by_path.items())[:8]
+            ]
+
+            req_timeout = max(0.05, min(120.0, deadline - time.monotonic()))
+            req_kwargs: dict[str, Any] = {
+                "timeout": req_timeout,
+                "warm_only": warm_only,
+                "files": [{"path": item.rel, "text": after_texts[item.rel]} for item in group],
+                "max_caller_files": 8,
+            }
+            if group_caller_positions:
+                req_kwargs["caller_positions"] = group_caller_positions[:8]
+            if group_extra_callers:
+                req_kwargs["extra_callers"] = group_extra_callers[:8]
+
+            try:
+                report = lsp.semantic_request(
+                    ws.root,
+                    group[0].rel,
+                    "shadow_diagnostics",
+                    **req_kwargs,
+                )
+            except Exception as exc:
+                limitations.append(f"shadow LSP unavailable for {lang}: {type(exc).__name__}")
+                continue
+            if report is None:
+                limitations.append(f"LSP server cold for {lang} (warm-only)")
+                continue
+
+            answer = report.get("answer") if isinstance(report, dict) else None
+            if not isinstance(answer, dict):
+                limitations.append(f"shadow LSP returned invalid response for {lang}")
+                continue
+
+            reported_server = str(report.get("server") or server_name or "").strip()
+            source_label = f"lsp:{reported_server}" if reported_server else "lsp"
+            files_map = answer.get("files") if isinstance(answer.get("files"), dict) else {}
+
+            for item in group:
+                entry = files_map.get(item.rel)
+                if not isinstance(entry, dict):
+                    limitations.append(f"shadow LSP omitted diagnostics for {item.rel}")
+                    continue
+                after_raw = entry.get("after")
+                if not isinstance(after_raw, dict) or not after_raw.get("fresh"):
+                    reason = (
+                        str(after_raw.get("reason") or "stale")
+                        if isinstance(after_raw, dict)
+                        else "unavailable"
+                    )
+                    limitations.append(f"shadow LSP diagnostics not fresh for {item.rel}: {reason}")
+                    continue
+                after_digest = after_raw.get("digest")
+                if after_digest is not None and after_digest != after_shas[item.rel]:
+                    limitations.append(f"shadow LSP digest mismatch for {item.rel}")
+                    continue
+                after_diags = _diagnostics_from_lsp_items(after_raw.get("items", []))
+                after_snap = DiagnosticSnapshot(
+                    source=source_label,
+                    diagnostics=after_diags,
+                    document_digest=after_digest or after_shas[item.rel],
+                    version=after_raw.get("version"),
+                    available=True,
+                )
+                before_raw = entry.get("before")
+                before_avail = (
+                    isinstance(before_raw, dict)
+                    and before_raw.get("cached", True) is not False
+                    and before_raw.get("fresh", True) is not False
+                    and (
+                        before_raw.get("digest") is None
+                        or before_raw.get("digest") == before_shas[item.rel]
+                    )
+                )
+                before_diags = (
+                    _diagnostics_from_lsp_items(before_raw.get("items", []))
+                    if before_avail
+                    else ()
+                )
+                lsp_baseline = DiagnosticBaseline(
+                    path=item.rel,
+                    document_digest=before_shas[item.rel],
+                    diagnostic_version=before_raw.get("version") if before_avail else None,
+                    diagnostics=before_diags,
+                    baseline_available=before_avail,
+                    before_text_lines=tuple(before_texts[item.rel].splitlines()),
+                )
+                lsp_deltas[item.rel] = compute_diagnostic_delta(
+                    after_snap,
+                    lsp_baseline,
+                    before_text=before_texts[item.rel],
+                    after_text=after_texts[item.rel],
+                    path=item.rel,
+                )
+
+            raw_callers = answer.get("callers")
+            if isinstance(raw_callers, list):
+                for entry in raw_callers:
+                    if not isinstance(entry, dict):
+                        continue
+                    raw_path = entry.get("path")
+                    if not isinstance(raw_path, str) or not raw_path:
+                        continue
+                    caller_rel = safe_workspace_rel(ws.root, raw_path, ws=ws)
+                    if caller_rel is None or caller_rel in changed_paths_set:
+                        continue
+                    after_raw = entry.get("after")
+                    if not isinstance(after_raw, dict):
+                        continue
+                    if after_raw.get("available") is False or after_raw.get("fresh") is False:
+                        continue
+                    after_diags = _diagnostics_from_lsp_items(after_raw.get("items", []))
+                    before_raw = entry.get("before")
+                    before_avail = (
+                        isinstance(before_raw, dict)
+                        and before_raw.get("fresh", True) is not False
+                        and before_raw.get("cached", True) is not False
+                    )
+                    before_diags = (
+                        _diagnostics_from_lsp_items(before_raw.get("items", []))
+                        if before_avail
+                        else ()
+                    )
+                    c_baseline = DiagnosticBaseline(
+                        path=caller_rel,
+                        document_digest=before_raw.get("digest") if isinstance(before_raw, dict) else None,
+                        diagnostics=before_diags,
+                        baseline_available=before_avail,
+                    )
+                    c_delta = compute_diagnostic_delta(
+                        after_diags,
+                        c_baseline,
+                        path=caller_rel,
+                        baseline_available=before_avail,
+                    )
+                    issues = c_delta.introduced if c_delta.baseline_available else c_delta.reported
+                    if not issues:
+                        continue
+                    if any(str(d.severity).lower() == "error" for d in issues):
+                        has_caller_error = True
+                    raw_sites = entry.get("sites") or []
+                    sites = sorted({int(s) for s in raw_sites if isinstance(s, int) and s > 0})
+                    row: dict[str, Any] = {
+                        "path": caller_rel,
+                        "sites": sites[:8],
+                        "baselineAvailable": c_delta.baseline_available,
+                        "introducedCount": len(c_delta.introduced),
+                        "diagnostics": [_diagnostic_doc(d) for d in issues[:MAX_DIAGNOSTICS_PER_CALLER]],
+                    }
+                    if not c_delta.baseline_available:
+                        row["reportedCount"] = len(c_delta.reported)
+                    if len(issues) > MAX_DIAGNOSTICS_PER_CALLER:
+                        row["omittedDiagnostics"] = len(issues) - MAX_DIAGNOSTICS_PER_CALLER
+                    caller_impact_by_path.setdefault(caller_rel, row)
+
+    # Merge builtin + shadow LSP deltas per file.
+    fresh_deltas: dict[str, DiagnosticDelta | None] = {}
+    for item in prepared:
+        merged = merge_diagnostic_deltas(builtin_deltas.get(item.rel), lsp_deltas.get(item.rel))
+        fresh_deltas[item.rel] = merged if merged.freshness == "fresh" else None
+
+    # Concurrent disk-drift guard: verify no file changed on disk during preview.
+    disk_drifted = False
+    for item in prepared:
+        try:
+            if item.path.read_bytes() != item.before:
+                disk_drifted = True
+                break
+        except OSError:
+            disk_drifted = True
+            break
+
+    any_fresh = any(d is not None for d in fresh_deltas.values())
+    any_error = any(d.has_errors for d in fresh_deltas.values() if d is not None) or has_caller_error
+    if disk_drifted:
+        speculative_status = "stale"
+    elif any_error:
+        speculative_status = "issues"
+    elif any_fresh:
+        speculative_status = "clean"
+    else:
+        speculative_status = "unavailable"
+
+    total_diff_summary = {
+        "files": len(prepared),
+        "linesAdded": sum(s["linesAdded"] for s in file_diff_summaries.values()),
+        "linesRemoved": sum(s["linesRemoved"] for s in file_diff_summaries.values()),
+        "hunks": sum(s["hunks"] for s in file_diff_summaries.values()),
+    }
+    caller_impact_list = [caller_impact_by_path[k] for k in sorted(caller_impact_by_path)]
+    all_signature_changes.sort(key=lambda ch: (str(ch.get("path", "")), str(ch.get("id", ""))))
+    dedup_limitations = list(dict.fromkeys(limitations))
+
+    file_rows: list[dict[str, Any]] = []
+    for item in prepared:
+        d = fresh_deltas[item.rel]
+        file_outcome = (
+            "stale"
+            if disk_drifted
+            else "issues"
+            if (d is not None and d.has_errors)
+            else "clean"
+            if d is not None
+            else "unavailable"
+        )
+        file_rows.append(
+            _file_receipt(
+                item,
+                {"receiptId": None, "outcome": file_outcome},
+                diff_summary=file_diff_summaries[item.rel],
+                delta=d.to_dict(max_items=8) if d is not None else None,
+            )
+        )
+
+    extra = {
+        "speculative": True,
+        "onDisk": False,
+        "speculativeStatus": speculative_status,
+        "diffSummary": total_diff_summary,
+        "delta": _aggregate_delta_doc(fresh_deltas),
+        "callerImpact": caller_impact_list,
+        "signatureChanges": all_signature_changes,
+        "limitations": dedup_limitations,
+    }
+    return extra, file_rows
+
+
 def preview_edit_plan(
-    ws: Workspace, store: Store, plan: dict[str, Any]
+    ws: Workspace,
+    store: Store,
+    plan: dict[str, Any],
+    *,
+    speculative: bool = False,
+    warm_only: bool = False,
+    timeout: float = 4.0,
 ) -> dict[str, Any]:
     """Preflight a plan and publish its complete current diff as a blob."""
+    validated_timeout = _validate_preview_timeout(timeout)
     prepared = _prepare(ws, plan, "preview")
     diffs: list[str] = []
     try:
@@ -483,13 +929,29 @@ def preview_edit_plan(
         raise _refusal(plan, "preview", f"diff rendering failed: {e}") from None
     patch = "".join(diffs).encode("utf-8")
     blob = store.put_blob(patch)
+    if not speculative:
+        return {
+            "schema": RECEIPT_SCHEMA,
+            "operation": "preview",
+            "planId": plan["id"],
+            "outcome": "ready",
+            "patch": f"blob:{blob}",
+            "files": [_file_receipt(item) for item in prepared],
+        }
+    extra, file_rows = _speculative_preview_fields(
+        ws,
+        prepared,
+        warm_only=warm_only,
+        timeout=validated_timeout,
+    )
     return {
         "schema": RECEIPT_SCHEMA,
         "operation": "preview",
         "planId": plan["id"],
         "outcome": "ready",
         "patch": f"blob:{blob}",
-        "files": [_file_receipt(item) for item in prepared],
+        **extra,
+        "files": file_rows,
     }
 
 
@@ -877,20 +1339,43 @@ def apply_edit_plan(ws: Workspace, plan: dict[str, Any], *, attempt_key: str | N
     return result
 
 
-def replace_span(ws: Workspace, store: Store, ref: str, span: str,
-                 replacement: str, *, apply: bool = False, attempt_key: str | None = None) -> dict[str, Any]:
+def replace_span(
+    ws: Workspace,
+    store: Store,
+    ref: str,
+    span: str,
+    replacement: str,
+    *,
+    apply: bool = False,
+    attempt_key: str | None = None,
+    speculative: bool = False,
+    warm_only: bool = False,
+    timeout: float = 4.0,
+) -> dict[str, Any]:
     """Plan and preview/apply one anchored replacement without a JSON file.
 
     This is a local SDK mutation, subject to the same authority as ctx run.
     It does not expose writes through the retrieval MCP server.
     """
+    if not apply:
+        _validate_preview_timeout(timeout)
     edit = {"path": ref, "span": span, "replacement": replacement}
     if ref.startswith("snapshot:"):
         observation = store.get_manifest(ref.removeprefix("snapshot:"))
         edit.update(path=observation.get("path"), snapshot=ref)
     plan = create_edit_plan(ws, store, {"schema": REQUEST_SCHEMA, "edits": [edit]})
     plan_ref = "blob:" + store.put_blob(canonical_json(plan))
-    result = apply_edit_plan(ws, plan, attempt_key=attempt_key) if apply else preview_edit_plan(ws, store, plan)
+    if apply:
+        result = apply_edit_plan(ws, plan, attempt_key=attempt_key)
+    else:
+        result = preview_edit_plan(
+            ws,
+            store,
+            plan,
+            speculative=speculative,
+            warm_only=warm_only,
+            timeout=timeout,
+        )
     return {**result, "planRef": plan_ref}
 
 

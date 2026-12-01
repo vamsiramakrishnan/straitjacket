@@ -71,14 +71,19 @@ from ctx.workspace import Workspace, stat_fingerprint
 #: could be a phantom self-edge -- an attribute call through ANOTHER object
 #: (`self._db.close()`), as opposed to `close()` or `self.close()`, both of
 #: which are real recursion. v2.3's first cut recorded merely "is it an
-#: attribute call" and stripped `self.method()` recursion with it. The suffix is part of every cache
+#: attribute call" and stripped `self.method()` recursion with it. v2.4 adds
+#: a precomputed depth-3 scoped reverse-edge reach index (`reach3` +
+#: `reach3_capped`) so `impact` queries at depth <= 3 resolve from cache in
+#: O(1) lookups per seed. The suffix is part of every cache
 #: key, so graphs written by an older version are simply not found — a stale
 #: graph read under the new key shape would answer confidently and wrongly,
 #: and a wrong answer from a cache is worse than a rebuild.
-_FORMAT = "ctx.callgraph/v2.3"
+_FORMAT = "ctx.callgraph/v2.4"
 _MAX_FILES = 5000
 _MAX_DEPTH = 6  # hard bound on impact/reachability recursion
 _MAX_ROWS = 20  # per-section row cap; the remainder is declared, never dropped
+_REACH_INDEX_DEPTH = 3  # precomputed reverse-edge reachability horizon
+_REACH_INDEX_CAP = 256  # max 3-hop callers stored per node before fallback
 
 # Resolution tiers, best first. The first tier with any candidate wins; the
 # label rides on every edge so a low-confidence answer can never be read as a
@@ -144,6 +149,10 @@ class _Graph:
     # file -> files it directly imports (the scoping relation, kept for cycles)
     imports: dict[str, list[str]] = field(default_factory=dict)
     engines: dict[str, str] = field(default_factory=dict)  # stage -> engine label
+    # Precomputed depth 1..3 scoped reverse-edge reach: target nid -> {caller nid: min depth}
+    reach3: dict[str, dict[str, int]] = field(default_factory=dict)
+    # Nodes whose 3-hop scoped caller set exceeded the cap (fall back to full BFS)
+    reach3_capped: set[str] = field(default_factory=set)
 
 
 #: Node ids are FILE-SCOPED. The v2 graph keyed nodes by bare qualified name
@@ -600,7 +609,50 @@ def _link(ws: Workspace, units: dict[str, _Unit]) -> _Graph:
         g.in_edges[k] = sorted(set(g.in_edges[k]))
     for k in g.subclasses:
         g.subclasses[k] = sorted(set(g.subclasses[k]))
+    _build_reach3(g)
     return g
+
+
+def _build_reach3(g: _Graph, *, cap: int = _REACH_INDEX_CAP) -> None:
+    """Precompute depth 1..3 scoped reverse-edge reach for every node with
+    scoped incoming edges.
+
+    Any node whose 3-hop caller set would exceed ``cap`` is omitted from
+    ``g.reach3`` and marked in ``g.reach3_capped`` so ``_reachable`` falls
+    back to full traversal for high-fan-in hubs instead of bloating cache size.
+    """
+    g.reach3.clear()
+    g.reach3_capped.clear()
+    scoped_in: dict[str, tuple[str, ...]] = {}
+    for target, edges in g.in_edges.items():
+        callers = tuple(sorted({caller for caller, _line, tier in edges if tier != _TIER_REPO}))
+        if callers:
+            scoped_in[target] = callers
+
+    for nid in sorted(scoped_in):
+        reached: dict[str, int] = {}
+        frontier: tuple[str, ...] = (nid,)
+        capped = False
+        for d in range(1, _REACH_INDEX_DEPTH + 1):
+            nxt: list[str] = []
+            for q in frontier:
+                for caller in scoped_in.get(q, ()):
+                    if caller == nid or caller in reached:
+                        continue
+                    if len(reached) >= cap:
+                        capped = True
+                        break
+                    reached[caller] = d
+                    nxt.append(caller)
+                if capped:
+                    break
+            if capped or not nxt:
+                break
+            frontier = tuple(nxt)
+        if capped:
+            g.reach3_capped.add(nid)
+        elif reached:
+            g.reach3[nid] = reached
 
 
 # ------------------------------------------------------------------- caching
@@ -708,6 +760,8 @@ def _graph_to_json(g: _Graph) -> dict[str, Any]:
         "subclass_tier": g.subclass_tier,
         "imports": g.imports,
         "engines": g.engines,
+        "reach3": {k: dict(v) for k, v in g.reach3.items()},
+        "reach3_capped": sorted(g.reach3_capped),
     }
 
 
@@ -726,6 +780,11 @@ def _graph_from_json(d: dict[str, Any]) -> _Graph:
     g.subclass_tier = {k: dict(v) for k, v in (d.get("subclass_tier") or {}).items()}
     g.imports = {k: list(v) for k, v in (d.get("imports") or {}).items()}
     g.engines = dict(d.get("engines") or {})
+    g.reach3 = {
+        k: {node: int(dep) for node, dep in v.items()}
+        for k, v in (d.get("reach3") or {}).items()
+    }
+    g.reach3_capped = set(d.get("reach3_capped") or ())
     return g
 
 
@@ -950,16 +1009,49 @@ def cmd_callees(store: Store, ws: Workspace, symbol: str, unscoped: bool = False
     return "\n".join(out)
 
 
-def _reachable(g: _Graph, seeds: list[str], depth: int, unscoped: bool) -> dict[str, int]:
-    """Transitive callers by depth. networkx when importable (the same
-    optional rung ``repomap`` already ranks with), stdlib BFS otherwise —
-    identical results, so the engine is a speed choice, not a semantic one.
+def reach_index_stats(g: _Graph) -> dict[str, int]:
+    """Summary counts for the precomputed depth-3 scoped reach index."""
+    return {
+        "indexed_nodes": len(g.reach3),
+        "capped_nodes": len(g.reach3_capped),
+        "max_depth": _REACH_INDEX_DEPTH,
+    }
+
+
+def _reachable(
+    g: _Graph,
+    seeds: list[str],
+    max_depth: int,
+    unscoped: bool = False,
+) -> dict[str, int]:
+    """Transitive callers by depth. Uses the precomputed depth-3 scoped reach
+    index when applicable, networkx when importable (the same optional rung
+    ``repomap`` already ranks with), and stdlib BFS otherwise — identical
+    results across all three, so the engine is a speed choice, not a semantic
+    one.
 
     Unscoped edges are excluded by default and, because reachability
     compounds, that is where they do the most damage: v1's frontier walked
     unqualified names, so one collision at depth 1 pulled its whole cone in
     and `impact put_blob` reported 1,902 of 3,313 definitions.
     """
+    if max_depth <= 0 or not seeds:
+        return {}
+
+    if (
+        not unscoped
+        and 1 <= max_depth <= _REACH_INDEX_DEPTH
+        and g.reach3
+        and not any(s in g.reach3_capped for s in seeds)
+    ):
+        reached: dict[str, int] = {}
+        for seed in seeds:
+            for node, d in g.reach3.get(seed, {}).items():
+                if node == seed or d > max_depth:
+                    continue
+                if node not in reached or d < reached[node]:
+                    reached[node] = d
+        return reached
 
     def edges_of(q: str):
         for caller, _line, tier in g.in_edges.get(q, []):
@@ -975,40 +1067,39 @@ def _reachable(g: _Graph, seeds: list[str], depth: int, unscoped: bool) -> dict[
             for caller in edges_of(target):
                 # edge points at the caller: reachability = blast radius
                 dg.add_edge(target, caller)
-        reached: dict[str, int] = {}
+        reached = {}
         for seed in seeds:
             if seed not in dg:
                 continue
-            for node, d in nx.single_source_shortest_path_length(dg, seed, cutoff=depth).items():
+            for node, d in nx.single_source_shortest_path_length(
+                dg, seed, cutoff=max_depth
+            ).items():
                 if d and (node not in reached or d < reached[node]):
                     reached[node] = d
         return reached
     except Exception:
         pass
+    # Per-seed BFS (excluding only the seed itself from its own traversal,
+    # matching nx.single_source_shortest_path_length with d > 0). Another seed
+    # that calls this seed IS included -- see the parity note below: a seed
+    # that calls another seed is a genuine transitive caller of it, and
+    # dropping it would understate the blast radius and disagree with networkx.
     reached = {}
-    frontier = set(seeds)
-    for d in range(1, depth + 1):
-        nxt: set[str] = set()
-        for q in frontier:
-            for caller in edges_of(q):
-                # No `caller not in seeds` exclusion. networkx has none, and
-                # this branch had one -- so when a symbol resolved to several
-                # definitions and one of them CALLED another, `ctx impact`
-                # returned a different blast radius depending on whether
-                # networkx happened to be importable. The docstring above
-                # promises "identical results, so the engine is a speed
-                # choice, not a semantic one"; it was not.
-                #
-                # Including it is also the correct answer: a seed that calls
-                # another seed is a genuine transitive caller of it, and
-                # dropping it understates the blast radius -- the direction
-                # that gets someone hurt.
-                if caller not in reached:
-                    reached[caller] = d
-                    nxt.add(caller)
-        frontier = nxt
-        if not frontier:
-            break
+    for seed in seeds:
+        seen = {seed}
+        frontier = {seed}
+        for d in range(1, max_depth + 1):
+            nxt: set[str] = set()
+            for q in frontier:
+                for caller in edges_of(q):
+                    if caller not in seen:
+                        seen.add(caller)
+                        if caller not in reached or d < reached[caller]:
+                            reached[caller] = d
+                        nxt.add(caller)
+            frontier = nxt
+            if not frontier:
+                break
     return reached
 
 

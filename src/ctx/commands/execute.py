@@ -78,10 +78,13 @@ def cmd_run(ws, ns) -> int:
             # so the same failure reported differently depending on which verb
             # you reached it through. One behaviour, two doors, again.
             if structured:
-                import json
-                print(json.dumps({"schema": "ctx.command-result/v1", "ref": None,
+                from ctx.commands.emit import emit_structured
+
+                err_obj = {"schema": "ctx.command-result/v1", "ref": None,
                     "command_exit_code": None, "signal": None, "timed_out": False,
-                    "cancelled": False, "error": "launch_failed"}, separators=(",", ":")))
+                    "cancelled": False, "error": "launch_failed"}
+                print(emit_structured(err_obj, ns=ns, indent=None, sort_keys=False,
+                                      ensure_ascii=True, separators=(",", ":")))
             else:
                 print(f"ctx run: {e}", file=sys.stderr)
             return 127
@@ -89,9 +92,14 @@ def cmd_run(ws, ns) -> int:
         if structured:
             from ctx.toolresult import render_command_result
             from ctx.retrieval import record_telemetry
+            from ctx.wire import encode_cx1, resolve_wire_mode
             result = render_command_result(ws, store, capture, focus=ns.focus,
                 delivery="digest" if ns.focus else "auto")
-            text = result.to_json()
+            mode = resolve_wire_mode(
+                getattr(ns, "wire", None),
+                compact=bool(getattr(ns, "compact", False)),
+            )
+            text = encode_cx1(result.as_dict(), sort_keys=True) if mode == "cx1" else result.to_json()
             record_telemetry(store, "run", sum(s["bytes"] for s in capture.manifest["streams"].values()),
                              len(text.encode()) + 1)
             print(text)

@@ -43,9 +43,10 @@ different safety contracts. The mental model can stay small.
 | The definition in a known file | `ctx def repo:PATH:NAME` | Definition range, captured snapshot and anchored address for the current source |
 | Who uses a symbol | `ctx refs <symbol>` | Reference sites, bounded |
 | Who calls / what it calls | `ctx callers <symbol>` / `ctx callees <symbol>` | Call graph, one query instead of a recursive grep |
-| Blast radius of a change | `ctx impact <symbol> --depth N` | Transitive callers (`--depth ≤ 6`) |
+| Blast radius of a change | `ctx impact <symbol> --depth N` | Transitive callers (`--depth ≤ 6`; depth 1–3 uses precomputed reach index) |
 | What implements a type | `ctx impls <Type> --depth N` | Subtypes with coordinates, plus what the type itself extends |
 | Why the import fails | `ctx cycles` / `ctx cycles --calls` | Circular imports between files, or mutual recursion between functions |
+| Cross-repo API contracts | `ctx contracts [--repo PATH]` | Match HTTP, gRPC, GraphQL, pub/sub topic, and env contracts across repos |
 | Lint/syntax digest | `ctx diag <path>` | Deterministic diagnostics without running a full linter into context |
 | A compiled investigation | `ctx plan …` / `ctx plan run …` | Validate, price, and run a bounded DAG of evidence ops locally; get one digest |
 | Explicit model analysis | `ctx semantic prepare/run/resume/show …` | Frozen evidence, bounded worker calls, validated citations, and durable partial reports |
@@ -58,8 +59,8 @@ distinction between admission estimates and hard process bounds.
 
 | Need | Command | Why |
 |---|---|---|
-| Preview or apply one observed replacement | `ctx edit replace …` | Snapshot or anchored span, addressed plan and receipt |
-| Review and apply a sealed plan | `ctx edit preview …` / `ctx edit apply …` | Check current bytes before writing |
+| Preview or apply one observed replacement | `ctx edit replace … [--speculative]` | Snapshot or anchored span, addressed plan, optional shadow LSP/syntax preview |
+| Review and apply a sealed plan | `ctx edit preview … [--speculative]` / `ctx edit apply …` | Check current bytes (and optional in-memory shadow LSP diagnostics) before writing |
 | Check an applied edit | `ctx edit verify … -- <command>` | Captured check bound to edited files and declared witnesses |
 | Request a verified continuation | `ctx edit handoff …` | Attempt-bound proof and complete bounded checklist |
 | Expand a demonstrated rewrite | `ctx edit expand …` | Explicit structural rule, scoped preview, ordinary plan |
@@ -868,7 +869,9 @@ or refused file, a limit); `2` a selector combination that cannot mean anything.
 
 ```bash
 ctx stats --session
-ctx gain
+ctx gain                     # Today / Last 7 days / All time bars + input & cache-read USD bounds
+ctx gain --verbose           # add per-verb token and USD breakdown
+ctx gain --json --wire cx1   # lossless CX1/1 compact wire format (also --compact or CTX_WIRE=cx1)
 ```
 
 Read the scorecard in this order:
@@ -880,7 +883,8 @@ Read the scorecard in this order:
 5. **interventions** — whether steering fired, and on which measured condition.
 
 `ctx gain` is an accounting view, not a quality score. Pair savings with evidence
-preservation and task success.
+preservation and task success. USD avoided shows both the uncached input ceiling
+and the hot-cache-read floor (`~4 B/tok` heuristic).
 
 ## Connect a coding harness to the sidecar
 

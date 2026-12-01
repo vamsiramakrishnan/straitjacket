@@ -216,7 +216,10 @@ def cmd_setup(ns) -> int:
     if getattr(ns, "global_install", False):
         from ctx.global_setup import install_global
 
-        for line in install_global(dry_run=bool(getattr(ns, "dry_run", False))):
+        for line in install_global(
+            dry_run=bool(getattr(ns, "dry_run", False)),
+            force=bool(getattr(ns, "force", False)),
+        ):
             print(line)
         return 0
 

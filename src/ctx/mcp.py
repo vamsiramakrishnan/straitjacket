@@ -407,8 +407,15 @@ def dispatch_bounded(ws, store, args: dict[str, Any], *, runtime=None) -> str:
             history=bool(opts.get("history", True)),
         )
         if opts.get("json"):
-            result = json.dumps(
+            from ctx.wire import format_structured, resolve_wire_mode
+
+            wire_mode = resolve_wire_mode(
+                opts.get("wire"),
+                compact=bool(opts.get("compact", False)),
+            )
+            result = format_structured(
                 redact_strings(pack.payload(), ws.config.redaction),
+                mode=wire_mode,
                 indent=2,
                 sort_keys=True,
             )
@@ -658,12 +665,17 @@ def serve(
     workspace: str | None = None,
     with_edits: bool = False,
     lock_workspace: bool = False,
+    wire: str | None = None,
 ) -> int:
     """Run the stdio MCP server until EOF. ``bounded_only`` is the only
     supported v1 mode and is accepted for forward compatibility."""
     from pathlib import Path
 
     del bounded_only
+    if wire is not None:
+        from ctx.wire import resolve_wire_mode
+
+        wire = resolve_wire_mode(wire)
     if with_edits and not workspace:
         print("ctx mcp --with-edits requires --workspace", file=sys.stderr)
         return 2
@@ -738,6 +750,17 @@ def serve(
                     arguments = {}
                 if isinstance(arguments, dict) and not arguments.get("workspace"):
                     params = {**params, "arguments": {**arguments, "workspace": fallback_ws}}
+            if wire is not None and params.get("name") == "ctx":
+                arguments = params.get("arguments")
+                if isinstance(arguments, dict):
+                    opts = arguments.get("options")
+                    if opts is None:
+                        opts = {}
+                    if isinstance(opts, dict) and "wire" not in opts and "compact" not in opts:
+                        params = {
+                            **params,
+                            "arguments": {**arguments, "options": {**opts, "wire": wire}},
+                        }
             reply(
                 msg_id,
                 _tool_call(

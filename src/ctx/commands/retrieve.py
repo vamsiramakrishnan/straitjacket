@@ -465,9 +465,12 @@ def cmd_pack(ws, ns) -> int:
             print(f"ctx pack: {e}", file=sys.stderr)
             return 2
         if ns.as_json:
+            from ctx.commands.emit import emit_structured
+
             print(
-                _json.dumps(
+                emit_structured(
                     redact_strings(pack.payload(), ws.config.redaction),
+                    ns=ns,
                     indent=2,
                     sort_keys=True,
                 )

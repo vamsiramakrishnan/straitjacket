@@ -171,3 +171,30 @@ def _emit_investigation(ws, store, text: str) -> None:
         base_tokens=ws.config.budgets.result_tokens,
     )
     _emit_bounded_digest(ws, store, text, plan)
+
+
+def emit_structured(
+    obj,
+    *,
+    ns=None,
+    indent: int | None = 2,
+    sort_keys: bool = True,
+    ensure_ascii: bool = False,
+    separators: tuple[str, str] | None = None,
+) -> str:
+    """Format a structured payload as JSON (default) or CX1/1 when opted in via
+    ``--wire cx1``, ``--compact``, or ``CTX_WIRE=cx1``."""
+    from ctx.wire import format_structured, resolve_wire_mode
+
+    explicit = getattr(ns, "wire", None) if ns is not None else None
+    compact = bool(getattr(ns, "compact", False)) if ns is not None else False
+    mode = resolve_wire_mode(explicit, compact=compact)
+    return format_structured(
+        obj,
+        mode=mode,
+        indent=indent,
+        sort_keys=sort_keys,
+        ensure_ascii=ensure_ascii,
+        separators=separators,
+    )
+
