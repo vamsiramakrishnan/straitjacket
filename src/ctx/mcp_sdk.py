@@ -273,8 +273,10 @@ def _tool_rows(tools: list[dict[str, Any]], anvil: dict[str, dict[str, Any]] | N
 
 # ------------------------------------------------------------------ codegen
 def _clean(text: str, limit: int) -> str:
+    from ctx.textutil import clip_redacting
+
     text = "".join(ch for ch in str(text) if ch in "\n\t" or ch.isprintable())
-    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+    return text if len(text) <= limit else clip_redacting(text, limit - 1).rstrip() + "…"
 
 
 def _doc_safe(text: str) -> str:

@@ -158,10 +158,12 @@ def _masked(text: str) -> str:
 
 
 def _summary(text: str) -> str:
+    from ctx.textutil import clip_redacting
+
     flat = " ".join(text.split())
     if len(flat) <= _SUMMARY_CHARS:
         return flat
-    return flat[: _SUMMARY_CHARS - 1].rstrip() + "…"
+    return clip_redacting(flat, _SUMMARY_CHARS - 1).rstrip() + "…"
 
 
 # ------------------------------------------------------------------ roots
@@ -539,9 +541,11 @@ def rest_of(doc: dict[str, Any]) -> str:
 
 
 def render_list(cards: list[dict[str, Any]]) -> str:
+    from ctx.textutil import clip_redacting
+
     lines = [f"[ctx skill list · {len(cards)} cards · catalog {catalog_home()}]"]
     for c in cards:
-        lines.append(f"{c['id']}  ({c['kind']})  {c['summary'][:80]}")
+        lines.append(f"{c['id']}  ({c['kind']})  {clip_redacting(c['summary'], 80)}")
         for s in c.get("shadowed") or []:
             lines.append(f"  shadowed: {s}")
     return "\n".join(lines)

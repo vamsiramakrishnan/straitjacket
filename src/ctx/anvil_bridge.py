@@ -61,12 +61,9 @@ def endpoint_for(argv: list[str]) -> str | None:
 
 
 def _clip(text: str) -> str:
-    try:
-        from ctx.textutil import clip_redacting
+    from ctx.textutil import clip_redacting
 
-        return clip_redacting(" ".join(text.split()), _REASON_CHARS)
-    except Exception:  # noqa: BLE001 - a reason string must never fail the build
-        return " ".join(text.split())[:_REASON_CHARS]
+    return clip_redacting(" ".join(text.split()), _REASON_CHARS)
 
 
 def _read_json(path: Path) -> Any:

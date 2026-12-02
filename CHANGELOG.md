@@ -6,6 +6,11 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-02
+
+- **Redaction-safe text clipping** (`src/ctx/anvil_bridge.py`, `src/ctx/mcp_sdk.py`, `src/ctx/skill_catalog.py`):
+  - Replaced four raw substring slices in `_clip`, `_clean`, `_summary`, and `render_list` with `textutil.clip_redacting(...)` so truncated reason strings, tool descriptions, and skill summaries cannot leave partial credential prefixes across cut boundaries (`tests/test_no_raw_text_clips.py`).
+
 ## [1.2.0] - 2026-12-02
 
 - **Hierarchical capability surface.** Raw MCP servers are reachable only through SDKs, SDKs only through skills, and skills only through one search. Docs: `docs/CAPABILITY-SURFACE.md`.
