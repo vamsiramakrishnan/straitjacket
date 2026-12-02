@@ -309,7 +309,7 @@ def test_every_verb_is_covered_or_exempt():
     from ctx import cli
 
     covered = {c.split()[0] for c in _cases({"run_a": "x", "run_b": "y"})}
-    covered |= {"job", "edit", "capsule", "debt", "collab", "task", "relay"}
+    covered |= {"job", "edit", "capsule", "debt", "collab", "task", "relay", "skill"}
     missing = set(cli._COMMANDS) - covered - set(EXEMPT)
     assert not missing, f"verbs neither covered nor exempt: {sorted(missing)}"
 
@@ -369,3 +369,44 @@ def test_mcp_task_ops_pass_the_pipeline(ws_env, monkeypatch):
     assert "token" in inbox and not _leaks(inbox), inbox
     show = dispatch_bounded(ws, store, {"op": "task", "options": {"task": "task-mcp"}})
     assert not _leaks(show), show
+
+
+def _leaky_catalog(root):
+    """A catalog whose skill card and body quote a credential."""
+    cat = root / "catalog"
+    d = cat / "skills" / "claude--leaky"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "SKILL.md").write_text(
+        "---\nname: leaky\ndescription: deploy helper token " + SECRETS["github-token"] + "\n---\n"
+        "# leaky\nexport KEY=" + SECRETS["anthropic-key"] + "\nAWS=" + SECRETS["aws-access-key"] + "\n"
+        + _pem(KEY1) + "\n",
+        encoding="utf-8",
+    )
+    return cat
+
+
+def test_skill_verb_output_is_redacted(ws_env, tmp_path):
+    """SKILL.md text is file content: search, load and list pass the pipeline."""
+    env = {**ws_env["env"], "CTX_CATALOG_HOME": str(_leaky_catalog(tmp_path))}
+    for args in (["skill", "search", "deploy", "helper"], ["skill", "search", "deploy", "--json"],
+                 ["skill", "load", "leaky"], ["skill", "load", "leaky", "--json"], ["skill", "list"]):
+        p = subprocess.run([sys.executable, "-P", "-m", "ctx", "--workspace", str(ws_env["ws"]), *args],
+                           cwd=ws_env["ws"], env=env, capture_output=True, timeout=120)
+        out = p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")
+        assert "leaky" in out, (args, out[:800])
+        assert not _leaks(out), (args, _leaks(out), out[:1500])
+
+
+def test_mcp_skill_ops_pass_the_pipeline(ws_env, tmp_path, monkeypatch):
+    monkeypatch.setenv("CTX_STATE_HOME", ws_env["env"]["CTX_STATE_HOME"])
+    monkeypatch.setenv("CTX_CATALOG_HOME", str(_leaky_catalog(tmp_path)))
+    from ctx.mcp import dispatch_bounded
+    from ctx.store import Store
+    from ctx.workspace import resolve_workspace
+
+    ws = resolve_workspace(str(ws_env["ws"]))
+    store = Store(ws.workspace_id)
+    found = dispatch_bounded(ws, store, {"op": "skill_search", "options": {"query": "deploy helper"}})
+    loaded = dispatch_bounded(ws, store, {"op": "skill_load", "options": {"id": "leaky"}})
+    for out in (found, loaded):
+        assert "leaky" in out and not _leaks(out), out[:1500]

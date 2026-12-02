@@ -414,6 +414,7 @@ _COMMANDS: dict[str, tuple[str, str, bool]] = {
     "pin": ("admin", "cmd_pin", True),
     "checkpoint": ("admin", "cmd_checkpoint", True),
     "debt": ("admin", "cmd_debt", True),
+    "skill": ("skills", "cmd_skill", True),
     "policy": ("admin", "cmd_policy", True),
     "ladders": ("admin", "cmd_ladders", True),
     "coverage": ("coverage", "cmd_coverage", True),
@@ -729,6 +730,11 @@ def _build_parser():
     p_setup.add_argument(
         "--force", action="store_true",
         help="overwrite an existing unmanaged global SKILL.md during --global setup",
+    )
+    p_setup.add_argument(
+        "--hierarchical", action="store_true",
+        help="with --global: move non-kernel ~/.gemini/skills and ~/.agents/skills into the "
+             "ctx catalog (reachable via `ctx skill search`); undo: ctx surface restore",
     )
 
     p_tools = sub.add_parser(
@@ -1066,9 +1072,9 @@ def _build_parser():
     p_surface.add_argument(
         "surface_cmd",
         choices=("inventory", "audit", "explain", "trim", "graph", "compile",
-                 "reconcile", "referee", "install-gateway"),
+                 "reconcile", "referee", "install-gateway", "restore"),
         help="inventory · audit · explain · trim · graph · compile · reconcile · "
-             "referee · install-gateway",
+             "referee · install-gateway · restore",
     )
     p_surface.add_argument("target", nargs="?", help="capability id for `explain`")
     p_surface.add_argument("--json", action="store_true", help="emit structured JSON")
@@ -1077,8 +1083,9 @@ def _build_parser():
         help="spawn each MCP server to measure its real per-tool schema tokens",
     )
     p_surface.add_argument("--profile", help="profile name for `compile` (read-only|local-dev|review|full or ctx.toml)")
-    p_surface.add_argument("--host", default="claude", choices=("claude", "codex", "antigravity"),
-                           help="target host for `compile` (default: claude)")
+    p_surface.add_argument("--host", default=None, choices=("claude", "codex", "antigravity"),
+                           help="target host for `compile` (default: claude); "
+                                "`restore`: only this host's quarantined skills (default: all)")
     p_surface.add_argument("--apply", action="store_true",
                            help="`compile`: write the minimal config under .ctx-surface/")
     p_surface.add_argument("--intent", default="",
@@ -1146,6 +1153,23 @@ def _build_parser():
     debt_sub.add_parser("list", help="show outstanding declared debt")
     p_dr = debt_sub.add_parser("resolve", help="mark a debt entry resolved")
     p_dr.add_argument("id", help="entry id from `ctx debt list`")
+
+    p_skill = sub.add_parser("skill", help="search, load and build the skill and MCP SDK catalog")
+    skill_sub = p_skill.add_subparsers(dest="skill_cmd", required=True)
+    p_ss = skill_sub.add_parser("search", help="rank skills and MCP SDKs for a query")
+    p_ss.add_argument("query", nargs="+", help="words describing the task")
+    p_ss.add_argument("--limit", type=int, default=8, help="results to show (default 8)")
+    p_ss.add_argument("--json", dest="skill_json", action="store_true")
+    p_sl = skill_sub.add_parser("load", help="print one skill's body, or an SDK's import and tool signatures")
+    p_sl.add_argument("id", help="id from `ctx skill search` (or a unique name)")
+    p_sl.add_argument("--json", dest="skill_json", action="store_true")
+    p_sli = skill_sub.add_parser("list", help="every catalog card, with shadowed duplicates")
+    p_sli.add_argument("--json", dest="skill_json", action="store_true")
+    p_sb = skill_sub.add_parser("sdk-build", help="generate ctx_sdk modules for stdio MCP servers")
+    p_sb.add_argument("--server", action="append", help="only this server (repeatable)")
+    p_sb.add_argument("--anvil", default="auto", metavar="MODE",
+                      help="anvil probing mode passed to the generator (default auto)")
+    p_sb.add_argument("--json", dest="skill_json", action="store_true")
 
     p_col = sub.add_parser(
         "collab",
@@ -1554,9 +1578,9 @@ def _build_parser():
         help="print the host configuration instead of launching",
     )
     p_wrap.add_argument(
-        "--surface", dest="surface", default=None, metavar="auto|off|PROFILE",
-        help="launch-time capability-surface plan for `wrap claude` "
-        "(default: [surface] wrap in ctx.toml, else auto)",
+        "--surface", dest="surface", default=None, metavar="auto|off|hierarchical|PROFILE",
+        help="launch-time capability-surface plan for `wrap claude`; `hierarchical` also "
+        "for codex/antigravity (default: [surface] wrap in ctx.toml, else auto)",
     )
     p_wrap.add_argument("agent_args", nargs=argparse.REMAINDER, help="-- <agent args...>")
 

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,6 +48,26 @@ GATEWAY_NAME = "ctx-surface-gateway"
 
 _FIRST_PARTY = ("api.anthropic.com",)
 _TRUTHY = ("1", "true", "yes", "on")
+
+#: ``--surface hierarchical``: before the session starts, every plain skill is
+#: turned off (reachable only through ctx's ``skill_search``) and ctx's own MCP
+#: server is the only one visible (other servers are reached through the
+#: generated SDK). Selected per launch or by ``[surface] wrap`` in ctx.toml /
+#: the user config.
+HIERARCHICAL = "hierarchical"
+#: Names ctx's own MCP server is registered under across hosts.
+CTX_SERVER_NAMES = frozenset({"ctx", "ctx-harness"})
+HIERARCHICAL_HOSTS = ("claude", "codex", "antigravity")
+
+
+def configured_mode(ws_root: Path) -> str:
+    """``[surface] wrap`` from configuration (``auto`` when unreadable)."""
+    try:
+        from ctx.config import load_config
+
+        return (load_config(ws_root).surface.wrap or "auto").strip()
+    except Exception:
+        return "auto"
 
 
 @dataclass
@@ -173,13 +194,11 @@ def resolve_mode(requested: str | None, ws_root: Path) -> tuple[str, str]:
     able to choose one for you."""
     if requested:
         return requested.strip(), ""
-    try:
-        from ctx.config import load_config
-
-        value = (load_config(ws_root).surface.wrap or "auto").strip()
-    except Exception:
-        return "auto", ""
-    if value in ("auto", "off"):
+    value = configured_mode(ws_root)
+    # ``hierarchical`` may come from configuration: it only ever NARROWS the
+    # surface (every plain skill off, ctx's own MCP server only), so it cannot
+    # hand a cloned repository's servers a way past the trust prompt.
+    if value in ("auto", "off", HIERARCHICAL):
         return value, ""
     return "auto", (f"ctx.toml [surface] wrap = {value!r} ignored: a profile can only be "
                     "chosen on the command line (--surface)")
@@ -266,7 +285,13 @@ def plan_claude_launch(ws_root: Path, agent_args: list[str], *, mode: str,
         left.append({"dimension": "mcp", "item": "deferral", "reason": caller["mcp-deferral"]})
 
     profile_note = ""
-    if mode not in ("auto", "off"):
+    hier: dict[str, Any] | None = None
+    if mode == HIERARCHICAL:
+        hier = _apply_hierarchical_mcp(root, plan, specs, servers_out, caller, left,
+                                       ctx_exe=ctx_exe, tmpdir=tmpdir, penv=penv)
+        mcp_after = sum(s.get("est_upfront_tokens") or 0 for s in servers_out
+                        if s["mechanism"] != "hidden-by-hierarchical")
+    elif mode not in ("auto", "off"):
         profile_note = _apply_profile(root, mode, plan, specs, servers_out, caller, left,
                                       ctx_exe=ctx_exe, tmpdir=tmpdir, cache=cache,
                                       basis=basis)
@@ -287,7 +312,7 @@ def plan_claude_launch(ws_root: Path, agent_args: list[str], *, mode: str,
     user_ov = _settings_skill_overrides(root, penv)
     if "skills" in caller:
         left.append({"dimension": "skills", "item": "*", "reason": caller["skills"]})
-    else:
+    elif hier is None:
         usage = surface.transcript_usage(root, env=penv)
     # Sessions actually read (the reader's caps already applied), never the
     # number of transcript files that merely exist.
@@ -304,6 +329,16 @@ def plan_claude_launch(ws_root: Path, agent_args: list[str], *, mode: str,
             entry["reason"] = caller["skills"]
         elif name in CTX_SKILLS:
             entry["reason"] = "ctx's own skill is never narrowed"
+        elif hier is not None:
+            if name in user_ov:
+                # The user's own override still wins over the hierarchy.
+                entry["reason"] = f"user already set skillOverrides={user_ov[name]!r}"
+                left.append({"dimension": "skills", "item": name, "reason": entry["reason"]})
+            else:
+                overrides[name] = "off"
+                entry["mechanism"] = "off"
+                entry["est_after"] = 0
+                entry["reason"] = "hierarchical: reachable through ctx skill_search only"
         elif not sk["model_invocable"]:
             entry["reason"] = "disable-model-invocation already keeps its description out"
         elif name in user_ov:
@@ -341,7 +376,7 @@ def plan_claude_launch(ws_root: Path, agent_args: list[str], *, mode: str,
         left.append({"dimension": "skills", "item": "*",
                      "reason": f"insufficient usage evidence: {sessions} of {floor} sessions; "
                                "skills unchanged" + partial_note})
-    if usage is None and "skills" not in caller and skills:
+    if usage is None and "skills" not in caller and skills and hier is None:
         left.append({"dimension": "skills", "item": "*",
                      "reason": "no usage evidence; skills unchanged"})
 
@@ -388,19 +423,31 @@ def plan_claude_launch(ws_root: Path, agent_args: list[str], *, mode: str,
         plan.receipt["profile"] = profile_note
     if plan.enforcement:
         plan.receipt["profile_enforcement"] = plan.enforcement
+    if hier is not None:
+        if "skills" in caller:
+            hier["residual"].append({"item": "skills", "reason": caller["skills"]})
+        plan.receipt["hierarchical"] = {
+            "skills_hidden": sorted(overrides),
+            "mcp_hidden": hier["mcp_hidden"],
+            "residual": hier["residual"],
+        }
     n_name_only = len(overrides)
     parts = [f"ctx wrap: surface {mode}"]
     dropped_unenf = [d["server"] for d in plan.enforcement.get("dropped_unenforceable", [])]
     if dropped_unenf:
         parts.append(f"DROPPED {', '.join(dropped_unenf)}: per-tool restriction not "
                      "enforceable here (see receipt for the remedy)")
-    if skills:
+    if skills and hier is not None:
+        parts.append(f"skills {n_name_only}/{len(skills)} off (est. ~{sk_before:,}→{sk_after:,} tok)")
+    elif skills:
         parts.append(f"skills {n_name_only}/{len(skills)} name-only"
                      + (f" (est. ~{sk_before:,}→{sk_after:,} tok)" if n_name_only else
                         " (no usage evidence)" if usage is None and "skills" not in caller else
                         f" (evidence {sessions}/{floor} sessions, below floor)"
                         if usage is not None and not floor_met and "skills" not in caller else "")
                      + (" [partial evidence]" if partial else ""))
+    if hier is not None and hier["residual"]:
+        parts.append(f"{len(hier['residual'])} residual")
     if specs:
         mechs: dict[str, int] = {}
         for s in servers_out:
@@ -606,6 +653,243 @@ def write_receipt(ws_root: Path, receipt: dict[str, Any]) -> str | None:
         return None
 
 
+# ------------------------------------------------------------- hierarchical
+_HIER_MCP_REASON = ("hierarchical: not visible to the session; reach it through the generated "
+                    "SDK (ctx skill search)")
+
+
+def _claude_plugin_skills(penv: dict[str, str], limit: int = 50) -> list[str]:
+    """Skills shipped inside Claude Code plugins (``skillOverrides`` does not
+    reach them). Bounded; names only."""
+    base = surface.claude_config_dir(penv) / "plugins"
+    out: list[str] = []
+    try:
+        for p in sorted(base.glob("**/skills/*/SKILL.md")):
+            out.append(p.parent.name)
+            if len(out) >= limit:
+                break
+    except OSError:
+        pass
+    return sorted(set(out))
+
+
+def ctx_mcp_entry(ctx_exe: str) -> dict[str, Any]:
+    """ctx's own MCP server entry (``mcpServers`` shape)."""
+    cmd = _gateway_command(ctx_exe)
+    return {"command": cmd[0], "args": [*cmd[1:], "mcp"]}
+
+
+def _apply_hierarchical_mcp(root: Path, plan: LaunchPlan, specs: list[surface.ServerSpec],
+                            servers_out: list[dict[str, Any]], caller: dict[str, str],
+                            left: list[dict[str, str]], *, ctx_exe: str, tmpdir: Path | None,
+                            penv: dict[str, str]) -> dict[str, Any]:
+    """Stage a temp ``--mcp-config`` holding only ctx's server, with
+    ``--strict-mcp-config`` so nothing else Claude Code would load is
+    visible. Returns ``{"mcp_hidden": [...], "residual": [...]}``."""
+    residual: list[dict[str, str]] = []
+    plugin_skills = _claude_plugin_skills(penv)
+    if plugin_skills:
+        residual.append({"item": "claude plugin skills: " + ", ".join(plugin_skills),
+                         "reason": "skillOverrides does not reach skills shipped by Claude Code "
+                                   "plugins; they stay listed"})
+    why = (caller.get("mcp")
+           or (f"managed MCP config {surface.managed_mcp_config()} exists; --mcp-config "
+               "would make Claude Code exit" if surface.managed_mcp_config() else None)
+           or (None if tmpdir is not None else "no private temp dir"))
+    if why:
+        left.append({"dimension": "mcp", "item": "servers", "reason": why})
+        residual.append({"item": "mcp servers", "reason": why})
+        return {"mcp_hidden": [], "residual": residual}
+    hidden: list[str] = []
+    by_name = {s["name"]: s for s in servers_out}
+    for spec in specs:
+        row = by_name[spec.name]
+        if spec.name in CTX_SERVER_NAMES or spec.args[:1] == ("mcp",):
+            row["mechanism"], row["reason"] = "kernel", "ctx's own server (re-registered as ctx)"
+            continue
+        if row["mechanism"] == "not-started":
+            continue
+        row["mechanism"], row["reason"] = "hidden-by-hierarchical", _HIER_MCP_REASON
+        hidden.append(spec.name)
+    mpath = Path(tmpdir) / "mcp.json"
+    _write_private(mpath, json.dumps({"mcpServers": {"ctx": ctx_mcp_entry(ctx_exe)}},
+                                     indent=2, sort_keys=True))
+    plan.args += ["--mcp-config", str(mpath), "--strict-mcp-config"]
+    left.append({"dimension": "mcp", "item": "plugins/connectors",
+                 "reason": "--strict-mcp-config also drops plugin and connector servers "
+                           "ctx does not enumerate"})
+    return {"mcp_hidden": sorted(hidden), "residual": residual}
+
+
+def _skill_roots(ws_root: Path, env: dict[str, str] | None = None) -> list[Any]:
+    """``ctx.surface.skill_roots`` (lazily: it is shared with the catalog)."""
+    from ctx.surface import skill_roots
+
+    try:
+        return list(skill_roots(Path(ws_root), env=env))
+    except TypeError:  # an older signature without env=
+        return list(skill_roots(Path(ws_root)))
+
+
+def _skill_files(base: Path) -> list[Path]:
+    try:
+        return sorted(p for p in base.glob("*/SKILL.md") if not p.parent.name.startswith("."))
+    except OSError:
+        return []
+
+
+_TOML_HEADER = re.compile(r"^\s*\[\[?\s*([^\[\]]+?)\s*\]\]?\s*(?:#.*)?$")
+_MCP_KEY = re.compile(r"""^mcp_servers\s*\.\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))""")
+
+
+def _toml_str(value: str) -> str:
+    return json.dumps(value)  # a JSON string is a valid TOML basic string
+
+
+class ShadowConfigError(ValueError):
+    """The Codex config cannot be reduced safely; the launch is refused."""
+
+
+def codex_shadow_config(text: str, *, ctx_exe: str, disable_paths: list[str],
+                        add_ctx: bool = True) -> str:
+    """``config.toml`` with ``mcp_servers`` reduced to ctx's own server and
+    one documented ``[[skills.config]] path = … enabled = false`` entry per
+    path (https://learn.chatgpt.com/docs/build-skills, "Enable or disable
+    local Codex skills"). Everything else is kept byte for byte; the result is
+    re-parsed and compared with the original, and any difference outside
+    those two keys raises :class:`ShadowConfigError` (fail closed)."""
+    import tomllib
+
+    try:
+        orig = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ShadowConfigError(f"config.toml is not valid TOML ({exc})") from exc
+    kept: list[str] = []
+    skipping = False
+    for line in text.splitlines(keepends=True):
+        m = _TOML_HEADER.match(line)
+        if m:
+            k = _MCP_KEY.match(m.group(1))
+            name = next((g for g in k.groups() if g is not None), None) if k else None
+            skipping = name is not None and name not in CTX_SERVER_NAMES
+        if not skipping:
+            kept.append(line)
+    out = "".join(kept)
+    if out and not out.endswith("\n"):
+        out += "\n"
+    reduced = tomllib.loads(out) if out.strip() else {}
+    have_ctx = bool(set(reduced.get("mcp_servers") or {}) & CTX_SERVER_NAMES)
+    if add_ctx and not have_ctx:
+        e = ctx_mcp_entry(ctx_exe)
+        out += (f"\n[mcp_servers.ctx]\ncommand = {_toml_str(e['command'])}\n"
+                f"args = [{', '.join(_toml_str(a) for a in e['args'])}]\n")
+    for p in disable_paths:
+        out += f"\n[[skills.config]]\npath = {_toml_str(p)}\nenabled = false\n"
+    try:
+        new = tomllib.loads(out)
+    except tomllib.TOMLDecodeError as exc:
+        raise ShadowConfigError(f"reduced config.toml does not parse ({exc})") from exc
+
+    def _rest(doc: dict[str, Any]) -> dict[str, Any]:
+        d = {k: v for k, v in doc.items() if k not in ("mcp_servers", "skills")}
+        sk = dict(doc.get("skills") or {}) if isinstance(doc.get("skills"), dict) else {}
+        sk.pop("config", None)
+        return {**d, "skills": sk}
+
+    extra = set(new.get("mcp_servers") or {}) - CTX_SERVER_NAMES
+    if extra:
+        raise ShadowConfigError("mcp_servers defined in a form ctx does not rewrite: "
+                                + ", ".join(sorted(extra)))
+    if _rest(new) != _rest(orig):
+        raise ShadowConfigError("reducing mcp_servers would change other settings")
+    cfg = (new.get("skills") or {}).get("config") or []
+    if [c.get("path") for c in cfg[len(cfg) - len(disable_paths):]] != list(disable_paths):
+        raise ShadowConfigError("skills.config could not be extended")
+    return out
+
+
+def plan_codex_hierarchical(ws_root: Path, *, codex_home: Path, env: dict[str, str],
+                            ctx_exe: str = "ctx") -> dict[str, Any]:
+    """What a hierarchical Codex launch hides. Returns ``config_text``
+    (shadow config.toml), ``skills_hidden``, ``mcp_hidden`` and ``residual``.
+    Raises :class:`ShadowConfigError` when the config cannot be reduced."""
+    import tomllib
+
+    cfg = Path(codex_home) / "config.toml"
+    try:
+        text = cfg.read_text(encoding="utf-8") if cfg.is_file() else ""
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ShadowConfigError(f"{cfg} unreadable ({type(exc).__name__})") from exc
+    try:
+        doc = tomllib.loads(text) if text else {}
+    except tomllib.TOMLDecodeError as exc:
+        raise ShadowConfigError(f"{cfg} is not valid TOML ({exc})") from exc
+    residual: list[dict[str, str]] = []
+    user_entries = [c for c in ((doc.get("skills") or {}).get("config") or [])
+                    if isinstance(c, dict)]
+    user_paths = {str(c.get("path")) for c in user_entries if c.get("path")}
+    user_names = {str(c.get("name")) for c in user_entries if c.get("name")}
+    paths: list[str] = []
+    names: list[str] = []
+    roots = [r for r in _skill_roots(ws_root, env) if r.host in ("codex", "agents")]
+    bases = [Path(r.path) for r in roots] + [p for p in (Path("/etc/codex/skills"),) if p.is_dir()]
+    for base in bases:
+        for f in _skill_files(base):
+            name = f.parent.name
+            if name in CTX_SKILLS:
+                continue
+            if str(f) in user_paths or name in user_names:
+                residual.append({"item": f"skill {name}",
+                                 "reason": "user's own [[skills.config]] entry wins"})
+                continue
+            paths.append(str(f))
+            names.append(name)
+    residual.append({"item": "codex bundled system skills",
+                     "reason": "[skills.bundled] enabled = false is documented only for a "
+                               "trusted project .codex/config.toml, which ctx does not write"})
+    proj = Path(ws_root) / ".codex" / "config.toml"
+    proj_servers: dict[str, Any] = {}
+    try:
+        proj_servers = dict(tomllib.loads(proj.read_text(encoding="utf-8")).get("mcp_servers")
+                            or {}) if proj.is_file() else {}
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        residual.append({"item": str(proj), "reason": "unreadable project config; its MCP "
+                                                      "servers (if any) are not reduced"})
+    for n in sorted(set(proj_servers) - CTX_SERVER_NAMES):
+        residual.append({"item": f"mcp server {n}",
+                         "reason": "defined in the project's .codex/config.toml, which ctx "
+                                   "does not rewrite"})
+    hidden = sorted(set(doc.get("mcp_servers") or {}) - CTX_SERVER_NAMES)
+    out = codex_shadow_config(text, ctx_exe=ctx_exe, disable_paths=paths,
+                              add_ctx=not (set(proj_servers) & CTX_SERVER_NAMES))
+    return {"config_text": out, "skills_hidden": sorted(set(names)), "mcp_hidden": hidden,
+            "residual": residual}
+
+
+def antigravity_mcp_bytes(original: bytes | None, ctx_exe: str) -> tuple[bytes, list[str]]:
+    """The Antigravity CLI ``mcp_config.json`` reduced to ctx's own server
+    (added when absent), other top-level keys kept. Raises ValueError on a
+    file ctx cannot safely rewrite."""
+    doc: dict[str, Any] = {}
+    if original is not None and original.strip():
+        try:
+            doc = json.loads(original.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"mcp_config.json is not valid JSON ({exc})") from exc
+        if not isinstance(doc, dict):
+            raise ValueError("mcp_config.json is not a JSON object")
+    servers = doc.get("mcpServers") or {}
+    if not isinstance(servers, dict):
+        raise ValueError("mcp_config.json 'mcpServers' is not an object")
+    kept = {k: v for k, v in servers.items() if k in CTX_SERVER_NAMES}
+    if not kept:
+        kept = {"ctx": ctx_mcp_entry(ctx_exe)}
+    hidden = sorted(set(servers) - CTX_SERVER_NAMES)
+    return (json.dumps({**doc, "mcpServers": kept}, indent=2) + "\n").encode("utf-8"), hidden
+
+
 __all__ = ["LaunchPlan", "WRAP_SCHEMA", "RECEIPT_FILE", "plan_claude_launch",
            "deferral_state", "caller_overrides", "claude_skills", "resolve_mode",
-           "write_receipt"]
+           "write_receipt", "HIERARCHICAL", "HIERARCHICAL_HOSTS", "CTX_SERVER_NAMES",
+           "codex_shadow_config", "plan_codex_hierarchical", "antigravity_mcp_bytes",
+           "ShadowConfigError", "configured_mode", "ctx_mcp_entry"]

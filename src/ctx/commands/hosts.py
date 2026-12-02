@@ -26,6 +26,29 @@ def cmd_agent(ws, ns) -> int:
     )
 
 
+def _recover_stale_sessions() -> None:
+    """Put back what a crashed hierarchical launch left quarantined. Rows of
+    a session that is still running are skipped (its lock is held). Never
+    blocks a wrap: a problem is reported on stderr only."""
+    import sys
+
+    try:
+        from ctx import surface_quarantine as sq
+
+        if not sq.pending(mode="session"):
+            return
+        done = [r for r in sq.restore(mode="session") if r["status"] != "live-session"]
+    except Exception as exc:  # recovery is best-effort here; the launch path re-checks
+        print(f"ctx wrap: stale-session recovery skipped ({type(exc).__name__})", file=sys.stderr)
+        return
+    if done:
+        print(f"ctx wrap: restored {len(done)} item(s) left by a crashed hierarchical session",
+              file=sys.stderr)
+        for line in sq.render([r for r in done if r["status"] != "restored"]):
+            if "nothing to" not in line:
+                print(line, file=sys.stderr)
+
+
 def cmd_wrap(ns) -> int:
     """`ctx wrap <host>` — hook the harness into a coding agent. Resolves its
     own workspace, because `--print-config` must work outside one."""
@@ -97,8 +120,8 @@ def cmd_wrap(ns) -> int:
                 value, width = a.split("=", 1)[1], 1
             seen_surface += 1
             if not value.strip() or value.startswith("-") or seen_surface > 1:
-                print("ctx wrap: --surface takes exactly one value (auto, off, or a profile "
-                      "name) and may be given once", file=sys.stderr)
+                print("ctx wrap: --surface takes exactly one value (auto, off, hierarchical, "
+                      "or a profile name) and may be given once", file=sys.stderr)
                 return 2
             surface_mode = value.strip()
             del agent_args[i : i + width]
@@ -146,11 +169,33 @@ def cmd_wrap(ns) -> int:
         return 2
 
     from ctx.mcp_hosts import HOSTS as MCP_HOSTS
+    from ctx.surface_launch import HIERARCHICAL, HIERARCHICAL_HOSTS, configured_mode
 
+    _recover_stale_sessions()
+    # hierarchical is a launch mode: explicit --surface, or `[surface] wrap =
+    # "hierarchical"` in config when the wrap carries agent args to launch.
+    hier = surface_mode == HIERARCHICAL or (
+        surface_mode is None and bool(agent_args) and ns.host not in ("setup", "all")
+        and configured_mode(ws.root) == HIERARCHICAL)
+    if hier and ns.host not in HIERARCHICAL_HOSTS:
+        from ctx.wrap import hierarchical_refusal
+
+        print(hierarchical_refusal(ns.host), file=sys.stderr)
+        return 2
+    if hier and ns.host in ("codex", "antigravity"):
+        if use_gateway or use_proxy or use_orchestrate:
+            print(f"ctx wrap {ns.host}: --surface hierarchical does not combine with "
+                  "gateway, proxy, or orchestration", file=sys.stderr)
+            return 2
+        from ctx.wrap import wrap_antigravity_hierarchical, wrap_codex_hierarchical
+
+        launch = wrap_codex_hierarchical if ns.host == "codex" else wrap_antigravity_hierarchical
+        return launch(ws.root, agent_args)
     if surface_mode is not None and ns.host != "claude":
-        print(f"ctx wrap {ns.host}: --surface applies to `ctx wrap claude` launches only; "
-              "ignored (preview a profile with `ctx surface compile --profile <name> "
-              f"--host {ns.host}`)", file=sys.stderr)
+        print(f"ctx wrap {ns.host}: --surface applies to `ctx wrap claude` launches only "
+              "(and `--surface hierarchical` to codex/antigravity); ignored (preview a "
+              f"profile with `ctx surface compile --profile <name> --host {ns.host}`)",
+              file=sys.stderr)
     if ns.host in MCP_HOSTS:
         if use_gateway or use_proxy or use_orchestrate:
             print(f"ctx wrap {ns.host}: gateway, proxy, and orchestration adapters are not implemented for this host", file=sys.stderr)
@@ -213,6 +258,10 @@ def cmd_setup(ns) -> int:
             file=sys.stderr,
         )
         return 2
+    hierarchical = bool(getattr(ns, "hierarchical", False))
+    if hierarchical and not getattr(ns, "global_install", False):
+        print("ctx setup: --hierarchical requires --global", file=sys.stderr)
+        return 2
     if getattr(ns, "global_install", False):
         from ctx.global_setup import install_global
 
@@ -221,6 +270,11 @@ def cmd_setup(ns) -> int:
             force=bool(getattr(ns, "force", False)),
         ):
             print(line)
+        if hierarchical:
+            from ctx.global_setup import quarantine_global_skills
+
+            for line in quarantine_global_skills(dry_run=bool(getattr(ns, "dry_run", False))):
+                print(line)
         return 0
 
     root = resolve_workspace(ns.workspace).root

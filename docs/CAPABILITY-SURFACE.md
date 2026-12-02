@@ -9,6 +9,7 @@ a different interface.
 | See which skills contribute to the prompt | Run `ctx surface inventory --json`. For a recognized skill listing, `tokens` estimates the name and description. `deferred_tokens` estimates the body loaded on use. |
 | Find a missing tool named by a skill | Run `ctx surface graph`. A reference such as `mcp__github__create_pull_request` points to the required server. A missing provider appears under broken dependencies. |
 | Reduce the skill descriptions Claude Code carries between turns | Launch with `ctx wrap claude --surface auto -- …`. Skills with no observed use can keep just their names in the listing. |
+| Hide every skill and MCP server behind one search | Run `ctx skill sdk-build`, then launch with `ctx wrap <claude\|codex\|antigravity> --surface hierarchical -- …`. [One skills search](#put-everything-behind-one-skills-search-hierarchical). |
 | Give another harness work that requires a skill | Make the skill available to that harness and name it in the node's goal. The receiving harness decides whether to invoke it. [Route and delegate a task](HARNESS-COLLABORATION.md). |
 
 ## Route a task that needs a skill
@@ -43,9 +44,12 @@ ctx surface trim
 
 The inventory covers project MCP registrations, repository instructions, agent
 definitions, and skill files under `.claude/skills/`, `.agents/**/skills/`,
-and `.cursor/rules/`. It also reads user-level Claude Code skills and agents,
-Claude Code local and user MCP registrations, and Codex user MCP configuration.
-Built-in host prompts and native tool schemas are outside its view.
+and `.cursor/rules/`. It also reads user-level skills from `~/.claude/skills`
+(or `$CLAUDE_CONFIG_DIR/skills`), `~/.codex/skills` (or `$CODEX_HOME/skills`),
+`~/.agents/skills` and `~/.gemini/skills`, user agents, Claude Code local and
+user MCP registrations, Codex user MCP configuration, and the Antigravity user
+MCP configuration `~/.gemini/antigravity-cli/mcp_config.json`. Built-in host
+prompts, host plugin skills and native tool schemas are outside its view.
 
 Use an ID from the inventory with `ctx surface explain <id>` to inspect its
 source, estimated size and authority. Recognized `SKILL.md` listings and their
@@ -137,3 +141,85 @@ whole servers and other excluded listings reduced the estimated surface by
 99 tokens. Filtering out 17 individual tools reduced it by 1,654 tokens on
 the same inventory. Those figures describe the listed schemas in that run.
 [Measurement and method](../evals/surface-real-2026-07-20.md).
+
+## Put everything behind one skills search (`hierarchical`)
+
+The `hierarchical` surface puts each kind of capability behind the next one:
+
+| Layer | What the model sees | How it gets there |
+|---|---|---|
+| Skills search | One entry point: the `ctx` MCP tool's `skill_search` and `skill_load` ops, or `ctx skill search` / `ctx skill load` on the command line. The `ctx-harness` skill is the only skill left listed. | Always resident |
+| Skills | A skill's body, loaded by id | `skill_load <id>` |
+| SDKs | `from ctx_sdk import <server>` inside `ctx py` | The import line and tool signatures returned by `skill_load` for an MCP card |
+| MCP servers | Never listed to the model | Called by the generated SDK module |
+
+Build the SDKs for your configured stdio MCP servers, then search:
+
+```bash
+ctx skill sdk-build                 # one ctx_sdk module + one skill card per stdio server
+ctx skill search "open a pull request"
+ctx skill load generated:catalog:mcp-github
+ctx py 'from ctx_sdk import github; print(github.search_code(q="TODO"))'
+```
+
+`sdk-build` starts each stdio server, reads its `tools/list`, and writes the
+following under the catalog (`$CTX_CATALOG_HOME`, else
+`$XDG_DATA_HOME/ctx/catalog`, else `~/.local/share/ctx/catalog`):
+
+- a module per server under `sdk/ctx_sdk/`;
+- a `ctx.sdk.server/v1` record under `sdk/servers/`;
+- a skill card under `sdk/skills/`.
+
+Remote (`http`, `sse`, `ws`) servers are skipped and reported. A tool whose
+server does not mark it `readOnlyHint` counts as a mutation. Calling it raises
+`ConfirmationRequired` unless you pass `confirm=True`, and the check runs
+before any server process starts. The catalog stores the server's argv digest
+and environment variable names. It never stores environment values: each call
+reads them again from the live MCP configuration. If the argv has changed
+since the build, the call is refused until you run `sdk-build` again.
+
+When an `anvil` binary is on `PATH` (or named by `$ANVIL_BIN`),
+`sdk-build --anvil auto` runs `anvil adopt` on each server. It adds Anvil's
+intent examples to the search terms and its confirmation requirements to the
+tool records. Anvil can only make a tool stricter. Use `--anvil require` to
+fail when Anvil is missing, or `--anvil never` to skip it.
+
+### Apply it before each session
+
+```bash
+ctx wrap claude --surface hierarchical -- …
+ctx wrap codex --surface hierarchical -- …
+ctx wrap antigravity --surface hierarchical -- …
+```
+
+To make it the default for `ctx wrap`, set `[surface] wrap = "hierarchical"`
+in `ctx.toml`. Each wrapper changes the host configuration before the host
+starts and puts it back when the host exits:
+
+| Host | Before launch | Still visible (listed under `residual` in the receipt) |
+|---|---|---|
+| Claude Code | Temporary `--settings` sets `skillOverrides` to `"off"` for every plain skill except `ctx-harness`; your own overrides win. A temporary `--mcp-config` with only the `ctx` server, plus `--strict-mcp-config`. | Plugin skills (`skillOverrides` does not apply to them) |
+| Codex | A private (0700) `CODEX_HOME` for the session: `config.toml` with only the `ctx` MCP server and `[[skills.config]] enabled = false` for each skill found; `auth.json` is a symlink, never a copy. Deleted on exit. | Bundled system skills and servers in the project's `.codex/config.toml` |
+| Antigravity CLI | Under an exclusive lock, backs up `~/.gemini/antigravity-cli/mcp_config.json` and moves skills other than the kernel skill out of `~/.gemini/skills`. Both are restored byte for byte on exit. A launch that crashed is repaired on the next launch. | Workspace `.agents/skills`, read in place |
+| Hermes, oh-my-pi, OpenCode, dsh | Refused with an error | — |
+
+On a machine with no wrapped launch, such as an Antigravity Cloud VM, move the
+user skills into the catalog once. They stay reachable through
+`ctx skill search`:
+
+```bash
+ctx setup --global --hierarchical   # moves non-kernel ~/.gemini/skills and ~/.agents/skills
+ctx surface restore                 # puts them back
+```
+
+Every move is recorded in `quarantine/ledger.jsonl` in the catalog, with a tree
+hash taken before the move and checked on restore. `ctx surface restore` never
+overwrites a path that is occupied again; it reports it. Read
+`.ctx-surface/wrap-receipt.json` for the skills and servers hidden in each
+launch and for anything left visible.
+
+Not done:
+- MCP servers are not kept running between `ctx py` runs; each run starts the servers it uses.
+- Remote MCP servers are not wrapped.
+- Host plugin skills cannot be hidden.
+- These mechanisms were checked with fake host binaries only. They have not yet been run against live Claude Code, Codex or Antigravity sessions.

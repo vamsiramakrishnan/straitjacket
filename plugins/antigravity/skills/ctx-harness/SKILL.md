@@ -141,8 +141,8 @@ Use native Antigravity reads only when the result is statically bounded and smal
 
 Three things, not interchangeable; reach for the narrowest that answers.
 
-**Skill (this file + `references/`).** Instructions and contracts only. Free to
-read, but not free to read *all of* — see progressive disclosure below.
+**Skill (this file + `references/`).** Instructions and contracts only; read
+only the references the task needs (below).
 
 **CLI (`ctx`).** The execution surface; every verb bounded by construction
 (see *Verb index* above).
@@ -154,6 +154,10 @@ unbounded and is exactly the traffic this harness exists to contain: route it
 through `ctx` or expect it in full. On Antigravity specifically there is no
 output-side rescue (its PostToolUse contract permits only `{}`), so a verbose
 connector result lands whole — prefer the bounded `ctx` tools there.
+
+**Other skills and MCP-backed SDKs** are found only via `skill_search` or
+`ctx skill search`, loaded via `skill_load`, and run via `ctx py` with
+`from ctx_sdk import <server>`.
 
 ## Progressive disclosure — read only what the task needs
 

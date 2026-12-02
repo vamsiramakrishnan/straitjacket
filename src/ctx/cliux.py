@@ -135,6 +135,7 @@ AGENT_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("coverage", "which tool calls ctx governs, by which route, and which escaped"),
             ("surface", "see and trim the tools your agent exposes (they cost tokens too)"),
             ("prune", "defer the tools, skills and agents this repo does not use, at setup"),
+            ("skill", "find, load and build the hidden skills and MCP SDKs, by search"),
         ),
     ),
     (

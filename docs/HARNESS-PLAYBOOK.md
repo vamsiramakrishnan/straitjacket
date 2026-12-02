@@ -75,6 +75,16 @@ discovery and calls; hidden families remain inaccessible; host contract tests
 verify that approvals still identify the actual backend operation. Measure
 cached input, latency, and task success before changing the default.
 
+Status (1.2.0): the `hierarchical` surface covers this for local stdio
+servers without changing the gateway. The `ctx` tool's fixed `skill_search`
+and `skill_load` ops discover capabilities, and the generated `ctx_sdk`
+modules invoke them through `ctx py`. Approval still sees the real command,
+and mutations require `confirm=True`.
+[One skills search](CAPABILITY-SURFACE.md#put-everything-behind-one-skills-search-hierarchical).
+Evidence is hermetic (fake MCP servers and fake host binaries). Not done:
+the gateway's own fixed-schema mode, remote servers, and a measurement of
+cached input and task success on live sessions.
+
 ### 3. Preserve gateway omissions as evidence
 
 `surface_gateway._bound_result` currently truncates each text block separately.

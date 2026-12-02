@@ -42,7 +42,10 @@ from pathlib import Path
 # point of the relay; the cost is one cold prefix-cache write per model.
 # v13: pack and checkpoint joined the ctx MCP tool schema so agents can build
 # ranked turn-one context packs and create/read pinned checkpoints over MCP.
-PREFIX_VERSION = 13
+# v14: skill_search and skill_load joined the tool description. Under the
+# hierarchical surface every skill but the kernel and every MCP server but
+# ctx is hidden, so the catalogue must name the one way to find them.
+PREFIX_VERSION = 14
 
 _MANIFEST_NAME = "prefix-manifest.json"
 

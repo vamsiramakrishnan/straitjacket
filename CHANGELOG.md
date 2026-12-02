@@ -6,6 +6,41 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-02
+
+- **Hierarchical capability surface.** Raw MCP servers are reachable only through SDKs, SDKs only through skills, and skills only through one search. Docs: `docs/CAPABILITY-SURFACE.md`.
+  - **One skills search** (`src/ctx/skill_catalog.py`, `ctx skill search|load|list`, MCP ops `skill_search` / `skill_load`):
+    - Deterministic ranking over every user, workspace and catalog skill and every generated MCP SDK card.
+    - Card ids are `<origin>:<scope>:<name>`. When two skills share an id, the first is used and the others are listed as shadowed.
+    - Descriptions are redacted before they become search terms.
+    - `PREFIX_VERSION` goes from 13 to 14. The resident prefix is about 952 tokens, under the 1,000 limit.
+  - **MCP servers become SDKs** (`src/ctx/mcp_sdk.py`, `src/ctx/sdk_runtime.py`, `ctx skill sdk-build`):
+    - Each stdio server becomes a generated `ctx_sdk.<server>` module, a `ctx.sdk.server/v1` record and a skill card.
+    - A tool not marked `readOnlyHint` requires `confirm=True`.
+    - Environment values are never stored.
+    - A call is refused if the server's argv changed since the build.
+    - `ctx py` can import `ctx_sdk`. The original script is still recorded as the provenance.
+  - **Optional Anvil compiler** (`src/ctx/anvil_bridge.py`): `--anvil auto|require|never` runs `anvil adopt` to add intent examples and confirmation requirements. It can only make a tool stricter.
+  - **Changes before the session starts** (`ctx wrap <host> --surface hierarchical`, or `[surface] wrap = "hierarchical"`):
+    - Claude Code: `skillOverrides: "off"` for every non-kernel skill, and a strict MCP config containing only `ctx`.
+    - Codex: a private `CODEX_HOME` for the session, with `[[skills.config]] enabled = false`.
+    - Antigravity: a locked swap of its config, restored byte for byte on exit.
+    - The wrap receipt reports hidden skills, hidden servers and anything still visible.
+  - **Quarantine and restore** (`src/ctx/surface_quarantine.py`, `ctx setup --global --hierarchical`, `ctx surface restore`):
+    - Moves are recorded in a ledger with tree hashes.
+    - A path that is occupied again is never overwritten.
+    - A crashed session is restored on the next launch.
+- **Complete inventory** (`surface.skill_roots`):
+  - `ctx surface inventory` now reads `~/.gemini/skills`, `~/.codex/skills`, `~/.agents/skills` and the Antigravity user MCP config.
+  - On a typical Antigravity VM the skill count went from 0 to 8.
+  - Supporting files are counted in their skill's deferred tokens instead of being listed separately.
+- **Not done:**
+  - Live runs of the hierarchical launch against Claude Code, Codex and Antigravity. The evidence so far is hermetic only (fake host binaries and fake MCP servers).
+  - Wrapping remote MCP servers.
+  - A persistent pool of SDK backends.
+  - Hiding host plugin skills.
+  - Support for Hermes, oh-my-pi, OpenCode and dsh (refused).
+
 ## [1.1.1] - 2026-12-01 (PyPI release)
 
 Security, prompt-boundary, and reliability hardening release:

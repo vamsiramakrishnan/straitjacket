@@ -34,6 +34,27 @@ def cmd_surface(ws, ns) -> int:
 
     from ctx import surface
 
+    if ns.surface_cmd == "restore":
+        # Undo `ctx setup --global --hierarchical` (and any crashed
+        # hierarchical session): every ledgered quarantine row goes back,
+        # verified by tree hash; an occupied origin is reported, never
+        # overwritten. Output is paths and statuses only.
+        from ctx.surface_quarantine import render, restore
+
+        results = restore(host=getattr(ns, "host", None))
+        if ns.json:
+            print(_json.dumps([{k: r.get(k) for k in ("id", "host", "name", "origin_path",
+                                                       "catalog_path", "mode", "status", "reason")}
+                               for r in results], indent=2))
+        else:
+            for line in render(results):
+                print(line)
+        problems = [r for r in results if r["status"] not in ("restored", "not-moved")]
+        return 1 if problems else 0
+
+    if getattr(ns, "host", None) is None:
+        ns.host = "claude"  # compile / install-gateway default
+
     if ns.surface_cmd == "install-gateway":
         from ctx.installer import install_gateway
 

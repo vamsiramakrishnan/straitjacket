@@ -48,6 +48,7 @@ TOOL_SCHEMA: dict[str, Any] = {
         "pack (turn-one ranked context pack for options.task), "
         "checkpoint (create or show a pinned epoch checkpoint — options.goal or options.show/ref)."
         " relay_watch (subscribe this harness to a relay topic — options.subscriber, options.topic, optional options.selector and options.action), relay_publish (announce an ADDRESS to whoever is watching — options.topic, options.ref, optional options.to/options.note/options.interrupt), relay_pending (what the relay has queued for options.subscriber, without consuming it). task (the collaboration ledger for options.task — claims, handbacks, steward decisions, inbox — or the task list when omitted), inbox (addresses handed to options.node in options.task), send (hand options.node an ADDRESS — options.ref, never content — with an optional bounded options.note)."
+        " skill_search (the only way to find skills and MCP SDKs — options.query), skill_load (a skill body, or an SDK's import and tool signatures — options.id)."
     ),
     "annotations": {
         "readOnlyHint": False,
@@ -66,6 +67,7 @@ TOOL_SCHEMA: dict[str, Any] = {
                     "pack", "checkpoint",
                     "task", "inbox", "send",
                     "relay_watch", "relay_publish", "relay_pending",
+                    "skill_search", "skill_load",
                 ],
                 "description": (
                     "Bounded retrieval verb (execute-class ops such as run/py/rewrite stay CLI-only). "
@@ -94,7 +96,7 @@ TOOL_SCHEMA: dict[str, Any] = {
             },
             "options": {
                 "type": "object",
-                "description": "search: {fixed,all,context,glob,scope,maxMatches} · map: {budget,focus} · def/refs/diag: {target,symbol,path} · callers/callees/impact: {symbol,depth} · diff: {refA,refB} · investigate: {plan} · q: {pipeline} · pack: {task,budget,maxFiles,history,json} · checkpoint: {goal,state,decisions,hypotheses,evidence,attempted,files,show} · doctor: {antigravity} · task/inbox/send: {task,node,ref,from,note} · relay_*: {subscriber,topic,selector,action,ref,to,note,origin,interrupt}",
+                "description": "search: {fixed,all,context,glob,scope,maxMatches} · map: {budget,focus} · def/refs/diag: {target,symbol,path} · callers/callees/impact: {symbol,depth} · diff: {refA,refB} · investigate: {plan} · q: {pipeline} · pack: {task,budget,maxFiles,history,json} · checkpoint: {goal,state,decisions,hypotheses,evidence,attempted,files,show} · doctor: {antigravity} · task/inbox/send: {task,node,ref,from,note} · relay_*: {subscriber,topic,selector,action,ref,to,note,origin,interrupt} · skill_search: {query,limit} · skill_load: {id}",
             },
             "maxTokens": {
                 "type": "integer",
@@ -453,6 +455,8 @@ def dispatch_bounded(ws, store, args: dict[str, Any], *, runtime=None) -> str:
         from ctx.textutil import model_visible
 
         result = model_visible(_task_ops(ws, op, opts), ws.config.redaction)
+    elif op in ("skill_search", "skill_load"):
+        result = _skill_ops(ws, op, opts)
     elif op == "repo":
         result = stats(store, ws, "repo:")
     elif op == "doctor":
@@ -477,6 +481,39 @@ def dispatch_bounded(ws, store, args: dict[str, Any], *, runtime=None) -> str:
     if warning:
         result = warning + "\n" + result
     return result
+
+
+#: Most results one skill_search returns, whatever options.limit asks.
+_SKILL_SEARCH_MAX = 20
+
+
+def _skill_ops(ws, op: str, opts: dict[str, Any]) -> str:
+    """The skill/SDK catalog over MCP: the hierarchical surface hides every
+    skill but the kernel, so this search is how an agent finds the rest.
+    A SKILL.md is file content: it passes the model-visible pipeline, then
+    the result budget (already tightened to the caller's maxTokens)."""
+    from ctx import bounds, skill_catalog as cat
+    from ctx.retrieval import RetrievalError
+    from ctx.textutil import bounded, model_visible
+
+    try:
+        if op == "skill_search":
+            query = opts.get("query")
+            if not isinstance(query, str) or not query.strip():
+                raise RetrievalError("skill_search requires options.query (words describing the task)")
+            limit = min(_SKILL_SEARCH_MAX, bounds.count(bounds.explicit(opts.get("limit"), 8)))
+            cards = cat.build_index(ws.root)
+            text, more = cat.render_search(query, cat.rank(cards, query, limit), len(cards)), None
+        else:
+            skill_id = opts.get("id")
+            if not isinstance(skill_id, str) or not skill_id.strip():
+                raise RetrievalError("skill_load requires options.id (from skill_search)")
+            doc = cat.load(ws.root, skill_id)
+            text, more = cat.render_load(doc), cat.rest_of(doc)
+    except cat.SkillCatalogError as e:
+        raise RetrievalError(str(e)) from None
+    return bounded(model_visible(text, ws.config.redaction), ws.config.budgets.result_tokens,
+                   truncation_continuation=more)
 
 
 def _task_ops(ws, op: str, opts: dict[str, Any]) -> str:

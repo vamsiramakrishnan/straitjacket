@@ -34,7 +34,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from ctx.proxywindow import PROXY_SUBDIR
 from ctx.sessiondir import session_reads_path
@@ -310,6 +310,70 @@ def claude_user_json(env: dict[str, str] | None = None) -> Path:
     return Path(e.get("HOME") or Path.home()) / ".claude.json"
 
 
+def antigravity_user_mcp_config(env: dict[str, str] | None = None) -> Path:
+    """The Antigravity CLI's user-scope MCP config:
+    ``~/.gemini/antigravity-cli/mcp_config.json``. Read-only use here."""
+    import os
+
+    e = os.environ if env is None else env
+    return Path(e.get("HOME") or Path.home()) / ".gemini" / "antigravity-cli" / "mcp_config.json"
+
+
+class SkillRoot(NamedTuple):
+    """One directory a host scans for ``<name>/SKILL.md`` skills."""
+
+    host: str    # claude | codex | agents | antigravity
+    scope: str   # user | workspace
+    path: Path
+
+
+def skill_roots(workspace: Path, home: Path | None = None, *,
+                env: dict[str, str] | None = None) -> list[SkillRoot]:
+    """Every EXISTING skill directory a supported host reads, in a fixed
+    order: user roots (Claude ``$CLAUDE_CONFIG_DIR/skills`` or
+    ``~/.claude/skills``, Codex ``$CODEX_HOME/skills`` or ``~/.codex/skills``,
+    ``~/.agents/skills``, Antigravity ``~/.gemini/skills``), then workspace
+    roots (``.claude/skills``, ``.agents/skills``, ``.agents/plugins/*/skills``
+    sorted). A directory reached twice (same resolved path, e.g. the workspace
+    IS the home directory) is listed once, at its first position. Read-only
+    and fail-open: an unreadable candidate is skipped."""
+    import os
+
+    e = os.environ if env is None else env
+    h = Path(home) if home is not None else Path(e.get("HOME") or Path.home())
+    ws = Path(workspace)
+    cdir = Path(e["CLAUDE_CONFIG_DIR"]).expanduser() if e.get("CLAUDE_CONFIG_DIR") \
+        else h / ".claude"
+    codex = Path(e["CODEX_HOME"]).expanduser() if e.get("CODEX_HOME") else h / ".codex"
+    candidates: list[SkillRoot] = [
+        SkillRoot("claude", "user", cdir / "skills"),
+        SkillRoot("codex", "user", codex / "skills"),
+        SkillRoot("agents", "user", h / ".agents" / "skills"),
+        SkillRoot("antigravity", "user", h / ".gemini" / "skills"),
+        SkillRoot("claude", "workspace", ws / ".claude" / "skills"),
+        SkillRoot("agents", "workspace", ws / ".agents" / "skills"),
+    ]
+    try:
+        plugins = sorted((ws / ".agents" / "plugins").glob("*/skills"))
+    except OSError:
+        plugins = []
+    candidates += [SkillRoot("antigravity", "workspace", p) for p in plugins]
+    out: list[SkillRoot] = []
+    seen: set[Path] = set()
+    for root in candidates:
+        try:
+            if not root.path.is_dir():
+                continue
+            real = root.path.resolve()
+        except OSError:
+            continue
+        if real in seen:
+            continue
+        seen.add(real)
+        out.append(root)
+    return out
+
+
 @dataclass
 class ServerSpec:
     """One configured MCP server as the host would launch it. ``env`` values
@@ -471,7 +535,8 @@ def mcp_server_specs(ws_root: Path | str, *, user_scope: bool = True,
                      env: dict[str, str] | None = None) -> list[ServerSpec]:
     """Every configured MCP server, in precedence order, deduped by name
     (first wins): Claude local scope > workspace files > Claude user scope >
-    Codex user config. Read-only and fail-open."""
+    Codex user config > Antigravity CLI user config. Read-only and fail-open.
+    ``env`` values are carried for spawning only and never rendered."""
     import os
 
     root = Path(ws_root)
@@ -506,6 +571,12 @@ def mcp_server_specs(ws_root: Path | str, *, user_scope: bool = True,
             servers = _toml_doc(cpath).get("mcp_servers")
             if isinstance(servers, dict):
                 raw += [(n, c, "codex", "user", str(cpath)) for n, c in servers.items()]
+        # Antigravity CLI user scope, after every workspace config so a
+        # workspace plugin's definition of the same name wins for that host.
+        apath = antigravity_user_mcp_config(e)
+        servers = _json_doc(apath).get("mcpServers")
+        if isinstance(servers, dict):
+            raw += [(n, c, "antigravity", "user", str(apath)) for n, c in servers.items()]
     # Always resolve project approval status (even when user_scope=False) so
     # callers that spawn servers never treat unchecked workspace configs as
     # approved.
@@ -748,8 +819,46 @@ HOST_DISCLOSURE: dict[str, dict[str, str]] = {
 }
 
 
+#: Per-entry skill-listing cap, by the host that lists the skill. Only Claude
+#: Code documents one (:data:`SKILL_LISTING_CAP_CHARS`). Antigravity documents
+#: "name + description every turn" with NO per-entry cap or budget, and Codex
+#: documents only a whole-listing share of the window (2%), not a per-entry
+#: cap; ``agents`` roots (``.agents/skills``) are read by those two hosts. So
+#: those listings are priced UNCAPPED — the honest upper bound — rather than
+#: clipped to a budget no vendor states. A missing host means uncapped.
+_LISTING_CAP_BY_HOST: dict[str, int] = {"claude": SKILL_LISTING_CAP_CHARS}
+
+
+def _listing_cap(host: str) -> int | None:
+    return _LISTING_CAP_BY_HOST.get(host)
+
+
+def _resource_tokens(skill_md: Path) -> int:
+    """Tokens of the supporting ``.md`` files beside a ``SKILL.md`` (read only
+    when the skill runs). Bounded per file by ``_read_text``; fail-open."""
+    total = 0
+    try:
+        paths = sorted(skill_md.parent.glob("**/*.md"))
+    except OSError:
+        return 0
+    for p in paths:
+        if p == skill_md or not p.is_file():
+            continue
+        text = _read_text(p)
+        if text:
+            total += _tokens_of(text)
+    return total
+
+
 def _collect_files(root: Path, globs, kind: str, provider_of, records: list[Capability],
-                   *, scope: str = "workspace") -> None:
+                   *, scope: str = "workspace", listing_host: str | None = None,
+                   fold_resources: bool = False) -> None:
+    """``listing_host`` names the host that lists skills under ``root`` (a
+    user skill root); without it the host is inferred from the workspace
+    path (``.claude/skills`` → claude, ``.agents/**/skills`` → antigravity).
+    ``fold_resources`` adds a skill's supporting ``.md`` files to its
+    ``deferred_tokens`` (pass a ``*/SKILL.md`` glob so they are not also
+    listed as capabilities of their own)."""
     seen: set[Path] = set()
     ids: set[str] = {r.id for r in records}
     for pattern in globs:
@@ -766,13 +875,14 @@ def _collect_files(root: Path, globs, kind: str, provider_of, records: list[Capa
             ids.add(cid)
             rel = _rel(path, root)
             tokens, deferred, pricing = _tokens_of(text), 0, "whole-file"
-            listed = _is_claude_skill_dir(rel) or _is_antigravity_skill_dir(rel)
-            if kind == "skill" and listed:
+            host = listing_host or ("antigravity" if _is_antigravity_skill_dir(rel)
+                                    else "claude" if _is_claude_skill_dir(rel) else "")
+            if kind == "skill" and host:
                 if path.name.lower() == "skill.md":
-                    listing = skill_listing(
-                        path, text,
-                        cap=None if _is_antigravity_skill_dir(rel) else SKILL_LISTING_CAP_CHARS)
+                    listing = skill_listing(path, text, cap=_listing_cap(host))
                     tokens, deferred = listing["tokens"], listing["body_tokens"]
+                    if fold_resources:
+                        deferred += _resource_tokens(path)
                     pricing = ("skill-listing" if listing["model_invocable"]
                                else "skill-hidden (disable-model-invocation)")
                 else:
@@ -818,12 +928,46 @@ def _collect_policy(root: Path, records: list[Capability]) -> None:
         ))
 
 
+def _collect_user_skills(root: Path, records: list[Capability],
+                         env: dict[str, str] | None) -> None:
+    """Skills under every user-scope :func:`skill_roots` root. A root that
+    lies inside the workspace's ``.claude`` or ``.agents`` tree (the workspace
+    IS the home directory) is already covered by ``_SKILL_GLOBS`` and is
+    skipped so nothing is counted twice."""
+    import os
+
+    e = os.environ if env is None else env
+    try:
+        covered = [(root / d).resolve() for d in (".claude", ".agents")]
+    except OSError:
+        covered = []
+    for sr in skill_roots(root, env=e):
+        if sr.scope != "user":
+            continue
+        try:
+            real = sr.path.resolve()
+        except OSError:
+            continue
+        if any(real == c or real.is_relative_to(c) for c in covered):
+            continue
+        # Claude's user root keeps its established shape (supporting files are
+        # listed as 0-token ``skill-resource`` records). The roots added in
+        # 1.2 emit ONE capability per skill dir, with supporting files folded
+        # into its ``deferred_tokens``: listing each reference file of every
+        # user skill is inventory noise, not surface.
+        claude = sr.host == "claude"
+        _collect_files(sr.path, ("*/SKILL.md", "*/**/*.md") if claude else ("*/SKILL.md",),
+                       "skill", lambda r, h=sr.host: f"{h}-user", records,
+                       scope="user", listing_host=sr.host, fold_resources=not claude)
+
+
 def collect_surface(ws_root: Path | str, *, user_scope: bool = True,
                     env: dict[str, str] | None = None) -> list[Capability]:
     """Inventory the discretionary capability surface: workspace files plus,
-    with ``user_scope``, Claude Code user/local-scope MCP servers, user skills
-    and agents, and Codex's user config. Deterministic (sorted), fail-open,
-    read-only — no user-scope file is ever written."""
+    with ``user_scope``, user/local-scope MCP servers (Claude, Codex,
+    Antigravity CLI), user skills from every :func:`skill_roots` user root,
+    Claude user agents, and Codex's user config. Deterministic (sorted),
+    fail-open, read-only — no user-scope file is ever written."""
     root = Path(ws_root)
     records: list[Capability] = []
     for spec in mcp_server_specs(root, user_scope=user_scope, env=env):
@@ -833,11 +977,10 @@ def collect_surface(ws_root: Path | str, *, user_scope: bool = True,
     _collect_files(root, _AGENT_GLOBS, "agent",
                    lambda r: "claude" if r.startswith(".claude") else "repo", records)
     if user_scope:
+        _collect_user_skills(root, records, env)
         cdir = claude_config_dir(env)
         try:
             if cdir.is_dir() and cdir.resolve() != (root / ".claude").resolve():
-                _collect_files(cdir, ("skills/*/SKILL.md", "skills/*/**/*.md"), "skill",
-                               lambda r: "claude-user", records, scope="user")
                 _collect_files(cdir, ("agents/*.md",), "agent",
                                lambda r: "claude-user", records, scope="user")
         except OSError:

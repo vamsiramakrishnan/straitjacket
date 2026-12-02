@@ -422,6 +422,19 @@ def _run_forwarding_signals(argv: list[str], *, cwd: Path, env: dict[str, str]) 
                 signal.signal(sig, handler)
 
 
+class _HierarchicalRefused(Exception):
+    """A hierarchical launch could not be narrowed; the launch is refused."""
+
+
+def _wants_hierarchical(surface: str | None, workspace_root: Path) -> bool:
+    try:
+        from ctx.surface_launch import HIERARCHICAL, resolve_mode
+
+        return resolve_mode(surface, workspace_root)[0] == HIERARCHICAL
+    except Exception:
+        return (surface or "").strip() == "hierarchical"
+
+
 def _surface_plan(
     workspace_root: Path,
     agent_args: list[str],
@@ -431,8 +444,11 @@ def _surface_plan(
     tmpdir: Path,
 ):
     """The launch-time surface plan (ctx.surface_launch), or None. Fail-open:
-    any error launches the session unchanged with a one-line stderr note.
-    Writes only the documented receipt to the workspace; never stdout."""
+    any error launches the session unchanged with a one-line stderr note —
+    except in ``hierarchical`` mode, which fails closed (raises
+    :class:`_HierarchicalRefused`). Writes only the documented receipt to the
+    workspace; never stdout."""
+    hierarchical = _wants_hierarchical(surface, workspace_root)
     try:
         from ctx.surface_launch import plan_claude_launch, resolve_mode, write_receipt
 
@@ -452,6 +468,8 @@ def _surface_plan(
         print(plan.line, file=sys.stderr)
         return plan
     except Exception as exc:  # fail-open: a surface problem never blocks a launch
+        if hierarchical:
+            raise _HierarchicalRefused(type(exc).__name__) from exc
         print(f"ctx wrap: surface plan skipped ({type(exc).__name__}); launching unchanged",
               file=sys.stderr)
         return None
@@ -503,6 +521,10 @@ def wrap_claude(
         if mentions_note:
             print(mentions_note, file=sys.stderr)
         if not _claude_supports_settings(claude):
+            if _wants_hierarchical(surface, workspace_root):
+                print("ctx wrap claude: --surface hierarchical needs a claude build with "
+                      "--settings; refusing to launch with the full surface", file=sys.stderr)
+                return 2
             print(
                 "ctx wrap: this claude build lacks --settings; "
                 "temporarily merging into .claude/settings.json (restored on exit)",
@@ -520,8 +542,14 @@ def wrap_claude(
             tmp = tempfile.NamedTemporaryFile(
                 "w", prefix="ctx-wrap-", suffix=".json", delete=False, encoding="utf-8"
             )
-            plan = _surface_plan(workspace_root, agent_args, child_env, exe, surface,
-                                 surface_dir)
+            try:
+                plan = _surface_plan(workspace_root, agent_args, child_env, exe, surface,
+                                     surface_dir)
+            except _HierarchicalRefused as exc:
+                print(f"ctx wrap claude: hierarchical surface could not be applied ({exc}); "
+                      "refusing to launch with the full surface (retry with --surface auto)",
+                      file=sys.stderr)
+                return 2
             launch_args = list(agent_args)
             if plan is not None:
                 settings = {**settings, **plan.settings}
@@ -670,6 +698,139 @@ def wrap_codex(workspace_root: Path, ctx_exe: str | None = None) -> int:
     # left incomplete, then returned success.  guided_setup names the reviewed
     # edit, verifies the result, and propagates a non-zero status.
     return guided_setup(ws, hosts=["codex"])
+
+
+# ------------------------------------------------------- hierarchical launch
+def hierarchical_refusal(host: str) -> str:
+    """The typed message for a host with no hierarchical mechanism."""
+    return (f"ctx wrap {host}: --surface hierarchical is not supported for {host} "
+            "(supported: claude, codex, antigravity)")
+
+
+def _hier_receipt(workspace_root: Path, host: str, hier: dict) -> None:
+    from ctx.surface_launch import WRAP_SCHEMA, write_receipt
+
+    write_receipt(workspace_root, {"schema": WRAP_SCHEMA, "host": host, "mode": "hierarchical",
+                                   "hierarchical": hier})
+
+
+def _hier_line(host: str, hier: dict) -> str:
+    return (f"ctx wrap: surface hierarchical ({host}) · skills {len(hier['skills_hidden'])} hidden"
+            f" · mcp {len(hier['mcp_hidden'])} hidden · {len(hier['residual'])} residual"
+            " · receipt .ctx-surface/wrap-receipt.json")
+
+
+def _write_private_file(path: Path, text: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def wrap_codex_hierarchical(workspace_root: Path, agent_args: list[str] | None = None,
+                            ctx_exe: str | None = None) -> int:
+    """Launch ``codex`` against an ephemeral 0700 shadow ``CODEX_HOME``:
+    ``config.toml`` copied with ``mcp_servers`` reduced to ctx and a
+    documented ``[[skills.config]] … enabled = false`` entry per discovered
+    skill; ``auth.json`` (and a global ``AGENTS.md``) symlinked, never copied;
+    no ``skills/``. The shadow is removed in ``finally``; the user's
+    CODEX_HOME is never written."""
+    from ctx.surface_launch import ShadowConfigError, plan_codex_hierarchical
+
+    codex = shutil.which("codex")
+    if codex is None:
+        print("ctx wrap codex: `codex` not found on PATH", file=sys.stderr)
+        return 127
+    exe = ctx_exe or _ctx_executable()
+    real_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        plan = plan_codex_hierarchical(workspace_root, codex_home=real_home,
+                                       env=dict(os.environ), ctx_exe=exe)
+    except ShadowConfigError as exc:
+        print(f"ctx wrap codex: refusing hierarchical launch: {exc}", file=sys.stderr)
+        return 2
+    shadow = Path(tempfile.mkdtemp(prefix="ctx-codex-home-"))
+    try:
+        os.chmod(shadow, 0o700)
+        _write_private_file(shadow / "config.toml", plan["config_text"])
+        for name in ("auth.json", "AGENTS.md"):
+            if (real_home / name).exists():
+                os.symlink(real_home / name, shadow / name)
+        hier = {k: plan[k] for k in ("skills_hidden", "mcp_hidden", "residual")}
+        _hier_receipt(workspace_root, "codex", hier)
+        print(_hier_line("codex", hier), file=sys.stderr)
+        env = {**os.environ, "CODEX_HOME": str(shadow)}
+        return _run_forwarding_signals([codex, *(agent_args or [])], cwd=workspace_root, env=env)
+    finally:
+        shutil.rmtree(shadow, ignore_errors=True)
+
+
+def _report_restores(results: list[dict]) -> bool:
+    """Print restore problems; True when every row is back."""
+    from ctx.surface_quarantine import render
+
+    bad = [r for r in results if r["status"] not in ("restored", "not-moved")]
+    if bad:
+        print("ctx wrap antigravity: restore incomplete:", file=sys.stderr)
+        for line in render(bad):
+            print(line, file=sys.stderr)
+    return not bad
+
+
+def wrap_antigravity_hierarchical(workspace_root: Path, agent_args: list[str] | None = None,
+                                  ctx_exe: str | None = None) -> int:
+    """Launch the Antigravity CLI with a hierarchical surface. It has no
+    per-session flag, so under the host's session lock ctx backs up
+    ``~/.gemini/antigravity-cli/mcp_config.json`` (reduced to ctx's server)
+    and moves non-kernel ``~/.gemini/skills/*`` into the catalog
+    (``quarantine(mode="session")``); both come back byte-exact in
+    ``finally``, and a crashed launch's rows are restored by the next one."""
+    from ctx import surface_quarantine as sq
+    from ctx.surface_launch import _skill_roots, antigravity_mcp_bytes
+
+    agy = shutil.which("agy") or shutil.which("antigravity")
+    if agy is None:
+        print("ctx wrap antigravity: `agy` not found on PATH", file=sys.stderr)
+        return 127
+    exe = ctx_exe or _ctx_executable()
+    mcp_path = Path.home() / ".gemini" / "antigravity-cli" / "mcp_config.json"
+    with sq.session("antigravity") as owned:
+        if not owned:
+            print("ctx wrap antigravity: another hierarchical antigravity session is running; "
+                  "refusing to swap its configuration", file=sys.stderr)
+            return 2
+        stale = sq.restore(host="antigravity", mode="session")
+        if stale:
+            print(f"ctx wrap antigravity: restored {len(stale)} item(s) from a crashed session",
+                  file=sys.stderr)
+            if not _report_restores(stale):
+                print("ctx wrap antigravity: resolve the above (`ctx surface restore`) before "
+                      "a hierarchical launch", file=sys.stderr)
+                return 2
+        try:
+            original = mcp_path.read_bytes() if mcp_path.is_file() else None
+            new_bytes, mcp_hidden = antigravity_mcp_bytes(original, exe)
+        except (OSError, ValueError) as exc:
+            print(f"ctx wrap antigravity: refusing hierarchical launch: {exc}", file=sys.stderr)
+            return 2
+        roots = _skill_roots(workspace_root, dict(os.environ))
+        try:
+            sq.swap_file(mcp_path, new_bytes, host="antigravity", mode="session")
+            moved = sq.quarantine([r for r in roots if r.host == "antigravity"
+                                   and r.scope == "user"], mode="session")
+            residual = [{"item": f"skill {m['name']}", "reason": m["reason"]}
+                        for m in moved if m["status"] != "moved"]
+            residual += [{"item": str(r.path), "reason": "read in place by the session; ctx "
+                                                         "moves only ~/.gemini/skills"}
+                         for r in roots if r.host in ("antigravity", "agents")
+                         and not (r.host == "antigravity" and r.scope == "user")]
+            hier = {"skills_hidden": sorted(m["name"] for m in moved if m["status"] == "moved"),
+                    "mcp_hidden": mcp_hidden, "residual": residual}
+            _hier_receipt(workspace_root, "antigravity", hier)
+            print(_hier_line("antigravity", hier), file=sys.stderr)
+            return _run_forwarding_signals([agy, *(agent_args or [])], cwd=workspace_root,
+                                           env=dict(os.environ))
+        finally:
+            _report_restores(sq.restore(host="antigravity", mode="session"))
 
 
 def _fmt_price(dollars_per_mtok: float) -> str:

@@ -426,6 +426,37 @@ def install_global(
     return lines
 
 
+#: User skill roots the hierarchical global setup empties (W1 SkillRoot hosts).
+_HIERARCHICAL_GLOBAL_HOSTS = ("antigravity", "agents")
+
+
+def quarantine_global_skills(*, home: Path | None = None, dry_run: bool = False) -> list[str]:
+    """``ctx setup --global --hierarchical``: move every non-kernel skill in
+    ``~/.gemini/skills`` and ``~/.agents/skills`` into the ctx catalog
+    (``quarantine(mode="persistent")``), where they stay reachable through
+    ``ctx skill search``. Reversible with ``ctx surface restore``."""
+    from ctx import surface_quarantine as sq
+    from ctx.surface import skill_roots
+
+    target_home = home or Path.home()
+    roots = [r for r in skill_roots(target_home, home=target_home)
+             if r.scope == "user" and r.host in _HIERARCHICAL_GLOBAL_HOSTS]
+    if dry_run:
+        names = [f"{r.host}:{d.name}" for r in roots for d in sorted(Path(r.path).iterdir())
+                 if d.is_dir() and (d / "SKILL.md").is_file() and d.name not in sq.KERNEL_SKILLS
+                 and not d.name.startswith(".")]
+        return [(f"hierarchical: would move {len(names)} skill(s) to {sq.catalog_home() / 'skills'}"
+                 + (f" ({', '.join(names)})" if names else "") + " (dry-run)")]
+    results = sq.quarantine(roots, mode="persistent")
+    moved = [r for r in results if r["status"] == "moved"]
+    lines = [(f"hierarchical: moved {len(moved)} skill(s) to {sq.catalog_home() / 'skills'} "
+              f"(kept {', '.join(sorted(sq.KERNEL_SKILLS))}); ledger {sq.ledger_path()}")]
+    lines += [line for line in sq.render([r for r in results if r["status"] != "moved"],
+                                         verb="quarantine") if "nothing to" not in line]
+    lines.append("undo: ctx surface restore")
+    return lines
+
+
 def _resolve_git_dir(workspace_root: Path) -> Path | None:
     dot_git = workspace_root / ".git"
     if dot_git.is_dir():
