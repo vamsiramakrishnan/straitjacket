@@ -378,3 +378,51 @@ def test_adversarial_answers_under_the_rewrite_with_allow_rule(mode):
         emitted = "rewrite+allow" if verdict == "allow" else "untouched"
         if _oracle(prog, perms, reaches):
             assert emitted == "untouched", (command, perms)
+
+
+@pytest.mark.parametrize("spelling,filename", [
+    ("'<'", "<"), ('">>"', ">>"), (r"\<\>", "<>"), ("'>'\">\"", ">>"),
+    ("'<<'", "<<"), ('"> &"', "> &"), (r'"a\$b"', "a$b"), (r'"a\qb"', r"a\qb"),
+])
+def test_quoted_file_operands_round_trip(tmp_path, spelling, filename):
+    # Pure extraction over synthetic filenames. No shell or file access by ctx.
+    if sys.platform != "win32":  # Windows reserves angle brackets in filenames.
+        (tmp_path / filename).touch()
+    (tmp_path / "next.txt").touch()
+    files, ok = ccperm._file_args_checked(f"cat {spelling} next.txt")
+    assert ok
+    assert files == [filename, "next.txt"]
+
+
+@pytest.mark.parametrize("segment,argv,targets", [
+    ("cat 2>log", ["cat"], ["log"]),
+    ("cat 2 > log", ["cat", "2"], ["log"]),
+    ("cat '2'>log", ["cat", "2"], ["log"]),
+    (r"cat \2>log", ["cat", "2"], ["log"]),
+    ("cat 12abc<in", ["cat", "12abc"], ["in"]),
+    ("cat a &>>'out file' 2>&1", ["cat", "a"], ["out file"]),
+    ("cat 3<>in >| '&out'", ["cat"], ["in", "&out"]),
+    ("cat 3<&0 4>&2- 5>&- >&report", ["cat"], ["report"]),
+    ("cat '' >'<'", ["cat", ""], ["<"]),
+    (r"cat name\ ", ["cat", "name "], []),
+])
+def test_redirect_operand_roles(segment, argv, targets):
+    from ctx.shsplit import split_segments
+
+    assert split_segments(segment) == [segment]
+    assert ccperm._segment_parts(segment) == (argv, targets, True)
+
+
+@pytest.mark.parametrize("segment", ["cat >", "cat > <in", "cat 'unfinished", "cat $'a'", "cat <<< data"])
+def test_unmodelled_segment_requests_review(segment):
+    assert _verdict(segment, {}) == "ask"
+
+
+@pytest.mark.parametrize("rule,expected", [("Read", "deny"), ("Edit", "ask")])
+def test_file_rule_on_quoted_redirect_target(tmp_path, rule, expected):
+    (tmp_path / "notes v2.txt").touch()
+    command = 'cat >|"notes v2.txt"'
+    rules = {"deny": [], "ask": [], "unknown": False}
+    rules[expected] = [f"{rule}(./notes v2.txt)"]
+    verdict, _ = ccperm.refusal_verdict(command, {"cwd": str(tmp_path)}, str(tmp_path), rules)
+    assert verdict == expected

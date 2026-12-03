@@ -141,26 +141,14 @@ def _param_rule(spec: str | None):
 
 
 # ---------------------------------------------------------------- the command
-def _words_checked(text: str) -> tuple[list[str], bool]:
-    try:
-        import shlex
-
-        return shlex.split(text, comments=False), True
-    except ValueError:
-        return text.split(), False
-
-
 def _words(text: str) -> list[str]:
-    return _words_checked(text)[0]
+    # Used by the host allow-rule matcher, which retains redirect operands.
+    import shlex
 
-
-def _uncomment(text: str) -> str:
     try:
-        import shlex
-
-        return " ".join(shlex.split(text, comments=True))
+        return shlex.split(text, comments=False)
     except ValueError:
-        return text.split("#", 1)[0]
+        return text.split()
 
 
 def _split_command_checked(command: str) -> tuple[list[str], bool]:
@@ -181,23 +169,69 @@ def _split_command_checked(command: str) -> tuple[list[str], bool]:
     return pieces, False
 
 
-_REDIRECT = re.compile(r"^(?:\d*>>?|\d*<|&>>?|\d*>&\d*|<<<?)(.*)$")
+# A word can concatenate ordinary, quoted and escaped fragments without a space.
+_WORD_FRAGMENT = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[^ \t\n'"\\<>&|;]+""", re.DOTALL)
+_DOUBLE_ESCAPE = re.compile(r'\\([$`"\\\n])')
 
 
-def _no_redirects(words: list[str]) -> list[str]:
-    """Words without redirection operators and their targets: the host
-    matches the command text and checks redirect targets separately."""
-    out, skip = [], False
-    for w in words:
-        if skip:
-            skip = False
+def _segment_parts(piece: str) -> tuple[list[str], list[str], bool]:
+    """Separate argv and redirect operands before removing shell quotes."""
+    from ctx.shsplit import REDIRECTION
+
+    words: list[str] = []
+    paths: list[str] = []
+    pending = ""
+    ok = True
+    i = 0
+    while i < len(piece):
+        if piece[i] in " \t\n":
+            i += 1
             continue
-        m = _REDIRECT.match(w)
-        if m:
-            skip = not m.group(1)  # `> file` (target is the next word) vs `>file`
+        redirect = REDIRECTION.match(piece, i)
+        if redirect:
+            if pending:
+                ok = False  # two operators without an intervening operand
+            pending = redirect.group()
+            i = redirect.end()
             continue
-        out.append(w)
-    return out
+
+        start = i
+        parts = []
+        while match := _WORD_FRAGMENT.match(piece, i):
+            raw = match.group()
+            if raw[0] == "'":
+                parts.append(raw[1:-1])
+            elif raw[0] == '"':
+                parts.append(_DOUBLE_ESCAPE.sub(
+                    lambda m: "" if m[1] == "\n" else m[1], raw[1:-1]))
+            elif raw[0] == "\\":
+                parts.append("" if raw[1] == "\n" else raw[1])
+            else:
+                parts.append(raw)
+                if raw.endswith("$") and piece[match.end():match.end() + 1] in ("'", '"'):
+                    ok = False  # ANSI-C and locale quoting require expansion
+            i = match.end()
+        if i == start:
+            # Keep visible words for explicit refusals, then ask on unknown syntax.
+            tail = piece[i:]
+            paths.extend(re.findall(r"[<>]\s*([^\s<>|;&]+)", tail))
+            return words + tail.split(), paths, False
+        raw_word = piece[start:i]
+        if (i < len(piece) and piece[i] in "<>" and
+                raw_word.isascii() and raw_word.isdecimal()):
+            if pending:
+                ok = False
+            continue  # only unquoted, adjacent ASCII digits designate a descriptor
+        word = "".join(parts)
+        if not pending:
+            words.append(word)
+        elif pending not in ("<<", "<<-", "<<<"):
+            # Bash also accepts >&filename. Descriptor duplication/move/close
+            # has a decimal operand, optionally ending in '-', or just '-'.
+            if pending not in ("<&", ">&") or not re.fullmatch(r"[0-9]+-?|-", word):
+                paths.append(word)
+        pending = ""
+    return words, paths, ok and not pending
 
 
 def _strip(words: list[str]) -> list[str]:
@@ -233,36 +267,32 @@ def _liberal_segments_checked(
     out: list[str] = []
     raw_segs: list[str] = []
     for piece in pieces:
-        piece = piece.strip()
         if not piece:
             continue
         raw_segs.append(piece)
         out.append(piece)
-        w_raw, w_ok = _words_checked(piece)
-        if not w_ok:
-            parse_ok = False
-        for words in (w_raw, _words(_uncomment(piece))):
-            words = _no_redirects(words)
-            if words:
-                out.append(" ".join(words))
-                stripped = _strip(words)
-                if stripped:
-                    out.append(" ".join(stripped))
-                    if "/" in stripped[0]:
-                        base = stripped[0].rsplit("/", 1)[1]
-                        if base:
-                            out.append(" ".join([base, *stripped[1:]]))
-                    prog = stripped[0].rsplit("/", 1)[-1]
-                    if prog in _SHELLS and _depth < 3:
-                        for i, w in enumerate(stripped[1:-1], 1):
-                            if w.startswith("-") and "c" in w[1:]:
-                                sub_out, sub_raw, sub_ok = _liberal_segments_checked(
-                                    stripped[i + 1], _depth + 1
-                                )
-                                out.extend(sub_out)
-                                raw_segs.extend(sub_raw)
-                                parse_ok = parse_ok and sub_ok
-                                break
+        words, _, words_ok = _segment_parts(piece)
+        parse_ok = parse_ok and words_ok
+        if words:
+            out.append(" ".join(words))
+            stripped = _strip(words)
+            if stripped:
+                out.append(" ".join(stripped))
+                if "/" in stripped[0]:
+                    base = stripped[0].rsplit("/", 1)[1]
+                    if base:
+                        out.append(" ".join([base, *stripped[1:]]))
+                prog = stripped[0].rsplit("/", 1)[-1]
+                if prog in _SHELLS and _depth < 3:
+                    for i, w in enumerate(stripped[1:-1], 1):
+                        if w.startswith("-") and "c" in w[1:]:
+                            sub_out, sub_raw, sub_ok = _liberal_segments_checked(
+                                stripped[i + 1], _depth + 1
+                            )
+                            out.extend(sub_out)
+                            raw_segs.extend(sub_raw)
+                            parse_ok = parse_ok and sub_ok
+                            break
     out.append(command.strip())
     return out, raw_segs, parse_ok
 
@@ -570,58 +600,9 @@ def _rule_hits(rule: str, segments: list[str], file_args: list[str], tool_input:
     return False
 
 
-_REDIR_FILE_OPS = frozenset({"<", ">", ">>", "<>", ">|", "&>", "&>>"})
-_REDIR_FD_OPS = frozenset({">&", "<&"})
-_REDIR_DATA_OPS = frozenset({"<<", "<<-", "<<<"})
-
-
 def _extract_segment_files(piece: str) -> tuple[list[str], bool]:
-    """Quote-aware extraction of file arguments and redirection targets from
-    one shell simple command. Returns ``(paths, parse_ok)``."""
-    import shlex
-
-    out: list[str] = []
-    cmd_words: list[str] = []
-    try:
-        lx = shlex.shlex(piece, posix=True, punctuation_chars="<>")
-        lx.whitespace_split = True
-        lx.commenters = ""
-        tokens = list(lx)
-        parse_ok = True
-    except ValueError:
-        tokens = piece.split()
-        parse_ok = False
-
-    if parse_ok:
-        i = 0
-        n = len(tokens)
-        while i < n:
-            tok = tokens[i]
-            if tok.isdigit() and i + 1 < n and tokens[i + 1] in (
-                _REDIR_FILE_OPS | _REDIR_FD_OPS
-            ):
-                i += 1
-                continue
-            if tok in _REDIR_DATA_OPS:
-                i += 2
-                continue
-            if tok in _REDIR_FD_OPS:
-                i += 2
-                continue
-            if tok in _REDIR_FILE_OPS:
-                if i + 1 < n:
-                    target = tokens[i + 1]
-                    if not target.startswith("&"):
-                        out.append(target)
-                i += 2
-                continue
-            cmd_words.append(tok)
-            i += 1
-    else:
-        cmd_words = _no_redirects(tokens)
-        for m in re.finditer(r"[<>]\s*([^\s<>|;&]+)", piece):
-            out.append(m.group(1))
-
+    """Collect redirect targets and file-command operands from a simple command."""
+    cmd_words, out, parse_ok = _segment_parts(piece)
     words = _strip(cmd_words)
     if words and os.path.basename(words[0]) in _FILE_COMMANDS:
         for w in words[1:]:
@@ -638,7 +619,7 @@ def _file_args_checked(command: str) -> tuple[list[str], bool]:
     pieces, parse_ok = _split_command_checked(command)
     out: list[str] = []
     for piece in pieces:
-        seg_files, seg_ok = _extract_segment_files(piece.strip())
+        seg_files, seg_ok = _extract_segment_files(piece)
         out.extend(seg_files)
         parse_ok = parse_ok and seg_ok
     return out, parse_ok

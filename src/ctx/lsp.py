@@ -30,15 +30,18 @@ from __future__ import annotations
 
 from ctx.textutil import clip_redacting  # redaction-aware clips
 import difflib
+import io
 import json
 import hashlib
 import re
+import selectors
 import signal
 import os
 import shutil
 import subprocess
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -285,6 +288,28 @@ def apply_incremental_changes(text: str, changes: list[dict[str, Any]]) -> str:
     return current
 
 
+class _ServerOutput(io.RawIOBase):
+    """A pipe read that close() can interrupt even if another group holds stdout."""
+
+    def __init__(self, stdout, cancel, selector):
+        self.stdout = stdout
+        self.cancel = cancel
+        self.selector = selector
+        selector.register(stdout, selectors.EVENT_READ)
+        selector.register(cancel, selectors.EVENT_READ)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        while True:
+            ready = self.selector.select()
+            if any(key.fileobj is self.cancel for key, _ in ready):
+                return 0
+            if ready:
+                return os.readv(self.stdout.fileno(), [buffer])
+
+
 class Client:
     """One serialized language-server session, with versioned open documents."""
 
@@ -293,6 +318,9 @@ class Client:
         self.root = Path(root).resolve()
         self.timeout = timeout
         self._proc: subprocess.Popen | None = None
+        self._group_pid: int | None = None
+        self._cancel_write = None
+        self._close_lock = threading.Lock()
         self._seq = 0
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -319,11 +347,22 @@ class Client:
             )
         except OSError as exc:
             raise LspError(f"cannot start {self.argv[0]}: {exc}") from None
-        self._reader = threading.Thread(target=self._read_loop, daemon=True)
-        self._reader.start()
+        cancel_read = None
         try:
+            if os.name == "posix":
+                self._group_pid = self._proc.pid
+                read_fd, write_fd = os.pipe()
+                cancel_read = os.fdopen(read_fd, "rb", buffering=0)
+                self._cancel_write = os.fdopen(write_fd, "wb", buffering=0)
+                os.set_blocking(self._proc.stdin.fileno(), False)
+            reader = threading.Thread(
+                target=self._read_loop, args=(self._proc, cancel_read), daemon=True)
+            reader.start()
+            self._reader = reader
             return self._initialize()
         except BaseException:
+            if self._reader is None and cancel_read is not None:
+                cancel_read.close()
             self.close()
             raise
 
@@ -378,76 +417,126 @@ class Client:
 
     def __exit__(self, *exc: object) -> None:
         try:
-            if self._proc and self._proc.poll() is None:
-                try:
+            if self._proc and not self._dead.is_set():
+                with suppress(LspError):
                     self.request("shutdown", None, timeout=3.0)
-                except LspError:
-                    pass
-                self.notify("exit", None)
+                with suppress(LspError):
+                    self._send({"jsonrpc": "2.0", "method": "exit", "params": None}, timeout=3.0)
         finally:
             self.close()
 
+    def _stop_process(self, p) -> None:
+        if self._group_pid == p.pid and p.returncode is None:
+            # Never reap this private session's leader until the last group
+            # signal. Its waitable PID pins the PGID after the launcher exits.
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+                    break  # an external reaper could release the PID
+                try:
+                    if hasattr(os, "waitid"):
+                        os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    os.killpg(p.pid, sig)
+                except OSError:
+                    break
+                if sig == signal.SIGTERM:
+                    self._dead.wait(2)
+            p.wait(timeout=2)
+        elif p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=2)
+
     def close(self) -> None:
-        p = self._proc
-        if p is None:
-            return
-        try:
-            if p.poll() is None:
-                try:
-                    if os.name == 'posix':
-                        os.killpg(p.pid, signal.SIGTERM)
-                    else:
-                        p.terminate()
-                except OSError:
-                    pass
-                try:
-                    p.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    if p.poll() is None:
-                        try:
-                            if os.name == 'posix':
-                                os.killpg(p.pid, signal.SIGKILL)
-                            else:
-                                p.kill()
-                        except OSError:
-                            pass
-                        try:
-                            p.wait(timeout=2)
-                        except (OSError, subprocess.TimeoutExpired):
-                            pass
-                except OSError:
-                    pass
-            if os.name == 'posix' and p.poll() is None:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-        finally:
-            self._dead.set()
-            for stream in (p.stdin, p.stdout, p.stderr):
-                if stream:
+        with self._close_lock:
+            p = self._proc
+            if p is None:
+                return
+            try:
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    self._stop_process(p)
+            finally:
+                self._proc = None
+                self._group_pid = None
+                self._dead.set()
+                if self._cancel_write is not None:
+                    self._cancel_write.close()
+                    self._cancel_write = None
+                if self._reader is not None:
+                    self._reader.join(timeout=1)
+                elif p.stdout:
+                    with suppress(OSError, ValueError):
+                        p.stdout.close()  # no reader took ownership
+                if p.stderr:
+                    with suppress(OSError, ValueError):
+                        p.stderr.close()
+                # A concurrent sender closes its own stream on seeing _dead.
+                if self._lock.acquire(blocking=False):
                     try:
-                        stream.close()
-                    except (OSError, ValueError):
-                        pass
-            self._proc = None
+                        if p.stdin:
+                            with suppress(OSError, ValueError):
+                                p.stdin.close()
+                    finally:
+                        self._lock.release()
 
     # ------------------------------------------------------------- framing
-    def _send(self, payload: dict[str, Any]) -> None:
-        if self._proc is None or self._proc.stdin is None or self._proc.poll() is not None:
+    def _send(self, payload: dict[str, Any], *, timeout: float | None = None) -> None:
+        p = self._proc
+        if p is None or p.stdin is None or self._dead.is_set():
             raise LspError(f"{self.argv[0]} is not running")
         body = json.dumps(payload).encode("utf-8")
-        with self._lock:
-            try:
-                self._proc.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
-                self._proc.stdin.flush()
-            except (OSError, ValueError) as exc:
-                raise LspError(f"{self.argv[0]} closed its stdin: {exc}") from None
+        frame = b"Content-Length: %d\r\n\r\n" % len(body) + body
+        budget = max(0.0, self.timeout if timeout is None else timeout)
+        deadline = time.monotonic() + budget
+        if not self._lock.acquire(timeout=budget):
+            raise LspError("language server stdin is busy")
+        try:
+            if os.name != "posix":
+                p.stdin.write(frame)
+                p.stdin.flush()
+                return
+            # A server or inherited pipe can stop draining stdin at any time,
+            # including between shutdown and exit. Bound writes as well as replies.
+            remaining = memoryview(frame)
+            with selectors.DefaultSelector() as sel:
+                sel.register(p.stdin, selectors.EVENT_WRITE)
+                while remaining:
+                    wait = deadline - time.monotonic()
+                    if self._dead.is_set() or wait <= 0:
+                        if len(remaining) < len(frame):
+                            self._dead.set()  # a partial frame cannot be retried
+                        raise LspError("language server stdin is blocked")
+                    if not sel.select(min(wait, 0.1)):
+                        continue
+                    try:
+                        sent = os.write(p.stdin.fileno(), remaining)
+                    except BlockingIOError:
+                        continue
+                    remaining = remaining[sent:]
+        except (OSError, ValueError) as exc:
+            raise LspError(f"{self.argv[0]} closed its stdin: {exc}") from None
+        finally:
+            if self._dead.is_set():
+                with suppress(OSError, ValueError):
+                    p.stdin.close()
+            self._lock.release()
 
-    def _read_loop(self) -> None:
-        proc = self._proc
-        assert proc is not None and proc.stdout is not None
-        out = proc.stdout
+    def _read_loop(self, proc, cancel) -> None:
+        assert proc.stdout is not None
+        try:
+            with proc.stdout as stdout:
+                if cancel is None:
+                    self._read_messages(stdout)
+                else:
+                    with cancel, selectors.DefaultSelector() as selector:
+                        with io.BufferedReader(_ServerOutput(stdout, cancel, selector)) as out:
+                            self._read_messages(out)
+        finally:
+            self._dead.set()
+
+    def _read_messages(self, out) -> None:
         try:
             while True:
                 length = None
@@ -507,8 +596,6 @@ class Client:
                     self._send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
         except Exception:
             pass
-        finally:
-            self._dead.set()
 
     def notify(self, method: str, params: Any) -> None:
         self._send({"jsonrpc": "2.0", "method": method, "params": params})
@@ -516,9 +603,9 @@ class Client:
     def request(self, method: str, params: Any, *, timeout: float | None = None) -> Any:
         self._seq += 1
         rid = self._seq
-        self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
         budget = float(explicit(timeout, self.timeout))  # type: ignore[arg-type]
         deadline = time.monotonic() + budget
+        self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}, timeout=budget)
         while time.monotonic() < deadline:
             msg = self._responses.pop(rid, None)
             if msg is not None:
