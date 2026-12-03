@@ -26,6 +26,9 @@ _LEAD = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!", "t
 _CLOSE = frozenset({"fi", "done", "esac", "}", "then", "else", "do"})
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
 _ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=")
+# Longest operator first. Both segmentation and permission matching consume
+# these from the original text, outside quotes and escapes.
+REDIRECTION = re.compile(r"&>>?|<<<|<<-?|<>|<&|<|>>|>\||>&|>")
 MAX_DEPTH = 4
 
 
@@ -174,7 +177,10 @@ class _Splitter:
         i, n = 0, len(cmd)
 
         def flush() -> None:
-            text = "".join(cur).strip()
+            # Escaped blanks are stored as a whole fragment (backslash + blank).
+            while cur and cur[-1] in (" ", "\t"):
+                cur.pop()
+            text = "".join(cur).lstrip(" \t")
             cur.clear()
             if text:
                 self.segments.append(text)
@@ -276,17 +282,6 @@ class _Splitter:
                 i += 1
                 word_start = True
                 continue
-            if c == "&":
-                # `&>file`, `>&2`, `2>&1` are redirections, not a background job.
-                if cmd.startswith("&>", i) or (i > 0 and cmd[i - 1] in "<>"):
-                    cur.append(c)
-                    i += 1
-                    word_start = False
-                    continue
-                flush()
-                i += 1
-                word_start = True
-                continue
             if cmd.startswith("$((", i):
                 close = _match_close(cmd, i + 1)
                 cur.append(cmd[i:close + 1])
@@ -367,6 +362,20 @@ class _Splitter:
                 i = j + m.end()
                 word_start = False
                 continue
+            if c in "<>&":
+                redirect = REDIRECTION.match(cmd, i)
+                if redirect:
+                    if redirect.group() == "<<<":
+                        # A here-string can itself be a shell program.
+                        raise _Unsplittable("here-string")
+                    cur.append(redirect.group())
+                    i = redirect.end()
+                    word_start = True
+                    continue
+                flush()  # a bare ampersand backgrounds the preceding command
+                i += 1
+                word_start = True
+                continue
             cur.append(c)
             word_start = c in " \t"
             i += 1
@@ -386,7 +395,7 @@ def _tidy(segment: str) -> str | None:
         return None  # a loop header's words are data; its substitutions were split out
     if words[0] in ("case", "coproc"):
         raise _Unsplittable(words[0])
-    return segment[segment.index(words[0]):].strip()
+    return segment[segment.index(words[0]):]
 
 
 def split_segments(command: str) -> list[str] | None:

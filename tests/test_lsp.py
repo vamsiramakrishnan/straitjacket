@@ -144,3 +144,94 @@ def test_refs_ladder_falls_through_when_the_tier_is_off(fake_registry, state_hom
     rc = cli_main(["--workspace", str(ws), "refs", "hello"])
     out = capsys.readouterr().out
     assert rc == 0 and "engine lsp" not in out.splitlines()[0]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups and flock")
+@pytest.mark.parametrize("launcher,detached", [
+    ("exit", False), ("wait", False), ("exit", True), ("reaped", False), ("denied", False),
+])
+def test_close_with_inherited_stdout(tmp_path, monkeypatch, launcher, detached):
+    import fcntl
+    import os
+    import time
+
+    from ctx.lsp import Client
+
+    # The child holds a file lock while live, ignores TERM, and inherits stdout.
+    # A release file and independent lifetime cap also clean it up on failure.
+    child = """
+import fcntl, pathlib, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open('live', 'w') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    pathlib.Path('ready').touch()
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline and not pathlib.Path('release').exists():
+        time.sleep(.01)
+"""
+    launch = (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session={detached})\n"
+        + ("time.sleep(10)\n" if launcher == "wait" else "")
+    )
+    client = Client([sys.executable, "-c", launch], tmp_path)
+    monkeypatch.setattr(client, "_initialize", lambda: client)
+    client.__enter__()
+    proc = client._proc
+    try:
+        deadline = time.monotonic() + 4
+        while not (tmp_path / "ready").exists():
+            assert time.monotonic() < deadline, "child did not acquire its lock"
+            time.sleep(.01)
+        if launcher == "reaped":
+            proc.wait(timeout=2)
+            monkeypatch.setattr(os, "killpg", lambda *_: pytest.fail("reused an unowned PGID"))
+        elif launcher == "denied":
+            def deny_signal(*_):
+                raise PermissionError("fixture")
+            monkeypatch.setattr(os, "killpg", deny_signal)
+        elif launcher == "exit" and hasattr(os, "waitid"):
+            while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+                assert time.monotonic() < deadline, "launcher did not exit"
+                time.sleep(.01)
+        started = time.monotonic()
+        client.close()
+        assert time.monotonic() - started < 5, "close waited for the child's lifetime cap"
+        assert not client._reader.is_alive()
+        assert proc.returncode is not None and proc.stdin.closed and proc.stdout.closed
+        with (tmp_path / "live").open() as lock:
+            if detached or launcher in ("reaped", "denied"):
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                # Delivery of SIGKILL can precede the child's final fd release.
+                deadline = time.monotonic() + 1
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        assert time.monotonic() < deadline, "group member survived close"
+                        time.sleep(.01)
+    finally:
+        (tmp_path / "release").touch()
+        client.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX nonblocking pipes")
+def test_request_deadline_includes_blocked_stdin(tmp_path, monkeypatch):
+    import time
+
+    from ctx.lsp import Client, LspError
+
+    client = Client([sys.executable, "-c", "import time; time.sleep(8)"], tmp_path)
+    monkeypatch.setattr(client, "_initialize", lambda: client)
+    client.__enter__()
+    try:
+        start = time.monotonic()
+        with pytest.raises(LspError, match="stdin is blocked"):
+            client.request("fixture", {"data": "x" * (2 * 1024 * 1024)}, timeout=.2)
+        assert time.monotonic() - start < 2
+        assert client._dead.is_set()  # the incomplete frame made the stream unusable
+    finally:
+        client.close()
