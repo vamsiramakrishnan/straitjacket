@@ -172,7 +172,7 @@ with open('live', 'w') as lock:
     launch = (
         "import subprocess, sys, time\n"
         f"subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session={detached})\n"
-        + ("time.sleep(10)\n" if launcher == "wait" else "")
+        + ("time.sleep(10)\n" if launcher in ("wait", "denied") else "")
     )
     client = Client([sys.executable, "-c", launch], tmp_path)
     monkeypatch.setattr(client, "_initialize", lambda: client)
@@ -216,6 +216,37 @@ with open('live', 'w') as lock:
     finally:
         (tmp_path / "release").touch()
         client.close()
+        proc.kill()
+        proc.wait(timeout=2)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX child signals")
+@pytest.mark.parametrize("term_handler, exit_signal", [("SIG_DFL", "SIGTERM"), ("SIG_IGN", "SIGKILL")])
+def test_close_with_custom_sigchld_reaps_direct_child(tmp_path, monkeypatch, term_handler, exit_signal):
+    import os
+    import signal
+
+    from ctx.lsp import Client
+
+    # Initialization replies only after the server has installed its TERM disposition.
+    server = (
+        "import runpy, signal, sys\n"
+        f"signal.signal(signal.SIGTERM, signal.{term_handler})\n"
+        "runpy.run_path(sys.argv[1], run_name='__main__')"
+    )
+    with Client([sys.executable, "-c", server, str(FAKE)], tmp_path) as client:
+        proc = client._proc
+        monkeypatch.setattr(os, "killpg", lambda *_: pytest.fail("signaled an unowned group"))
+        previous = signal.signal(signal.SIGCHLD, lambda *_: None)
+        try:
+            client.close()
+            assert proc.returncode == -getattr(signal, exit_signal)
+            assert not client._reader.is_alive()
+            assert proc.stdin.closed and proc.stdout.closed
+        finally:
+            signal.signal(signal.SIGCHLD, previous)
+            proc.kill()
+            proc.wait(timeout=2)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX nonblocking pipes")
