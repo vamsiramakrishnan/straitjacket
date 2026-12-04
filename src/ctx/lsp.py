@@ -440,8 +440,12 @@ class Client:
                     break
                 if sig == signal.SIGTERM:
                     self._dead.wait(2)
-            p.wait(timeout=2)
-        elif p.poll() is None:
+            else:
+                p.wait(timeout=2)
+                return
+
+        # No more group signals: poll may now reap the leader.
+        if p.poll() is None:
             p.terminate()
             try:
                 p.wait(timeout=2)

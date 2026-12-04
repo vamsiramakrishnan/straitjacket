@@ -25,7 +25,7 @@ from ctx.workspace import resolve_workspace
 
 
 def test_version_and_pyproject_extras():
-    assert ctx.__version__ == "1.2.1"
+    assert ctx.__version__ == "1.2.2"
     pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
     data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
     extras = data["project"]["optional-dependencies"]

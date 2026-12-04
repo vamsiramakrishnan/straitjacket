@@ -6,6 +6,11 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-05
+
+- Language-server shutdown now terminates and reaps the direct child when the host installs a custom `SIGCHLD` handler or process-group signaling fails. A child that ignores TERM receives KILL after two seconds.
+- Language-server shutdown also handles launchers whose descendants keep stdout open. Shell permission checks preserve quoted file operands when parsing redirections.
+
 ## [1.2.1] - 2026-12-02
 
 - **Redaction-safe text clipping** (`src/ctx/anvil_bridge.py`, `src/ctx/mcp_sdk.py`, `src/ctx/skill_catalog.py`):
