@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 
-from ctx.digest.base import DigestContext, Profile, StreamView, from_intake
+from ctx.digest.base import DigestContext, Profile, StreamView, from_intake, result_status
 from ctx.textutil import EVIDENCE_LINE_CHARS, clip_redacting, fmt_int
 
 # Deterministic salience: error-ish lines first, then head/tail anchors.
@@ -182,11 +182,7 @@ class TextProfile(Profile):
                         slim.extend(view.text_lines)
                 return "\n".join(slim)
             r = ctx.manifest["result"]
-            status = (
-                f"exit {r['exitCode']}" if r["exitCode"] is not None else f"signal {r['signal']}"
-            )
-            if r["timedOut"]:
-                status += " · timed out"
+            status = result_status(r)
             # Provenance must pay for itself. The command echo is the model's
             # own input coming back — free when it annotates a large capture,
             # pure overhead when the output is a line or two. Measured before
