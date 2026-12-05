@@ -264,17 +264,24 @@ def test_large_output_is_returned_in_full(tmp_path):
 #: Sites deliberately left on bare git. Empty: every sidecar git goes through
 #: safegit. Add an entry only with a comment saying why it is user-requested.
 _STATIC_ALLOWLIST: dict[str, str] = {}
-_SPAWNERS = {"run", "Popen", "check_output", "check_call", "call", "CommandWorker"}
 
 
-def _first_argv_is_git(call: ast.Call) -> bool:
-    if not call.args:
-        return False
-    first = call.args[0]
-    if isinstance(first, (ast.List, ast.Tuple)) and first.elts:
-        head = first.elts[0]
-        return isinstance(head, ast.Constant) and head.value == "git"
-    return False
+def _is_git_argv_literal(node: ast.AST) -> bool:
+    return (
+        isinstance(node, (ast.List, ast.Tuple))
+        and bool(node.elts)
+        and isinstance(node.elts[0], ast.Constant)
+        and node.elts[0].value == "git"
+    )
+
+
+def _bare_git_sites(tree: ast.AST) -> list[int]:
+    """Lines of any list/tuple literal whose first element is the string "git".
+
+    Scanning the literal itself, not only call arguments, also catches the
+    ``argv = ["git", ...]; subprocess.run(argv)`` shape, which a call-argument
+    check misses. Docstrings and classifier strings are not list literals."""
+    return sorted(n.lineno for n in ast.walk(tree) if _is_git_argv_literal(n))
 
 
 def test_no_bare_git_subprocess_outside_safegit():
@@ -284,16 +291,17 @@ def test_no_bare_git_subprocess_outside_safegit():
         if rel == "safegit.py":
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not _first_argv_is_git(node):
-                continue
-            fn = node.func
-            name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
-            if name in _SPAWNERS:
-                offenders.append(f"{rel}:{node.lineno}")
+        offenders.extend(f"{rel}:{line}" for line in _bare_git_sites(tree))
     unexpected = [o for o in offenders if o.split(":")[0] not in _STATIC_ALLOWLIST]
-    assert not unexpected, f"bare git subprocess calls (route through ctx.safegit): {unexpected}"
+    assert not unexpected, f"bare git argv literals (route through ctx.safegit): {unexpected}"
     assert set(_STATIC_ALLOWLIST) <= {o.split(":")[0] for o in offenders}, "stale allowlist entry"
+
+
+def test_static_gate_catches_variable_argv_shape():
+    # The shape pack.py used before migration; the gate must see it.
+    src = "import subprocess\ndef f(root):\n    argv = ['git', 'log']\n    subprocess.run(argv)\n"
+    assert _bare_git_sites(ast.parse(src)) == [3]
+    assert _bare_git_sites(ast.parse("x = ['echo', 'git']\nclassify = ('git', )\n")) == [2]
 
 
 def test_hook_does_not_import_safegit():
@@ -313,4 +321,4 @@ def test_doctor_reports_git_hardening(tmp_path, monkeypatch):
     monkeypatch.setenv("CTX_GIT", str(tmp_path / "nonexistent"))
     rows = {name: (ok, detail) for name, ok, detail in doctor_checks(ws)}
     ok, detail = rows["git hardening"]
-    assert not ok and "git_missing" in detail
+    assert not ok and detail == "refused: git_missing"

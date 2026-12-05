@@ -22,7 +22,8 @@ def _git(root, *args, input=None):
     if isinstance(out, safegit.Refusal):
         raise CollabError(f'git refused: {out.reason}')
     if out.returncode != 0:
-        raise subprocess.CalledProcessError(out.returncode, ['git', *args], out.stdout, out.stderr)
+        cmd = [safegit.git_exe() or 'git', *args]
+        raise subprocess.CalledProcessError(out.returncode, cmd, out.stdout, out.stderr)
     return out.stdout
 
 
