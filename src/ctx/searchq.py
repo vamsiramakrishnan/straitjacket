@@ -148,8 +148,17 @@ def parse(tokens: list[str]) -> Query:
         elif key == "author":
             q.author = val
         elif key == "rev":
+            _check_rev(val)
             q.rev = val
     return q
+
+
+def _check_rev(rev: str) -> None:
+    """``rev:`` lands in ``git log``'s argv before the ``--`` separator, so a
+    leading dash would be an option (``--output=<file>`` writes a file). Refuse
+    it by name; a real revision never starts with ``-``."""
+    if rev.startswith("-"):
+        raise QueryError(f"rev: takes a revision, not an option ({rev!r} starts with '-')")
 
 
 # ------------------------------------------------------------- path filters
@@ -241,6 +250,7 @@ def history(ws: Workspace, q: Query, *, max_count: int = HISTORY_MAX) -> list[Co
     if q.author:
         argv += ["--author", q.author]
     if q.rev:
+        _check_rev(q.rev)  # Query may be built without parse()
         argv.append(q.rev)
     paths = [f for f in q.files if not any(ch in f for ch in "*?[")]
     if paths or q.langs:
