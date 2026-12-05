@@ -99,6 +99,35 @@ def test_a_must_bullet_without_an_id_fails(root):
     assert len(failures) == 1 and "without an [A-XXX-n] id" in failures[0]
 
 
+@pytest.mark.parametrize("bullet", [
+    "* [A-ONE-3] MUST use a star marker.",
+    "+ [A-ONE-3] MUST use a plus marker.",
+    "- [A-ONE-3]  MUST have two spaces.",
+    "  - [A-ONE-3] MUST be an indented sub-bullet.",
+    "\t- [A-ONE-3] MUST be a tab-indented sub-bullet.",
+    "- [A-ONE-3] The runtime MUST not lead with the keyword.",
+    "- **MUST** be bold.",
+    "- MUST be unnumbered.",
+])
+def test_off_format_must_bullets_are_flagged(root, bullet):
+    _write(root, "spec/ACCEPTANCE.md", ACCEPTANCE.replace("## Quality", bullet + "\n\n## Quality"))
+    failures = facts.acceptance_failures(root)
+    assert any("without an [A-XXX-n] id" in f and "strict" in f for f in failures), failures
+
+
+def test_an_acceptance_file_with_no_must_ids_fails(root):
+    _write(root, "spec/ACCEPTANCE.md", "# Acceptance\n\nNo bullets here.\n")
+    _set_map(root, {"tests": {}, "gaps": {}})
+    failures = facts.acceptance_failures(root)
+    assert any("no `- [A-XXX-n] MUST` ids found" in f for f in failures), failures
+
+
+def test_prose_lines_mentioning_must_are_not_bullets(root):
+    _write(root, "spec/ACCEPTANCE.md", ACCEPTANCE.replace(
+        "## Quality", "A paragraph where the release MUST be green.\n\n## Quality"))
+    assert facts.acceptance_failures(root) == []
+
+
 def test_a_duplicate_id_fails(root):
     _write(root, "spec/ACCEPTANCE.md", ACCEPTANCE.replace("A-ONE-2", "A-ONE-1"))
     failures = facts.acceptance_failures(root)

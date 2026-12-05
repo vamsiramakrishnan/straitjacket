@@ -121,8 +121,10 @@ def test_nodes(root: Path) -> set[str]:
     return {f"{rel}::{suffix}" for rel, suffix in _test_defs(root)}
 
 
-_MUST_BULLET = re.compile(r"^- MUST\b", re.MULTILINE)
-_ID_BULLET = re.compile(r"^- \[(A-[A-Z]+-\d+)\] MUST\b", re.MULTILINE)
+# Any list item (marker -, * or +, any indentation) that carries the word MUST.
+_MUST_ITEM = re.compile(r"^\s*[-*+]\s.*\bMUST\b")
+# The one shape the spec documents: `- [A-XXX-n] MUST`, flush left, single spaces.
+_ID_BULLET = re.compile(r"^- \[(A-[A-Z]+-\d+)\] MUST\b")
 _NODE_ID = re.compile(r"^tests/[\w./-]+\.py::(?:Test\w*::)?test_\w+$")
 
 
@@ -134,12 +136,21 @@ def acceptance_ids(root: Path) -> tuple[list[str], list[str]]:
     ambiguous.
     """
     text = _read(root, "spec/ACCEPTANCE.md")
-    ids = _ID_BULLET.findall(text)
-    problems = [
-        f"spec/ACCEPTANCE.md: MUST bullet without an [A-XXX-n] id: {line.strip()[:80]!r}"
-        for line in text.splitlines()
-        if _MUST_BULLET.match(line)
-    ]
+    ids: list[str] = []
+    problems: list[str] = []
+    for line in text.splitlines():
+        if not _MUST_ITEM.match(line):
+            continue
+        strict = _ID_BULLET.match(line)
+        if strict:
+            ids.append(strict.group(1))
+        else:
+            problems.append(
+                "spec/ACCEPTANCE.md: MUST bullet without an [A-XXX-n] id in the strict `- [A-XXX-n] MUST` form: "
+                f"{line.strip()[:80]!r}"
+            )
+    if not ids:
+        problems.append("spec/ACCEPTANCE.md: no `- [A-XXX-n] MUST` ids found; the gate would pass vacuously.")
     for dup in sorted({i for i in ids if ids.count(i) > 1}):
         problems.append(f"spec/ACCEPTANCE.md: id {dup} is used by more than one MUST bullet.")
     return ids, problems

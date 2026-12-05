@@ -82,7 +82,9 @@ The one custom marker is `sj_canary` — the Tier-0 evidence-channel conformance
 tests. Run them as a fast PR gate with `python -m pytest -m sj_canary`; CI runs
 exactly that in the `canary` job (`tier-0 canary (py3.11, minimal)`, builtin
 engines, no ripgrep/ctags/extras), in parallel with the full matrix so a Tier-0
-regression is named in under a minute.
+regression is named early. (Measured on the builtin engines, the 11-file set takes
+about 2.5 minutes serially; it is a fast gate, not a sub-minute one. Store, jobs
+and secrets/redaction tests are not in it and run in the full matrix.)
 
 ### Tier-0 canary set
 
