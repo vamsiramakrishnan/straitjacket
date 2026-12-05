@@ -275,6 +275,11 @@ def _is_git_argv_literal(node: ast.AST) -> bool:
     )
 
 
+def _bare_git_sites_in_source(source: str) -> list[int]:
+    """Same check over source text, so the gate itself is unit-testable."""
+    return _bare_git_sites(ast.parse(source))
+
+
 def _bare_git_sites(tree: ast.AST) -> list[int]:
     """Lines of any list/tuple literal whose first element is the string "git".
 
@@ -302,6 +307,27 @@ def test_static_gate_catches_variable_argv_shape():
     src = "import subprocess\ndef f(root):\n    argv = ['git', 'log']\n    subprocess.run(argv)\n"
     assert _bare_git_sites(ast.parse(src)) == [3]
     assert _bare_git_sites(ast.parse("x = ['echo', 'git']\nclassify = ('git', )\n")) == [2]
+
+
+def test_static_gate_flags_argv_variable_passed_to_subprocess():
+    for call in ("run(argv)", "Popen(argv, cwd=root)", "check_output(args=argv)", "call(argv)", "check_call(argv)"):
+        src = f"import subprocess\ndef f(root):\n    argv = ('git', 'log')\n    subprocess.{call}\n"
+        assert _bare_git_sites_in_source(src) == [3], call
+    module_level = "import subprocess\nargv = ['git', 'status']\nsubprocess.run(argv)\n"
+    assert _bare_git_sites_in_source(module_level) == [2]
+
+
+def test_static_gate_accepts_safegit_usage():
+    src = (
+        "import subprocess\n"
+        "from ctx import safegit\n"
+        "def f(root):\n"
+        "    out = safegit.run(root, 'log', '-1')\n"
+        "    argv = ['echo', 'git']\n"
+        "    subprocess.run(argv)\n"
+        "    return out\n"
+    )
+    assert _bare_git_sites_in_source(src) == []
 
 
 def test_hook_does_not_import_safegit():

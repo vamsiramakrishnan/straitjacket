@@ -1230,6 +1230,37 @@ def _blob_intact(path: Path, sha: str, raw_bytes: bytes) -> bool:
         return False
 
 
+_LOOSE_DIRS_REPORTED: set[str] = set()
+
+
+def _tighten_elided_dir(elided_dir: Path, stats: dict[str, int] | None) -> None:
+    """Keep a pre-existing ``elided/`` owner-only. A directory made by an older
+    version is 0755; a 0700 directory already protects every blob inside it.
+    A failed chmod (not the owner, read-only fs) is never fatal and never
+    silent: it is counted in ``stats['elided_dir_loose']`` (RescueState turns
+    that into a named degradation) and reported once per directory on stderr."""
+    if os.name != "posix":
+        return
+    try:
+        mode = elided_dir.stat().st_mode & 0o777
+    except OSError:
+        return  # absent yet: mkdir below creates it 0700
+    if not mode & 0o077:
+        return
+    try:
+        os.chmod(elided_dir, 0o700)
+    except OSError as exc:
+        _bump(stats, "elided_dir_loose")
+        key = str(elided_dir)
+        if key not in _LOOSE_DIRS_REPORTED:
+            _LOOSE_DIRS_REPORTED.add(key)
+            print(
+                f"ctx rescue: elided_dir_permissions ({elided_dir} is {mode:04o} and could not be "
+                f"tightened to 0700: {exc})",
+                file=sys.stderr,
+            )
+
+
 def _write_blob_atomic(elided_dir: Path, path: Path, sha: str, raw_bytes: bytes) -> None:
     # Owner-only regardless of umask: elided bytes are verbatim transcript
     # content and may carry secrets (elision does not redact).
@@ -1274,6 +1305,7 @@ def _persist_elided_bytes(
     A failing ``store`` is not fatal because the file copy is still lossless,
     but it is counted in ``stats['store_errors']`` instead of vanishing."""
     path = elided_dir / f"{sha}.{ext}"
+    _tighten_elided_dir(elided_dir, stats)
     if not _blob_intact(path, sha, raw_bytes):  # persist BEFORE replacing
         _write_blob_atomic(elided_dir, path, sha, raw_bytes)
     if store is not None:
@@ -1799,6 +1831,11 @@ class RescueState:
                         owned_store.close()
                     except Exception:
                         pass
+            if stats.get("elided_dir_loose"):
+                self._degrade(
+                    "elided_dir_permissions",
+                    "elided/ is group/other accessible and could not be tightened to 0700",
+                )
             if n == 0:
                 return body, 0
             doc["messages"] = new_messages

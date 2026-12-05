@@ -423,14 +423,22 @@ def _is_scannable_rel(rel: str) -> bool:
     return suffix in _SCANNABLE_EXTS
 
 
-def _raw_repo_candidates(ws: Workspace) -> list[str]:
+def _raw_repo_candidates(ws: Workspace) -> tuple[list[str], str | None]:
     """Enumerate candidate relative paths respecting `.gitignore` when git is
-    available, without prematurely hiding `.env.example`/`.sample`/`.template`."""
+    available, without prematurely hiding `.env.example`/`.sample`/`.template`.
+
+    Returns ``(rels, degraded)``. ``degraded`` is None unless git was expected
+    (a git workspace that respects .gitignore) but refused or failed, in which
+    case it names why (a ``safegit`` refusal reason, or ``git_failed`` for a
+    nonzero exit) and the listing came from a directory walk instead."""
     rels: list[str] = []
+    degraded: str | None = None
     follow = ws.config.workspace.follow_symlinks
     if ws.git is not None and ws.config.workspace.respect_gitignore:
         out = safegit.run(ws.root, "ls-files", "--cached", "--others", "--exclude-standard", "-z", timeout=30)
-        if not isinstance(out, safegit.Refusal) and out.returncode == 0:
+        if isinstance(out, safegit.Refusal) or out.returncode != 0:
+            degraded = out.reason if isinstance(out, safegit.Refusal) else "git_failed"
+        else:
             for name in out.stdout.decode("utf-8", "replace").split("\0"):
                 if not name:
                     continue
@@ -439,7 +447,7 @@ def _raw_repo_candidates(ws: Workspace) -> list[str]:
                     continue
                 if entry.is_file():
                     rels.append(Path(name).as_posix())
-            return sorted(set(rels))
+            return sorted(set(rels)), None
 
     for dirpath, dirnames, filenames in os.walk(ws.root):
         dirnames[:] = sorted(
@@ -454,7 +462,7 @@ def _raw_repo_candidates(ws: Workspace) -> list[str]:
             rel = ws.rel_if_inside(full)
             if rel is not None:
                 rels.append(rel)
-    return sorted(set(rels))
+    return sorted(set(rels)), degraded
 
 
 def _iter_repo_files(
@@ -462,14 +470,17 @@ def _iter_repo_files(
     *,
     max_files: int = _MAX_FILES,
     max_file_bytes: int = _MAX_FILE_BYTES,
-) -> tuple[list[tuple[str, Path]], bool]:
-    """Return bounded, confined, secret-safe ``(rel, resolved_path)`` pairs."""
+) -> tuple[list[tuple[str, Path]], bool, str | None]:
+    """Return bounded, confined, secret-safe ``(rel, resolved_path)`` pairs,
+    whether the file cap was hit, and the named reason the git listing degraded
+    to a directory walk (None when it did not)."""
     root_resolved = ws.root.resolve()
     follow = ws.config.workspace.follow_symlinks
     kept: list[tuple[str, Path]] = []
     capped = False
 
-    for rel in _raw_repo_candidates(ws):
+    candidates, degraded = _raw_repo_candidates(ws)
+    for rel in candidates:
         if not _is_scannable_rel(rel):
             continue
         if is_credential_file(rel):
@@ -513,7 +524,7 @@ def _iter_repo_files(
             break
         kept.append((rel, resolved))
 
-    return kept, capped
+    return kept, capped, degraded
 
 
 def _read_text_safe(path: Path, *, max_bytes: int = _MAX_FILE_BYTES) -> str | None:
@@ -2396,7 +2407,7 @@ def scan_contracts(
     all_sites: list[ContractSite] = []
 
     for label, repo_ws in workspaces:
-        files, capped = _iter_repo_files(repo_ws)
+        files, capped, degraded = _iter_repo_files(repo_ws)
         scanned = 0
         for rel, resolved in files:
             text = _read_text_safe(resolved)
@@ -2406,14 +2417,15 @@ def scan_contracts(
             all_sites.extend(
                 _extract_file_sites(label, rel, text, active_kinds, redaction=policy)
             )
-        repo_meta.append(
-            {
-                "name": label,
-                "workspace_id": repo_ws.workspace_id,
-                "files_scanned": scanned,
-                "capped": capped,
-            }
-        )
+        meta: dict[str, Any] = {
+            "name": label,
+            "workspace_id": repo_ws.workspace_id,
+            "files_scanned": scanned,
+            "capped": capped,
+        }
+        if degraded:
+            meta["degraded"] = degraded  # additive: absent on a normal git listing
+        repo_meta.append(meta)
 
     matches = _match_sites(all_sites)
     contracts = [_match_to_dict(m) for m in matches]
@@ -2486,6 +2498,12 @@ def format_contracts_report(
     if by_kind:
         kind_parts = " · ".join(f"{k} {v}" for k, v in sorted(by_kind.items()))
         lines.append(f"  by kind: {kind_parts}")
+    for r in repos:
+        if isinstance(r, dict) and r.get("degraded"):
+            lines.append(
+                f"  degraded: {r.get('name')}: git file listing unavailable "
+                f"({r['degraded']}); scanned via directory walk"
+            )
 
     if not contracts:
         if only_orphans or only_cross_repo:

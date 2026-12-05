@@ -426,3 +426,58 @@ def test_elided_blobs_are_owner_only_even_under_umask_zero(tmp_path):
     assert ((edir / f"{sha}.txt").stat().st_mode & 0o777) == 0o600
     assert (edir / f"{sha}.txt").read_bytes() == b"secret-ish"
     assert not [p for p in edir.iterdir() if p.name.endswith(".tmp")]
+
+
+@pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX file modes")
+def test_preexisting_loose_elided_dir_is_tightened_to_0700(tmp_path):
+    import os
+
+    from ctx.rescue import _persist_elided_bytes
+
+    old = os.umask(0)
+    try:
+        edir = tmp_path / "elided"
+        edir.mkdir(mode=0o755)
+        assert (edir.stat().st_mode & 0o777) == 0o755
+        sha = _sha_of("older-version-blob")
+        # An intact blob from an older version: the short-circuit must not skip the tighten.
+        blob = edir / f"{sha}.txt"
+        blob.write_bytes(b"older-version-blob")
+        blob.chmod(0o644)
+        stats = {}
+        _persist_elided_bytes(edir, sha, "txt", b"older-version-blob", stats=stats)
+    finally:
+        os.umask(old)
+    assert (edir.stat().st_mode & 0o777) == 0o700
+    assert "elided_dir_loose" not in stats
+    assert blob.read_bytes() == b"older-version-blob"
+
+
+@pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX file modes")
+def test_failed_tighten_is_a_named_degradation_not_fatal(tmp_path, monkeypatch, capsys):
+    import os
+
+    import ctx.rescue as rescue
+    from ctx.rescue import RescueState
+
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "elided").mkdir()
+    os.chmod(state / "elided", 0o755)
+
+    real_chmod = os.chmod
+
+    def refuse(path, mode, *a, **k):
+        if str(path).endswith("elided"):
+            raise PermissionError(1, "Operation not permitted")
+        return real_chmod(path, mode, *a, **k)
+
+    monkeypatch.setattr(rescue.os, "chmod", refuse)
+    monkeypatch.setattr(rescue, "_LOOSE_DIRS_REPORTED", set())
+    rs = RescueState(state, threshold_pct=70, keep_recent=1, min_block_bytes=1)
+    body = json.dumps({"messages": _transcript(3, big_bytes=3000)}).encode()
+    out, n = rs.maybe_rescue(body, 80.0)
+    assert n > 0  # not fatal: elision still happened
+    assert rs.degraded_reason and "elided_dir_permissions" in rs.degraded_reason
+    assert rs.last_stats["elided_dir_loose"] >= 1
+    assert "elided_dir_permissions" in capsys.readouterr().err
