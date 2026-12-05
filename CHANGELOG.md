@@ -8,7 +8,7 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 - **Lessons from Microsoft FreeHand and Vercel fx.** Ideas were borrowed, not code. Design review: `docs/LEARNING-FROM-FREEHAND-AND-FX.md`.
   - **Current Claude prices and context windows** (`src/ctx/data/model-prices.json`, `src/ctx/pricing.py`, `src/ctx/data/model-catalog.json`, `src/ctx/catalog.py`, `src/ctx/proxy.py`):
-    - Every versioned Claude price row was checked against the live pricing page, and every Claude context window against the live models page, on 2026-12-05. Each row names its page in `source`. The five price rows added that day (Opus 4.5, 4.1 and 4, Sonnet 4.5 and 4) and every Claude window row also carry the fetch date.
+    - Every versioned Claude price row was checked against the live pricing page, and every Claude context window against the live models page, on 2026-12-05. Each row names its page in `source`, and the price table's note records the check. The five price rows added that day (Opus 4.5, 4.1 and 4, Sonnet 4.5 and 4) and every Claude window row also carry the fetch date.
     - Each Claude model from Fable/Mythos 5.x down to Opus 4, Sonnet 4 and Haiku 4.5 now has its own row, ahead of the old bare `opus`/`sonnet`/`haiku` fallbacks.
     - Price corrections: Opus 5.5 had been priced at $15/$75 per MTok (it is $4/$20), and Opus 4.5 at $15/$75 (it is $5/$25).
     - In the price matcher, model ids and match strings are normalised the same way: dotted versions, a trailing `[1m]` and gateway prefixes. A dated suffix is passed over by the boundary match, and the window lookup strips it. A match ending in a digit no longer runs into another digit, so `claude-opus-5` does not price `claude-opus-55`.
@@ -25,7 +25,7 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
     - `elided/` is kept 0700 (tightened if an older version made it wider) and blobs are written 0600. Elision does not redact content.
     - New counters appear in `wire.jsonl` only when nonzero, so the wire is byte-identical otherwise.
   - **Lost background jobs** (`src/ctx/jobs.py`, `src/ctx/commands/execute.py`):
-    - A job whose supervisor died is reported as `lost` (`orphaned_reason=supervisor_gone`) instead of a fake SIGKILL timeout. Unless a `--kill` was requested for it, its digest starts with a pinned notice that it may have partly run and its effects should be checked before running it again. A job that was killed keeps the timeout-style result it always had.
+    - A job whose supervisor died is reported as `lost` (`orphaned_reason=supervisor_gone`) instead of a fake SIGKILL timeout. Unless a `--kill` was requested for it, its digest starts with a pinned notice that it may have partly run and its effects should be checked before running it again. A job that was killed still reads as timed out, with no notice.
     - A capped stream's saved tail is rebuilt from the tail ring, which the supervisor now checkpoints, as it would be for a finished job. When the ring cannot be trusted, the digest says `output incomplete` instead of `output (complete)`, and the manifest gains an additive `outputIncomplete` key.
     - The status line reads `lost (ctx stopped supervising it)` instead of `signal None`.
     - `--kill` on an already-lost job no longer turns the loss into a timeout.
@@ -48,13 +48,13 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
   - **Tracebacks keep their exception line** (`src/ctx/digest/text.py`): `<Name>Error:` and `<Name>Exception:` lines (including pytest's `E` gutter) rank as decisive. Before, that line ranked as no signal, so it survived only by landing in the head or tail window. In the needle gate's planted tracebacks it never did, which is how the gate found this.
   - Tests no longer depend on an ambient `GITHUB_TOKEN` (`tests/test_mcp_sdk.py`).
   - **Not done:**
-    - Ranked (BM25) search over saved evidence, which needs an MCP schema and `PREFIX_VERSION` change. Evidence search today is literal.
+    - Ranked (BM25) search over saved evidence. Evidence search today is literal. A new op in the ctx MCP tool changes a cached-prefix asset, so it needs a `PREFIX_VERSION` bump.
     - Typed overflow handling.
     - An opt-in model-visible meter.
     - Per-tier engagement profiles. The lean-model list is still one flat list.
     - A flight recorder and `ctx trace`.
-    - Read-only adapters for other harnesses' recorded session logs. `ctx replay` reads only Claude Code transcripts today, and usage is otherwise parsed only from host runs that ctx launches.
-    - A general A/B harness with alternating arm order and a paired pass-rate delta. `evals/cache_ab.py` pairs contrasts for the cache experiment only.
+    - Read-only adapters for other harnesses' recorded session logs. Today ctx reads recorded logs from two hosts only: Claude Code transcripts (`ctx replay`) and a Codex rollout's final token total (`ctx statusline codex --rollout`).
+    - A general A/B harness for any change, with alternating arm order and a paired pass-rate delta. Today's are experiment-specific: `evals/cache_ab.py` and `evals/edit_matrix.py` alternate arm order, and `evals/acciobench` reports a paired solve-rate delta in fixed order.
     - Boundary and CLI-shape registries, and latency budgets.
     - The Haiku 5.5 long-context card in the status line.
 

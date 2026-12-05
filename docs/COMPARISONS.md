@@ -335,5 +335,5 @@ less tool-output on an unavoidable flood, honest parity-loss on the greppable on
   call, a prompt-cache prefix-break check and planted-needle digest tests. The
   needle test found a real defect on its first run (tracebacks lost their
   exception line). Still to take: ranked search over saved evidence, a flight
-  recorder and a general paired A/B harness. Declined: a model reviewing permissions, because
+  recorder and a general A/B harness for any change. Declined: a model reviewing permissions, because
   the command guard stays deterministic.

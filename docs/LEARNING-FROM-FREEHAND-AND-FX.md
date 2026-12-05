@@ -43,14 +43,15 @@ The clearest finding was stale model data, not a missing mechanism.
 - `model-prices.json` had only bare tier rows, so every Opus was priced at
   $15/$75 per million tokens and every Haiku at $1/$5. Opus 5.5 is $4/$20, and
   Haiku 5.5 is $0.10/$0.50 with a second rate card above 100K-token prompts.
-  Budget and savings figures for those two models were off by about 4× and 10×.
+  Budget and savings figures were off by about 4× for Opus 5.5 and by up to
+  10× for Haiku 5.5.
 - The Claude host lineup in `hosts.py` was a generation old.
 
 ## Shipped in this change
 
 | Lesson | From | Mechanism here | Gate |
 |---|---|---|---|
-| Model prices as a versioned, sourced table, including a long-context rate card | FreeHand | Specific Claude rows ahead of the bare fallbacks in `src/ctx/data/model-prices.json`, each citing the live pricing page and checked against it on 2026-12-05; one id normalisation applied to both sides; Haiku 5.5's second rate card applied per request where per-request usage exists; `pricing.price_match` reports a fallback, and the scorecard lists `unpriced_models` | `tests/test_pricing.py`, `tests/test_pricing_unpriced.py` |
+| Model prices as a versioned, sourced table, including a long-context rate card | FreeHand | Specific Claude rows ahead of the bare fallbacks in `src/ctx/data/model-prices.json`, each citing the live pricing page and checked against it on 2026-12-05, as the table's note records; one id normalisation applied to both sides; Haiku 5.5's second rate card applied per request where per-request usage exists; `pricing.price_match` reports a fallback, and the scorecard lists `unpriced_models` | `tests/test_pricing.py`, `tests/test_pricing_unpriced.py` |
 | Context-window knowledge as a layered lookup | FreeHand | Sourced per-model windows in `src/ctx/data/model-catalog.json`, resolved by `catalog.context_window_for`; `window.json` gains `window_known` | `tests/test_catalog_window.py`, `tests/test_proxy.py` |
 | Archive before replacing, and refuse a "compaction" that is not smaller | FreeHand | Rescue persists the elided bytes first, repairs a damaged blob and counts store failures instead of hiding them, and leaves a block verbatim when its stub would not be smaller (a resolved failed edit is the exception: it is elided for what it says, not for its size). Blocks are replaced in place, never added or removed, so a tool call and its result stay paired | `tests/test_rescue*.py` |
 | Crash-safe state with one live writer | fx | `rescue.json` is written atomically and keeps a last-good generation; a second proxy on the same state directory becomes observe-only; a failed archive write is named and counted instead of being swallowed | `tests/test_rescue_crash.py` (kill-point sweep) |
@@ -73,8 +74,10 @@ ranking is fixed in the same change, and the test now runs as an ordinary test.
 These were judged worth doing and left out of this change for the reason given.
 
 1. **Ranked search over saved evidence** (fx's BM25 over records). Evidence
-   search today is literal (`evidence_ops.search`). Ranking changes the MCP
-   schema, so it needs a `PREFIX_VERSION` bump of its own.
+   search today is literal (`evidence_ops.search`). Exposing ranked search as a
+   new op of the ctx MCP tool changes the tool description, which is part of
+   the cached prefix, so it needs a `PREFIX_VERSION` bump of its own, as v13
+   and v14 did.
 2. **Typed overflow handling** (fx feeds a provider overflow back into
    compaction). A rejected, too-large request should tighten the rescue budget
    instead of failing.
@@ -88,12 +91,15 @@ These were judged worth doing and left out of this change for the reason given.
 5. **A flight recorder and `ctx trace`** (fx's bounded ring with gap
    accounting) for sidecar decisions now scattered over several logs.
 6. **Read-only adapters for other harnesses' recorded session logs**
-   (FreeHand). `ctx replay` reads only Claude Code transcripts today, and usage
-   is otherwise parsed only from host runs that ctx launches. Adapters would
-   let usage be measured without re-running a session.
-7. **A general paired A/B harness** (fx; `evals/cache_ab.py` pairs contrasts
-   for the cache experiment only): alternating order, a paired pass-rate delta,
-   and never a CI gate.
+   (FreeHand), so usage can be measured without re-running a session. Today
+   ctx reads recorded logs from two hosts only: Claude Code transcripts
+   (`ctx replay`) and a Codex rollout's final token total
+   (`ctx statusline codex --rollout`).
+7. **A general A/B harness for any change** (fx): alternating arm order, a
+   paired pass-rate delta, and never a CI gate. Today's harnesses are
+   experiment-specific: `evals/cache_ab.py` and `evals/edit_matrix.py`
+   alternate arm order, and `evals/acciobench` reports a paired solve-rate
+   delta in fixed order.
 8. **Repository discipline as data** (fx): a boundary checker, a CLI-shape
    registry that may only grow, and latency budgets. The budgets wait until
    they can be made stable on shared CI runners.
