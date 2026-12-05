@@ -155,7 +155,7 @@ def _route(goal: str, arm: str, ws, builder_model: str):
     if arm == "solo":
         raw = {"nodes": [{
             "id": "build", "goal": goal, "role": "implement", "deps": [],
-            "host": "claude", "model": "claude-opus-4.8", "min_tier": "frontier",
+            "host": "claude", "model": "claude-opus-5-5", "min_tier": "frontier",
             "prefer": "strong", "est_input_tokens": 9000, "est_output_tokens": 14000,
         }]}
         return build_route_plan(goal, raw, hosts, ws.config.orchestrate)
@@ -165,10 +165,10 @@ def _route(goal: str, arm: str, ws, builder_model: str):
     # model id "sonnet", which 404s.
     build_node = ({"host": "antigravity", "model": builder_model, "min_tier": "standard"}
                   if arm.startswith("cross")
-                  else {"host": "claude", "model": "claude-sonnet-4.6", "min_tier": "standard"})
+                  else {"host": "claude", "model": "claude-sonnet-5-5", "min_tier": "standard"})
     raw = {"nodes": [
         {"id": "plan", "goal": "design the reshape", "role": "plan", "deps": [],
-         "host": "claude", "model": "claude-opus-4.8", "min_tier": "frontier",
+         "host": "claude", "model": "claude-opus-5-5", "min_tier": "frontier",
          "prefer": "strong", "est_input_tokens": 2500, "est_output_tokens": 2000},
         {"id": "build", "goal": goal, "role": "implement", "deps": ["plan"],
          "est_input_tokens": 9000, "est_output_tokens": 14000, **build_node},

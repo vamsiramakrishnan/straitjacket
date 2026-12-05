@@ -413,6 +413,10 @@ def compute_scorecard(proxy_state_dir: Path) -> dict | None:
     # within that thread only.
     threads: list[dict] = []  # {"msgs": int, "max_read": int}
     est_cost = 0.0
+    # Models costed at the vendor-neutral fallback row (a guess, not a price).
+    # One table load for the whole log: price_match is called per request.
+    price_table = pricing.load_table()
+    unpriced: set[str] = set()
     first_rescued_round: int | None = None
     rescued_blocks = 0
     prefix: dict | None = None  # the first request that carried a tool catalogue
@@ -456,10 +460,14 @@ def compute_scorecard(proxy_state_dir: Path) -> dict | None:
         pm["read"] += u_read
         pm["cre"] += u_cre
         pm["out"] += u_out
-        est_cost += pricing.cost_usd(
+        # Per-request usage: the one site where a row's long-context rate card
+        # (chosen by this request's prompt size) can be applied without guessing.
+        est_cost += pricing.cost_usd_request(
             {"input": u_in, "cache_read": u_read, "cache_write": u_cre, "output": u_out},
-            model,
+            model, table=price_table,
         )
+        if not pricing.price_match(model, table=price_table)[1]:
+            unpriced.add(model or "unknown")
         msgs = int(rec.get("messages", 0) or 0)
         if u_read == 0 and u_cre > 4096 and cold_prefix == 0:
             cold_prefix = u_cre
@@ -500,6 +508,7 @@ def compute_scorecard(proxy_state_dir: Path) -> dict | None:
         "invalidations": invalidations,
         "output_per_request": round(tok["output"] / requests, 1),
         "est_cost_usd": round(est_cost, 4),
+        "unpriced_models": sorted(unpriced),
         "timing_s": {k: round(v / 1000, 1) for k, v in ms.items()},
         "tools": dict(sorted(tools.items())),
         "edit_share_pct": round(100 * edits / total_tools, 1) if total_tools else 0.0,
@@ -564,6 +573,8 @@ def render_scorecard(sc: dict) -> str:
         f"  time: prefill+queue {sc['timing_s']['ttfb']}s · generation {sc['timing_s']['gen']}s "
         f"· connect {sc['timing_s']['connect']}s",
     ]
+    if sc.get("unpriced_models"):
+        lines.append("  priced at fallback rates: " + ", ".join(sc["unpriced_models"]))
     if sc["tools"]:
         census = " ".join(f"{k}×{v}" for k, v in list(sc["tools"].items())[:8])
         lines.append(f"  effort: edit-share {sc['edit_share_pct']}% · {census}")

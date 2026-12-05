@@ -27,10 +27,16 @@ Two rules keep it honest and host-neutral:
    the engagement lean-model matcher uses. Entry order is specific->general;
    the first tier token that matches wins.
 
-Long-context pricing tiers (a higher rate above some prompt size, e.g.
-Haiku 5.5 above 100K tokens) are deliberately not modelled: callers pass
-aggregate session usage, not per-request prompt size, so a tier could only be
-applied by guessing. Such rows carry a ``note`` string instead.
+Long-context rate cards (a higher rate above some prompt size, e.g. Haiku 5.5
+above 100K tokens) are data too: a row may carry a ``long_context`` object. The
+card is chosen by the prompt size of ONE request (input + cache creation +
+cache read tokens), so it is applied only where per-request usage exists:
+:func:`cost_usd_request` / :meth:`Price.cost_usd_request`, used by the
+scorecard on the proxy's ``wire.jsonl`` rows. Aggregate usage (session totals,
+host result envelopes, status-line payloads) carries no per-request prompt
+size, so :func:`cost_usd` always uses the base rates there and never guesses;
+those sites surface :meth:`Price.long_context_caveat` as a named
+``pricing_caveats`` entry instead.
 
 Overridable per repo: a ``.ctx-prices.json`` at the workspace root, on the
 same schema, replaces or extends rows — published prices go stale, and a
@@ -69,6 +75,22 @@ _EMBEDDED_FALLBACK = {
 
 
 @dataclass(frozen=True)
+class LongContext:
+    """A second rate card for requests whose prompt exceeds a size threshold.
+
+    A prompt of exactly ``above_prompt_tokens`` stays on the base card; one
+    token more uses this card. "Prompt" is ``input + cache_creation +
+    cache_read`` tokens of a single request."""
+
+    above_prompt_tokens: int
+    input: float
+    output: float
+    cache_write: float
+    cache_read: float
+    source: str = ""
+
+
+@dataclass(frozen=True)
 class Price:
     """Per-1M-token published list prices for one model tier."""
 
@@ -80,6 +102,7 @@ class Price:
     cache_write: float
     cache_read: float
     source: str = ""
+    long_context: LongContext | None = None
 
     def cost_usd(
         self,
@@ -99,6 +122,56 @@ class Price:
             + output_tokens * self.output
         ) / 1_000_000
 
+    def cost_usd_request(
+        self,
+        *,
+        input_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        output_tokens: int = 0,
+    ) -> float:
+        """Cost of ONE request. Like :meth:`cost_usd`, but when the row has a
+        ``long_context`` card and this request's prompt
+        (input + cache write + cache read) is strictly above its threshold, the
+        long card prices every category of the request."""
+        lc = self.long_context
+        prompt = input_tokens + cache_read_tokens + cache_write_tokens
+        if lc is None or prompt <= lc.above_prompt_tokens:
+            return self.cost_usd(
+                input_tokens=input_tokens, cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=cache_write_tokens, output_tokens=output_tokens,
+            )
+        return (
+            input_tokens * lc.input
+            + cache_read_tokens * lc.cache_read
+            + cache_write_tokens * lc.cache_write
+            + output_tokens * lc.output
+        ) / 1_000_000
+
+    def long_context_caveat(self) -> str:
+        """Named caveat for a site that prices AGGREGATE usage at this row's
+        base rates although the row has a long-context card; "" otherwise."""
+        if self.long_context is None:
+            return ""
+        return f"{self.match}: long-context rate card not applied to aggregate usage"
+
+
+def _long_context_from_row(row: dict[str, Any]) -> LongContext | None:
+    lc = row.get("long_context")
+    if not isinstance(lc, dict):
+        return None
+    try:
+        return LongContext(
+            above_prompt_tokens=int(lc["above_prompt_tokens"]),
+            input=float(lc["in"]),
+            output=float(lc["out"]),
+            cache_write=float(lc["cache_write"]),
+            cache_read=float(lc["cache_read"]),
+            source=str(lc.get("source", "")),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None  # malformed card: the row keeps its base rates
+
 
 def _price_from_row(row: dict[str, Any]) -> Price:
     return Price(
@@ -110,6 +183,7 @@ def _price_from_row(row: dict[str, Any]) -> Price:
         cache_write=float(row.get("cache_write", 0.0)),
         cache_read=float(row.get("cache_read", 0.0)),
         source=str(row.get("source", "")),
+        long_context=_long_context_from_row(row),
     )
 
 
@@ -222,4 +296,24 @@ def cost_usd(
     )
 
 
-__all__ = ["SCHEMA", "Price", "load_table", "price_for", "price_match", "cost_usd"]
+def cost_usd_request(
+    usage: dict[str, int], model: str, *,
+    table: dict[str, Any] | None = None,
+    workspace_root: Path | str | None = None,
+) -> float:
+    """Dollar cost of ONE request's usage for ``model``, applying the row's
+    long-context card when the request's prompt is above its threshold. Use
+    only with per-request usage; aggregates go through :func:`cost_usd`."""
+    p = price_for(model, table=table, workspace_root=workspace_root)
+    return p.cost_usd_request(
+        input_tokens=int(usage.get("input", 0) or 0),
+        cache_read_tokens=int(usage.get("cache_read", 0) or 0),
+        cache_write_tokens=int(usage.get("cache_write", 0) or 0),
+        output_tokens=int(usage.get("output", 0) or 0),
+    )
+
+
+__all__ = [
+    "SCHEMA", "LongContext", "Price", "load_table", "price_for", "price_match",
+    "cost_usd", "cost_usd_request",
+]

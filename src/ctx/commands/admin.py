@@ -363,6 +363,22 @@ def _summarize_gain_events(
     }
 
 
+def _gain_pricing_notes(model: str | None, workspace_root) -> tuple[list[str], list[str]]:
+    """(unpriced_models, pricing_caveats) for the model ``ctx gain`` rates its
+    savings at. A model that fell through to the fallback row is named, not
+    silently priced at a guess; a model whose row has a long-context card is
+    named too, because savings are rated on aggregate bytes with no
+    per-request prompt size. No recorded model -> nothing to name (the text
+    output already says the rate is an assumption)."""
+    if not model:
+        return [], []
+    from ctx import pricing
+
+    price, matched = pricing.price_match(model, workspace_root=workspace_root)
+    caveat = price.long_context_caveat()
+    return ([] if matched else [model]), ([caveat] if caveat else [])
+
+
 def cmd_gain(ws, ns=None) -> int:
     """Cumulative containment savings, made legible (rtk's `gain` lesson:
     the metric users can watch is the metric that keeps the harness on)."""
@@ -381,6 +397,7 @@ def cmd_gain(ws, ns=None) -> int:
         model = session_model(ws.root)
         price = pricing.price_for(model or "", workspace_root=ws.root)
         summary = _summarize_gain_events(entries, price=price, model=model)
+        unpriced_models, pricing_caveats = _gain_pricing_notes(model, ws.root)
 
         if summary["events"] == 0:
             if as_json:
@@ -399,6 +416,8 @@ def cmd_gain(ws, ns=None) -> int:
                             "est_spend_avoided_usd": 0.0,
                             "est_spend_avoided_cached_usd": 0.0,
                             "model": None,
+                            "unpriced_models": [],
+                            "pricing_caveats": [],
                             "rate_per_mtok_in": summary["rate_per_mtok_in"],
                             "rate_per_mtok_cache_read": summary["rate_per_mtok_cache_read"],
                             "windows": summary["windows"],
@@ -439,6 +458,8 @@ def cmd_gain(ws, ns=None) -> int:
                 "est_spend_avoided_usd": summary["est_spend_avoided_usd"],
                 "est_spend_avoided_cached_usd": summary["est_spend_avoided_cached_usd"],
                 "model": summary["model"],
+                "unpriced_models": unpriced_models,
+                "pricing_caveats": pricing_caveats,
                 "rate_per_mtok_in": summary["rate_per_mtok_in"],
                 "rate_per_mtok_cache_read": summary["rate_per_mtok_cache_read"],
                 "windows": summary["windows"],
@@ -482,6 +503,11 @@ def cmd_gain(ws, ns=None) -> int:
                 f"(assuming ${rate:g}/Mtok in, ${cache_rate:g}/Mtok cached — no model seen yet; "
                 f"run under `ctx wrap` for your real rate)"
             )
+
+        if unpriced_models:
+            print(f"priced at fallback rates: {', '.join(unpriced_models)}")
+        for caveat in pricing_caveats:
+            print(f"pricing caveat: {caveat}")
 
         print("windows:")
         for key, label in (

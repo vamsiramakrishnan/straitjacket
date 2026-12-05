@@ -37,6 +37,15 @@ class ActualUsage:
     # did not report it (Antigravity SDK), which the summary keeps distinct
     # from "took zero turns" by counting attempts that reported at all.
     turns: int = 0
+    # How ctx priced the tokens, when it did (``cost_basis == "priced_tokens"``
+    # from a parsed host envelope). ``price_matched`` is None when ctx did not
+    # price this attempt (host-reported cost, injected usage): there is nothing
+    # to say about its price row. False means the model fell through to the
+    # vendor-neutral fallback row. ``pricing_caveat`` names a billing rule the
+    # aggregate token counts here cannot honour (a long-context rate card).
+    model: str = ""
+    price_matched: bool | None = None
+    pricing_caveat: str = ""
 
     @property
     def total_tokens(self) -> int:
@@ -48,7 +57,7 @@ class ActualUsage:
         )
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "input_tokens": self.input_tokens,
             "cache_read_tokens": self.cache_read_tokens,
             "cache_write_tokens": self.cache_write_tokens,
@@ -59,6 +68,12 @@ class ActualUsage:
             "source": self.source,
             "turns": self.turns,
         }
+        if self.price_matched is not None:
+            out["model"] = self.model
+            out["price_matched"] = self.price_matched
+            if self.pricing_caveat:
+                out["pricing_caveat"] = self.pricing_caveat
+        return out
 
 
 def _number(value: Any) -> int:
@@ -93,19 +108,39 @@ def _priced(
     }
     if not any(tokens.values()) and reported_cost is None:
         return None
+    if reported_cost is not None:
+        return ActualUsage(
+            input_tokens=tokens["input"],
+            cache_read_tokens=tokens["cache_read"],
+            cache_write_tokens=tokens["cache_write"],
+            output_tokens=tokens["output"],
+            cost_usd=reported_cost,
+            cost_basis="host_reported",
+            source=source,
+            turns=max(0, int(turns)),
+        )
+    # These are session totals, not per-request usage, so a model's long-context
+    # rate card cannot be applied (no per-request prompt size): base rates, and
+    # the caveat is named on the record instead of guessed around.
+    table = pricing.load_table(workspace_root)
+    price, matched = pricing.price_match(model, table=table)
     return ActualUsage(
         input_tokens=tokens["input"],
         cache_read_tokens=tokens["cache_read"],
         cache_write_tokens=tokens["cache_write"],
         output_tokens=tokens["output"],
-        cost_usd=(
-            reported_cost
-            if reported_cost is not None
-            else pricing.cost_usd(tokens, model, workspace_root=workspace_root)
+        cost_usd=price.cost_usd(
+            input_tokens=tokens["input"],
+            cache_read_tokens=tokens["cache_read"],
+            cache_write_tokens=tokens["cache_write"],
+            output_tokens=tokens["output"],
         ),
-        cost_basis="host_reported" if reported_cost is not None else "priced_tokens",
+        cost_basis="priced_tokens",
         source=source,
         turns=max(0, int(turns)),
+        model=model or "",
+        price_matched=matched,
+        pricing_caveat=price.long_context_caveat(),
     )
 
 
@@ -307,7 +342,7 @@ def summarize_usage(attempts: Iterable[ActualUsage | None]) -> dict[str, Any]:
     )
     costs = [row.cost_usd for row in measured if row.cost_usd is not None]
     bases = sorted({row.cost_basis for row in measured})
-    return {
+    out = {
         "status": status,
         "attempts_total": len(rows),
         "attempts_measured": len(measured),
@@ -325,6 +360,16 @@ def summarize_usage(attempts: Iterable[ActualUsage | None]) -> dict[str, Any]:
         # above can be read as "unreported" rather than "instant".
         "turns_reported": sum(1 for row in measured if row.turns > 0),
     }
+    # Pricing provenance, present only when ctx itself priced at least one
+    # attempt from token counts (host-reported or injected costs have no price
+    # row to describe). Sorted, so the document is deterministic.
+    priced = [row for row in measured if row.price_matched is not None]
+    if priced:
+        out["unpriced_models"] = sorted(
+            {row.model or "unknown" for row in priced if row.price_matched is False}
+        )
+        out["pricing_caveats"] = sorted({row.pricing_caveat for row in priced if row.pricing_caveat})
+    return out
 
 
 __all__ = [
