@@ -121,8 +121,8 @@ def test_nodes(root: Path) -> set[str]:
     return {f"{rel}::{suffix}" for rel, suffix in _test_defs(root)}
 
 
-# Any list item (marker -, * or +, any indentation) that carries the word MUST.
-_MUST_ITEM = re.compile(r"^\s*[-*+]\s.*\bMUST\b")
+# Any list item (marker -, *, +, `1.` or `1)`, any indentation) or table row that carries the word MUST.
+_MUST_ITEM = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s|\|).*\bMUST\b")
 # The one shape the spec documents: `- [A-XXX-n] MUST`, flush left, single spaces.
 _ID_BULLET = re.compile(r"^- \[(A-[A-Z]+-\d+)\] MUST\b")
 _NODE_ID = re.compile(r"^tests/[\w./-]+\.py::(?:Test\w*::)?test_\w+$")

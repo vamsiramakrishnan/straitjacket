@@ -15,6 +15,8 @@ import time
 
 import pytest
 
+pytestmark = pytest.mark.sj_canary
+
 
 @pytest.fixture()
 def ws_store(tmp_path, monkeypatch):

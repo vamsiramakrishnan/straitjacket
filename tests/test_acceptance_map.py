@@ -108,6 +108,9 @@ def test_a_must_bullet_without_an_id_fails(root):
     "- [A-ONE-3] The runtime MUST not lead with the keyword.",
     "- **MUST** be bold.",
     "- MUST be unnumbered.",
+    "1. MUST be a numbered item.",
+    "  2) [A-ONE-3] MUST be an indented paren-numbered item.",
+    "| a | MUST |",
 ])
 def test_off_format_must_bullets_are_flagged(root, bullet):
     _write(root, "spec/ACCEPTANCE.md", ACCEPTANCE.replace("## Quality", bullet + "\n\n## Quality"))

@@ -24,10 +24,13 @@ REQUIRED = frozenset({
     "test_headtail_digest.py",
     "test_hook_fail_closed.py",
     "test_hook_hot_path.py",
+    "test_jobs.py",
     "test_logprofile.py",
     "test_prefix_budget.py",
     "test_pytest_census.py",
     "test_reflex.py",
+    "test_secret_retrieval.py",
+    "test_store_fallback.py",
 })
 
 
