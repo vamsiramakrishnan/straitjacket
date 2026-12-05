@@ -309,12 +309,18 @@ def test_static_gate_catches_variable_argv_shape():
     assert _bare_git_sites(ast.parse("x = ['echo', 'git']\nclassify = ('git', )\n")) == [2]
 
 
-def test_static_gate_flags_argv_variable_passed_to_subprocess():
+def test_static_gate_flags_git_argv_literal_assignment_shape():
+    # The gate keys on the literal, not on call linkage: the assignment line is
+    # flagged whichever subprocess entry point (or none) later consumes it.
     for call in ("run(argv)", "Popen(argv, cwd=root)", "check_output(args=argv)", "call(argv)", "check_call(argv)"):
         src = f"import subprocess\ndef f(root):\n    argv = ('git', 'log')\n    subprocess.{call}\n"
         assert _bare_git_sites_in_source(src) == [3], call
     module_level = "import subprocess\nargv = ['git', 'status']\nsubprocess.run(argv)\n"
     assert _bare_git_sites_in_source(module_level) == [2]
+    # Deliberately stricter than call-site detection: a git literal that is
+    # never handed to subprocess is still flagged (route it through safegit).
+    never_called = "def f():\n    argv = ['git', 'log']\n    return argv\n"
+    assert _bare_git_sites_in_source(never_called) == [2]
 
 
 def test_static_gate_accepts_safegit_usage():
