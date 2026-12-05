@@ -73,14 +73,17 @@ _SEPARATORS = (b"\n", b"}", b"]", b",", b";", b" ", b"\t")
 # ranked over bounded windows of its text rather than as one line.
 _RANK_WINDOW = 512
 
-# Intake-only widening of the shared ranking. ``_signal_rank`` scores
-# ``RecursionError: maximum recursion depth exceeded`` 0 (its weak keyword
-# needs a word boundary before ``error``), so the decisive last line of a
-# pasted traceback was invisible. The chunk map ranks a line that STARTS with
-# an exception class name followed by a colon (or ending the line) as
-# decisive. This lives here, not in ``ctx.digest.text``: the chunk map is only
-# ever built for intake payloads and for ``ctx intake --chunks`` listings, so
-# command-output digests keep the shared ranking unchanged.
+# Intake-only widening of the shared ranking. ``ctx.digest.text._signal_rank``
+# already scores ``RecursionError: ...`` style lines (``<Name>Error:`` /
+# ``<Name>Exception:``) as decisive, so the decisive last line of a pasted
+# traceback is visible without help. What it still misses are lines that
+# START with an exception class name ending in ``Interrupt`` or ``Exit``
+# (bare ``KeyboardInterrupt`` / ``SystemExit``), which the shared regex does
+# not cover, and Unicode-named classes (``\w`` here is not ASCII-only). The
+# chunk map ranks those as decisive too. This lives here, not in
+# ``ctx.digest.text``: the chunk map is only ever built for intake payloads
+# and for ``ctx intake --chunks`` listings, so command-output digests are not
+# affected by this widening.
 _EXCEPTION_LINE_RE = re.compile(
     r"^\s*(?:[A-Za-z_][\w]*\.)*[A-Z]\w*(?:Error|Exception|Interrupt|Exit)(?::|\s*$)"
 )
