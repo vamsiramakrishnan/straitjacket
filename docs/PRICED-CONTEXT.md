@@ -100,3 +100,16 @@ Rejected, with reasons: flat priced inventories (T2), per-file prose
 summaries (nondeterministic, stale, unpriceable), exact token counts (P3),
 prefix-resident repo metadata (P6), unsolicited outlines pushed into
 passive sessions (P7).
+
+## The window behind "% of window"
+
+`window_pct` is only as good as the window it divides by. The proxy resolves
+that window per model from `src/ctx/data/model-catalog.json` (rows carrying a
+sourced `context_window`: `tokens`, an optional larger `tokens_1m` reached with
+a `[1m]` id marker or the context-1m beta header, and `source`), through
+`ctx.catalog.context_window_for`, and a repo can override a row with
+`.ctx-catalog.json`. `window.json` gains an additive `window_known` boolean:
+false means no sourced row matched and the 200k default is an assumption.
+`window_pct` stays numeric either way, and no consumer gates on
+`window_known` yet; it exists so a reader can tell a measured percentage from
+an assumed one.

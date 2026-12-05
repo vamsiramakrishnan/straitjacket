@@ -68,10 +68,23 @@ _USAGE_KEY_RE = re.compile(
 _DEFAULT_CONTEXT_LIMIT = 200_000
 
 
+def _context_window(model: str, beta_1m_header: bool) -> tuple[int, bool]:
+    """``(limit, known)`` from the per-model table in data/model-catalog.json.
+
+    ``known`` is False when the model has no sourced row and the 200k default is
+    only an assumption; window_pct stays numeric either way."""
+    # Imported here so a packaging fault in the data table degrades to the
+    # default window instead of stopping the relay at import time.
+    try:
+        from ctx.catalog import context_window_for
+
+        return context_window_for(model, long_context=beta_1m_header)
+    except Exception:
+        return _DEFAULT_CONTEXT_LIMIT, False
+
+
 def _context_limit(model: str, beta_1m_header: bool) -> int:
-    if model.startswith("claude-sonnet-5") and ("[1m]" in model or beta_1m_header):
-        return 1_000_000
-    return _DEFAULT_CONTEXT_LIMIT  # opus, haiku, unknown
+    return _context_window(model, beta_1m_header)[0]
 
 
 # ------------------------------------------------------------- observation
@@ -302,7 +315,7 @@ class _Observer:
             + usage.get("cache_read_input_tokens", 0)
             + usage.get("cache_creation_input_tokens", 0)
         )
-        limit = _context_limit(model, beta_1m_header)
+        limit, window_known = _context_window(model, beta_1m_header)
         prefix = req_obs.get("prefix") or {}
         if self._prefix is None and prefix.get("tools"):
             self._prefix = dict(prefix)
@@ -319,6 +332,7 @@ class _Observer:
             "last_input_tokens": last_input,
             "context_limit": limit,
             "window_pct": round(100 * last_input / limit, 1),
+            "window_known": window_known,
             "requests": self._requests,
             "cum_cache_read": self._cum["cache_read"],
             "cum_cache_creation": self._cum["cache_creation"],
