@@ -384,10 +384,22 @@ def test_every_flag_the_gate_inserts_is_accepted_by_the_installed_git(tmp_path):
         "blame": ("-L", "1,1", "--", "a.txt"), "annotate": ("-L", "1,1", "--", "a.txt"),
     }
     assert set(plausible) == set(safegit._DIFFING)
+    failures = []
     for sub, rest in plausible.items():
         out = safegit.run(root, sub, *rest)
-        assert not isinstance(out, safegit.Refusal), (sub, out)
-        assert out.returncode == 0, (sub, out.stderr)
+        if isinstance(out, safegit.Refusal):
+            failures.append((sub, out))
+            continue
+        if out.returncode != 0 and sub == "whatchanged" and b"--i-still-use-this" in out.stderr:
+            # git 2.51+ runs whatchanged only behind an explicit opt-in. The
+            # opt-in is the caller's to give; the switches safegit inserts are
+            # what this test checks, so ask again with it.
+            out = safegit.run(root, sub, "--i-still-use-this", *rest)
+        if out.returncode != 0:
+            failures.append((sub, out.stderr))
+    # Every subcommand is tried before failing, so one run on a new git names
+    # every switch it rejects.
+    assert not failures, failures
 
 
 def test_blame_does_not_run_repo_textconv(tmp_path):
