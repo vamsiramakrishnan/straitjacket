@@ -23,6 +23,7 @@ handles. Start from a terminal command or connect your host.
 | Need | Read |
 |---|---|
 | Assess the next harness improvements | [Harness Playbook application](HARNESS-PLAYBOOK.md) |
+| See what we took from FreeHand and fx, and what is next | [Lessons from FreeHand and fx](LEARNING-FROM-FREEHAND-AND-FX.md) |
 | Understand why Straitjacket avoids lossy compression | [Why straitjacket](WHY-STRAITJACKET.md) |
 | Configure budgets, storage, or redaction | [Configuration](CONFIGURATION.md) |
 | Compare host enforcement | [Host capabilities](HOST-CAPABILITIES.md) |
