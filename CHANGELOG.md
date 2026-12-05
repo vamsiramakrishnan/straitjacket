@@ -43,18 +43,18 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
     - The Tier-0 `sj_canary` set runs as its own fast CI job. It now includes the jobs, secret-retrieval and store-fallback tests. A test fails if a required file loses its mark or the docs describe a different set.
     - Every MUST in `spec/ACCEPTANCE.md` has a stable id mapped to tests or to a named gap with a reason. The docs check fails on an unmapped, stale or malformed entry, and on a MUST bullet in any other shape.
   - **Model-free eval gates** (`evals/prefix_break.py`, `tests/test_prefix_break.py`, `tests/test_digest_needles.py`):
-    - A prompt-cache prefix-break check proves that rescued requests extend each other byte for byte between declared epochs.
+    - A prompt-cache prefix-break check proves that rescued requests extend each other between declared epochs, message for message, compared as canonical JSON with `cache_control` markers removed. Envelope re-serialisation is reported separately.
     - Planted needles at the head, middle and tail of 2×, 10× and 100× cap output must be shown or reachable by an exact handle.
-  - **Tracebacks keep their exception line** (`src/ctx/digest/text.py`): `<Name>Error:` and `<Name>Exception:` lines (including pytest's `E` gutter) rank as decisive. Before, a digested traceback never showed its final `ValueError: ...` line. The needle gate found this.
+  - **Tracebacks keep their exception line** (`src/ctx/digest/text.py`): `<Name>Error:` and `<Name>Exception:` lines (including pytest's `E` gutter) rank as decisive. Before, that line ranked as no signal, so it survived only by landing in the head or tail window. In the needle gate's planted tracebacks it never did, which is how the gate found this.
   - Tests no longer depend on an ambient `GITHUB_TOKEN` (`tests/test_mcp_sdk.py`).
   - **Not done:**
-    - Search over saved evidence (BM25), which needs an MCP schema and `PREFIX_VERSION` change.
+    - Ranked (BM25) search over saved evidence, which needs an MCP schema and `PREFIX_VERSION` change. Evidence search today is literal.
     - Typed overflow handling.
     - An opt-in model-visible meter.
-    - Tier-aware behaviour.
+    - Per-tier engagement profiles. The lean-model list is still one flat list.
     - A flight recorder and `ctx trace`.
-    - Adapters for other harnesses' logs.
-    - A paired A/B harness.
+    - Read-only adapters for other harnesses' recorded session logs. `ctx replay` reads only Claude Code transcripts today, and usage is otherwise parsed only from host runs that ctx launches.
+    - A general A/B harness with alternating arm order and a paired pass-rate delta. `evals/cache_ab.py` pairs contrasts for the cache experiment only.
     - Boundary and CLI-shape registries, and latency budgets.
     - The Haiku 5.5 long-context card in the status line.
 

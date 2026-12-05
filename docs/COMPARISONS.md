@@ -323,7 +323,7 @@ less tool-output on an unavoidable flood, honest parity-loss on the greppable on
   rollback receipts; its install-friction reproach is closed by the PyPI release.
 - **FreeHand** (Microsoft) → its own benchmark gave us the strongest argument
   for a sidecar: the minimal harness wins with frontier models and loses by 5–7
-  points with mid-tier ones, so cheaper models need the bookkeeping done for
+  points with mid-tier ones on Terminal-Bench 4, so cheaper models need the bookkeeping done for
   them. Taken: a versioned, sourced price and context-window table with a
   long-context rate card, and archive-first elision that refuses a "compaction"
   that is not smaller. Still to take: an opt-in meter line. Declined: a
@@ -334,6 +334,6 @@ less tool-output on an unavoidable flood, honest parity-loss on the greppable on
   answer for a lost job, quiet-time notices, hardened git for every sidecar
   call, a prompt-cache prefix-break check and planted-needle digest tests. The
   needle test found a real defect on its first run (tracebacks lost their
-  exception line). Still to take: search over saved evidence, a flight recorder
-  and a paired A/B harness. Declined: a model reviewing permissions, because
+  exception line). Still to take: ranked search over saved evidence, a flight
+  recorder and a general paired A/B harness. Declined: a model reviewing permissions, because
   the command guard stays deterministic.
