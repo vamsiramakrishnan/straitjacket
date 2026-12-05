@@ -107,8 +107,9 @@ passive sessions (P7).
 that window per model from `src/ctx/data/model-catalog.json` (rows carrying a
 sourced `context_window`: `tokens`, an optional larger `tokens_1m` reached with
 a `[1m]` id marker or the context-1m beta header, and `source`), through
-`ctx.catalog.context_window_for`, and a repo can override a row with
-`.ctx-catalog.json`. `window.json` gains an additive `window_known` boolean:
+`ctx.catalog.context_window_for`. A caller that passes `workspace_root` to that
+function lets a repo override a row with `.ctx-catalog.json`; the proxy does
+not pass one, so `window.json` always uses the shipped table. `window.json` gains an additive `window_known` boolean:
 false means no sourced row matched and the 200k default is an assumption.
 `window_pct` stays numeric either way, and no consumer gates on
 `window_known` yet; it exists so a reader can tell a measured percentage from
