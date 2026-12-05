@@ -445,6 +445,20 @@ This is healthy, not a degraded capture mode. Delete
 `.ctx-session-reads/store-backend.json` only when the user-state directory is
 writable again and you intentionally accept starting a separate store lineage.
 
+**A background job says `lost` and "may have partly run".**
+`ctx` (the job supervisor) stopped while the command was running — a crash,
+OOM kill or reboot — so its exit status is unknown. This is not a timeout and
+not a finished run: whatever was spooled stays retrievable, but side effects
+may be partial. Check them before running the command again. `ctx job <id>
+--wait` finalizes the lost job like any other.
+
+**A job status says `quiet Ns: no new output`.**
+Nothing was written to its output for N seconds (shown after 60). It may be a
+quiet compile or an idle server, or it may be hung; ctx never kills it for
+you. Check the process or use `ctx job <id> --kill` rather than rerunning it.
+When the capture is capped, the status also warns that the output is
+incomplete and a blind rerun may repeat side effects.
+
 **Where do I change budgets, scopes, or redaction?**
 All in `ctx.toml` — see the [Configuration reference](CONFIGURATION.md).
 
