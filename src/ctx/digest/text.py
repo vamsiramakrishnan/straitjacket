@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 
-from ctx.digest.base import DigestContext, Profile, StreamView, from_intake
+from ctx.digest.base import DigestContext, Profile, StreamView, from_intake, result_status
 from ctx.textutil import EVIDENCE_LINE_CHARS, clip_redacting, fmt_int
 
 # Deterministic salience: error-ish lines first, then head/tail anchors.
@@ -53,7 +53,11 @@ _REAL_FAILURES_RE = re.compile(
 )
 _STRONG_ERR_RE = re.compile(
     r"\b(FATAL|CRITICAL|Traceback|Exception|AssertionError|PERMISSION_DENIED|PERMISSION denied)\b"
-    r"|^Error: |\bERR! ",
+    r"|^Error: |\bERR! "
+    # ``ValueError: bad`` / ``json.decoder.JSONDecodeError: ...`` / pytest's
+    # ``E       ValueError: bad``: the line that names the exception. Anchored
+    # and deterministic (dotted segments are split by literal dots), so linear.
+    r"|^[ \t]*(?:E +)?(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*(?:Error|Exception)(?=:|\s*$)",
 )
 _WEAK_ERR_RE = _ERROR_RE
 _QUOTA_RE = re.compile(r"\b(quota exceeded|exceed quota|will exceed quota)\b", re.IGNORECASE)
@@ -84,7 +88,8 @@ def _signal_rank(line: str) -> int:
         (any(w in line for w in _REAL_FAILURE_WORDS) and _REAL_FAILURES_RE.search(line))
         or (("HTTP/" in line or "status" in line) and _HTTP_STATUS_RE.search(line))
         or (("exit" in low or "code" in low) and _EXIT_CODE_RE.search(line))
-        or ((any(w in line for w in _STRONG_WORDS) or line.startswith("Error: "))
+        or ((any(w in line for w in _STRONG_WORDS) or line.startswith("Error: ")
+             or "Error" in line)
             and _STRONG_ERR_RE.search(line))
         or ("quota" in low and _QUOTA_RE.search(line))
     ):
@@ -177,11 +182,7 @@ class TextProfile(Profile):
                         slim.extend(view.text_lines)
                 return "\n".join(slim)
             r = ctx.manifest["result"]
-            status = (
-                f"exit {r['exitCode']}" if r["exitCode"] is not None else f"signal {r['signal']}"
-            )
-            if r["timedOut"]:
-                status += " · timed out"
+            status = result_status(r)
             # Provenance must pay for itself. The command echo is the model's
             # own input coming back — free when it annotates a large capture,
             # pure overhead when the output is a line or two. Measured before

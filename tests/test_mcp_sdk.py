@@ -100,6 +100,9 @@ def make_ws(tmp_path: Path, monkeypatch, *, approved: bool = True, extra: dict |
         json.dumps({"enableAllProjectMcpServers": approved}), encoding="utf-8")
     monkeypatch.setenv("CTX_CATALOG_HOME", str(tmp_path / "catalog"))
     monkeypatch.setenv("ANVIL_BIN", str(tmp_path / "no-anvil-here"))
+    # Hermetic: a spawned server inherits os.environ, so an ambient token would
+    # leak into the "env={} was honored" assertions.
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     return root
 
 

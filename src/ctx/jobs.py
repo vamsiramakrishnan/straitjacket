@@ -29,6 +29,10 @@ Single-writer discipline (race containment):
     done | failed). Everyone else only reads it. The one sanctioned
     takeover is orphan adoption: supervisor AND child both dead while the
     state still says running, re-checked after a re-read.
+  * closed state enum: ``launching | running | done | failed | lost``.
+    ``lost`` is orphan adoption's verdict: the supervisor vanished mid-run, so
+    nothing is known about the exit — it is NOT ``done`` (no exit status) and
+    NOT a timeout. It finalizes like ``done`` but carries ``LOST_NOTICE``.
   * ``kill``       — marker file, created by ``ctx job --kill`` *before*
     signalling, so any later finalizer sees the intent.
   * ``finalized.json`` / ``digest`` — written only by finalizers; the whole
@@ -46,14 +50,19 @@ from ctx import bounds
 import json
 import os
 import re
+import shutil
 import signal as signal_mod
+import struct
 import subprocess
 import sys
+import tempfile
 import time
+import zlib
 from pathlib import Path
 from typing import Any
 
 from ctx._proc import exit_status, wait_or_kill
+from ctx.capture import CHUNK, CappedSpool, command_cap, stream_cap
 from ctx.store import Store, _atomic_write
 from ctx.textutil import short_id
 from ctx.workspace import Workspace
@@ -66,6 +75,27 @@ class JobError(Exception):
 _POLL_S = 0.04  # local-disk state poll; latency floor for inline finalize
 _CLIP_COLS = 200  # spool display: clip long lines at this many chars
 _MAX_STATUS_LINES = 40  # hard bound on spool lines shown in one status
+_QUIET_AFTER_S = 60  # spool silence before status says so (never acted on)
+
+# Pinned wording: an agent that cannot tell "finished" from "stopped partway"
+# either trusts partial side effects or blindly reruns them. Fixed bytes so the
+# answer is identical wherever it surfaces (status, digest, replay).
+LOST_NOTICE = (
+    "ctx stopped while this was running, so it may have partly run. "
+    "Check its effects before running it again."
+)
+_QUIET_NOTICE = "quiet {n}s: no new output; may be hung or an idle server. Check before waiting more."
+_NO_RERUN = "output incomplete: do not blindly rerun, it may have repeated side effects."
+# Notices ride in every status poll; keep them a bounded handful of tokens.
+assert len(_QUIET_NOTICE.format(n=99999).encode()) <= 192
+assert len(_NO_RERUN.encode()) <= 192
+assert len(LOST_NOTICE.encode()) <= 192
+# A lost job's capped stream is rebuilt from its ring when the supervisor left
+# a consistent checkpoint; when it did not, the digest says the tail is gone.
+_RING_LOST_NOTICE = (
+    "output incomplete: capture ring lost with the supervisor ({names}); "
+    "only the stored head of {what} is kept."
+)
 
 
 # ------------------------------------------------------------------ layout
@@ -128,16 +158,43 @@ def _read_meta(jobdir: Path) -> dict[str, Any]:
         raise JobError(f"corrupt job metadata for {jobdir.name}: {e}") from None
 
 
+def _proc_state(pid: int) -> str | None:
+    """The one-letter state in ``/proc/<pid>/stat`` (Linux), else None."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            raw = fh.read(512)
+    except OSError:
+        return None
+    # "pid (comm) S ...": comm may hold spaces and parens, so split at the last ')'.
+    tail = raw.rpartition(b")")[2].split()
+    return tail[0].decode("ascii", "replace") if tail else None
+
+
 def _pid_alive(pid: int | None) -> bool:
-    if not pid:
+    """True while ``pid`` is a live process. A zombie (exited, not yet
+    waited for) is dead: ``os.kill(pid, 0)`` succeeds for one, so a killed
+    supervisor that its still-running launcher never reaped read as alive
+    for as long as the launcher polled."""
+    if not pid or pid < 0:
         return False
+    wnohang = getattr(os, "WNOHANG", None)
+    if wnohang is not None:
+        try:
+            # Our own child: reap it if it has exited. Anyone else's pid
+            # raises ChildProcessError and falls through to the probe.
+            if os.waitpid(pid, wnohang)[0] == pid:
+                return False
+        except ChildProcessError:
+            pass
+        except OSError:  # pragma: no cover - platform quirks
+            pass
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:  # pragma: no cover - exists under another uid
-        return True
-    return True
+        return _proc_state(pid) != "Z"
+    return _proc_state(pid) not in ("Z", "X")
 
 
 def _adopt_if_orphaned(jobdir: Path, meta: dict[str, Any]) -> dict[str, Any]:
@@ -158,6 +215,7 @@ def _adopt_if_orphaned(jobdir: Path, meta: dict[str, Any]) -> dict[str, Any]:
             error="supervisor exited before the job started",
             endedAt=time.time(),
             orphaned=True,
+            orphaned_reason="supervisor_gone",
         )
         _write_meta(jobdir, meta)
         return meta
@@ -168,13 +226,17 @@ def _adopt_if_orphaned(jobdir: Path, meta: dict[str, Any]) -> dict[str, Any]:
     meta = _read_meta(jobdir)  # re-read: the supervisor may have just written
     if meta.get("state") != "running":
         return meta
+    # Two dead pids prove the supervisor is gone, not why (host crash, OOM
+    # kill, external SIGKILL look the same), so the reason stays that narrow
+    # and no exit status or timeout is invented.
+    meta.pop("timedOut", None)
     meta.update(
-        state="done",
+        state="lost",
         exitCode=None,
-        signal="SIGKILL",
-        timedOut=True,
+        signal=None,
         endedAt=time.time(),
         orphaned=True,
+        orphaned_reason="supervisor_gone",
     )
     _write_meta(jobdir, meta)
     return meta
@@ -265,6 +327,101 @@ def start_job(
     return job_id
 
 
+# ------------------------------------------- capped capture, lost supervisor
+# A capped stream keeps its tail in a ring file (``<stream>.tail``) and its
+# counters in the supervisor's memory; only CappedSpool.finish() turns the pair
+# into the stored spool, and a supervisor that dies mid-run never gets there.
+# The supervisor therefore checkpoints the counters INTO the ring file, just
+# past the ring (offset tail_cap, outside what CappedSpool reads), around every
+# ring write: a "dirty" record before the data, a clean one after. Finalizing a
+# lost job rebuilds the spool from that checkpoint with CappedSpool itself, so
+# the stored blob and capture record match a finished capped job's. A missing,
+# corrupt or torn checkpoint is never guessed at: the stream is finalized from
+# its head and the digest names what was lost.
+_RING_STATE = struct.Struct(">8sQQQBB")  # magic, ringTotal, newlines, headNewlines, last byte, dirty
+_RING_CRC = struct.Struct(">I")
+_RING_MAGIC = b"CTXRING1"
+
+
+def _pack_ring_state(ring_total: int, newlines: int, head_nl: int, last: int, dirty: bool) -> bytes:
+    body = _RING_STATE.pack(_RING_MAGIC, ring_total, newlines, head_nl, last, int(dirty))
+    return body + _RING_CRC.pack(zlib.crc32(body))
+
+
+class _CheckpointedSpool(CappedSpool):
+    """CappedSpool that leaves a recoverable counter record in its ring file."""
+
+    def _checkpoint(self, dirty: bool) -> None:
+        state = _pack_ring_state(
+            self._ring_total, self.newlines, self._head_nl,
+            self._last[0] if self._last else 0, dirty,
+        )
+        self._ring.seek(self.tail_cap)  # flushes whatever was buffered first
+        self._ring.write(state)
+        self._ring.flush()
+
+    def _ring_write(self, data: bytes) -> None:
+        self._checkpoint(True)  # a kill inside the write leaves this: unusable, and says so
+        super()._ring_write(data)
+        self._ring.flush()
+        self._checkpoint(False)
+
+
+class _RingLost(Exception):
+    """The ring (or its checkpoint) cannot be turned back into a spool."""
+
+
+def _recover_capped_stream(
+    jobdir: Path, name: str, cap_bytes: Any, scratch: Path
+) -> tuple[Path, dict[str, Any] | None]:
+    """Assemble ``name``'s head + ring the way ``CappedSpool.finish()`` does.
+
+    Works on copies inside ``scratch``: the job directory is never modified,
+    so concurrent finalizers converge on identical bytes. Returns the
+    assembled spool path and the capture block (None when nothing was
+    dropped). Raises :class:`_RingLost` when it cannot."""
+    head_src = jobdir / name
+    ring_src = jobdir / (name + ".tail")
+    per_stream = stream_cap(command_cap(cap_bytes))
+    head_cap = per_stream // 2
+    tail_cap = per_stream - head_cap
+    try:
+        with ring_src.open("rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            fh.seek(tail_cap)
+            raw = fh.read(_RING_STATE.size + _RING_CRC.size + 1)
+        if len(raw) != _RING_STATE.size + _RING_CRC.size:
+            raise _RingLost("no checkpoint")
+        magic, ring_total, newlines, head_nl, last, dirty = _RING_STATE.unpack_from(raw, 0)
+        (crc,) = _RING_CRC.unpack_from(raw, _RING_STATE.size)
+        if crc != zlib.crc32(memoryview(raw)[: _RING_STATE.size]):
+            raise _RingLost("corrupt checkpoint")
+        if magic != _RING_MAGIC or dirty:
+            raise _RingLost("torn or foreign checkpoint")
+        if head_src.stat().st_size != head_cap or size < min(ring_total, tail_cap):
+            raise _RingLost("head or ring shorter than the checkpoint says")
+        spool = CappedSpool(scratch / name, per_stream)
+        try:
+            with head_src.open("rb") as src:
+                while chunk := src.read(CHUNK):
+                    spool._put(chunk)
+            shutil.copyfile(ring_src, scratch / (name + ".tail"))
+            spool._head = head_cap
+            spool._head_nl = head_nl
+            spool._ring = spool.ring_path.open("r+b")
+            spool._ring_total = ring_total
+            spool.total = head_cap + ring_total
+            spool.newlines = newlines
+            spool._last = bytes([last])
+            block = spool.finish()
+        except BaseException:
+            spool._fh.close()
+            raise
+    except OSError as e:
+        raise _RingLost(str(e)) from None
+    return scratch / name, block
+
+
 # -------------------------------------------------------------- supervisor
 def supervise_main(jobdir_str: str) -> int:
     """`ctx job _supervise <jobdir>` — the hidden, detached supervisor.
@@ -294,22 +451,30 @@ def supervise_main(jobdir_str: str) -> int:
         _write_meta(jobdir, meta)
         return wait_or_kill(proc, meta.get("timeout"))
 
-    from ctx.capture import capture_process, command_cap
+    import ctx.capture as capture_mod
 
     try:
         # The spools are capped exactly as a foreground capture's are
         # (ctx.capture); the launcher recorded the workspace's cap in meta.
-        outcome = capture_process(
-            popen_args,
-            out_path=jobdir / "stdout",
-            err_path=jobdir / "stderr",
-            cap_bytes=command_cap(meta.get("captureCapBytes")),
-            wait=started,
-            cwd=meta["cwdAbs"],
-            shell=popen_shell,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,  # own group: killable without touching us
-        )
+        # In this single-purpose process the spool class is swapped for one
+        # that checkpoints its counters, so a supervisor that dies mid-run
+        # leaves a ring finalize_job can rebuild (see _recover_capped_stream).
+        plain_spool = capture_mod.CappedSpool
+        capture_mod.CappedSpool = _CheckpointedSpool
+        try:
+            outcome = capture_mod.capture_process(
+                popen_args,
+                out_path=jobdir / "stdout",
+                err_path=jobdir / "stderr",
+                cap_bytes=command_cap(meta.get("captureCapBytes")),
+                wait=started,
+                cwd=meta["cwdAbs"],
+                shell=popen_shell,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,  # own group: killable without touching us
+            )
+        finally:
+            capture_mod.CappedSpool = plain_spool
     except FileNotFoundError:
         meta.update(state="failed", error=f"command not found: {argv[0]}")
         _write_meta(jobdir, meta)
@@ -374,7 +539,9 @@ def announce_job(ws: Workspace, store: Store, job_id: str) -> list[dict[str, Any
     result = manifest.get("result") or {}
     code = result.get("exitCode")
     outcome = (
-        "timed out"
+        "lost, may have partly run"
+        if meta.get("state") == "lost" and not result.get("timedOut")
+        else "timed out"
         if result.get("timedOut")
         else f"signal {result['signal']}"
         if result.get("signal")
@@ -412,7 +579,7 @@ def finalize_job(ws: Workspace, store: Store, job_id: str) -> tuple[str, dict[st
     meta = _read_meta(jobdir)
     if meta.get("state") == "failed":
         raise JobError(f"job {job_id} failed to launch: {meta.get('error', 'unknown')}")
-    if meta.get("state") != "done":
+    if meta.get("state") not in ("done", "lost"):
         raise JobError(f"job {job_id} is still {meta.get('state', 'unknown')}; not finalizable")
 
     from ctx.digest import render_run_digest
@@ -421,8 +588,31 @@ def finalize_job(ws: Workspace, store: Store, job_id: str) -> tuple[str, dict[st
     for name in ("stdout", "stderr"):
         if not (jobdir / name).exists():  # pragma: no cover - created at start
             (jobdir / name).touch()
-    streams = stream_entries(store, {n: jobdir / n for n in ("stdout", "stderr")},
-                             capture=meta.get("capture"))
+    paths = {n: jobdir / n for n in ("stdout", "stderr")}
+    capture = dict(meta.get("capture") or {})
+    incomplete: list[str] = []
+    scratch: Path | None = None
+    try:
+        if meta.get("state") == "lost":
+            # The supervisor died before CappedSpool.finish() could fold a
+            # capped stream's ring into its spool: do that here.
+            for n in paths:
+                if not (jobdir / (n + ".tail")).exists():
+                    continue
+                scratch = scratch or Path(tempfile.mkdtemp(prefix=".recover-", dir=jobdir))
+                try:
+                    paths[n], block = _recover_capped_stream(
+                        jobdir, n, meta.get("captureCapBytes"), scratch
+                    )
+                except _RingLost:
+                    incomplete.append(n)
+                else:
+                    if block:
+                        capture[n] = block
+        streams = stream_entries(store, paths, capture=capture or None)
+    finally:
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
 
     exit_code = meta.get("exitCode")
     sig_name = meta.get("signal")
@@ -430,8 +620,16 @@ def finalize_job(ws: Workspace, store: Store, job_id: str) -> tuple[str, dict[st
     # A --kill lands as a timedOut-style result — but only when the SIGKILL
     # actually took the process (kill racing a clean exit honors the real
     # exit status rather than fabricating a timeout).
-    if (jobdir / "kill").exists() and sig_name == "SIGKILL":
+    killed = (jobdir / "kill").exists()
+    if killed and sig_name == "SIGKILL":
         timed_out = True
+    # A lost job has no exit status to honor. A kill that raced orphan
+    # adoption still reads as the timeout-style result it always did; only an
+    # unrequested loss gets the "may have partly run" answer.
+    lost = meta.get("state") == "lost"
+    if lost:
+        exit_code, sig_name, timed_out = None, None, killed
+    lost_notice = lost and not killed
 
     # The shared shape (R7). This used to be a hand-kept copy of
     # run_capture's literal, with a comment promising it stayed "exactly the
@@ -450,9 +648,22 @@ def finalize_job(ws: Workspace, store: Store, job_id: str) -> tuple[str, dict[st
     )
     if meta.get("outputLimited"):
         manifest["result"]["outputLimited"] = True
+    if incomplete:
+        # Additive and absent otherwise: ids of every other run are unchanged.
+        manifest["result"]["outputIncomplete"] = incomplete
     mid = store.put_manifest(manifest, kind="run")
     manifest["id"] = f"sha256:{mid}"
     digest, final_manifest = render_run_digest(store, ws, manifest, focus=meta.get("focus"))
+    notices = [LOST_NOTICE] if lost_notice else []
+    if incomplete:
+        notices.append(_RING_LOST_NOTICE.format(
+            names=", ".join(incomplete),
+            what="it" if len(incomplete) == 1 else "each",
+        ))
+    if notices:
+        # Added after the manifest is stored: the digest has no notice slot,
+        # and the manifest id must stay a function of bytes + argv alone.
+        digest = "\n".join([*notices, digest])
 
     _atomic_write(jobdir / "digest", digest.encode("utf-8"))
     _atomic_write(
@@ -476,7 +687,7 @@ def wait_for_done(store: Store, job_id: str, *, timeout: float | None = None) ->
         meta = _read_meta(jobdir)
         if meta.get("state") in ("running", "launching"):
             meta = _adopt_if_orphaned(jobdir, meta)
-        if meta.get("state") == "done":
+        if meta.get("state") in ("done", "lost"):
             return True
         if meta.get("state") == "failed":
             raise JobError(f"job {job_id} failed to launch: {meta.get('error', 'unknown')}")
@@ -491,13 +702,17 @@ def kill_job(ws: Workspace, store: Store, job_id: str, *, settle_s: float = 8.0)
     if (jobdir / "finalized.json").is_file():
         return finalize_job(ws, store, job_id)
     # Marker before signal: any finalizer that runs later sees the intent.
-    _atomic_write(jobdir / "kill", b"")
+    # Not for a job already in a terminal state: a kill that lands before
+    # orphan adoption still reads as a timeout, but one that arrives after the
+    # loss was recorded must not rewrite the loss as one.
+    if _read_meta(jobdir).get("state") not in ("done", "lost", "failed"):
+        _atomic_write(jobdir / "kill", b"")
     deadline = time.monotonic() + settle_s
     # The pid appears only once the supervisor reaches "running".
     while True:
         meta = _read_meta(jobdir)
         state = meta.get("state")
-        if state in ("done", "failed") or meta.get("pid"):
+        if state in ("done", "failed", "lost") or meta.get("pid"):
             break
         if time.monotonic() >= deadline:
             raise JobError(f"job {job_id} never started; nothing to kill")
@@ -582,10 +797,34 @@ def _spool_lines_so_far(path: Path) -> int:
         return 0
 
 
-def _runtime_s(meta: dict[str, Any]) -> int:
-    start = meta.get("startedAt") or meta.get("createdAt") or time.time()
-    end = meta.get("endedAt") or time.time()
+def _runtime_s(meta: dict[str, Any], now: float | None = None) -> int:
+    """Terminal states measure to endedAt, so a finished job's status is
+    stable; only a live job reads the clock (``now`` makes that explicit)."""
+    now = time.time() if now is None else now
+    start = meta.get("startedAt") or meta.get("createdAt") or now
+    end = meta.get("endedAt") or now
     return max(0, int(end - start))
+
+
+def _quiet_s(jobdir: Path, meta: dict[str, Any], now: float) -> int | None:
+    """Whole seconds since the spool last grew, for a live job; else None.
+
+    Only file mtimes and the caller's ``now``: no /proc, no CPU sampling, so
+    the answer is the same on every platform and fully reproducible."""
+    if meta.get("state") not in ("running", "launching"):
+        return None
+    newest: float | None = None
+    for name in ("stdout", "stderr", "stdout.tail", "stderr.tail"):
+        try:
+            m = (jobdir / name).stat().st_mtime
+        except OSError:
+            continue
+        newest = m if newest is None else max(newest, m)
+    if newest is None:
+        newest = meta.get("startedAt") or meta.get("createdAt")
+    if newest is None:
+        return None
+    return max(0, int(now - newest))
 
 
 def _command_display(meta: dict[str, Any]) -> str:
@@ -611,9 +850,12 @@ def backgrounded_status(store: Store, job_id: str) -> str:
     )
 
 
-def job_status(store: Store, job_id: str, *, tail: int | None = None) -> str:
+def job_status(store: Store, job_id: str, *, tail: int | None = None, now: float | None = None) -> str:
     """`ctx job <id>` on a non-finalized job: bounded live view of the spool.
-    Never more than ~40 spool lines; long lines clipped."""
+    Never more than ~40 spool lines; long lines clipped. A pure function of
+    meta + spool + ``now`` (default: the clock), so two calls with the same
+    inputs are byte-identical."""
+    now = time.time() if now is None else now
     jobdir = _job_dir(store, job_id)
     meta = _read_meta(jobdir)
     if meta.get("state") in ("running", "launching"):
@@ -625,10 +867,15 @@ def job_status(store: Store, job_id: str, *, tail: int | None = None) -> str:
     out_n = _spool_lines_so_far(jobdir / "stdout")
     err_n = _spool_lines_so_far(jobdir / "stderr")
     lines = [
-        f"[ctx job:{job_id} {state} · runtime {_runtime_s(meta)}s · "
+        f"[ctx job:{job_id} {state} · runtime {_runtime_s(meta, now)}s · "
         f"stdout {out_n} lines so far · stderr {err_n} lines]",
         f"command: {_command_display(meta)}",
     ]
+    if state == "lost":
+        lines.append(LOST_NOTICE)
+    quiet = _quiet_s(jobdir, meta, now)
+    if quiet is not None and quiet >= _QUIET_AFTER_S:
+        lines.append(_QUIET_NOTICE.format(n=quiet))
     if tail is not None:
         tail = min(bounds.count(tail), _MAX_STATUS_LINES)
         head_n, tail_n = 0, tail
@@ -640,7 +887,7 @@ def job_status(store: Store, job_id: str, *, tail: int | None = None) -> str:
         # and the "live tail" above describe the stored head only.
         lines.append(f"capture: capped ({', '.join(over)}): the counts and excerpt cover "
                      "the stored head; the rest is kept as a bounded tail and the "
-                     "middle is dropped (exact counts in the final digest)")
+                     "middle is dropped (exact counts in the final digest). " + _NO_RERUN)
     excerpt = _spool_excerpt(jobdir / "stdout", head_n, tail_n)
     if excerpt:
         lines.append("stdout (live tail):")
@@ -658,7 +905,7 @@ def job_status(store: Store, job_id: str, *, tail: int | None = None) -> str:
 
 
 def job_state(store: Store, job_id: str) -> str:
-    """Coarse lifecycle state: launching | running | done | failed | finalized."""
+    """Coarse lifecycle state: launching | running | done | failed | lost | finalized."""
     jobdir = _job_dir(store, job_id)
     if (jobdir / "finalized.json").is_file():
         return "finalized"
@@ -693,7 +940,7 @@ def list_jobs(store: Store) -> str:
                 meta = _adopt_if_orphaned(jobdir, meta)
             state = meta.get("state", "unknown")
             desc = state
-            if state in ("running", "done"):
+            if state in ("running", "done", "lost"):
                 desc += f" · runtime {_runtime_s(meta)}s"
             if state == "failed":
                 desc += f" · {meta.get('error', 'unknown')}"

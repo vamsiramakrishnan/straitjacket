@@ -37,6 +37,7 @@ tree state — re-run it after a large change, it costs the same.
 
 from __future__ import annotations
 
+from ctx import safegit
 from ctx.textutil import clip_redacting  # redaction-aware clips
 import math
 import re
@@ -224,21 +225,17 @@ def _history_evidence(ws: Workspace, terms: list[Term], *, max_count: int) -> tu
     """files → [(sha, subject, files touched)] from commits whose message
     mentions any of the rarest terms (git ORs multiple --grep), newest
     first."""
-    import os
-    import subprocess
-
     if ws.git is None or not terms:
         return {}, []
-    argv = ["git", "log", f"--max-count={max_count}", "--date=short", "--no-merges",
+    argv = ["log", f"--max-count={max_count}", "--date=short", "--no-merges",
             "--regexp-ignore-case", "--fixed-strings",
             "--format=%x1e%h%x1f%ad%x1f%s", "--name-only"]
     for t in terms:
         argv += ["--grep", t.text]
-    try:
-        out = subprocess.run(argv, cwd=str(ws.root), capture_output=True, text=True, timeout=15,
-                             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"}).stdout
-    except (OSError, subprocess.SubprocessError):
+    proc = safegit.run(ws.root, *argv, timeout=15, text=True)
+    if isinstance(proc, safegit.Refusal):
         return {}, []
+    out = proc.stdout
     by_file: dict[str, list[tuple[str, str, int]]] = {}
     commits: list[tuple[str, str, str]] = []
     for chunk in out.split("\x1e"):

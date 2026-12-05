@@ -39,6 +39,26 @@ MAX_PARSE_BYTES = 32 * 1024 * 1024
 INTAKE_TOOL = "ctx:intake"
 
 
+#: The status a run with no exit code, no signal and no timeout reads as. Only
+#: a background job whose supervisor vanished produces that triple; printing
+#: "signal None" for it said nothing.
+LOST_STATUS = "lost (ctx stopped supervising it)"
+
+
+def result_status(r: dict[str, Any]) -> str:
+    """The one-line outcome of a run manifest's ``result`` block."""
+    if r.get("exitCode") is not None:
+        status = f"exit {r['exitCode']}"
+    elif r.get("signal") is not None:
+        status = f"signal {r['signal']}"
+    else:
+        # A kill that raced orphan adoption reads as the timeout it always did.
+        return "timed out" if r.get("timedOut") else LOST_STATUS
+    if r.get("timedOut"):
+        status += " · timed out"
+    return status
+
+
 def from_intake(ctx: "DigestContext | dict[str, Any]") -> bool:
     """True only for a manifest created by :mod:`ctx.intake`.
 
@@ -244,9 +264,7 @@ class DigestContext:
             # status that would tell the model something ran and succeeded.
             return [self.intake_line()]
         r = self.manifest["result"]
-        status = "exit " + str(r["exitCode"]) if r["exitCode"] is not None else f"signal {r['signal']}"
-        if r["timedOut"]:
-            status += " · timed out"
+        status = result_status(r)
         out, err = self.stdout, self.stderr
         lines = [
             f"cwd: {self.manifest['cwd']}",
@@ -340,6 +358,8 @@ class Profile:
         """Zero-hop path: when the complete output fits well inside the
         digest budget, include it verbatim (deterministic given bytes) so no
         retrieval round-trip is needed. Returns None when too large."""
+        if ctx.manifest["result"].get("outputIncomplete"):
+            return None  # a head with its tail lost is not "complete"
         total = ctx.stdout.bytes + ctx.stderr.bytes
         # Inline generously: a retrieval hop costs a full model turn, which
         # dwarfs a few hundred extra inline tokens. Bounded by the result

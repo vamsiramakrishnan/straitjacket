@@ -100,3 +100,21 @@ Rejected, with reasons: flat priced inventories (T2), per-file prose
 summaries (nondeterministic, stale, unpriceable), exact token counts (P3),
 prefix-resident repo metadata (P6), unsolicited outlines pushed into
 passive sessions (P7).
+
+## The window behind "% of window"
+
+`window_pct` is only as good as the window it divides by. The proxy resolves
+that window per model from `src/ctx/data/model-catalog.json` (rows carrying a
+sourced `context_window`: `tokens`, an optional larger `tokens_1m` reached with
+a `[1m]` id marker or the context-1m beta header, and `source`), through
+`ctx.catalog.context_window_for`. As of the 2026-12-05 fetch of the models page,
+every current model (fable/mythos 5.x, opus 4.6 and later, sonnet 4.6 and later,
+haiku 5.5) has a 1M window with no opt-in, and opus 4.5 / 4.1 / 4 and sonnet
+4.5 / 4 and haiku 4.5 have 200K; no shipped row declares a `tokens_1m` opt-in
+(the marker and header path remains for a `.ctx-catalog.json` override). A caller that passes `workspace_root` to that
+function lets a repo override a row with `.ctx-catalog.json`; the proxy does
+not pass one, so `window.json` always uses the shipped table. `window.json` gains an additive `window_known` boolean:
+false means no sourced row matched and the 200k default is an assumption.
+`window_pct` stays numeric either way, and no consumer gates on
+`window_known` yet; it exists so a reader can tell a measured percentage from
+an assumed one.

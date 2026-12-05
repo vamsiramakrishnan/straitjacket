@@ -184,13 +184,15 @@ def test_flagged_chunk_carries_its_strongest_and_last_signal_line():
 
 
 def test_exception_class_lines_rank_only_in_the_chunk_map():
-    """The widening is intake-only: the shared ranking is untouched."""
+    """The chunk map's own widening (bare KeyboardInterrupt/SystemExit and the
+    like) stays intake-only; the shared ranking now also ranks ``<Name>Error:``."""
     for line in ("RecursionError: maximum recursion depth exceeded",
                  "KeyError: 'x'", "json.decoder.JSONDecodeError: Expecting value",
                  "KeyboardInterrupt", "SystemExit: 2"):
         assert line_rank(line) == 3, line
         assert may_signal(line), line
-    assert _signal_rank("RecursionError: maximum recursion depth exceeded") == 0
+    assert _signal_rank("RecursionError: maximum recursion depth exceeded") == 3
+    assert _signal_rank("KeyboardInterrupt") == 0  # still chunk-map-only
     assert line_rank("ValueError is what this function raises") < 3
     assert line_rank("no errors detected") == -1
 

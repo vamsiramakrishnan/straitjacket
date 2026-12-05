@@ -321,3 +321,19 @@ less tool-output on an unavoidable flood, honest parity-loss on the greppable on
 - **WozCode** → compiled plans already share its collapse-N-reads instinct.
   Still to take: addressable fuzzy edit transactions, parser validation and
   rollback receipts; its install-friction reproach is closed by the PyPI release.
+- **FreeHand** (Microsoft) → its own benchmark gave us the strongest argument
+  for a sidecar: the minimal harness wins with frontier models and loses by 5–7
+  points with mid-tier ones on Terminal-Bench 4, so cheaper models need the bookkeeping done for
+  them. Taken: a versioned, sourced price and context-window table with a
+  long-context rate card, and archive-first elision that refuses a "compaction"
+  that is not smaller. Still to take: an opt-in meter line. Declined: a
+  transcript the model rewrites itself, because the host owns the transcript.
+  See [Lessons from FreeHand and fx](LEARNING-FROM-FREEHAND-AND-FX.md).
+- **fx** (Vercel Labs) → the discipline of naming what enforces each rule.
+  Taken: crash-safe state with one live writer, a fixed "may have partly run"
+  answer for a lost job, quiet-time notices, hardened git for every sidecar
+  call, a prompt-cache prefix-break check and planted-needle digest tests. The
+  needle test found a real defect on its first run (tracebacks lost their
+  exception line). Still to take: ranked search over saved evidence, a flight
+  recorder and a general A/B harness for any change. Declined: a model reviewing permissions, because
+  the command guard stays deterministic.

@@ -242,10 +242,10 @@ def _route(spec: str, planner: str, builder: str, builder_model: str, ws):
     hosts = [h for h in detect_all(which=which) if h.installed and h.harnessable]
     plan_node = ({"host": "antigravity", "model": "gemini-3.5-flash-lite", "min_tier": "economy"}
                  if planner == "gemini"
-                 else {"host": "claude", "model": "claude-opus-4.8", "min_tier": "frontier", "prefer": "strong"})
+                 else {"host": "claude", "model": "claude-opus-5-5", "min_tier": "frontier", "prefer": "strong"})
     build_node = ({"host": "antigravity", "model": builder_model}
                   if builder == "antigravity"
-                  else {"host": "claude", "model": "claude-sonnet-4.6"})
+                  else {"host": "claude", "model": "claude-sonnet-5-5"})
     raw = {"nodes": [
         {"id": "plan", "goal": "design the app", "role": "plan", "deps": [],
          "est_input_tokens": 1500, "est_output_tokens": 1200, **plan_node},

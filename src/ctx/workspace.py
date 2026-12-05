@@ -8,11 +8,10 @@ from __future__ import annotations
 
 import hashlib
 import os
-import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from ctx import CtxError, pathglob
+from ctx import CtxError, pathglob, safegit
 from ctx.config import CONFIG_FILENAME, Config, load_config, load_ctxignore
 
 
@@ -42,22 +41,19 @@ class Workspace:
     ignore_globs: tuple[str, ...]
     git: GitInfo | None
     alias: str | None = None
+    # Why the last list_files() left the git rung (a safegit Refusal reason or
+    # "git_failed"); None while the git rung served it. Named, never silent.
+    list_files_degraded: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def git_dirty(self) -> bool | None:
         """Worktree dirty state, computed on demand (spawns one git process).
         Kept off the resolution hot path — retrieval never needs it."""
         if self.git is None:
             return None
-        try:
-            out = subprocess.run(
-                ["git", "status", "--porcelain"],
-                cwd=self.root,
-                capture_output=True,
-                timeout=15,
-            )
-            return bool(out.stdout) if out.returncode == 0 else None
-        except (OSError, subprocess.SubprocessError):
+        out = safegit.run(self.root, "status", "--porcelain", timeout=15)
+        if isinstance(out, safegit.Refusal):
             return None
+        return bool(out.stdout) if out.returncode == 0 else None
 
     # ---------------------------------------------------------------- paths
     def confine(self, rel_or_abs: str | Path, *, must_exist: bool = False) -> Path:
@@ -260,15 +256,15 @@ class Workspace:
             rel = self.relativize(base)
             return [] if self.is_ignored(rel) else [rel]
         rels: list[str] = []
+        self.list_files_degraded = None
         if self.git is not None and self.config.workspace.respect_gitignore:
-            try:
-                out = subprocess.run(
-                    ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-                    cwd=base,
-                    capture_output=True,
-                    timeout=30,
-                    check=True,
-                )
+            out = safegit.run(
+                base, "ls-files", "--cached", "--others", "--exclude-standard", "-z", timeout=30,
+            )
+            if isinstance(out, safegit.Refusal) or out.returncode != 0:
+                self.list_files_degraded = out.reason if isinstance(out, safegit.Refusal) else "git_failed"
+                rels = self._walk(base)
+            else:
                 prefix = "" if base == self.root else self.relativize(base) + "/"
                 follow = self.config.workspace.follow_symlinks
                 for name in out.stdout.decode("utf-8", "replace").split("\0"):
@@ -284,8 +280,6 @@ class Workspace:
                         continue
                     if entry.is_file():
                         rels.append(prefix + Path(name).as_posix())
-            except (OSError, subprocess.SubprocessError):
-                rels = self._walk(base)
         else:
             rels = self._walk(base)
         return sorted(r for r in rels if not self.is_ignored(r))
@@ -351,19 +345,11 @@ def stat_fingerprint(root: Path | str, rels, h) -> None:
 
 # ------------------------------------------------------------------ identity
 def _git_toplevel(path: Path) -> Path | None:
-    try:
-        out = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=path,
-            capture_output=True,
-            timeout=10,
-        )
-        if out.returncode == 0:
-            top = out.stdout.decode().strip()
-            if top:
-                return Path(top)
-    except (OSError, subprocess.SubprocessError):
-        pass
+    out = safegit.run(path, "rev-parse", "--show-toplevel", timeout=10)
+    if not isinstance(out, safegit.Refusal) and out.returncode == 0:
+        top = out.stdout.decode().strip()
+        if top:
+            return Path(top)
     return None
 
 

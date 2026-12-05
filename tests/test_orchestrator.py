@@ -204,9 +204,9 @@ def test_fallback_route_uses_unattended_models_and_flagship_planner():
     by_id = {a.node.id: a for a in plan.assigned}
     # plan takes the frontier FLAGSHIP (Opus), not the cheapest frontier model.
     assert by_id["plan"].node.prefer == "strong"
-    assert by_id["plan"].host.name == "claude" and by_id["plan"].model.id == "claude-opus-4.8"
+    assert by_id["plan"].host.name == "claude" and by_id["plan"].model.id == "claude-opus-5-5"
     # Interactive-only Antigravity is excluded from automatic execution.
-    assert by_id["implement"].model.id == "claude-sonnet-4.6"
+    assert by_id["implement"].model.id == "claude-sonnet-5-5"
     assert by_id["explore"].model.tier == "economy"
     assert by_id["verify"].model.tier == "economy"
 
@@ -220,9 +220,10 @@ def test_economy_tier_does_not_undercut_required_implementation_capability():
     impl = lambda p: next(a for a in p.assigned if a.node.id == "implement")  # noqa: E731
     # No unattended economy model declares implement/edit. Coverage is primary,
     # so both routes select the cheapest capable standard model instead of a
-    # cheaper model that cannot complete the node.
-    assert impl(complex_).model.id == "gpt-5.6-terra"
-    assert impl(simple).model.id == "gpt-5.6-terra"
+    # cheaper model that cannot complete the node. Sonnet 5.5 ($10/M out) now
+    # undercuts Terra ($15/M out).
+    assert impl(complex_).model.id == "claude-sonnet-5-5"
+    assert impl(simple).model.id == "claude-sonnet-5-5"
 
 
 def test_fallback_route_beats_single_premium():
@@ -269,7 +270,7 @@ def test_bounded_feature_uses_live_proven_implementer():
     plan = fallback_route(task, _hosts("claude", "codex", "antigravity"), _POLICY())
     implement = next(node for node in plan.assigned if node.node.id == "implement")
     assert implement.host.name == "claude"
-    assert implement.model.id == "claude-sonnet-4.6"
+    assert implement.model.id == "claude-sonnet-5-5"
 
 
 @pytest.mark.parametrize(
@@ -451,10 +452,10 @@ def test_model_pin_is_honored():
     # The coordinator can pin a specific model (e.g. Opus for planning quality),
     # overriding the cheapest-model default.
     raw = {"nodes": [{"id": "p", "goal": "plan it", "min_tier": "frontier",
-                      "host": "claude", "model": "claude-opus-4.8", "deps": []}]}
+                      "host": "claude", "model": "claude-opus-5-5", "deps": []}]}
     plan = build_route_plan("t", raw, _hosts("claude", "antigravity"), _POLICY())
     assert plan.assigned[0].host.name == "claude"
-    assert plan.assigned[0].model.id == "claude-opus-4.8"
+    assert plan.assigned[0].model.id == "claude-opus-5-5"
 
 
 def test_coordinator_mutation_requires_a_downstream_verifier():
@@ -548,8 +549,8 @@ def test_render_route_plan_is_deterministic():
 
 def test_menu_lists_installed_by_price():
     menu = build_menu(_hosts("claude", "codex", "antigravity"))
-    # cheapest first
-    assert menu.index("antigravity") < menu.index("codex") < menu.index("claude")
+    # cheapest first (default-model output price: Gemini flash 7.5, Sonnet 5.5 10, Terra 15)
+    assert menu.index("antigravity") < menu.index("claude") < menu.index("codex")
 
 
 # --------------------------------------------------------------- coordinator parse

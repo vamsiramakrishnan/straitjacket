@@ -496,6 +496,7 @@ def test_rescue_state_prefix_stability_across_growth_and_epochs(tmp_path):
     assert json.dumps(out3[:7]) == json.dumps(out1[:7])  # entire Epoch 1 frozen prefix immutable!
 
     # Restart RescueState from disk: reproduces byte-identical output!
+    rs.close()  # the old writer exits before the restarted one takes rescue.lock
     rs_restarted = RescueState(tmp_path, threshold_pct=70.0, keep_recent=1, min_block_bytes=1024)
     out4_bytes, n4 = rs_restarted.maybe_rescue(raw2, window_pct=10.0)
     assert n4 == n3

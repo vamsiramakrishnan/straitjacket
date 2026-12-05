@@ -87,6 +87,11 @@ def test_catalog_rows_match_a_real_model():
     weight that will be trusted by a coordinator reading the skill."""
     known = {m.id for s in all_hosts() for m in s.models}
     for row in catalog.load_catalog()["models"]:
+        if "context_window" in row and not set(row) - {"match", "context_window", "benchmarks"}:
+            # Window-only rows describe models a gateway or an older pin may
+            # report (claude-opus-4-6, claude-haiku-4-5) that no host offers by
+            # default; proxy.py resolves the live request's model against them.
+            continue
         assert any(catalog._token_matches(row["match"], mid) for mid in known), (
             f"catalog row {row['match']!r} matches no model in the registry"
         )

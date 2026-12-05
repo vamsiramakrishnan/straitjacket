@@ -1,0 +1,141 @@
+{
+  "gaps": {
+    "A-CAP-3": "tests/test_capture_and_determinism.py::test_atomic_manifests_are_valid_json checks a happy-path manifest is valid JSON with no .tmp leftovers; no fault-injection test crashes between temp write and publish.",
+    "A-DET-2": "No test varies locale, timezone, clone path or restarts the process and compares digests; only same-process replay (A-DET-1) and absence of absolute paths (A-REPO-4) are pinned.",
+    "A-DET-3": "Sorted keys are asserted only on specific wire records (intervention events, reflex ledger); no test pins canonical key and coordinate order for manifests, blobs or result sets generally.",
+    "A-HND-4": "No test uninstalls the plugin and asserts the store's artifacts survive; the separation is by design (ADR 002) but unasserted.",
+    "A-REPO-1": "Git repo, plain folder, monorepo scope, symlink escape and changed-after-search fixtures are tested (test_workspace_and_plugin.py, test_retrieval.py), and nested repos are only covered at the reach level (test_reach_and_api_contracts.py::test_nested_repo_subdirectories_deduplicated_no_fake_cross_repo); no nested-repo, submodule, deleted-file or renamed-file fixture runs through search/get.",
+    "A-SKL-1": "No ctx-harness-specific test discovers the standalone .agents/skills/ctx-harness/SKILL.md; generic .agents/skills root discovery is covered (test_surface_skill_roots.py) and this path is only used to prove the plugin installer refuses a duplicate."
+  },
+  "tests": {
+    "A-BUD-1": [
+      "tests/test_bounds.py::test_bounded_never_returns_more_than_unbounded_input",
+      "tests/test_cli_errors.py::test_truncated_run_digest_still_ends_with_a_retrieval_handle",
+      "tests/test_retrieval.py::test_search_max_matches_truncation_reported",
+      "tests/test_skill_ops.py::test_mcp_skill_load_honours_max_tokens",
+      "tests/test_skill_ops.py::test_mcp_skill_search_limit_is_capped"
+    ],
+    "A-BUD-2": [
+      "tests/test_byte_exactness.py::test_oversized_bytes_request_clamps_the_selector_not_the_emission",
+      "tests/test_retrieval.py::test_get_lines_bounded_with_continuation"
+    ],
+    "A-BUD-3": [
+      "tests/test_interrogate_and_ux.py::test_mcp_q_op_charges_turn_budget",
+      "tests/test_retrieval.py::test_turn_budget_enforced"
+    ],
+    "A-CAP-1": [
+      "tests/test_capture_and_determinism.py::test_stdout_stderr_separated"
+    ],
+    "A-CAP-2": [
+      "tests/test_capture_and_determinism.py::test_stdout_stderr_separated",
+      "tests/test_capture_and_determinism.py::test_binary_and_invalid_utf8_preserved",
+      "tests/test_proc_mechanism.py::test_signal_death_is_not_an_exit_code",
+      "tests/test_tool_session.py::test_timeout_records_partial_output_and_typed_termination"
+    ],
+    "A-DET-1": [
+      "tests/test_capture_and_determinism.py::test_digest_byte_identical_across_replays",
+      "tests/test_headtail_digest.py::test_flood_digest_byte_identical_across_replays",
+      "tests/test_logprofile.py::test_digest_byte_identical_across_runs"
+    ],
+    "A-HND-1": [
+      "tests/test_retrieval.py::test_ambiguous_short_id_refused"
+    ],
+    "A-HND-2": [
+      "tests/test_retrieval.py::test_handles_scoped_to_workspace"
+    ],
+    "A-HND-3": [
+      "tests/test_pr1_review_fixes.py::test_gc_honors_unexpired_leases",
+      "tests/test_retrieval.py::test_gc_retains_pinned",
+      "tests/test_rescue_edits.py::test_checkpoint_edit_diffs_pins_diff_blobs_against_gc_and_renders_concisely",
+      "tests/test_round12_mechanisms.py::test_an_implicit_horizon_still_honours_retention_leases"
+    ],
+    "A-HOOK-1": [
+      "tests/test_hook.py::test_hook_emits_single_json_on_empty_stdin",
+      "tests/test_hook.py::test_hook_emits_single_json_on_garbage_stdin"
+    ],
+    "A-HOOK-2": [
+      "tests/test_hook.py::test_hook_emits_single_json_on_garbage_stdin",
+      "tests/test_hook_fail_closed.py::test_absent_config_keeps_the_availability_safe_default",
+      "tests/test_steering.py::test_fail_open_on_garbage_stdin_still_allows"
+    ],
+    "A-HOOK-3": [
+      "tests/test_hook.py::test_deny_unbounded_command_with_remediation",
+      "tests/test_hook.py::test_deny_unbounded_git_and_cat"
+    ],
+    "A-HOOK-4": [
+      "tests/test_hook.py::test_allow_ctx_routed_command"
+    ],
+    "A-HOOK-5": [
+      "tests/test_hook.py::test_force_ask_outside_workspace_read",
+      "tests/test_hook.py::test_force_ask_secret_path"
+    ],
+    "A-HOOK-6": [
+      "tests/test_no_cwd_shadowing.py::test_installed_claude_hook_never_runs_planted_code",
+      "tests/test_workspace_and_plugin.py::test_installer_renders_valid_plugin"
+    ],
+    "A-PLAN-1": [
+      "tests/test_plan_exec.py::test_validation_rejection_renders_typed_lines",
+      "tests/test_plan_ir.py::test_foreach_requires_cap_and_respects_ceiling",
+      "tests/test_plan_ir.py::test_forward_reference_subsumes_cycles",
+      "tests/test_plan_ir.py::test_guard_grammar_is_micro",
+      "tests/test_plan_ir.py::test_node_budget_ceiling",
+      "tests/test_plan_ir.py::test_rejections_are_closed_vocabulary"
+    ],
+    "A-PLAN-2": [
+      "tests/test_plan_exec.py::test_error_cascade_skips_dependents_and_declares",
+      "tests/test_plan_exec.py::test_every_node_blob_resolves_via_ctx_get",
+      "tests/test_plan_exec.py::test_guard_not_met_skips_and_declares"
+    ],
+    "A-PLAN-3": [
+      "tests/test_plan_exec.py::test_observe_only_plan_is_byte_deterministic"
+    ],
+    "A-PLAN-4": [
+      "tests/test_astgrep_engine.py::test_rewrite_apply_refuses_on_generation_drift",
+      "tests/test_mcp_edits.py::test_rewrite_uses_preview_and_generation_guard",
+      "tests/test_plan_exec.py::test_mcp_tier_rejects_execute_class",
+      "tests/test_plan_ir.py::test_execute_class_rejected_on_mcp_tier"
+    ],
+    "A-PLAN-5": [
+      "tests/test_investigate_contract.py::test_investigate_contract_loads_and_shapes",
+      "tests/test_investigate_contract.py::test_naming_counterevidence_without_witnessing_it_is_not_enough",
+      "tests/test_plan_exec.py::test_end_to_end_diagnosis"
+    ],
+    "A-REPO-2": [
+      "tests/test_hook.py::test_longest_workspace_path_wins"
+    ],
+    "A-REPO-3": [
+      "tests/test_hook.py::test_multi_root_without_disambiguation_is_conservative"
+    ],
+    "A-REPO-4": [
+      "tests/test_capture_and_determinism.py::test_digest_contains_no_absolute_paths_or_store_paths",
+      "tests/test_retrieval.py::test_stats_repo_labeled_exact"
+    ],
+    "A-SEC-1": [
+      "tests/test_capture_and_determinism.py::test_ansi_stripped_from_digest",
+      "tests/test_redaction_switch.py::test_control_stripping_survives_the_switch_being_off"
+    ],
+    "A-SEC-2": [
+      "tests/test_redaction_switch.py::test_enabled_true_redacts",
+      "tests/test_retrieval.py::test_redaction_marks_but_never_prints_secret"
+    ],
+    "A-SEC-3": [
+      "tests/test_retrieval.py::test_redaction_marks_but_never_prints_secret"
+    ],
+    "A-SEC-4": [
+      "tests/test_mcp_edits.py::test_patch_rejects_path_escape",
+      "tests/test_workspace_and_plugin.py::test_path_escape_rejected",
+      "tests/test_workspace_and_plugin.py::test_symlink_escape_rejected"
+    ],
+    "A-SKL-2": [
+      "tests/test_workspace_and_plugin.py::test_installer_renders_valid_plugin"
+    ],
+    "A-SKL-3": [
+      "tests/test_workspace_and_plugin.py::test_doctor_flags_duplicate_installation",
+      "tests/test_workspace_and_plugin.py::test_installer_refuses_duplicate_installation"
+    ],
+    "A-SKL-4": [
+      "tests/test_workspace_and_plugin.py::test_doctor_healthy_after_install",
+      "tests/test_workspace_and_plugin.py::test_installer_renders_valid_plugin"
+    ]
+  }
+}

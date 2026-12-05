@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import pytest
 
+pytestmark = pytest.mark.sj_canary
+
 from conftest import make_store, make_ws
 
 

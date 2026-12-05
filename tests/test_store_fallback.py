@@ -3,6 +3,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
+pytestmark = pytest.mark.sj_canary
+
 
 def _register(tmp_path: Path, monkeypatch, *, backend: str = "user-state") -> tuple[str, Path]:
     import ctx.store as store_module

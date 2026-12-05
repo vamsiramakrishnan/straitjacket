@@ -6,6 +6,58 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+- **Lessons from Microsoft FreeHand and Vercel fx.** Ideas were borrowed, not code. Design review: `docs/LEARNING-FROM-FREEHAND-AND-FX.md`.
+  - **Current Claude prices and context windows** (`src/ctx/data/model-prices.json`, `src/ctx/pricing.py`, `src/ctx/data/model-catalog.json`, `src/ctx/catalog.py`, `src/ctx/proxy.py`):
+    - Every versioned Claude price row was checked against the live pricing page, and every Claude context window against the live models page, on 2026-12-05. Each row names its page in `source`, and the price table's note records the check. The five price rows added that day (Opus 4.5, 4.1 and 4, Sonnet 4.5 and 4) and every Claude window row also carry the fetch date.
+    - Each Claude model from Fable/Mythos 5.x down to Opus 4, Sonnet 4 and Haiku 4.5 now has its own row, ahead of the old bare `opus`/`sonnet`/`haiku` fallbacks.
+    - Price corrections: Opus 5.5 had been priced at $15/$75 per MTok (it is $4/$20), and Opus 4.5 at $15/$75 (it is $5/$25).
+    - In the price matcher, model ids and match strings are normalised the same way: dotted versions, a trailing `[1m]` and gateway prefixes. A dated suffix is passed over by the boundary match, and the window lookup strips it. A match ending in a digit no longer runs into another digit, so `claude-opus-5` does not price `claude-opus-55`.
+    - Haiku 5.5's second rate card (prompts over 100,000 tokens: $0.50/$2.50) is applied per request where per-request usage exists (the scorecard reading `wire.jsonl`). Sites that only see aggregates keep base rates and name the gap in `pricing_caveats`.
+    - `pricing.price_match` reports a fallback. The scorecard, usage summary and `ctx gain` list fallback-priced models as `unpriced_models`.
+    - Context windows come from `catalog.context_window_for`. Before, the proxy assumed 200K for every model, and gave Sonnet 5 1M only when its id carried `[1m]` or the request sent the 1M beta header. Now Opus 4.6+, Sonnet 4.6+, Haiku 5.5 and Fable/Mythos are 1M, and Opus 4.5 and earlier, Sonnet 4.5 and earlier, and Haiku 4.5 are 200K.
+    - An unknown model still reads as 200K, with the new additive `window_known: false` in `window.json`. The doctor row then says the window is assumed.
+  - **Claude host lineup** (`src/ctx/hosts.py`): `claude-opus-5-5`, `claude-sonnet-5-5` (default) and `claude-haiku-5-5` (coordinator). CLI aliases are unchanged. The old ids `claude-opus-4.8` and `claude-sonnet-4.6` no longer name host models. A routed node that pins one of them together with a host falls back to the best eligible model on that host; one that pins only the model is routed across all unattended hosts.
+  - **Crash-safe lossless rescue** (`src/ctx/rescue.py`, `src/ctx/proxy.py`, `docs/LOSSLESS-RESCUE.md`):
+    - `rescue.json` is written atomically and keeps `rescue.last_good.json`. A damaged file moves aside to `<name>.corrupt` (`rescue.json.corrupt` or `rescue.last_good.json.corrupt`).
+    - Recovery, reset, save failure and archive write failure are named in `degraded_reason`, each with a stderr line. A busy lock makes the proxy observe-only, which its startup banner says. Nothing resets silently.
+    - A second proxy on the same state directory becomes observe-only and says so in its banner.
+    - Elided bytes are archived before the stub is sent. A damaged archived blob is repaired, the blob rename is made durable, and a block whose stub would not be smaller stays verbatim. A resolved failed edit is the one exception: it is elided for what it says, not for its size.
+    - `elided/` is kept 0700 (tightened if an older version made it wider) and blobs are written 0600. Elision does not redact content.
+    - New counters appear in `wire.jsonl` only when nonzero, so the wire is byte-identical otherwise.
+  - **Lost background jobs** (`src/ctx/jobs.py`, `src/ctx/commands/execute.py`):
+    - A job whose supervisor died is reported as `lost` (`orphaned_reason=supervisor_gone`) instead of a fake SIGKILL timeout. Unless a `--kill` was requested for it, its digest starts with a pinned notice that it may have partly run and its effects should be checked before running it again. A job that was killed still reads as timed out, with no notice.
+    - A capped stream's saved tail is rebuilt from the tail ring, which the supervisor now checkpoints, as it would be for a finished job. When the ring cannot be trusted, the digest says `output incomplete` instead of `output (complete)`, and the manifest gains an additive `outputIncomplete` key.
+    - The status line reads `lost (ctx stopped supervising it)` instead of `signal None`.
+    - `--kill` on an already-lost job no longer turns the loss into a timeout.
+    - A dead supervisor that has not been reaped (a zombie) now counts as gone.
+    - `job_status` prints `quiet Ns: no new output` after 60 seconds of silence.
+    - The capped-capture line warns against a blind rerun.
+  - **Hardened git for every sidecar git call** (`src/ctx/safegit.py`; `workspace`, `worktree_isolation`, `api_contracts`, `searchq`, `pack`, `execution`, `facts`, `plan_exec`, `scorecard`, `astgrep`, `filesets`, `native_prewalk`):
+    - A repository's own config cannot run a pager, hook, fsmonitor, external diff or textconv program, including through `git blame`.
+    - Inherited repo-steering `GIT_*` variables are dropped. System and global git config are still read, so `safe.directory` keeps working.
+    - A static test forbids bare git subprocesses. The doctor has a `git hardening` row.
+    - A failed git listing is named (`walk`, or `repos[].degraded` in contracts) instead of silently walking the tree.
+    - Known gap: clean and smudge filter drivers still run.
+  - **Search `rev:` filter** (`src/ctx/searchq.py`): a value starting with `-` is refused. Before, `rev:--output=<path>` could make `git log` write a file. This predates this release.
+  - **Rules name their enforcers** (`.github/workflows/ci.yml`, `spec/ACCEPTANCE.md`, `spec/acceptance-map.json`, `scripts/check_docs_facts.py`, `CONTRIBUTING.md`):
+    - The Tier-0 `sj_canary` set runs as its own fast CI job. It now includes the jobs, secret-retrieval and store-fallback tests. A test fails if a required file loses its mark or the docs describe a different set.
+    - Every MUST in `spec/ACCEPTANCE.md` has a stable id mapped to tests or to a named gap with a reason. The docs check fails on an unmapped, stale or malformed entry, and on a MUST bullet in any other shape.
+  - **Model-free eval gates** (`evals/prefix_break.py`, `tests/test_prefix_break.py`, `tests/test_digest_needles.py`):
+    - A prompt-cache prefix-break check proves that rescued requests extend each other between declared epochs, message for message, compared as canonical JSON with `cache_control` markers removed. Envelope re-serialisation is reported separately.
+    - Planted needles at the head, middle and tail of 2×, 10× and 100× cap output must be shown or reachable by an exact handle.
+  - **Tracebacks keep their exception line** (`src/ctx/digest/text.py`): `<Name>Error:` and `<Name>Exception:` lines (including pytest's `E` gutter) rank as decisive. Before, that line ranked as no signal, so it survived only by landing in the head or tail window. In the needle gate's planted tracebacks it never did, which is how the gate found this.
+  - Tests no longer depend on an ambient `GITHUB_TOKEN` (`tests/test_mcp_sdk.py`).
+  - **Not done:**
+    - Ranked (BM25) search over saved evidence. Evidence search today is literal. A new op in the ctx MCP tool changes a cached-prefix asset, so it needs a `PREFIX_VERSION` bump.
+    - Typed overflow handling.
+    - An opt-in model-visible meter.
+    - Per-tier engagement profiles. The lean-model list is still one flat list.
+    - A flight recorder and `ctx trace`.
+    - Read-only adapters for other harnesses' recorded session logs. Today ctx reads recorded logs from two hosts only: Claude Code transcripts (`ctx replay`) and a Codex rollout's final token total (`ctx statusline codex --rollout`).
+    - A general A/B harness for any change, with alternating arm order and a paired pass-rate delta. Today's are experiment-specific: `evals/cache_ab.py` and `evals/edit_matrix.py` alternate arm order, and `evals/acciobench` reports a paired solve-rate delta in fixed order.
+    - Boundary and CLI-shape registries, and latency budgets.
+    - The Haiku 5.5 long-context card in the status line.
+
 ## [1.2.2] - 2026-12-05
 
 - Language-server shutdown now terminates and reaps the direct child when the host installs a custom `SIGCHLD` handler or process-group signaling fails. A child that ignores TERM receives KILL after two seconds.
