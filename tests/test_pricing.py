@@ -229,6 +229,73 @@ def test_every_row_is_sourced_and_complete():
             assert isinstance(r.get(k), (int, float)) and r[k] > 0, (r["match"], k)
 
 
-def test_haiku_5_5_records_the_unapplied_long_context_tier():
+_PRICING_URL = "https://platform.claude.com/docs/en/about-claude/pricing"
+
+
+def test_haiku_5_5_carries_a_sourced_long_context_card():
     row = next(r for r in pricing.load_table()["models"] if r["match"] == "claude-haiku-5-5")
-    assert "100K" in row["note"] and "NOT applied" in row["note"]
+    lc = row["long_context"]
+    assert lc == {
+        "above_prompt_tokens": 100_000, "in": 0.50, "out": 2.50,
+        "cache_write": 0.625, "cache_read": 0.05, "source": _PRICING_URL,
+    }
+    # cache reads are 0.1x input, 5-minute cache writes 1.25x input, on each card
+    assert lc["cache_read"] == pytest.approx(0.1 * lc["in"])
+    assert lc["cache_write"] == pytest.approx(1.25 * lc["in"])
+    assert "NOT applied" not in row["note"] and "100K" in row["note"]
+    p = pricing.price_for("claude-haiku-5-5")
+    assert p.long_context is not None and p.long_context.above_prompt_tokens == 100_000
+    # only that row has one
+    assert [r["match"] for r in pricing.load_table()["models"] if "long_context" in r] == ["claude-haiku-5-5"]
+
+
+def test_long_context_threshold_is_strictly_above_100k():
+    p = pricing.price_for("claude-haiku-5-5")
+    # prompt == 100000 exactly stays on the base card
+    at = p.cost_usd_request(input_tokens=100_000, output_tokens=1_000)
+    assert at == pytest.approx((100_000 * 0.10 + 1_000 * 0.50) / 1e6)
+    # one more token flips the whole request (output included) to the long card
+    over = p.cost_usd_request(input_tokens=100_001, output_tokens=1_000)
+    assert over == pytest.approx((100_001 * 0.50 + 1_000 * 2.50) / 1e6)
+
+
+def test_long_context_prompt_is_input_plus_cache_read_plus_cache_write():
+    p = pricing.price_for("claude-haiku-5-5")
+    base = p.cost_usd_request(input_tokens=10, cache_read_tokens=60_000, cache_write_tokens=39_990)
+    assert base == pytest.approx((10 * 0.10 + 60_000 * 0.01 + 39_990 * 0.125) / 1e6)
+    long_ = p.cost_usd_request(input_tokens=11, cache_read_tokens=60_000, cache_write_tokens=39_990)
+    assert long_ == pytest.approx((11 * 0.50 + 60_000 * 0.05 + 39_990 * 0.625) / 1e6)
+    # the module-level helper agrees
+    assert pricing.cost_usd_request(
+        {"input": 11, "cache_read": 60_000, "cache_write": 39_990}, "claude-haiku-5-5"
+    ) == pytest.approx(long_)
+
+
+def test_aggregate_cost_never_applies_the_long_card():
+    huge = {"input": 5_000_000, "output": 100_000}
+    assert pricing.cost_usd(huge, "claude-haiku-5-5") == pytest.approx(
+        (5_000_000 * 0.10 + 100_000 * 0.50) / 1e6
+    )
+    caveat = pricing.price_for("claude-haiku-5-5").long_context_caveat()
+    assert caveat == "claude-haiku-5-5: long-context rate card not applied to aggregate usage"
+    assert pricing.price_for("claude-sonnet-5-5").long_context_caveat() == ""
+
+
+def test_rows_without_long_context_are_unchanged_per_request():
+    p = pricing.price_for("claude-sonnet-5-5")
+    assert p.long_context is None
+    assert p.cost_usd_request(input_tokens=500_000, output_tokens=10) == p.cost_usd(
+        input_tokens=500_000, output_tokens=10
+    )
+
+
+def test_malformed_long_context_card_keeps_base_rates():
+    tbl = {"models": [{"match": "x-model", "vendor": "v", "tier": "t", "in": 1.0, "out": 2.0,
+                       "cache_write": 1.0, "cache_read": 0.1, "source": "http://x",
+                       "long_context": {"above_prompt_tokens": "lots"}}],
+           "fallback": {"in": 3.0, "out": 15.0, "cache_write": 3.75, "cache_read": 0.3}}
+    p, matched = pricing.price_match("x-model", table=tbl)
+    assert matched and p.long_context is None
+    assert p.long_context_malformed
+    assert p.long_context_caveat() == "x-model: malformed long_context card ignored, base rates used"
+    assert pricing.price_for("claude-sonnet-5-5").long_context_malformed is False
