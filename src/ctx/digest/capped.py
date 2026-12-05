@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from ctx import bounds
 from ctx.capture import RUNAWAY_FACTOR, CapMap, command_cap
-from ctx.digest.base import DigestContext, Profile
+from ctx.digest.base import DigestContext, Profile, result_status
 from ctx.textutil import (
     EVIDENCE_LINE_CHARS,
     clip_redacting,
@@ -62,10 +62,7 @@ class CappedProfile(Profile):
         m = ctx.manifest
         r = m["result"]
         caps = capped_streams(m)
-        status = (f"exit {r['exitCode']}" if r["exitCode"] is not None
-                  else f"signal {r['signal']}")
-        if r.get("timedOut"):
-            status += " · timed out"
+        status = result_status(r)
         cap_total = sum(int(s.get("capture", {}).get("keptBytes", s["bytes"]))
                         for s in m["streams"].values())
         all_total = sum(int(s.get("capture", {}).get("totalBytes", s["bytes"]))

@@ -50,14 +50,19 @@ from ctx import bounds
 import json
 import os
 import re
+import shutil
 import signal as signal_mod
+import struct
 import subprocess
 import sys
+import tempfile
 import time
+import zlib
 from pathlib import Path
 from typing import Any
 
 from ctx._proc import exit_status, wait_or_kill
+from ctx.capture import CHUNK, CappedSpool, command_cap, stream_cap
 from ctx.store import Store, _atomic_write
 from ctx.textutil import short_id
 from ctx.workspace import Workspace
@@ -85,6 +90,12 @@ _NO_RERUN = "output incomplete: do not blindly rerun, it may have repeated side 
 assert len(_QUIET_NOTICE.format(n=99999).encode()) <= 192
 assert len(_NO_RERUN.encode()) <= 192
 assert len(LOST_NOTICE.encode()) <= 192
+# A lost job's capped stream is rebuilt from its ring when the supervisor left
+# a consistent checkpoint; when it did not, the digest says the tail is gone.
+_RING_LOST_NOTICE = (
+    "output incomplete: capture ring lost with the supervisor ({names}); "
+    "only the stored head of {what} is kept."
+)
 
 
 # ------------------------------------------------------------------ layout
@@ -147,16 +158,43 @@ def _read_meta(jobdir: Path) -> dict[str, Any]:
         raise JobError(f"corrupt job metadata for {jobdir.name}: {e}") from None
 
 
+def _proc_state(pid: int) -> str | None:
+    """The one-letter state in ``/proc/<pid>/stat`` (Linux), else None."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            raw = fh.read(512)
+    except OSError:
+        return None
+    # "pid (comm) S ...": comm may hold spaces and parens, so split at the last ')'.
+    tail = raw.rpartition(b")")[2].split()
+    return tail[0].decode("ascii", "replace") if tail else None
+
+
 def _pid_alive(pid: int | None) -> bool:
-    if not pid:
+    """True while ``pid`` is a live process. A zombie (exited, not yet
+    waited for) is dead: ``os.kill(pid, 0)`` succeeds for one, so a killed
+    supervisor that its still-running launcher never reaped read as alive
+    for as long as the launcher polled."""
+    if not pid or pid < 0:
         return False
+    wnohang = getattr(os, "WNOHANG", None)
+    if wnohang is not None:
+        try:
+            # Our own child: reap it if it has exited. Anyone else's pid
+            # raises ChildProcessError and falls through to the probe.
+            if os.waitpid(pid, wnohang)[0] == pid:
+                return False
+        except ChildProcessError:
+            pass
+        except OSError:  # pragma: no cover - platform quirks
+            pass
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:  # pragma: no cover - exists under another uid
-        return True
-    return True
+        return _proc_state(pid) != "Z"
+    return _proc_state(pid) not in ("Z", "X")
 
 
 def _adopt_if_orphaned(jobdir: Path, meta: dict[str, Any]) -> dict[str, Any]:
@@ -289,6 +327,101 @@ def start_job(
     return job_id
 
 
+# ------------------------------------------- capped capture, lost supervisor
+# A capped stream keeps its tail in a ring file (``<stream>.tail``) and its
+# counters in the supervisor's memory; only CappedSpool.finish() turns the pair
+# into the stored spool, and a supervisor that dies mid-run never gets there.
+# The supervisor therefore checkpoints the counters INTO the ring file, just
+# past the ring (offset tail_cap, outside what CappedSpool reads), around every
+# ring write: a "dirty" record before the data, a clean one after. Finalizing a
+# lost job rebuilds the spool from that checkpoint with CappedSpool itself, so
+# the stored blob and capture record match a finished capped job's. A missing,
+# corrupt or torn checkpoint is never guessed at: the stream is finalized from
+# its head and the digest names what was lost.
+_RING_STATE = struct.Struct(">8sQQQBB")  # magic, ringTotal, newlines, headNewlines, last byte, dirty
+_RING_CRC = struct.Struct(">I")
+_RING_MAGIC = b"CTXRING1"
+
+
+def _pack_ring_state(ring_total: int, newlines: int, head_nl: int, last: int, dirty: bool) -> bytes:
+    body = _RING_STATE.pack(_RING_MAGIC, ring_total, newlines, head_nl, last, int(dirty))
+    return body + _RING_CRC.pack(zlib.crc32(body))
+
+
+class _CheckpointedSpool(CappedSpool):
+    """CappedSpool that leaves a recoverable counter record in its ring file."""
+
+    def _checkpoint(self, dirty: bool) -> None:
+        state = _pack_ring_state(
+            self._ring_total, self.newlines, self._head_nl,
+            self._last[0] if self._last else 0, dirty,
+        )
+        self._ring.seek(self.tail_cap)  # flushes whatever was buffered first
+        self._ring.write(state)
+        self._ring.flush()
+
+    def _ring_write(self, data: bytes) -> None:
+        self._checkpoint(True)  # a kill inside the write leaves this: unusable, and says so
+        super()._ring_write(data)
+        self._ring.flush()
+        self._checkpoint(False)
+
+
+class _RingLost(Exception):
+    """The ring (or its checkpoint) cannot be turned back into a spool."""
+
+
+def _recover_capped_stream(
+    jobdir: Path, name: str, cap_bytes: Any, scratch: Path
+) -> tuple[Path, dict[str, Any] | None]:
+    """Assemble ``name``'s head + ring the way ``CappedSpool.finish()`` does.
+
+    Works on copies inside ``scratch``: the job directory is never modified,
+    so concurrent finalizers converge on identical bytes. Returns the
+    assembled spool path and the capture block (None when nothing was
+    dropped). Raises :class:`_RingLost` when it cannot."""
+    head_src = jobdir / name
+    ring_src = jobdir / (name + ".tail")
+    per_stream = stream_cap(command_cap(cap_bytes))
+    head_cap = per_stream // 2
+    tail_cap = per_stream - head_cap
+    try:
+        with ring_src.open("rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            fh.seek(tail_cap)
+            raw = fh.read(_RING_STATE.size + _RING_CRC.size + 1)
+        if len(raw) != _RING_STATE.size + _RING_CRC.size:
+            raise _RingLost("no checkpoint")
+        magic, ring_total, newlines, head_nl, last, dirty = _RING_STATE.unpack_from(raw, 0)
+        (crc,) = _RING_CRC.unpack_from(raw, _RING_STATE.size)
+        if crc != zlib.crc32(memoryview(raw)[: _RING_STATE.size]):
+            raise _RingLost("corrupt checkpoint")
+        if magic != _RING_MAGIC or dirty:
+            raise _RingLost("torn or foreign checkpoint")
+        if head_src.stat().st_size != head_cap or size < min(ring_total, tail_cap):
+            raise _RingLost("head or ring shorter than the checkpoint says")
+        spool = CappedSpool(scratch / name, per_stream)
+        try:
+            with head_src.open("rb") as src:
+                while chunk := src.read(CHUNK):
+                    spool._put(chunk)
+            shutil.copyfile(ring_src, scratch / (name + ".tail"))
+            spool._head = head_cap
+            spool._head_nl = head_nl
+            spool._ring = spool.ring_path.open("r+b")
+            spool._ring_total = ring_total
+            spool.total = head_cap + ring_total
+            spool.newlines = newlines
+            spool._last = bytes([last])
+            block = spool.finish()
+        except BaseException:
+            spool._fh.close()
+            raise
+    except OSError as e:
+        raise _RingLost(str(e)) from None
+    return scratch / name, block
+
+
 # -------------------------------------------------------------- supervisor
 def supervise_main(jobdir_str: str) -> int:
     """`ctx job _supervise <jobdir>` — the hidden, detached supervisor.
@@ -318,22 +451,30 @@ def supervise_main(jobdir_str: str) -> int:
         _write_meta(jobdir, meta)
         return wait_or_kill(proc, meta.get("timeout"))
 
-    from ctx.capture import capture_process, command_cap
+    import ctx.capture as capture_mod
 
     try:
         # The spools are capped exactly as a foreground capture's are
         # (ctx.capture); the launcher recorded the workspace's cap in meta.
-        outcome = capture_process(
-            popen_args,
-            out_path=jobdir / "stdout",
-            err_path=jobdir / "stderr",
-            cap_bytes=command_cap(meta.get("captureCapBytes")),
-            wait=started,
-            cwd=meta["cwdAbs"],
-            shell=popen_shell,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,  # own group: killable without touching us
-        )
+        # In this single-purpose process the spool class is swapped for one
+        # that checkpoints its counters, so a supervisor that dies mid-run
+        # leaves a ring finalize_job can rebuild (see _recover_capped_stream).
+        plain_spool = capture_mod.CappedSpool
+        capture_mod.CappedSpool = _CheckpointedSpool
+        try:
+            outcome = capture_mod.capture_process(
+                popen_args,
+                out_path=jobdir / "stdout",
+                err_path=jobdir / "stderr",
+                cap_bytes=command_cap(meta.get("captureCapBytes")),
+                wait=started,
+                cwd=meta["cwdAbs"],
+                shell=popen_shell,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,  # own group: killable without touching us
+            )
+        finally:
+            capture_mod.CappedSpool = plain_spool
     except FileNotFoundError:
         meta.update(state="failed", error=f"command not found: {argv[0]}")
         _write_meta(jobdir, meta)
@@ -447,8 +588,31 @@ def finalize_job(ws: Workspace, store: Store, job_id: str) -> tuple[str, dict[st
     for name in ("stdout", "stderr"):
         if not (jobdir / name).exists():  # pragma: no cover - created at start
             (jobdir / name).touch()
-    streams = stream_entries(store, {n: jobdir / n for n in ("stdout", "stderr")},
-                             capture=meta.get("capture"))
+    paths = {n: jobdir / n for n in ("stdout", "stderr")}
+    capture = dict(meta.get("capture") or {})
+    incomplete: list[str] = []
+    scratch: Path | None = None
+    try:
+        if meta.get("state") == "lost":
+            # The supervisor died before CappedSpool.finish() could fold a
+            # capped stream's ring into its spool: do that here.
+            for n in paths:
+                if not (jobdir / (n + ".tail")).exists():
+                    continue
+                scratch = scratch or Path(tempfile.mkdtemp(prefix=".recover-", dir=jobdir))
+                try:
+                    paths[n], block = _recover_capped_stream(
+                        jobdir, n, meta.get("captureCapBytes"), scratch
+                    )
+                except _RingLost:
+                    incomplete.append(n)
+                else:
+                    if block:
+                        capture[n] = block
+        streams = stream_entries(store, paths, capture=capture or None)
+    finally:
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
 
     exit_code = meta.get("exitCode")
     sig_name = meta.get("signal")
@@ -484,13 +648,22 @@ def finalize_job(ws: Workspace, store: Store, job_id: str) -> tuple[str, dict[st
     )
     if meta.get("outputLimited"):
         manifest["result"]["outputLimited"] = True
+    if incomplete:
+        # Additive and absent otherwise: ids of every other run are unchanged.
+        manifest["result"]["outputIncomplete"] = incomplete
     mid = store.put_manifest(manifest, kind="run")
     manifest["id"] = f"sha256:{mid}"
     digest, final_manifest = render_run_digest(store, ws, manifest, focus=meta.get("focus"))
-    if lost_notice:
+    notices = [LOST_NOTICE] if lost_notice else []
+    if incomplete:
+        notices.append(_RING_LOST_NOTICE.format(
+            names=", ".join(incomplete),
+            what="it" if len(incomplete) == 1 else "each",
+        ))
+    if notices:
         # Added after the manifest is stored: the digest has no notice slot,
         # and the manifest id must stay a function of bytes + argv alone.
-        digest = LOST_NOTICE + "\n" + digest
+        digest = "\n".join([*notices, digest])
 
     _atomic_write(jobdir / "digest", digest.encode("utf-8"))
     _atomic_write(
@@ -529,7 +702,11 @@ def kill_job(ws: Workspace, store: Store, job_id: str, *, settle_s: float = 8.0)
     if (jobdir / "finalized.json").is_file():
         return finalize_job(ws, store, job_id)
     # Marker before signal: any finalizer that runs later sees the intent.
-    _atomic_write(jobdir / "kill", b"")
+    # Not for a job already in a terminal state: a kill that lands before
+    # orphan adoption still reads as a timeout, but one that arrives after the
+    # loss was recorded must not rewrite the loss as one.
+    if _read_meta(jobdir).get("state") not in ("done", "lost", "failed"):
+        _atomic_write(jobdir / "kill", b"")
     deadline = time.monotonic() + settle_s
     # The pid appears only once the supervisor reaches "running".
     while True:

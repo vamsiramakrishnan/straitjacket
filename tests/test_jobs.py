@@ -9,6 +9,8 @@ and never appear in the manifest or the digest body.
 """
 
 import json
+import os
+import sys
 import re
 import subprocess
 import time
@@ -537,3 +539,258 @@ def test_capped_capture_has_no_blind_rerun(ws_store):
     assert _NO_RERUN in status
     (jobdir / "stdout.tail").unlink()
     assert _NO_RERUN not in job_status(store, jid, now=1_000_001.0)
+
+
+# ------------------------------------------- review round 3: lost-job honesty
+def _make_lost_job(ws_store, *, cap=4096):
+    """A job dir shaped like a supervisor killed mid-run: the head spool and
+    ring come from the supervisor's own checkpointing spool, never finish()ed."""
+    from ctx.jobs import _job_dir, _read_meta, _write_meta, start_job, wait_for_done
+
+    ws, store = ws_store
+    jid = start_job(ws, store, ["echo", "lost-seed"])
+    assert wait_for_done(store, jid, timeout=15)
+    jobdir = _job_dir(store, jid)
+    meta = _read_meta(jobdir)
+    for k in ("exitCode", "signal", "timedOut", "endedAt", "capture"):
+        meta.pop(k, None)
+    meta.update(state="running", pid=_dead_pid(), supervisorPid=_dead_pid(), captureCapBytes=cap)
+    _write_meta(jobdir, meta)
+    return jid, jobdir
+
+
+def _feed_unfinished(jobdir, name, data: bytes, cap=4096, chunk=700):
+    """Write ``data`` through the supervisor's spool class and walk away
+    without finish(): what SIGKILL of the supervisor leaves on disk."""
+    from ctx.jobs import _CheckpointedSpool
+
+    spool = _CheckpointedSpool(jobdir / name, cap)
+    for i in range(0, len(data), chunk):
+        spool.write(data[i : i + chunk])
+    spool._fh.close()
+    if spool._ring:
+        spool._ring.close()
+
+
+def _reference_capture(tmp_path, data: bytes, cap=4096):
+    from ctx.capture import CappedSpool
+
+    p = tmp_path / "ref"
+    p.mkdir(exist_ok=True)
+    spool = CappedSpool(p / "stdout", cap)
+    for i in range(0, len(data), 700):
+        spool.write(data[i : i + 700])
+    block = spool.finish()
+    return (p / "stdout").read_bytes(), block
+
+
+def _lines(n):
+    return b"".join(b"line %d\n" % i for i in range(n)) + b"FINAL-LINE-MARKER\n"
+
+
+def test_lost_capped_job_finalizes_like_a_finished_capped_job(ws_store, tmp_path):
+    from ctx.jobs import finalize_job, wait_for_done
+
+    ws, store = ws_store
+    jid, jobdir = _make_lost_job(ws_store)
+    data = _lines(2000)
+    _feed_unfinished(jobdir, "stdout", data)
+    assert (jobdir / "stdout.tail").exists()
+    assert wait_for_done(store, jid, timeout=5)
+    digest, manifest = finalize_job(ws, store, jid)
+    want_bytes, want_block = _reference_capture(tmp_path, data)
+    assert want_block and want_block["capped"]
+    entry = manifest["streams"]["stdout"]
+    assert entry["capture"] == want_block  # the usual capped-capture accounting
+    assert store.get_blob(entry["blob"].removeprefix("sha256:")) == want_bytes
+    assert b"FINAL-LINE-MARKER" in want_bytes  # the tail ring made it into the blob
+    assert "output (complete)" not in digest
+    assert "outputIncomplete" not in manifest["result"]
+    assert "output incomplete" not in digest
+    assert digest.count("ctx stopped while this was running") == 1
+    assert not list(jobdir.glob(".recover-*"))  # scratch is gone
+    again, again_manifest = finalize_job(ws, store, jid)
+    assert again == digest and again_manifest["id"] == manifest["id"]
+
+
+def test_lost_capped_job_unwrapped_ring_keeps_every_byte(ws_store):
+    from ctx.jobs import finalize_job, wait_for_done
+
+    ws, store = ws_store
+    jid, jobdir = _make_lost_job(ws_store)
+    data = _lines(300)[:3200]  # past the 2048-byte head, inside the ring
+    _feed_unfinished(jobdir, "stdout", data)
+    assert wait_for_done(store, jid, timeout=5)
+    _, manifest = finalize_job(ws, store, jid)
+    entry = manifest["streams"]["stdout"]
+    assert "capture" not in entry  # nothing dropped: same as a finished job
+    assert store.get_blob(entry["blob"].removeprefix("sha256:")) == data
+
+
+@pytest.mark.parametrize("damage", ["no-trailer", "bad-crc", "empty-ring"])
+def test_lost_capped_job_with_unusable_ring_says_so(ws_store, damage):
+    from ctx.jobs import LOST_NOTICE, finalize_job, wait_for_done
+
+    ws, store = ws_store
+    jid, jobdir = _make_lost_job(ws_store)
+    _feed_unfinished(jobdir, "stdout", _lines(2000))
+    ring = jobdir / "stdout.tail"
+    raw = ring.read_bytes()
+    if damage == "no-trailer":
+        ring.write_bytes(raw[:2048])
+    elif damage == "bad-crc":
+        ring.write_bytes(raw[:-1] + bytes([raw[-1] ^ 0xFF]))
+    else:
+        ring.write_bytes(b"")
+    assert wait_for_done(store, jid, timeout=5)
+    digest, manifest = finalize_job(ws, store, jid)
+    assert "output incomplete: capture ring lost with the supervisor (stdout)" in digest
+    assert "output (complete)" not in digest
+    assert LOST_NOTICE in digest
+    assert manifest["result"]["outputIncomplete"] == ["stdout"]
+    assert "capture" not in manifest["streams"]["stdout"]
+
+
+def test_torn_checkpoint_is_not_trusted(ws_store):
+    """A kill inside a ring write leaves the dirty record: never assembled."""
+    from ctx.jobs import _pack_ring_state, finalize_job, wait_for_done
+
+    ws, store = ws_store
+    jid, jobdir = _make_lost_job(ws_store)
+    _feed_unfinished(jobdir, "stdout", _lines(2000))
+    raw = (jobdir / "stdout.tail").read_bytes()
+    (jobdir / "stdout.tail").write_bytes(raw[:2048] + _pack_ring_state(5000, 100, 40, 10, True))
+    assert wait_for_done(store, jid, timeout=5)
+    digest, _ = finalize_job(ws, store, jid)
+    assert "output incomplete: capture ring lost" in digest
+    assert "output (complete)" not in digest
+
+
+def test_supervisor_leaves_a_ring_the_finalizer_can_rebuild(tmp_path, monkeypatch):
+    """End to end: a real supervisor, SIGKILLed mid-run with a capped stream."""
+    import signal
+
+    from ctx.jobs import _job_dir, _read_meta, finalize_job, start_job, wait_for_done
+    from ctx.store import Store
+    from ctx.workspace import resolve_workspace
+
+    monkeypatch.setenv("CTX_STATE_HOME", str(tmp_path / "state"))
+    d = tmp_path / "proj"
+    d.mkdir()
+    (d / "ctx.toml").write_text("version = 1\n[store]\nmax_capture_bytes = 4096\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", "."], cwd=d, check=True)
+    ws = resolve_workspace(str(d))
+    store = Store(ws.workspace_id)
+    script = (
+        "import sys,time\n"
+        "for i in range(2000): print('line', i)\n"
+        "print('FINAL-LINE-MARKER'); sys.stdout.flush(); time.sleep(300)\n"
+    )
+    jid = start_job(ws, store, [sys.executable, "-c", script])
+    jobdir = _job_dir(store, jid)
+    deadline = time.monotonic() + 30
+    ring = jobdir / "stdout.tail"
+    while time.monotonic() < deadline:
+        if ring.exists() and b"FINAL-LINE-MARKER" in ring.read_bytes():
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("job never produced its tail")
+    meta = _read_meta(jobdir)
+    os.kill(meta["supervisorPid"], signal.SIGKILL)
+    os.killpg(meta["pid"], signal.SIGKILL)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            os.kill(meta["pid"], 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    assert wait_for_done(store, jid, timeout=15)
+    digest, manifest = finalize_job(ws, store, jid)
+    entry = manifest["streams"]["stdout"]
+    assert entry["capture"]["capped"] is True and entry["capture"]["droppedBytes"] > 0
+    blob = store.get_blob(entry["blob"].removeprefix("sha256:"))
+    assert blob.rstrip().endswith(b"FINAL-LINE-MARKER")
+    assert "output (complete)" not in digest
+    assert "output incomplete" not in digest
+
+
+def test_kill_on_already_lost_job_does_not_fabricate_a_timeout(ws_store):
+    from ctx.jobs import LOST_NOTICE, kill_job, wait_for_done
+
+    ws, store = ws_store
+    jid, jobdir = _orphaned_job(ws_store)
+    assert wait_for_done(store, jid, timeout=5)  # adopted: lost, no kill marker yet
+    assert not (jobdir / "kill").exists()
+    digest, manifest = kill_job(ws, store, jid, settle_s=5)
+    assert not (jobdir / "kill").exists()
+    assert manifest["result"]["timedOut"] is False
+    assert LOST_NOTICE in digest
+    assert "timed out" not in digest
+
+
+def test_pid_alive_reaps_an_unwaited_child():
+    """A child that exited without being waited for is a zombie: os.kill(pid, 0)
+    still succeeds on it, but it is not alive."""
+    from ctx.jobs import _pid_alive
+
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        deadline = time.monotonic() + 10
+        while _pid_alive(p.pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert _pid_alive(p.pid) is False
+    finally:
+        p.wait()
+    live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        assert _pid_alive(live.pid) is True
+    finally:
+        live.kill()
+        live.wait()
+    assert _pid_alive(None) is False and _pid_alive(0) is False and _pid_alive(-1) is False
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="needs /proc")
+def test_pid_alive_sees_a_zombie_that_is_not_our_child():
+    from ctx.jobs import _pid_alive
+
+    code = (
+        "import subprocess,sys,time\n"
+        "p = subprocess.Popen(['true'])\n"
+        "print(p.pid, flush=True)\n"
+        "time.sleep(30)\n"  # never waits: the grandchild stays a zombie
+    )
+    parent = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    try:
+        zpid = int(parent.stdout.readline())
+        deadline = time.monotonic() + 10
+        while _pid_alive(zpid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert _pid_alive(zpid) is False
+        os.kill(zpid, 0)  # the OS still says it exists: that is the bug being guarded
+    finally:
+        parent.kill()
+        parent.wait()
+
+
+def test_lost_job_digest_status_is_explicit(ws_store):
+    from ctx.jobs import finalize_job, wait_for_done
+
+    ws, store = ws_store
+    jid, _ = _orphaned_job(ws_store)
+    assert wait_for_done(store, jid, timeout=5)
+    digest, manifest = finalize_job(ws, store, jid)
+    assert "signal None" not in digest
+    assert "lost (ctx stopped supervising it)" in digest
+    assert "outputIncomplete" not in manifest["result"]  # non-capped loss: manifest unchanged
+
+
+def test_result_status_helper():
+    from ctx.digest.base import LOST_STATUS, result_status
+
+    assert result_status({"exitCode": None, "signal": None, "timedOut": False}) == LOST_STATUS
+    assert result_status({"exitCode": 0, "signal": None, "timedOut": False}) == "exit 0"
+    assert result_status({"exitCode": None, "signal": "SIGKILL", "timedOut": True}) == "signal SIGKILL · timed out"
+    assert result_status({"exitCode": None, "signal": None, "timedOut": True}) == "timed out"
