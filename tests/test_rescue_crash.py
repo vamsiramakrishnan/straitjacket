@@ -466,7 +466,10 @@ def _plant_stale_tmps(state):
     keep.write_bytes(b"real")
     other = elided / ".notes"
     other.write_bytes(b"keep")
-    return stale, [keep, other]
+    # hidden *.tmp names not shaped like our writer's (e.g. another tool's) stay
+    foreign = elided / ".scratch.tmp"
+    foreign.write_bytes(b"keep")
+    return stale, [keep, other, foreign]
 
 
 def test_writer_startup_sweeps_stale_blob_tmps(tmp_path):

@@ -1278,6 +1278,9 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
+_BLOB_TMP_RE = re.compile(r"\.[0-9a-f]{64}\.\d+\.\d+\.tmp")
+
+
 def _sweep_stale_blob_tmps(elided_dir: Path) -> int:
     """Delete hidden ``.<sha>.<pid>.<tid>.tmp`` files a hard-killed writer left in
     ``elided_dir`` (each is a full-size copy of an elided payload). Only call
@@ -1286,7 +1289,7 @@ def _sweep_stale_blob_tmps(elided_dir: Path) -> int:
     skipped, the file simply stays for the next start."""
     removed = 0
     try:
-        names = sorted(p for p in os.listdir(elided_dir) if p.startswith(".") and p.endswith(".tmp"))
+        names = sorted(p for p in os.listdir(elided_dir) if _BLOB_TMP_RE.fullmatch(p))
     except OSError:
         return 0
     for name in names:
