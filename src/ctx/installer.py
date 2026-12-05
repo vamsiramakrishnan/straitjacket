@@ -1124,7 +1124,8 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
     from ctx import safegit
 
     git_ok, git_detail = safegit.hardening_check(ws.root)
-    # The refusal reason already names the cause (git_missing, unsafe_git, timeout, ...).
+    # The refusal reason already names the cause (unsafe_git, timeout, dubious ownership, ...);
+    # a missing git is reported ok (the walk fallback applies).
     check("git hardening", git_ok, git_detail if git_ok else f"refused: {git_detail}")
 
     try:
