@@ -6,6 +6,8 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-05
+
 - **Lessons from Microsoft FreeHand and Vercel fx.** Ideas were borrowed, not code. Design review: `docs/LEARNING-FROM-FREEHAND-AND-FX.md`.
   - **Current Claude prices and context windows** (`src/ctx/data/model-prices.json`, `src/ctx/pricing.py`, `src/ctx/data/model-catalog.json`, `src/ctx/catalog.py`, `src/ctx/proxy.py`):
     - Every versioned Claude price row was checked against the live pricing page, and every Claude context window against the live models page, on 2026-12-05. Each row names its page in `source`, and the price table's note records the check. The five price rows added that day (Opus 4.5, 4.1 and 4, Sonnet 4.5 and 4) and every Claude window row also carry the fetch date.
