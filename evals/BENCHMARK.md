@@ -46,7 +46,7 @@ straitjacket-bench/v1
 ├── terminal/     terminal-bench-30     hostile-output shapes  [PARTIAL]
 ├── multilingual/ swe-multilingual-30   non-Python regression  [TO BUILD]
 ├── evidence/     sj-evidencebench-40   invariant adversaries  [~80% EXISTS]
-└── smoke/        sj-canary-12          PR-cheap determinism   [EXISTS, unlabeled]
+└── smoke/        sj-canary-12          PR-cheap determinism   [EXISTS, labeled `sj_canary`]
 ```
 
 ### evidence/ — the inventory (verified against tests/, 2026-07-19)
@@ -206,7 +206,7 @@ trajectory — the annotator and the simulator are the same machinery.
 
 | Tier | Trigger | Content | Infra |
 |---|---|---|---|
-| 0 · PR canary | every PR | evidence/ conformance + determinism + store/jobs/secrets | pytest markers over existing tests (label as `sj_canary`) |
+| 0 · PR canary | every PR | evidence/ conformance + determinism + store/jobs/secrets | pytest marker `sj_canary` over existing tests; CI job `canary` ("tier-0 canary (py3.11, minimal)") runs `pytest -m sj_canary` on builtin engines |
 | 1 · mechanism referee | digest/hook/reflex/query changes | 12–20 paired agent tasks, 3 repeats | matrix_runner subsets + ctx replay regression on archived transcripts |
 | 2 · wave gate | per mechanism wave | 60 paired tasks | matrix_runner + spec3 referee |
 | 3 · release | per public release | full 180 + EvidenceBench | all of the above |
@@ -220,8 +220,11 @@ any profile change; evidence sufficiency must not drop. Zero API cost.
 1. **EvidenceBench F + H** — descriptor-graph semantics tests and
    machine-format negotiation tests (the two verified gaps). Small,
    unpaid, closes evidence/ to ~100%.
-2. **Canary labeling** — mark the Tier-0 set with a pytest marker so
-   `pytest -m sj_canary` is the PR gate.
+2. **Canary labeling** — ✅ **landed**: the Tier-0 set is marked with the
+   `sj_canary` pytest marker and the `canary` CI job (`tier-0 canary
+   (py3.11, minimal)`) runs `pytest -m sj_canary` as the fast PR gate.
+   `tests/test_canary_set.py` fails if a required file loses its mark; the
+   invariant-to-file table is in `CONTRIBUTING.md`.
 3. **Pathology oracle** — `evals/` annotator emitting the stratification
    JSON from a recorded trajectory (shares parsing with ctx.replay).
 4. **SJ-Explore-60 manifest** — ✅ **landed 2026-09-10 as
