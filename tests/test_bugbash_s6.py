@@ -63,7 +63,7 @@ def test_window_json_preserved_when_usage_absent(tmp_path):
 
     obs = _Observer(tmp_path, "ws")
     obs.record(path="/v1/messages", status=200,
-               req_obs={"model": "claude-sonnet-5"},
+               req_obs={"model": "claude-sonnet-4-5"},
                usage={"input_tokens": 170_000}, beta_1m_header=False)
     win = json.loads((tmp_path / "window.json").read_text())
     assert win["window_pct"] == 85.0
