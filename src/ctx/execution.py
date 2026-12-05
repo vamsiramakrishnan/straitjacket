@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ctx import safegit
 from ctx._proc import exit_status, wait_or_kill
 from ctx.capture import capture_process, command_cap
 from ctx.gitstatus import changed_paths
@@ -359,18 +360,10 @@ def _worktree_hash(ws: Workspace) -> str | None:
     """Stable hash of dirty-state summary; None for non-git workspaces."""
     if ws.git is None:
         return None
-    try:
-        out = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=ws.root,
-            capture_output=True,
-            timeout=15,
-        )
-        if out.returncode != 0:
-            return None
-        return "sha256:" + hashlib.sha256(out.stdout).hexdigest()
-    except (OSError, subprocess.SubprocessError):
+    out = safegit.run(ws.root, "status", "--porcelain", timeout=15)
+    if isinstance(out, safegit.Refusal) or out.returncode != 0:
         return None
+    return "sha256:" + hashlib.sha256(out.stdout).hexdigest()
 
 
 # Bookkeeping directory excluded from the generation walk: the reflex/session
@@ -412,13 +405,8 @@ def generation_hash(ws_root: Any) -> str | None:
         root = Path(ws_root)
         if not (root / ".git").exists():
             return None
-        out = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=str(root),
-            capture_output=True,
-            timeout=15,
-        )
-        if out.returncode != 0:
+        out = safegit.run(root, "status", "--porcelain", timeout=15)
+        if isinstance(out, safegit.Refusal) or out.returncode != 0:
             return None
         h = hashlib.sha256(out.stdout)
         untracked: list[Path] = []

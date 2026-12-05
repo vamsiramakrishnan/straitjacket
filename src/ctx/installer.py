@@ -1121,6 +1121,11 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
     ]
     check("companion tools", True, "; ".join(tool_parts))
 
+    from ctx import safegit
+
+    git_ok, git_detail = safegit.hardening_check(ws.root)
+    check("git hardening", git_ok, git_detail if git_ok else f"{git_detail} (git missing or too old for safe prelude)")
+
     try:
         import math
         from ctx.proxywindow import read_window_doc

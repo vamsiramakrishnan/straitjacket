@@ -26,13 +26,12 @@ import ast
 import os
 import re
 import stat
-import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ctx import pathglob
+from ctx import pathglob, safegit
 from ctx.secretpaths import is_credential_file
 from ctx.textutil import active_patterns, redact_strings, secret_marker, strip_control
 from ctx.workspace import Workspace, WorkspaceError, resolve_workspace
@@ -430,14 +429,8 @@ def _raw_repo_candidates(ws: Workspace) -> list[str]:
     rels: list[str] = []
     follow = ws.config.workspace.follow_symlinks
     if ws.git is not None and ws.config.workspace.respect_gitignore:
-        try:
-            out = subprocess.run(
-                ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-                cwd=ws.root,
-                capture_output=True,
-                timeout=30,
-                check=True,
-            )
+        out = safegit.run(ws.root, "ls-files", "--cached", "--others", "--exclude-standard", "-z", timeout=30)
+        if not isinstance(out, safegit.Refusal) and out.returncode == 0:
             for name in out.stdout.decode("utf-8", "replace").split("\0"):
                 if not name:
                     continue
@@ -447,8 +440,6 @@ def _raw_repo_candidates(ws: Workspace) -> list[str]:
                 if entry.is_file():
                     rels.append(Path(name).as_posix())
             return sorted(set(rels))
-        except (OSError, subprocess.SubprocessError):
-            pass
 
     for dirpath, dirnames, filenames in os.walk(ws.root):
         dirnames[:] = sorted(

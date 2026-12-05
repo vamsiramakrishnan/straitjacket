@@ -12,13 +12,18 @@ import shlex
 import subprocess
 import uuid
 
+from ctx import safegit
 from ctx.collab import CollabError, _path, _under, handoff_packet
 from ctx.collab_sessions import launch, status
 
 
 def _git(root, *args, input=None):
-    return subprocess.run(['git', '-C', str(root), *args], input=input,
-                          capture_output=True, check=True).stdout
+    out = safegit.run(root, *args, timeout=None, input_bytes=input)
+    if isinstance(out, safegit.Refusal):
+        raise CollabError(f'git refused: {out.reason}')
+    if out.returncode != 0:
+        raise subprocess.CalledProcessError(out.returncode, ['git', *args], out.stdout, out.stderr)
+    return out.stdout
 
 
 def snapshot(root: Path) -> dict[str, str]:

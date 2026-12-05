@@ -33,7 +33,7 @@ import hashlib
 import time
 from typing import Any
 
-from ctx import bounds
+from ctx import bounds, safegit
 from ctx.gitstatus import changed_paths
 from ctx.sessiondir import LEDGER_DIR_NAME, session_reads_path
 from ctx.store import Store, canonical_json
@@ -85,18 +85,11 @@ def _workspace_fingerprint(ws: Workspace) -> str | None:
     invalidates — including one that restores the old mtime. None (non-git
     / git error) disables caching — an unknown state must never serve a
     cached result."""
-    import subprocess
-
     if ws.git is None:
         return None
     try:
-        out = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=str(ws.root),
-            capture_output=True,
-            timeout=15,
-        )
-        if out.returncode != 0:
+        out = safegit.run(ws.root, "status", "--porcelain", timeout=15)
+        if isinstance(out, safegit.Refusal) or out.returncode != 0:
             return None
         h = hashlib.sha256((ws.git.head or "").encode("utf-8"))
         h.update(out.stdout)
