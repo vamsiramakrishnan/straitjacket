@@ -308,6 +308,8 @@ class _Observer:
             record["rescue_skipped"] = int(req_obs["rescue_skipped"])
         if req_obs.get("store_errors"):
             record["store_errors"] = int(req_obs["store_errors"])
+        if req_obs.get("archive_errors"):
+            record["archive_errors"] = int(req_obs["archive_errors"])
         with (self._dir / "wire.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, sort_keys=True) + "\n")
 
@@ -488,6 +490,8 @@ class _RelayHandler(BaseHTTPRequestHandler):
                 req_obs["rescue_skipped"] = rescue_stats["skipped_not_smaller"]
             if rescue_stats.get("store_errors"):
                 req_obs["store_errors"] = rescue_stats["store_errors"]
+            if rescue_stats.get("archive_errors"):
+                req_obs["archive_errors"] = rescue_stats["archive_errors"]
             server.ctx_observer.record(
                 path=self.path,
                 status=status,

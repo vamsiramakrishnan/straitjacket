@@ -1261,6 +1261,43 @@ def _tighten_elided_dir(elided_dir: Path, stats: dict[str, int] | None) -> None:
             )
 
 
+def _fsync_dir(directory: Path) -> None:
+    """Best-effort fsync of a directory so a just-renamed entry survives power
+    loss. POSIX only; failures are ignored (the data fsync already happened)."""
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _sweep_stale_blob_tmps(elided_dir: Path) -> int:
+    """Delete hidden ``.<sha>.<pid>.<tid>.tmp`` files a hard-killed writer left in
+    ``elided_dir`` (each is a full-size copy of an elided payload). Only call
+    while holding the single-writer lock: no live writer owns such a file then.
+    Returns the number removed; a missing directory or an unremovable file is
+    skipped, the file simply stays for the next start."""
+    removed = 0
+    try:
+        names = sorted(p for p in os.listdir(elided_dir) if p.startswith(".") and p.endswith(".tmp"))
+    except OSError:
+        return 0
+    for name in names:
+        try:
+            (elided_dir / name).unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def _write_blob_atomic(elided_dir: Path, path: Path, sha: str, raw_bytes: bytes) -> None:
     # Owner-only regardless of umask: elided bytes are verbatim transcript
     # content and may carry secrets (elision does not redact).
@@ -1285,6 +1322,9 @@ def _write_blob_atomic(elided_dir: Path, path: Path, sha: str, raw_bytes: bytes)
         except OSError:
             pass
         raise
+    # The rename itself must survive power loss too, or an already-sent stub
+    # could point at a directory entry the disk never persisted.
+    _fsync_dir(elided_dir)
 
 
 def _persist_elided_bytes(
@@ -1557,12 +1597,17 @@ class RescueState:
         self._lock_fh: Any = None
         self._tls = threading.local()  # last_stats is per handler thread
         self.acquire_writer_lock()
+        if self._lock_fh is not None and not self.observe_only:
+            # Holding the single-writer lock: no live writer owns a hidden blob
+            # temp file, so leftovers from a hard-killed run are garbage.
+            _sweep_stale_blob_tmps(self.state_dir / "elided")
         self._load()
 
     @property
     def last_stats(self) -> dict[str, int]:
         """Counters from this thread's latest ``maybe_rescue`` call
-        (``skipped_not_smaller``, ``store_errors``); all zero when idle."""
+        (``skipped_not_smaller``, ``store_errors``; plus ``archive_errors`` only when
+        an archive write failed); the first two are zero when idle."""
         stats = getattr(self._tls, "stats", None)
         return dict(stats) if stats else {"skipped_not_smaller": 0, "store_errors": 0}
 
@@ -1673,18 +1718,7 @@ class RescueState:
 
     @staticmethod
     def _fsync_dir(directory: Path) -> None:
-        if os.name != "posix":
-            return
-        try:
-            fd = os.open(directory, os.O_RDONLY)
-        except OSError:
-            return
-        try:
-            os.fsync(fd)
-        except OSError:
-            pass
-        finally:
-            os.close(fd)
+        _fsync_dir(directory)
 
     def _write_atomic(self, path: Path, data: bytes) -> None:
         tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
@@ -1825,6 +1859,15 @@ class RescueState:
                     tool_use_notes=tool_use_notes,
                     stats=stats,
                 )
+            except OSError as exc:
+                # The verbatim archive could not be written, so nothing may be
+                # elided: fail closed (forward the body unchanged) but say so.
+                _bump(stats, "archive_errors")
+                self._degrade(
+                    "rescue_archive_write_failed",
+                    f"{errno.errorcode.get(exc.errno or 0, 'OSError')}: {exc.strerror or exc}",
+                )
+                return body, 0
             finally:
                 if owned_store is not None:
                     try:

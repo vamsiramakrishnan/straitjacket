@@ -361,3 +361,136 @@ def test_degrade_prints_one_stderr_line_per_reason(tmp_path, capsys):
     err = capsys.readouterr().err
     assert err.count("rescue_state_save_failed") == 1
     assert rs.degraded_reason == "rescue_state_save_failed"
+
+
+
+# ------------------------------------------------- archive write failures / durability
+def _fail_archive_writes(monkeypatch, exc):
+    """Make every blob rename under elided/ raise ``exc`` (state files still land)."""
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).parent.name == "elided":
+            raise exc
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", boom)
+    return real_replace
+
+
+def test_archive_write_failure_is_a_named_degradation_and_fails_closed(tmp_path, monkeypatch, capsys):
+    rs = _state(tmp_path)
+    body = _transcript(5)
+    real_replace = _fail_archive_writes(monkeypatch, OSError(28, "No space left on device"))
+
+    out, n = rs.maybe_rescue(body, 80.0)
+    assert out == body and n == 0  # fail closed: the unelided body goes upstream
+    assert rs.degraded_reason == "rescue_archive_write_failed"
+    assert rs.last_stats["archive_errors"] == 1
+    first_err = capsys.readouterr().err
+    assert first_err.count("rescue_archive_write_failed") == 1 and "ENOSPC" in first_err
+    assert not list((tmp_path / "elided").glob(".*.tmp"))  # the failed write cleaned up
+
+    out, n = rs.maybe_rescue(body, 80.0)  # a second failure: counted, but no second stderr line
+    assert out == body and n == 0
+    assert rs.last_stats["archive_errors"] == 1  # per-call counter, reset each request
+    assert rs.degraded_reason == "rescue_archive_write_failed"
+    assert capsys.readouterr().err == ""
+
+    monkeypatch.setattr(os, "replace", real_replace)  # disk recovered: rescue resumes
+    out, n = rs.maybe_rescue(body, 80.0)
+    assert n == 3 and "archive_errors" not in rs.last_stats
+
+
+def test_archive_dir_unwritable_is_named_not_silent(tmp_path, capsys):
+    rs = _state(tmp_path)
+    (tmp_path / "elided").write_text("a file where the directory should be")
+    body = _transcript(5)
+    out, n = rs.maybe_rescue(body, 80.0)
+    assert out == body and n == 0
+    assert rs.degraded_reason == "rescue_archive_write_failed"
+    assert rs.last_stats["archive_errors"] == 1
+    assert capsys.readouterr().err.count("rescue_archive_write_failed") == 1
+
+
+def test_wire_emits_archive_errors_only_when_nonzero(tmp_path):
+    base = {"req_bytes": 10, "messages": 1, "model": "m"}
+    plain = _wire_record(tmp_path / "a", dict(base))
+    zero = _wire_record(tmp_path / "b", dict(base, archive_errors=0))
+    assert plain == zero
+    rec = json.loads(_wire_record(tmp_path / "c", dict(base, archive_errors=2)))
+    assert rec["archive_errors"] == 2 and "archive_errors" not in json.loads(plain)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="directory fsync is POSIX only")
+def test_blob_rename_is_followed_by_an_elided_dir_fsync(tmp_path, monkeypatch):
+    import ctx.rescue as rescue
+
+    events = []
+    real_replace, real_fsync_dir = os.replace, rescue._fsync_dir
+
+    def replace(src, dst):
+        real_replace(src, dst)
+        if Path(dst).parent.name == "elided":
+            events.append("replace")
+
+    def fsync_dir(directory):
+        events.append(("fsync_dir", Path(directory).name))
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(rescue, "_fsync_dir", fsync_dir)
+    rescue._write_blob_atomic(tmp_path / "elided", tmp_path / "elided" / "abc.txt", "abc", b"payload")
+    assert events == ["replace", ("fsync_dir", "elided")]
+    assert (tmp_path / "elided" / "abc.txt").read_bytes() == b"payload"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="directory fsync is POSIX only")
+def test_elided_dir_fsync_failure_is_best_effort(tmp_path, monkeypatch):
+    import ctx.rescue as rescue
+
+    def no_fsync(fd):
+        raise OSError(5, "I/O error")
+
+    monkeypatch.setattr(os, "fsync", no_fsync)
+    rescue._fsync_dir(tmp_path)  # must not raise
+
+
+def _plant_stale_tmps(state):
+    elided = state / "elided"
+    elided.mkdir(parents=True, exist_ok=True)
+    stale = [elided / f".{'a' * 64}.999999.1.tmp", elided / f".{'b' * 64}.999998.7.tmp"]
+    for p in stale:
+        p.write_bytes(b"x" * 4096)
+    keep = elided / f"{'c' * 64}.txt"  # a real blob and a non-matching hidden file stay
+    keep.write_bytes(b"real")
+    other = elided / ".notes"
+    other.write_bytes(b"keep")
+    return stale, [keep, other]
+
+
+def test_writer_startup_sweeps_stale_blob_tmps(tmp_path):
+    pytest.importorskip("fcntl")
+    stale, keep = _plant_stale_tmps(tmp_path)
+    rs = _state(tmp_path)
+    assert not rs.observe_only
+    assert not any(p.exists() for p in stale)
+    assert all(p.exists() for p in keep)
+
+
+def test_observe_only_instance_never_sweeps(tmp_path):
+    pytest.importorskip("fcntl")
+    writer = _state(tmp_path)
+    stale, keep = _plant_stale_tmps(tmp_path)  # a live writer might own these
+    second = _state(tmp_path)
+    assert second.observe_only
+    assert all(p.exists() for p in stale + keep)
+    writer.close()
+    third = _state(tmp_path)  # the new lock holder may sweep
+    assert not third.observe_only
+    assert not any(p.exists() for p in stale) and all(p.exists() for p in keep)
+
+
+def test_sweep_without_an_elided_dir_is_a_noop(tmp_path):
+    _state(tmp_path)
+    assert not (tmp_path / "elided").exists()
