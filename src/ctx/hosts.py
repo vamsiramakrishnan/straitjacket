@@ -58,7 +58,8 @@ class ModelChoice:
     """One model a harness can run, with its capability tier and the subtask
     roles it is good at. Price comes from ``ctx.pricing.price_for(id)`` — this
     table is capability, not cost. Researched per harness (Claude Code `/model`,
-    Codex model picker, Antigravity's BYO-model list) as of 2026-07; tiers are a
+    Codex model picker, Antigravity's BYO-model list); the Claude lineup was
+    refreshed against Anthropic's model overview on 2026-11-03; tiers are a
     declared, overridable heuristic (fail-safe: the costly error is over-trusting
     a weak model)."""
 
@@ -67,7 +68,7 @@ class ModelChoice:
     roles: tuple[str, ...] = ()
     # The id passed to the host's --model / API at launch, when it differs from
     # the display/pricing id. Verified against the live drivers (Claude Code
-    # wants the alias `haiku`, not `claude-haiku-4.5`; the Gemini API serves
+    # wants the alias `haiku`, not `claude-haiku-5-5`; the Gemini API serves
     # `gemini-3.1-pro-preview`). Defaults to `id`.
     cli_id: str = ""
     # New models with account-dependent access require an explicit selection.
@@ -178,6 +179,20 @@ _GEMINI_4 = (
 )
 
 
+# Claude Code `/model` spans Opus (planning/reasoning) -> Sonnet (coding) ->
+# Haiku (fast exploration). Hyphenated ids match the Anthropic API; cli_id keeps
+# the launch argv on the stable aliases Claude Code resolves to the newest
+# model itself. Prices live in data/model-prices.json; a test pins that each
+# tier here agrees with its price row so the two tables cannot drift.
+_CLAUDE_5 = (
+    ModelChoice("claude-opus-5-5", "frontier",
+                ("plan", "reason", "synthesize", "decide", "review", "architect"), cli_id="opus"),
+    ModelChoice("claude-sonnet-5-5", "standard", ("implement", "edit", "code", "review"), cli_id="sonnet"),
+    ModelChoice("claude-haiku-5-5", "economy",
+                ("explore", "search", "triage", "verify", "summarize"), cli_id="haiku"),
+)
+
+
 # ---------------------------------------------------------------------------
 # The registry. Order is display order (fully wired hosts first). The three
 # shipped hosts carry real installers/wrappers; the rest are detected and
@@ -263,7 +278,7 @@ _REGISTRY: tuple[HostSpec, ...] = (
     HostSpec(
         name="claude",
         cli_bins=("claude",),
-        default_model="claude-sonnet-4.6",
+        default_model="claude-sonnet-5-5",
         model_env=("ANTHROPIC_MODEL",),
         installer="install_claude",
         wrapper="wrap_claude",
@@ -273,15 +288,9 @@ _REGISTRY: tuple[HostSpec, ...] = (
         supports_mcp=True,
         supports_hooks=True,
         vendor_hint="anthropic",
-        # Claude Code /model spans Opus (planning/reasoning) -> Sonnet (coding)
-        # -> Haiku (fast exploration). Model-level routing within one harness.
-        models=(
-            ModelChoice("claude-opus-4.8", "frontier", ("plan", "reason", "synthesize", "decide", "review", "architect"), cli_id="opus"),
-            ModelChoice("claude-sonnet-4.6", "standard", ("implement", "edit", "code", "review"), cli_id="sonnet"),
-            ModelChoice("claude-haiku-4.5", "economy", ("explore", "search", "triage", "verify", "summarize"), cli_id="haiku"),
-        ),
+        models=_CLAUDE_5,
         strengths=("reason", "synthesize", "implement", "edit", "code", "review", "decide"),
-        coordinator_model="claude-haiku-4.5",
+        coordinator_model="claude-haiku-5-5",
         notes="ephemeral --settings wrap; reports real cost.total_cost_usd",
     ),
     HostSpec(

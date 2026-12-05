@@ -4,7 +4,10 @@ byte-identical determinism, compression, and registry precedence."""
 import json
 import sys
 
+import pytest
 from conftest import make_store, make_ws
+
+pytestmark = pytest.mark.sj_canary
 
 
 def _run(ws, store, argv, **kw):

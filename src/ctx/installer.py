@@ -1121,6 +1121,13 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
     ]
     check("companion tools", True, "; ".join(tool_parts))
 
+    from ctx import safegit
+
+    git_ok, git_detail = safegit.hardening_check(ws.root)
+    # The refusal reason already names the cause (unsafe_git, timeout, dubious ownership, ...);
+    # a missing git is reported ok (the walk fallback applies).
+    check("git hardening", git_ok, git_detail if git_ok else f"refused: {git_detail}")
+
     try:
         import math
         from ctx.proxywindow import read_window_doc
@@ -1144,11 +1151,22 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
                 parts.append(f"window={pct_val:g}% ({pstate}, threshold={thr}%)")
             tok_raw = win_doc.get("context_tokens") or win_doc.get("last_input_tokens")
             lim_raw = win_doc.get("context_limit")
+            # window.json's additive `window_known` is False when the proxy fell
+            # back to a default limit because the model is not in the catalog;
+            # absent (older files) or True is shown as before.
+            assumed = " (assumed: model not in catalog)" if win_doc.get("window_known") is False else ""
+            assumed_shown = False
             if isinstance(tok_raw, (int, float)) and not isinstance(tok_raw, bool) and math.isfinite(float(tok_raw)):
                 if isinstance(lim_raw, (int, float)) and not isinstance(lim_raw, bool) and math.isfinite(float(lim_raw)) and lim_raw > 0:
-                    parts.append(f"tokens={int(tok_raw):,}/{int(lim_raw):,}")
+                    parts.append(f"tokens={int(tok_raw):,}/{int(lim_raw):,}{assumed}")
+                    assumed_shown = True
                 else:
                     parts.append(f"tokens={int(tok_raw):,}")
+            if assumed and not assumed_shown:
+                if isinstance(lim_raw, (int, float)) and not isinstance(lim_raw, bool) and math.isfinite(float(lim_raw)) and lim_raw > 0:
+                    parts.append(f"limit={int(lim_raw):,}{assumed}")
+                else:
+                    parts.append("window limit assumed: model not in catalog")
             model_val = win_doc.get("model")
             if isinstance(model_val, str) and model_val:
                 parts.append(f"model={model_val}")

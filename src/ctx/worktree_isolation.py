@@ -19,6 +19,8 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from ctx import safegit
+
 
 class WorktreeIsolationError(RuntimeError):
     """An isolated checkout or its transactional patch could not be trusted."""
@@ -30,14 +32,19 @@ class WorktreePatch:
     changed_paths: tuple[str, ...]
 
 
+def _refused(refusal: safegit.Refusal) -> WorktreeIsolationError:
+    # No unhardened retry: a git that cannot take the prelude is not trusted.
+    if refusal.reason == "unsafe_git":
+        return WorktreeIsolationError("unsafe_git")
+    return WorktreeIsolationError(f"git unavailable: {refusal.reason}")
+
+
 def _git(root: Path, *args: str, input_bytes: bytes | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", "-C", os.fspath(root), *args],
-        input=input_bytes,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+    # No timeout: worktree add/checkout on a large repository is legitimately slow.
+    out = safegit.run(root, *args, timeout=None, input_bytes=input_bytes)
+    if isinstance(out, safegit.Refusal):
+        raise _refused(out)
+    return out
 
 
 def _git_error(proc: subprocess.CompletedProcess) -> str:
@@ -88,13 +95,16 @@ def targets_overlap(groups: list[tuple[str, ...]]) -> bool:
 def clean_git_root(root: Path) -> bool:
     """True only for an exact, clean Git worktree root."""
     root = root.resolve()
-    top = _git(root, "rev-parse", "--show-toplevel")
-    if top.returncode != 0:
+    try:  # a predicate: an untrusted or absent git is "not clean"
+        top = _git(root, "rev-parse", "--show-toplevel")
+        if top.returncode != 0:
+            return False
+        resolved_top = Path(top.stdout.decode("utf-8", "replace").strip()).resolve()
+        if resolved_top != root:
+            return False
+        status = _git(root, "status", "--porcelain=v1", "--untracked-files=all")
+    except WorktreeIsolationError:
         return False
-    resolved_top = Path(top.stdout.decode("utf-8", "replace").strip()).resolve()
-    if resolved_top != root:
-        return False
-    status = _git(root, "status", "--porcelain=v1", "--untracked-files=all")
     if status.returncode != 0:
         return False
     # The harness's own bookkeeping directory is never dirt. It is excluded by
@@ -242,8 +252,12 @@ class PersistentWorktree:
 
     def git(self, *args, input_bytes=b"", root=None):
         from ctx.semantic.worker import CommandWorker
-        result = CommandWorker(["git", *args], cwd=root or self.path)(input_bytes, timeout=30,
-                                                                               response_bytes=self.output_bytes)
+        try:
+            command = safegit.argv(*args)
+        except FileNotFoundError:
+            raise _refused(safegit.Refusal("git_missing")) from None
+        result = CommandWorker(command, cwd=root or self.path, env=safegit.env())(
+            input_bytes, timeout=30, response_bytes=self.output_bytes)
         if result.error or result.returncode != 0:
             raise WorktreeIsolationError("worktree git operation failed: " + (result.error or "nonzero_exit"))
         return result.stdout

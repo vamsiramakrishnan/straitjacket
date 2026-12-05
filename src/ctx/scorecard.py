@@ -32,7 +32,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from ctx import pricing
+from ctx import pricing, safegit
 from ctx.gitstatus import changed_paths
 from ctx.sessiondir import ledger_file, session_reads_path
 
@@ -413,6 +413,10 @@ def compute_scorecard(proxy_state_dir: Path) -> dict | None:
     # within that thread only.
     threads: list[dict] = []  # {"msgs": int, "max_read": int}
     est_cost = 0.0
+    # Models costed at the vendor-neutral fallback row (a guess, not a price).
+    # One table load for the whole log: price_match is called per request.
+    price_table = pricing.load_table()
+    unpriced: set[str] = set()
     first_rescued_round: int | None = None
     rescued_blocks = 0
     prefix: dict | None = None  # the first request that carried a tool catalogue
@@ -456,10 +460,14 @@ def compute_scorecard(proxy_state_dir: Path) -> dict | None:
         pm["read"] += u_read
         pm["cre"] += u_cre
         pm["out"] += u_out
-        est_cost += pricing.cost_usd(
+        # Per-request usage: the one site where a row's long-context rate card
+        # (chosen by this request's prompt size) can be applied without guessing.
+        est_cost += pricing.cost_usd_request(
             {"input": u_in, "cache_read": u_read, "cache_write": u_cre, "output": u_out},
-            model,
+            model, table=price_table,
         )
+        if not pricing.price_match(model, table=price_table)[1]:
+            unpriced.add(model or "unknown")
         msgs = int(rec.get("messages", 0) or 0)
         if u_read == 0 and u_cre > 4096 and cold_prefix == 0:
             cold_prefix = u_cre
@@ -500,6 +508,7 @@ def compute_scorecard(proxy_state_dir: Path) -> dict | None:
         "invalidations": invalidations,
         "output_per_request": round(tok["output"] / requests, 1),
         "est_cost_usd": round(est_cost, 4),
+        "unpriced_models": sorted(unpriced),
         "timing_s": {k: round(v / 1000, 1) for k, v in ms.items()},
         "tools": dict(sorted(tools.items())),
         "edit_share_pct": round(100 * edits / total_tools, 1) if total_tools else 0.0,
@@ -564,6 +573,8 @@ def render_scorecard(sc: dict) -> str:
         f"  time: prefill+queue {sc['timing_s']['ttfb']}s · generation {sc['timing_s']['gen']}s "
         f"· connect {sc['timing_s']['connect']}s",
     ]
+    if sc.get("unpriced_models"):
+        lines.append("  priced at fallback rates: " + ", ".join(sc["unpriced_models"]))
     if sc["tools"]:
         census = " ".join(f"{k}×{v}" for k, v in list(sc["tools"].items())[:8])
         lines.append(f"  effort: edit-share {sc['edit_share_pct']}% · {census}")
@@ -740,13 +751,10 @@ def attach_deliverable(sc: dict, workspace_root: Path) -> dict:
     together with edit_share this makes both over-engineering and
     effort-thinning measurable regressions. Fail-open: metrics are absent
     rather than wrong when git is unavailable."""
-    import subprocess
-
     try:
-        num = subprocess.run(
-            ["git", "diff", "HEAD", "--numstat"],
-            cwd=workspace_root, capture_output=True, text=True, timeout=20,
-        )
+        num = safegit.run(workspace_root, "diff", "HEAD", "--numstat", timeout=20, text=True)
+        if isinstance(num, safegit.Refusal):
+            return sc
         ins = dels = files = 0
         if num.returncode == 0:
             for line in num.stdout.splitlines():
@@ -757,10 +765,9 @@ def attach_deliverable(sc: dict, workspace_root: Path) -> dict:
                         ins += int(parts[0])
                     if parts[1].isdigit():
                         dels += int(parts[1])
-        status = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=workspace_root, capture_output=True, timeout=20,
-        )
+        status = safegit.run(workspace_root, "status", "--porcelain", timeout=20)
+        if isinstance(status, safegit.Refusal):
+            return sc
         # One parser (ctx.gitstatus): git quotes any path with a space or a
         # non-ASCII byte, so the old `ln[3:]` counted such files as new but
         # then failed to open them — their lines never reached lines_new.

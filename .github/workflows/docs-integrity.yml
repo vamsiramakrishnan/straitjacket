@@ -22,6 +22,8 @@ on:
       - "scripts/gen_addressable_evidence_visuals.py"
       - "scripts/check_docs_links.py"
       - "scripts/check_docs_facts.py"
+      - "spec/ACCEPTANCE.md"
+      - "spec/acceptance-map.json"
       - ".github/workflows/docs-integrity.yml"
   push:
     branches: [main]
@@ -45,6 +47,8 @@ on:
       - "scripts/gen_addressable_evidence_visuals.py"
       - "scripts/check_docs_links.py"
       - "scripts/check_docs_facts.py"
+      - "spec/ACCEPTANCE.md"
+      - "spec/acceptance-map.json"
       - ".github/workflows/docs-integrity.yml"
 
 permissions:

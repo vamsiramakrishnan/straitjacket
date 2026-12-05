@@ -38,7 +38,10 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+import pytest
 from ctx.sessiondir import session_reads_path
+
+pytestmark = pytest.mark.sj_canary
 
 SRC = Path(__file__).resolve().parent.parent / "src"
 EVALS = Path(__file__).resolve().parent.parent / "evals"

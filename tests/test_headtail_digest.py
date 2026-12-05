@@ -13,6 +13,8 @@ import sys
 
 import pytest
 
+pytestmark = pytest.mark.sj_canary
+
 # 2,000 flood lines plus the conclusion on the final line (L2001) — the
 # S-C shape: too large to inline, no error signals, lands in text/v1.
 FLOOD_SCRIPT = (

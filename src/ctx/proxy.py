@@ -68,10 +68,23 @@ _USAGE_KEY_RE = re.compile(
 _DEFAULT_CONTEXT_LIMIT = 200_000
 
 
+def _context_window(model: str, beta_1m_header: bool) -> tuple[int, bool]:
+    """``(limit, known)`` from the per-model table in data/model-catalog.json.
+
+    ``known`` is False when the model has no sourced row and the 200k default is
+    only an assumption; window_pct stays numeric either way."""
+    # Imported here so a packaging fault in the data table degrades to the
+    # default window instead of stopping the relay at import time.
+    try:
+        from ctx.catalog import context_window_for
+
+        return context_window_for(model, long_context=beta_1m_header)
+    except Exception:
+        return _DEFAULT_CONTEXT_LIMIT, False
+
+
 def _context_limit(model: str, beta_1m_header: bool) -> int:
-    if model.startswith("claude-sonnet-5") and ("[1m]" in model or beta_1m_header):
-        return 1_000_000
-    return _DEFAULT_CONTEXT_LIMIT  # opus, haiku, unknown
+    return _context_window(model, beta_1m_header)[0]
 
 
 # ------------------------------------------------------------- observation
@@ -290,6 +303,13 @@ class _Observer:
         }
         if req_obs.get("rescued"):
             record["rescued"] = int(req_obs["rescued"])
+        # Only when nonzero, so wire.jsonl is byte-identical when nothing happens.
+        if req_obs.get("rescue_skipped"):
+            record["rescue_skipped"] = int(req_obs["rescue_skipped"])
+        if req_obs.get("store_errors"):
+            record["store_errors"] = int(req_obs["store_errors"])
+        if req_obs.get("archive_errors"):
+            record["archive_errors"] = int(req_obs["archive_errors"])
         with (self._dir / "wire.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, sort_keys=True) + "\n")
 
@@ -302,7 +322,7 @@ class _Observer:
             + usage.get("cache_read_input_tokens", 0)
             + usage.get("cache_creation_input_tokens", 0)
         )
-        limit = _context_limit(model, beta_1m_header)
+        limit, window_known = _context_window(model, beta_1m_header)
         prefix = req_obs.get("prefix") or {}
         if self._prefix is None and prefix.get("tools"):
             self._prefix = dict(prefix)
@@ -319,6 +339,7 @@ class _Observer:
             "last_input_tokens": last_input,
             "context_limit": limit,
             "window_pct": round(100 * last_input / limit, 1),
+            "window_known": window_known,
             "requests": self._requests,
             "cum_cache_read": self._cum["cache_read"],
             "cum_cache_creation": self._cum["cache_creation"],
@@ -365,6 +386,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
 
         server: _ProxyServer = self.server  # type: ignore[assignment]
         rescued = 0
+        rescue_stats: dict[str, int] = {}
         if (
             server.ctx_rescue is not None
             and self.command == "POST"
@@ -375,6 +397,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
             body, rescued = server.ctx_rescue.maybe_rescue(
                 body, server.ctx_observer.last_window_pct
             )
+            rescue_stats = server.ctx_rescue.last_stats
         resp = conn = None
         reused = False
         connect_ms = ttfb_ms = 0.0
@@ -463,6 +486,12 @@ class _RelayHandler(BaseHTTPRequestHandler):
             req_obs = _observe_request(self.path, body)
             if rescued:
                 req_obs["rescued"] = rescued  # elided blocks, disclosed on the wire
+            if rescue_stats.get("skipped_not_smaller"):
+                req_obs["rescue_skipped"] = rescue_stats["skipped_not_smaller"]
+            if rescue_stats.get("store_errors"):
+                req_obs["store_errors"] = rescue_stats["store_errors"]
+            if rescue_stats.get("archive_errors"):
+                req_obs["archive_errors"] = rescue_stats["archive_errors"]
             server.ctx_observer.record(
                 path=self.path,
                 status=status,
@@ -588,6 +617,11 @@ def _make_server(
         from ctx.rescue import RescueState
 
         server.ctx_rescue = RescueState(state_dir, rescue_pct, workspace_id=workspace_id)
+        if server.ctx_rescue.observe_only:
+            print(
+                "ctx proxy: another writer holds rescue.lock; rescue DISABLED (observe-only)",
+                file=sys.stderr,
+            )
     return server
 
 
@@ -602,13 +636,20 @@ def serve_proxy(
     server = _make_server(port, upstream, state_dir, workspace_id, rescue_pct)
     host, bound_port = str(server.server_address[0]), int(server.server_address[1])
     print(f"ctx proxy: listening on {host}:{bound_port} -> {upstream}", file=sys.stderr)
-    if server.ctx_rescue is not None:
+    if server.ctx_rescue is not None and not server.ctx_rescue.observe_only:
+        degraded = server.ctx_rescue.degraded_reason
         print(
             f"ctx proxy: Tier-1 rescue ENABLED at {rescue_pct:g}% window — "
             "old large tool_results elide to file-backed stubs (lossless); "
-            "this mode is not byte-exact",
+            "this mode is not byte-exact"
+            + (f" [degraded: {degraded}]" if degraded else ""),
             file=sys.stderr,
         )
+        if server.ctx_rescue.store_unavailable():
+            print(
+                "ctx proxy: rescue degraded: store unavailable, file-backed stubs only (still lossless)",
+                file=sys.stderr,
+            )
     try:
         server.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:

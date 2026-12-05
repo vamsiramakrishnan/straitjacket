@@ -19,11 +19,16 @@ silently deprioritised for lacking measurements nobody has taken yet.
 
 Overridable per repo with a ``.ctx-catalog.json`` at the workspace root, in the
 same spirit as ``.ctx-prices.json``.
+
+A row may also carry a ``context_window`` ({tokens, tokens_1m, source}); see
+:func:`context_window_for`. Those rows sit after the general rows so the
+speciality lookups keep resolving to the general row first.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +108,64 @@ def entry_for(model: str, *, table: dict[str, Any] | None = None,
     return {}
 
 
+_DEFAULT_CONTEXT_WINDOW = 200_000
+_PROVIDER_PREFIX = re.compile(r"^.*/")
+_DATE_SUFFIX = re.compile(r"-\d{8}$")
+_DOTTED_VERSION = re.compile(r"(?<=\d)\.(?=\d)")
+
+
+def _window_key(model_id: str) -> tuple[str, bool]:
+    """Normalised id for window lookup, plus whether it carried a ``[1m]`` marker.
+
+    Strips a gateway prefix (``anthropic/``), the ``[1m]`` marker and a dated
+    ``-YYYYMMDD`` suffix, and spells versions with hyphens, so every form a
+    proxy or host may report resolves to the same row."""
+    low = _PROVIDER_PREFIX.sub("", (model_id or "").lower().strip())
+    marked = low.endswith("[1m]")
+    if marked:
+        low = low[: -len("[1m]")]
+    return _DATE_SUFFIX.sub("", _DOTTED_VERSION.sub("-", low)), marked
+
+
+def _positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def context_window_for(
+    model_id: str, workspace_root: Path | str | None = None, *,
+    long_context: bool = False, table: dict[str, Any] | None = None,
+) -> tuple[int, bool]:
+    """``(limit, known)``: the context window a model id runs with.
+
+    ``known`` is False when no catalog row carries a ``context_window`` for the
+    model, or the matching row is malformed; the limit is then the 200k default
+    so a caller still has a number, but can say it is assumed. A row's larger
+    ``tokens_1m`` window applies when the id carries a ``[1m]`` marker or the
+    caller passes ``long_context`` (the context-1m beta header), and only if the
+    row declares one. Never raises."""
+    try:
+        key, marked = _window_key(model_id)
+        if not key:
+            return _DEFAULT_CONTEXT_WINDOW, False
+        tbl = table if table is not None else load_catalog(workspace_root)
+        for row in tbl.get("models") or []:
+            if "context_window" not in row:
+                continue
+            match, _ = _window_key(str(row.get("match", "")))
+            if not _token_matches(match, key):
+                continue
+            cw = row["context_window"]
+            if not isinstance(cw, dict) or not _positive_int(cw.get("tokens")):
+                return _DEFAULT_CONTEXT_WINDOW, False
+            big = cw.get("tokens_1m")
+            if (marked or long_context) and _positive_int(big):
+                return big, True
+            return cw["tokens"], True
+    except Exception:
+        pass
+    return _DEFAULT_CONTEXT_WINDOW, False
+
+
 def specialities(model: str, **kw) -> tuple[str, ...]:
     return tuple(entry_for(model, **kw).get("specialities") or ())
 
@@ -176,6 +239,17 @@ def lint_catalog(table: dict[str, Any] | None = None) -> list[str]:
                 problems.append(f"{name}: benchmark {suite!r} without a source")
             elif not isinstance(got.get("score"), (int, float)):
                 problems.append(f"{name}: benchmark {suite!r} without a numeric score")
+        cw = row.get("context_window")
+        if cw is not None:
+            if not isinstance(cw, dict):
+                problems.append(f"{name}: context_window is not an object")
+            else:
+                if not cw.get("source"):
+                    problems.append(f"{name}: context_window without a source")
+                if not _positive_int(cw.get("tokens")):
+                    problems.append(f"{name}: context_window without a positive integer tokens")
+                if cw.get("tokens_1m") is not None and not _positive_int(cw["tokens_1m"]):
+                    problems.append(f"{name}: context_window tokens_1m is not a positive integer")
         for key in ("observed_behaviour", "observed_cost_risk"):
             got = row.get(key)
             if isinstance(got, dict) and not got.get("source"):

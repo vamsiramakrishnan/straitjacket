@@ -14,6 +14,7 @@ Prose cannot be asserted, so the split is now data (`RESIDENT_ASSETS` /
 
 from __future__ import annotations
 
+import pytest
 from ctx.prefixassets import (
     DEFERRED_ASSETS,
     RESIDENT_ASSETS,
@@ -21,6 +22,8 @@ from ctx.prefixassets import (
     prefix_assets,
     resident_bytes,
 )
+
+pytestmark = pytest.mark.sj_canary
 
 
 def test_every_tracked_asset_is_classified():

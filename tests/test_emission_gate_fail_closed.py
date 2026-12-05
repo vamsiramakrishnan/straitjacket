@@ -21,6 +21,8 @@ import sys
 
 import pytest
 
+pytestmark = pytest.mark.sj_canary
+
 
 # --------------------------------------------------------------- fixtures
 @pytest.fixture()

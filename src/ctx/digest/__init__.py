@@ -13,7 +13,7 @@ import hashlib
 from typing import Any
 
 from ctx import POLICY_VERSION
-from ctx.digest.base import DigestContext, Profile, from_intake
+from ctx.digest.base import DigestContext, Profile, from_intake, result_status
 from ctx.digest.binprof import BinaryProfile
 from ctx.digest.capped import CappedProfile
 from ctx.digest.cfgprof import ConfigProfile
@@ -260,6 +260,8 @@ def _pass_through_if_digest_earned_nothing(ctx: Any, body: str, ws: Workspace) -
     unretrievable. Fail-open: any problem keeps the profile's rendering."""
     try:
         content = sum(v.bytes for v in (ctx.stdout, ctx.stderr) if v.bytes)
+        if ctx.manifest["result"].get("outputIncomplete"):
+            return body  # never relabel a head with its tail lost as complete
         if not content or content > ws.config.budgets.max_inline_bytes:
             return body  # large enough that the digest is doing real work
         intake = from_intake(ctx)
@@ -276,12 +278,7 @@ def _pass_through_if_digest_earned_nothing(ctx: Any, body: str, ws: Workspace) -
             status = ctx.intake_line(sizes=False)
         else:
             r = ctx.manifest["result"]
-            status = (
-                f"exit {r['exitCode']}" if r.get("exitCode") is not None
-                else f"signal {r.get('signal')}"
-            )
-            if r.get("timedOut"):
-                status += " · timed out"
+            status = result_status(r)
         out = [f"{status} · output (complete):"]
         for view in (ctx.stdout, ctx.stderr):
             if view.bytes:

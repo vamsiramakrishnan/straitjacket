@@ -36,6 +36,7 @@ import subprocess
 from functools import lru_cache
 from typing import Any
 
+from ctx import safegit
 from ctx.sessiondir import LEDGER_DIR_NAME
 from ctx.store import Store
 from ctx.textutil import EVIDENCE_LINE_CHARS, decode_exact, encode_exact
@@ -569,16 +570,9 @@ def rewrite_apply(
             "worktree generation changed since preview — re-run ast.rewrite.preview "
             "(refusing to apply a stale patch)"
         )
-    try:
-        out = subprocess.run(
-            ["git", "apply", "--whitespace=nowarn", "-"],
-            cwd=str(ws.root),
-            input=patch,
-            capture_output=True,
-            timeout=_RUN_TIMEOUT,
-        )
-    except (OSError, subprocess.SubprocessError) as e:
-        raise RewriteError(f"git apply failed to run: {e}") from e
+    out = safegit.run(ws.root, "apply", "--whitespace=nowarn", "-", timeout=_RUN_TIMEOUT, input_bytes=patch)
+    if isinstance(out, safegit.Refusal):
+        raise RewriteError(f"git apply failed to run: {out.reason}")
     if out.returncode != 0:
         tail = out.stderr.decode("utf-8", "replace").strip().splitlines()
         raise RewriteError("git apply rejected the patch: " + (tail[-1] if tail else "?"))

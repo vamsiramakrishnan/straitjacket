@@ -39,6 +39,7 @@ def run_seq(
     different events, and the child's exit code cannot tell them apart -- the
     same overload that made ``ctx py`` misreport ``sys.exit(124)``."""
     from ctx.digest import render_run_digest
+    from ctx.digest.base import result_status
     from ctx.execution import ExecutionError, run_capture
 
     lines_out: list[str] = []
@@ -72,9 +73,7 @@ def run_seq(
         # exitCode None means signal death — failure, not success (S6 finding).
         failed = bool(result["timedOut"]) or exit_code != 0
         mark = "✗" if failed else "✓"
-        status = f"exit {exit_code}" if exit_code is not None else f"signal {result['signal']}"
-        if result["timedOut"]:
-            status += " · timed out"
+        status = result_status(result)
         lines_out.append(f"step {idx} {mark} {status} · run:{rid} · {cmd}")
         step_digests.append(
             (idx, cmd, digest, exit_code if exit_code is not None else 1, failed)
