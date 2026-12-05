@@ -61,6 +61,15 @@ python evals/acciobench_run.py doctor --dataset-root /path/to/CommerceAgentBench
 python evals/acciobench_run.py validate --dataset-root /path/to/CommerceAgentBench --limit 4
 ```
 
+Two model-free gates run as tests rather than scripts:
+
+- **`prefix-break`** — [`prefix_break.py`](prefix_break.py), driven by `tests/test_prefix_break.py`:
+  every consecutive `/messages` body through `RescueState` must extend the previous one message for message,
+  except at declared epoch boundaries, which are listed rather than skipped.
+- **`digest-needle`** — `tests/test_digest_needles.py`: needles planted at the head, middle and tail of 2x/10x/100x-cap
+  tool output are visible or addressed by an omitted-span handle, and the stored stream equals the input
+  (floor 1.0; the model-in-the-loop counterparts are `headroom_needle_v2.py` and `field_needle.py`).
+
 Others in this class: `evalset_collapse.py`, `corpus_scoped_scan.py`,
 `scip_precision.py`, `plan_value_selection.py`, `replay_detectors.py`,
 `replay_sim.py`, plus the reporting tools `bench_report.py`, `matrix_report.py`,
