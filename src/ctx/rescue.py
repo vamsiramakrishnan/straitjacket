@@ -1536,8 +1536,9 @@ class RescueState:
 
     def _degrade(self, reason: str, detail: str = "") -> None:
         reasons = self.degraded_reason.split(",") if self.degraded_reason else []
-        if reason not in reasons:
-            reasons.append(reason)
+        if reason in reasons:
+            return  # already reported: one stderr line per reason, not one per epoch
+        reasons.append(reason)
         self.degraded_reason = ",".join(reasons)
         suffix = f" ({detail})" if detail else ""
         print(f"ctx rescue: {reason}{suffix}", file=sys.stderr)

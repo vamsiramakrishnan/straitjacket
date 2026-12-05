@@ -42,8 +42,10 @@ state, what, nth, when = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.a
 def transcript(n, big=3000):
     msgs = [{"role": "user", "content": "task"}]
     for i in range(n):
+        # results 0 and 1 read the same file: 0 is superseded by 1 -> a result note
+        name, inp = ("Read", {"file_path": "/w/a.py"}) if i < 2 else ("Bash", {})
         msgs.append({"role": "assistant", "content": [
-            {"type": "tool_use", "id": f"t{i}", "name": "Bash", "input": {}}]})
+            {"type": "tool_use", "id": f"t{i}", "name": name, "input": inp}]})
         msgs.append({"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": f"t{i}", "content": f"r{i}-" + "x" * big}]})
     return json.dumps({"messages": msgs}).encode()
@@ -87,8 +89,9 @@ def _run_child(state, what, nth, when):
 def _transcript(n, big=3000):
     msgs = [{"role": "user", "content": "task"}]
     for i in range(n):
+        name, inp = ("Read", {"file_path": "/w/a.py"}) if i < 2 else ("Bash", {})
         msgs.append({"role": "assistant", "content": [
-            {"type": "tool_use", "id": f"t{i}", "name": "Bash", "input": {}}]})
+            {"type": "tool_use", "id": f"t{i}", "name": name, "input": inp}]})
         msgs.append({"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": f"t{i}", "content": f"r{i}-" + "x" * big}]})
     return json.dumps({"messages": msgs}).encode()
@@ -103,9 +106,16 @@ def test_kill_at_every_save_point_never_loses_a_frozen_ordinal(tmp_path, what, n
     assert proc.returncode == 137, (proc.returncode, proc.stdout, proc.stderr)  # the point was reached
 
     epoch1 = {0, 1, 2}  # 5 results, keep_recent=2
+    # The notes epoch 1 froze, captured from an uninterrupted in-process run.
+    ref_dir = tmp_path / "ref"
+    ref = RescueState(ref_dir, threshold_pct=70, keep_recent=2, min_block_bytes=1024)
+    ref.maybe_rescue(_transcript(5), 80.0)
+    epoch1_notes = dict(ref._result_notes)
+    assert epoch1_notes.get(0, "").startswith("superseded_read:")  # fixture really yields a note
+
     reloaded = RescueState(tmp_path, threshold_pct=70, keep_recent=2, min_block_bytes=1024)
     assert reloaded._elide >= epoch1
-    assert {o: reloaded._result_notes[o] for o in epoch1 if o in reloaded._result_notes} == {}
+    assert {o: reloaded._result_notes.get(o) for o in epoch1_notes} == epoch1_notes
     assert reloaded.degraded_reason in (None, "rescue_state_recovered")
     assert not reloaded.observe_only  # the dead child's lock died with it
 
@@ -341,3 +351,13 @@ def test_proxy_discloses_skipped_blocks_on_the_wire(tmp_path):
         assert second["rescue_skipped"] > 0 and "rescued" not in second
     finally:
         srv.shutdown(); srv.server_close(); up.shutdown(); up.server_close()
+
+
+def test_degrade_prints_one_stderr_line_per_reason(tmp_path, capsys):
+    rs = _state(tmp_path)
+    rs._degrade("rescue_state_save_failed", "ENOSPC")
+    rs._degrade("rescue_state_save_failed", "ENOSPC")
+    rs._degrade("rescue_state_save_failed", "ENOSPC")
+    err = capsys.readouterr().err
+    assert err.count("rescue_state_save_failed") == 1
+    assert rs.degraded_reason == "rescue_state_save_failed"

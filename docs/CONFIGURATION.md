@@ -607,7 +607,8 @@ remove a built-in secret or `.git/**` denial. `ctx init` seeds it with the secre
 list plus common noise (`node_modules`, `.venv`, `dist`, `build`).
 
 Tier-1 rescue (`--rescue-pct`) keeps the full bytes of every elided block under
-`<state_dir>/elided/`. The directory is `0700` and the blobs are `0600`, but they are
+`<state_dir>/elided/`. A newly created directory is `0700` and newly written blobs are
+`0600` (pre-existing ones keep their mode; ctx does not chmod them), but they are
 verbatim copies: elision moves content out of the prompt and does not redact it, so
 treat that directory like the transcript it came from.
 

@@ -79,8 +79,9 @@ against GC.
   hash-checked against its name and rewritten if it is truncated or corrupt,
   so a stub's address always resolves to the right bytes. If the archive
   cannot be written, nothing is elided for that request.
-- *Owner-only, not redacted*: the `elided/` directory is `0700` and its blobs
-  are `0600`, but they hold the verbatim bytes. Elision does not redact
+- *Owner-only, not redacted*: a newly created `elided/` directory is `0700`
+  and newly written blobs are `0600` (a directory or intact blob that already
+  exists keeps its mode; ctx does not chmod it), but they hold the verbatim bytes. Elision does not redact
   secrets; it moves them out of the prompt.
 - *Fail-open*: any parse problem forwards the original body untouched.
 - *Crash-safe state*: `rescue.json` is fsynced and atomically renamed over the
