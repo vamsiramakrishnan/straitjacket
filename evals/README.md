@@ -78,6 +78,11 @@ one-pass policy cannot answer whether ctx is effective, and
 [`contextbench-ab-design.md`](contextbench-ab-design.md) is the design that
 can, with its predictions registered before any paid arm runs.
 
+Two model-free gates run as tests, not scripts: `prefix-break`
+([`prefix_break.py`](prefix_break.py), `tests/test_prefix_break.py`: each `/messages` body extends the last, epoch
+boundaries listed) and `digest-needle` (`tests/test_digest_needles.py`: planted needles stay visible or
+addressed in 2x/10x/100x-cap tool output; floor 1.0).
+
 `verb_coverage.py` needs no corpus and no labels. `ctx map` prints
 `repo:<path> --symbol <name>` as the address to use next; this takes the
 symbols it advertises and asks `ctx def` to resolve each one. Because the map
