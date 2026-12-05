@@ -247,6 +247,7 @@ def test_json_passthrough_byte_exact_and_window(proxy, upstream):
     assert window["last_input_tokens"] == 1200 + 8500 + 300
     assert window["context_limit"] == 200000
     assert window["window_pct"] == 5.0  # 10000 / 200000
+    assert window["window_known"] is True
     assert window["cum_cache_read"] == 8500
     assert window["cum_cache_creation"] == 300
     assert window["cum_output"] == 40
@@ -461,15 +462,36 @@ def test_upstream_connection_pooled_and_timed(proxy11):
     assert by_seq[2]["ms"]["total"] >= by_seq[2]["ms"]["ttfb"]
 
 
-def test_context_limit_table():
-    from ctx.proxy import _context_limit
+@pytest.mark.parametrize("model,beta,limit,known", [
+    ("claude-sonnet-5", False, 200_000, True),
+    ("claude-sonnet-5[1m]", False, 1_000_000, True),
+    ("claude-sonnet-5", True, 1_000_000, True),
+    ("claude-sonnet-5-20261101", False, 200_000, True),
+    ("anthropic/claude-sonnet-5", False, 200_000, True),
+    ("claude-sonnet-5-5", False, 200_000, True),
+    ("claude-sonnet-5-5[1m]", False, 1_000_000, True),
+    ("claude-sonnet-4-6", True, 1_000_000, True),
+    ("claude-haiku-4-5", False, 200_000, True),
+    ("claude-haiku-4-5", True, 200_000, True),  # no 1M opt-in for this row
+    ("claude-haiku-5-5", False, 1_000_000, True),
+    ("claude-opus-5-5", False, 1_000_000, True),
+    ("claude-opus-5-5-20261101", False, 1_000_000, True),
+    ("claude-opus-4-8", False, 1_000_000, True),
+    # opus-4-6: 200k until the 1M opt-in (marker or beta header), which the
+    # model supports, so the explicit header now yields 1M (was pinned at 200k).
+    ("claude-opus-4-6", False, 200_000, True),
+    ("claude-opus-4-6", True, 1_000_000, True),
+    ("claude-fable-5-2", False, 1_000_000, True),
+    ("mystery-model", False, 200_000, False),
+    ("mystery-model", True, 200_000, False),
+    ("", False, 200_000, False),
+])
+def test_context_window_table(model, beta, limit, known):
+    from ctx.proxy import _context_limit, _context_window
 
-    assert _context_limit("claude-sonnet-5", False) == 200000
-    assert _context_limit("claude-sonnet-5[1m]", False) == 1000000
-    assert _context_limit("claude-sonnet-5", True) == 1000000
-    assert _context_limit("claude-opus-4-6", True) == 200000
-    assert _context_limit("claude-haiku-4-5", False) == 200000
-    assert _context_limit("", False) == 200000
+    assert _context_window(model, beta) == (limit, known)
+    assert _context_limit(model, beta) == limit  # thin wrapper, signature unchanged
+
 
 
 def test_binds_loopback_only(proxy):
@@ -579,3 +601,22 @@ def test_observe_request_prefix_without_deferral_marker():
     assert _observe_request("/v1/messages", body2)["prefix"]["deferral"] is True
     # Non-/messages traffic carries no prefix.
     assert _observe_request("/v1/other", body)["prefix"] == {}
+
+
+@pytest.mark.parametrize("model,limit,known", [
+    ("claude-opus-5-5", 1_000_000, True),   # 1M window: a small pct, not an inflated 200k one
+    ("mystery-model", 200_000, False),      # assumed 200k base, flagged as such
+])
+def test_window_json_records_whether_the_window_is_known(tmp_path, model, limit, known):
+    from ctx.proxy import _Observer
+
+    obs = _Observer(tmp_path, "ws-test")
+    usage = {"input_tokens": 1_000, "cache_read_input_tokens": 99_000,
+             "cache_creation_input_tokens": 0, "output_tokens": 10}
+    obs.record(path="/v1/messages", status=200, req_obs={"model": model},
+               usage=usage, beta_1m_header=False)
+    doc = json.loads((tmp_path / "window.json").read_text(encoding="utf-8"))
+    assert doc["context_limit"] == limit
+    assert doc["window_known"] is known
+    assert doc["window_pct"] == round(100 * 100_000 / limit, 1)
+    assert obs.last_window_pct == doc["window_pct"]
