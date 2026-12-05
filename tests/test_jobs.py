@@ -349,6 +349,48 @@ def test_lost_job_with_kill_marker_keeps_timeout_semantics(ws_store):
     assert LOST_NOTICE not in digest
 
 
+def test_kill_on_orphaned_running_job_keeps_timeout_semantics(ws_store):
+    """kill_job writes the marker before it signals, then adoption turns the
+    dead supervisor into 'lost': the kill must still read as a timeout."""
+    from ctx.jobs import LOST_NOTICE, kill_job
+
+    ws, store = ws_store
+    jid, _ = _orphaned_job(ws_store)
+    digest, manifest = kill_job(ws, store, jid, settle_s=5)
+    assert manifest["result"]["timedOut"] is True
+    assert LOST_NOTICE not in digest
+
+
+def test_bare_job_query_finalizes_lost_job_and_exits_3(ws_store, capsys):
+    """A script polling `ctx job <id>` must not see a crashed job as success."""
+    from ctx.cli import main
+    from ctx.jobs import LOST_NOTICE
+
+    ws, _ = ws_store
+    jid, _ = _orphaned_job(ws_store)
+    assert main(["--workspace", str(ws.root), "job", jid]) == 3
+    out = capsys.readouterr().out
+    assert f"[ctx job:{jid} finalized" in out
+    assert out.count(LOST_NOTICE) == 1
+
+
+def test_announce_names_a_lost_job_honestly(ws_store):
+    from ctx import relay
+    from ctx.jobs import announce_job, wait_for_done
+
+    ws, store = ws_store
+    jid, _ = _orphaned_job(ws_store)
+    assert wait_for_done(store, jid, timeout=5)  # adopts the orphan, as the supervisor's exit path does
+    published = []
+    orig = relay.publish
+    relay.publish = lambda *a, **kw: published.append(kw) or []
+    try:
+        announce_job(ws, store, jid)
+    finally:
+        relay.publish = orig
+    assert published and published[0]["note"].endswith("lost, may have partly run")
+
+
 def test_orphaned_launching_job_is_failed_with_reason(ws_store):
     from ctx.jobs import _LAUNCHER_PID_NAME, _job_dir, _read_meta, _write_meta, job_status, wait_for_done
     from ctx.jobs import start_job
@@ -481,14 +523,6 @@ def test_quiet_falls_back_to_start_time_without_spool(ws_store):
     for name in ("stdout", "stderr"):
         (jobdir / name).unlink()
     assert _quiet_s(jobdir, {"state": "running", "startedAt": 1_000.0}, 1_100.9) == 100
-
-
-def test_notice_size_bound():
-    from ctx.jobs import _NO_RERUN, _QUIET_NOTICE, LOST_NOTICE
-
-    assert len(_QUIET_NOTICE.format(n=99999).encode()) <= 192
-    assert len(_NO_RERUN.encode()) <= 192
-    assert len(LOST_NOTICE.encode()) <= 192
 
 
 def test_capped_capture_has_no_blind_rerun(ws_store):

@@ -336,7 +336,7 @@ def cmd_job(ws, ns) -> int:
                 print(f"[ctx job:{job_id} finalized → run:{short}]")
                 return _emit_run_digest(ws, digest, manifest, store=store)
             state = job_state(store, job_id)
-            if state in ("done", "finalized"):
+            if state in ("done", "lost", "finalized"):  # a lost job is terminal: finalize it, exit 3
                 digest, manifest = finalize_job(ws, store, job_id)
                 short = short_id(manifest["id"])
                 print(f"[ctx job:{job_id} finalized → run:{short}]")
