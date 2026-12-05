@@ -296,3 +296,6 @@ def test_malformed_long_context_card_keeps_base_rates():
            "fallback": {"in": 3.0, "out": 15.0, "cache_write": 3.75, "cache_read": 0.3}}
     p, matched = pricing.price_match("x-model", table=tbl)
     assert matched and p.long_context is None
+    assert p.long_context_malformed
+    assert p.long_context_caveat() == "x-model: malformed long_context card ignored, base rates used"
+    assert pricing.price_for("claude-sonnet-5-5").long_context_malformed is False

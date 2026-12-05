@@ -103,6 +103,9 @@ class Price:
     cache_read: float
     source: str = ""
     long_context: LongContext | None = None
+    # The row carried a ``long_context`` value that could not be parsed (a bad
+    # repo ``.ctx-prices.json`` override): base rates apply, and the caveat says so.
+    long_context_malformed: bool = False
 
     def cost_usd(
         self,
@@ -151,6 +154,8 @@ class Price:
     def long_context_caveat(self) -> str:
         """Named caveat for a site that prices AGGREGATE usage at this row's
         base rates although the row has a long-context card; "" otherwise."""
+        if self.long_context_malformed:
+            return f"{self.match}: malformed long_context card ignored, base rates used"
         if self.long_context is None:
             return ""
         return f"{self.match}: long-context rate card not applied to aggregate usage"
@@ -174,6 +179,7 @@ def _long_context_from_row(row: dict[str, Any]) -> LongContext | None:
 
 
 def _price_from_row(row: dict[str, Any]) -> Price:
+    lc = _long_context_from_row(row)
     return Price(
         match=str(row.get("match", "")),
         vendor=str(row.get("vendor", "unknown")),
@@ -183,7 +189,8 @@ def _price_from_row(row: dict[str, Any]) -> Price:
         cache_write=float(row.get("cache_write", 0.0)),
         cache_read=float(row.get("cache_read", 0.0)),
         source=str(row.get("source", "")),
-        long_context=_long_context_from_row(row),
+        long_context=lc,
+        long_context_malformed=lc is None and row.get("long_context") is not None,
     )
 
 
