@@ -5,6 +5,7 @@ host from the shipped data file, match on tier tokens (not substrings),
 honour repo overrides, and always fail open to a vendor-neutral fallback."""
 
 import json
+import re
 
 import pytest
 
@@ -145,9 +146,14 @@ _CLAUDE_ROWS = {
     "claude-opus-4-8": (5.0, 25.0, 6.25, 0.50, "premium"),
     "claude-opus-4-7": (5.0, 25.0, 6.25, 0.50, "premium"),
     "claude-opus-4-6": (5.0, 25.0, 6.25, 0.50, "premium"),
+    "claude-opus-4-5": (5.0, 25.0, 6.25, 0.50, "premium"),
+    "claude-opus-4-1": (15.0, 75.0, 18.75, 1.50, "premium"),
+    "claude-opus-4": (15.0, 75.0, 18.75, 1.50, "premium"),
     "claude-sonnet-5-5": (2.0, 10.0, 2.5, 0.10, "standard"),
     "claude-sonnet-5": (2.0, 10.0, 2.5, 0.20, "standard"),
     "claude-sonnet-4-6": (3.0, 15.0, 3.75, 0.30, "standard"),
+    "claude-sonnet-4-5": (3.0, 15.0, 3.75, 0.30, "standard"),
+    "claude-sonnet-4": (3.0, 15.0, 3.75, 0.30, "standard"),
     "claude-haiku-5-5": (0.10, 0.50, 0.125, 0.01, "economy"),
     "claude-haiku-4-5": (1.0, 5.0, 1.25, 0.10, "economy"),
 }
@@ -171,6 +177,16 @@ def test_versioned_claude_rows_resolve_exactly(model):
     ("anthropic/claude-sonnet-5.5", "claude-sonnet-5-5"),  # gateway + dotted
     ("claude-sonnet-4.6", "claude-sonnet-4-6"),            # hosts.py dotted style
     ("CLAUDE-OPUS-5-5", "claude-opus-5-5"),
+    # the 4.x ids that used to fall through to the bare `opus` / `sonnet` rows
+    ("claude-opus-4-5-20251101", "claude-opus-4-5"),
+    ("claude-opus-4-1-20250805", "claude-opus-4-1"),
+    ("claude-opus-4-20250514", "claude-opus-4"),
+    ("claude-sonnet-4-5-20250929", "claude-sonnet-4-5"),
+    ("claude-sonnet-4-20250514", "claude-sonnet-4"),
+    ("claude-opus-4.5", "claude-opus-4-5"),
+    ("anthropic/claude-opus-4-1", "claude-opus-4-1"),
+    ("claude-opus-4-6-20260101", "claude-opus-4-6"),   # 4-6 must not fall into bare `claude-opus-4`
+    ("claude-sonnet-4-6-20260101", "claude-sonnet-4-6"),
 ])
 def test_id_spellings_resolve_to_the_same_row(spelling, row):
     assert pricing.price_for(spelling).match == row
@@ -182,8 +198,35 @@ def test_a_trailing_numeral_does_not_run_into_another_numeral():
     assert pricing.price_for("claude-haiku-4-50").match == "haiku"
 
 
+@pytest.mark.parametrize("model", [
+    "claude-opus-4-5", "claude-opus-4-1", "claude-opus-4", "claude-sonnet-4-5", "claude-sonnet-4",
+    "claude-opus-4-5-20251101", "claude-opus-4-1-20250805", "claude-opus-4-20250514",
+    "claude-sonnet-4-5-20250929", "claude-sonnet-4-20250514",
+])
+def test_claude_4x_ids_match_their_own_row_not_the_bare_fallback(model):
+    p, matched = pricing.price_match(model)
+    assert matched is True
+    assert p.match not in ("opus", "sonnet", "haiku"), (model, p.match)
+    assert p.match == re.sub(r"-\d{8}$", "", model)
+
+
+def test_opus_4_5_is_priced_at_5_25_not_the_bare_opus_row():
+    p = pricing.price_for("claude-opus-4-5-20251101")
+    assert (p.input, p.output, p.cache_write, p.cache_read) == (5.0, 25.0, 6.25, 0.50)
+
+
+def test_shorter_claude_rows_never_precede_a_more_specific_row():
+    claude = [r["match"] for r in pricing.load_table()["models"]
+              if str(r.get("match", "")).startswith("claude-")]
+    assert "claude-opus-4" in claude and "claude-sonnet-4" in claude
+    for i, shorter in enumerate(claude):
+        for longer in claude[i + 1:]:
+            assert not pricing._token_matches(shorter, longer), (
+                f"{shorter!r} would shadow the more specific {longer!r}")
+
+
 def test_unversioned_ids_still_use_the_bare_tier_rows():
-    assert pricing.price_for("claude-opus-4-1").input == 15.0
+    assert pricing.price_for("claude-opus-3").input == 15.0
     assert pricing.price_for("claude-sonnet-3-7").input == 3.0
     assert pricing.price_for("claude-haiku-3-5").input == 1.0
 

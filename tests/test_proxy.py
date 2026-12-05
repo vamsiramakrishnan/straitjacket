@@ -245,8 +245,8 @@ def test_json_passthrough_byte_exact_and_window(proxy, upstream):
     window = _wait_window(state, requests=1)
     assert window["model"] == "claude-sonnet-5"
     assert window["last_input_tokens"] == 1200 + 8500 + 300
-    assert window["context_limit"] == 200000
-    assert window["window_pct"] == 5.0  # 10000 / 200000
+    assert window["context_limit"] == 1_000_000  # sonnet-5: 1M, no opt-in
+    assert window["window_pct"] == 1.0  # 10000 / 1000000
     assert window["window_known"] is True
     assert window["cum_cache_read"] == 8500
     assert window["cum_cache_creation"] == 300
@@ -463,25 +463,38 @@ def test_upstream_connection_pooled_and_timed(proxy11):
 
 
 @pytest.mark.parametrize("model,beta,limit,known", [
-    ("claude-sonnet-5", False, 200_000, True),
+    # 1M with no opt-in: the marker and the beta header change nothing
+    ("claude-sonnet-5", False, 1_000_000, True),
     ("claude-sonnet-5[1m]", False, 1_000_000, True),
     ("claude-sonnet-5", True, 1_000_000, True),
-    ("claude-sonnet-5-20261101", False, 200_000, True),
-    ("anthropic/claude-sonnet-5", False, 200_000, True),
-    ("claude-sonnet-5-5", False, 200_000, True),
+    ("claude-sonnet-5-20261101", False, 1_000_000, True),
+    ("anthropic/claude-sonnet-5", False, 1_000_000, True),
+    ("claude-sonnet-5-5", False, 1_000_000, True),
     ("claude-sonnet-5-5[1m]", False, 1_000_000, True),
+    ("claude-sonnet-4-6", False, 1_000_000, True),
     ("claude-sonnet-4-6", True, 1_000_000, True),
-    ("claude-haiku-4-5", False, 200_000, True),
-    ("claude-haiku-4-5", True, 200_000, True),  # no 1M opt-in for this row
     ("claude-haiku-5-5", False, 1_000_000, True),
     ("claude-opus-5-5", False, 1_000_000, True),
     ("claude-opus-5-5-20261101", False, 1_000_000, True),
     ("claude-opus-4-8", False, 1_000_000, True),
-    # opus-4-6: 200k until the 1M opt-in (marker or beta header), which the
-    # model supports, so the explicit header now yields 1M (was pinned at 200k).
-    ("claude-opus-4-6", False, 200_000, True),
+    ("claude-opus-4-6", False, 1_000_000, True),
     ("claude-opus-4-6", True, 1_000_000, True),
+    ("claude-opus-4-6-20260101", False, 1_000_000, True),
+    ("anthropic/claude-opus-4-6[1m]", False, 1_000_000, True),
     ("claude-fable-5-2", False, 1_000_000, True),
+    # 200K models, no 1M opt-in for any of them
+    ("claude-haiku-4-5", False, 200_000, True),
+    ("claude-haiku-4-5", True, 200_000, True),
+    ("claude-opus-4-5", False, 200_000, True),
+    ("claude-opus-4-5-20251101", True, 200_000, True),
+    ("claude-opus-4-1", False, 200_000, True),
+    ("claude-opus-4-1-20250805", False, 200_000, True),
+    ("claude-opus-4", False, 200_000, True),
+    ("claude-opus-4-20250514", False, 200_000, True),
+    ("claude-sonnet-4-5", False, 200_000, True),
+    ("claude-sonnet-4-5-20250929", True, 200_000, True),
+    ("claude-sonnet-4", False, 200_000, True),
+    ("claude-sonnet-4-20250514", False, 200_000, True),
     ("mystery-model", False, 200_000, False),
     ("mystery-model", True, 200_000, False),
     ("", False, 200_000, False),

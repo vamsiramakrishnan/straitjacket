@@ -165,7 +165,7 @@ def test_proxy_rescue_end_to_end(tmp_path):
             self.server.captured.append(body)
             # Report enormous input usage → window_pct crosses any threshold.
             resp = json.dumps({
-                "model": "claude-sonnet-5",
+                "model": "claude-sonnet-4-5",
                 "usage": {"input_tokens": 150_000, "output_tokens": 5},
             }).encode()
             self.send_response(200)
@@ -183,7 +183,7 @@ def test_proxy_rescue_end_to_end(tmp_path):
     )
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        body = json.dumps({"model": "claude-sonnet-5",
+        body = json.dumps({"model": "claude-sonnet-4-5",
                            "messages": _transcript(10)}).encode()
 
         def post(payload):
