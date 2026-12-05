@@ -162,7 +162,8 @@ def _check(env, mult, position, kind):
     exact = {"quiet": position != "middle", "signal": True, "trace": True}[kind]
     shown = [f"L{ln}: {t}" for ln, t in zip(c["lines"], c["needles"])]
     if kind == "trace":
-        shown = shown[:2]  # the digest excerpts the Traceback header and first frame
+        # The digest excerpts the Traceback header, a frame and the decisive exception line.
+        shown = shown[:2] + shown[-1:]
     handle_ok = True
     if exact:
         for s in shown:
@@ -201,14 +202,6 @@ def test_planted_needle(env, mult, position, kind):
 
 
 @pytest.mark.parametrize("mult,position", [(m, p) for m in MULTS for p in POSITIONS], ids=str)
-@pytest.mark.xfail(
-    strict=True,
-    reason="strong-error regex lacks a '<Name>Error:' alternative, so the decisive 'ValueError: ...' "
-           "line is never ranked or excerpted (only the Traceback header and a frame are shown, "
-           "and no omitted-span handle is emitted): src/ctx/digest/text.py:55 (_STRONG_ERR_RE); "
-           "excerpt window in src/ctx/digest/evidence_map.py via DigestBase.evidence_map "
-           "(src/ctx/digest/base.py:320)",
-)
 def test_traceback_exception_line_is_shown(env, mult, position):
     c = _probe(env, mult, position, "trace")
     last = f"L{c['lines'][-1]}: {c['needles'][-1]}"
