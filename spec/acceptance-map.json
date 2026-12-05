@@ -4,14 +4,16 @@
     "A-DET-2": "No test varies locale, timezone, clone path or restarts the process and compares digests; only same-process replay (A-DET-1) and absence of absolute paths (A-REPO-4) are pinned.",
     "A-DET-3": "Sorted keys are asserted only on specific wire records (intervention events, reflex ledger); no test pins canonical key and coordinate order for manifests, blobs or result sets generally.",
     "A-HND-4": "No test uninstalls the plugin and asserts the store's artifacts survive; the separation is by design (ADR 002) but unasserted.",
-    "A-REPO-1": "Git repo, plain folder, monorepo scope, symlink escape and changed-after-search fixtures are tested (test_workspace_and_plugin.py, test_retrieval.py), but no submodule, nested-repo, deleted-file or renamed-file fixture runs through search/get.",
-    "A-SKL-1": "No test installs or discovers the standalone .agents/skills/ctx-harness/SKILL.md layout; tests only use that path to prove the plugin installer refuses a duplicate."
+    "A-REPO-1": "Git repo, plain folder, monorepo scope, symlink escape and changed-after-search fixtures are tested (test_workspace_and_plugin.py, test_retrieval.py), and nested repos are only covered at the reach level (test_reach_and_api_contracts.py::test_nested_repo_subdirectories_deduplicated_no_fake_cross_repo); no nested-repo, submodule, deleted-file or renamed-file fixture runs through search/get.",
+    "A-SKL-1": "No ctx-harness-specific test discovers the standalone .agents/skills/ctx-harness/SKILL.md; generic .agents/skills root discovery is covered (test_surface_skill_roots.py) and this path is only used to prove the plugin installer refuses a duplicate."
   },
   "tests": {
     "A-BUD-1": [
       "tests/test_bounds.py::test_bounded_never_returns_more_than_unbounded_input",
       "tests/test_cli_errors.py::test_truncated_run_digest_still_ends_with_a_retrieval_handle",
-      "tests/test_retrieval.py::test_search_max_matches_truncation_reported"
+      "tests/test_retrieval.py::test_search_max_matches_truncation_reported",
+      "tests/test_skill_ops.py::test_mcp_skill_load_honours_max_tokens",
+      "tests/test_skill_ops.py::test_mcp_skill_search_limit_is_capped"
     ],
     "A-BUD-2": [
       "tests/test_byte_exactness.py::test_oversized_bytes_request_clamps_the_selector_not_the_emission",

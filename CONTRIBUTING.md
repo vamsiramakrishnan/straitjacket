@@ -143,9 +143,9 @@ green suite is the merge gate. Every MUST carries a stable, append-only id
 enforce it, or to a stated reason in `gaps` when none does.
 `scripts/check_docs_facts.py` (and `tests/test_acceptance_map.py`) fail on an
 unmapped id, a stale id, or a mapped test that no longer exists, so add a new
-MUST with its id and its map entry in the same change. New mechanisms inherit the invariants
-(determinism, budgets, declared omission, telemetry) or they don't merge —
-ship the acceptance tests in the same change as the mechanism.
+MUST with its id and its map entry in the same change. New mechanisms inherit
+the invariants (determinism, budgets, declared omission, telemetry) or they
+don't merge — ship the acceptance tests in the same change as the mechanism.
 
 ## Building the release artifact
 

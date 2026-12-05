@@ -31,12 +31,20 @@ REQUIRED = frozenset({
 })
 
 
-def _mentions_canary(node: ast.AST) -> bool:
-    return any(
-        (isinstance(n, ast.Attribute) and n.attr == "sj_canary")
-        or (isinstance(n, ast.Constant) and n.value == "sj_canary")
-        for n in ast.walk(node)
+def _is_canary_mark(n: ast.AST) -> bool:
+    """``pytest.mark.sj_canary`` (optionally called); a bare string does not count."""
+    if isinstance(n, ast.Call):
+        n = n.func
+    return (
+        isinstance(n, ast.Attribute)
+        and n.attr == "sj_canary"
+        and isinstance(n.value, ast.Attribute)
+        and n.value.attr == "mark"
     )
+
+
+def _mentions_canary(node: ast.AST) -> bool:
+    return any(_is_canary_mark(n) for n in ast.walk(node))
 
 
 def _marked_files() -> list[str]:
@@ -44,9 +52,10 @@ def _marked_files() -> list[str]:
     for path in sorted(TESTS.glob("test_*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in tree.body:
-            if isinstance(node, ast.Assign) and any(
-                isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets
-            ) and _mentions_canary(node.value):
+            targets = node.targets if isinstance(node, ast.Assign) else [getattr(node, "target", None)]
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and any(
+                isinstance(t, ast.Name) and t.id == "pytestmark" for t in targets
+            ) and node.value is not None and _mentions_canary(node.value):
                 marked.append(path.name)
                 break
     return marked

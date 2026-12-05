@@ -100,6 +100,9 @@ def make_ws(tmp_path: Path, monkeypatch, *, approved: bool = True, extra: dict |
         json.dumps({"enableAllProjectMcpServers": approved}), encoding="utf-8")
     monkeypatch.setenv("CTX_CATALOG_HOME", str(tmp_path / "catalog"))
     monkeypatch.setenv("ANVIL_BIN", str(tmp_path / "no-anvil-here"))
+    # The fake server inherits this process's env; an ambient token would
+    # make "env comes from the live config" assertions pass or fail by host.
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     return root
 
 
