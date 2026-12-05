@@ -187,3 +187,26 @@ def test_last_change_is_none_for_an_uncommitted_file(state_home, repo):
     assert last_change(ws, "new.py") is None
     row = last_change(ws, "src/limiter.py")
     assert row is not None and row.subject == "limiter: clamp negative takes"
+
+
+def test_rev_filter_refuses_option_values_and_writes_nothing(state_home, repo, tmp_path, capsys):
+    from ctx import searchq
+    from ctx.cli import main
+
+    out_file = tmp_path / "OUT_X"
+    with pytest.raises(searchq.QueryError, match="rev:.*not an option"):
+        searchq.parse(["type:commit", "init", f"rev:--output={out_file}"])
+    # a Query built without parse() is refused at the git boundary too
+    ws = make_ws(repo)
+    q = searchq.Query(kind="commit", patterns=["limiter"], rev=f"--output={out_file}")
+    with pytest.raises(searchq.QueryError, match="not an option"):
+        searchq.history(ws, q)
+    assert not out_file.exists()
+    # the user-facing path names the error instead of writing a file
+    rc = main(["--workspace", str(repo), "q", f"commits limiter rev:--output={out_file}"])
+    captured = capsys.readouterr()
+    assert rc != 0 and "rev:" in (captured.out + captured.err)
+    assert not out_file.exists()
+    # a real revision still works
+    rows = searchq.history(ws, searchq.parse(["type:commit", "limiter", "rev:HEAD"]))
+    assert rows and rows[0].subject.startswith("limiter: clamp")

@@ -38,7 +38,7 @@ def test_argv_has_prelude_and_diff_flags_only_for_diffing_subcommands():
         assert out[i + 1:i + 3] == ["--no-ext-diff", "--no-textconv"], out
     assert "--no-ext-diff" not in safegit.argv("ls-files", "-z")
     assert "--no-ext-diff" not in safegit.argv("worktree", "add", "--detach", "diff")
-    assert "--no-ext-diff" in safegit.argv("blame", "x", diff=True)
+    assert "--no-ext-diff" in safegit.argv("stash", "show", diff=True)
     # global options before the subcommand do not hide it
     assert "--no-textconv" in safegit.argv("-C", "log", "log")
     assert safegit.argv("status") == safegit.argv("status")
@@ -52,10 +52,10 @@ def test_env_is_an_allowlist_and_scrubs_git_steering(monkeypatch):
         monkeypatch.setenv(k, v)
     monkeypatch.setenv("HOME", "/home/someone")
     out = safegit.env()
-    assert out["GIT_CONFIG_NOSYSTEM"] == "1" and out["GIT_TERMINAL_PROMPT"] == "0"
+    assert "GIT_CONFIG_NOSYSTEM" not in out and out["GIT_TERMINAL_PROMPT"] == "0"
     assert out["GIT_OPTIONAL_LOCKS"] == "0" and out["LC_ALL"] == "C" and out["LANG"] == "C"
     kept = {k for k in out if k.startswith("GIT_")}
-    assert kept == {"GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS"}
+    assert kept == {"GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS"}
     assert "AWS_SECRET" not in out and out["HOME"] == "/home/someone" and "PATH" in out
     assert safegit.env() == out  # deterministic
 
@@ -192,8 +192,9 @@ def test_missing_git_is_a_named_refusal(monkeypatch, tmp_path):
     assert safegit.run(tmp_path, "status") == safegit.Refusal("git_missing")
     with pytest.raises(FileNotFoundError):
         safegit.argv("status")
-    ok, detail = safegit.hardening_check(tmp_path)
-    assert not ok and detail == "git_missing"
+    # No git is not a hardening failure: the sidecar runs on its walk fallback.
+    assert safegit.hardening_check(tmp_path) == (True, safegit.GIT_MISSING_DETAIL)
+    assert safegit.GIT_MISSING_DETAIL == "git not installed; git-backed features use the walk fallback"
 
 
 def test_git_without_the_prelude_options_is_unsafe_not_retried(monkeypatch, tmp_path):
@@ -353,4 +354,150 @@ def test_doctor_reports_git_hardening(tmp_path, monkeypatch):
     monkeypatch.setenv("CTX_GIT", str(tmp_path / "nonexistent"))
     rows = {name: (ok, detail) for name, ok, detail in doctor_checks(ws)}
     ok, detail = rows["git hardening"]
-    assert not ok and detail == "refused: git_missing"
+    assert ok and detail == "git not installed; git-backed features use the walk fallback"
+
+
+# ------------------------------------------- (h) argv: per-subcommand switches
+def test_every_textconv_capable_subcommand_gets_exactly_the_flags_it_accepts():
+    both = ["--no-ext-diff", "--no-textconv"]
+    for sub in ("diff", "log", "show", "whatchanged", "format-patch", "diff-tree", "diff-index", "diff-files"):
+        out = safegit.argv(sub, "x")
+        assert out[out.index(sub) + 1:out.index(sub) + 3] == both, sub
+    for sub in ("blame", "annotate"):
+        out = safegit.argv(sub, "-L", "1,1")
+        assert out[out.index(sub) + 1] == "--no-textconv" and "--no-ext-diff" not in out, sub
+    assert "--no-textconv" not in safegit.argv("ls-files", "-z")
+
+
+def test_every_flag_the_gate_inserts_is_accepted_by_the_installed_git(tmp_path):
+    root = tmp_path / "r"
+    root.mkdir()
+    _plain(root, "init", "-q")
+    _plain(root, "config", "user.name", "t")
+    _plain(root, "config", "user.email", "t@t")
+    (root / "a.txt").write_text("a\n", encoding="utf-8")
+    _plain(root, "add", ".")
+    _plain(root, "commit", "-qm", "i")
+    plausible = {
+        "diff": ("HEAD",), "log": (), "show": (), "whatchanged": (), "format-patch": ("-1", "--stdout"),
+        "diff-tree": ("-p", "HEAD"), "diff-index": ("-p", "HEAD"), "diff-files": ("-p",),
+        "blame": ("-L", "1,1", "--", "a.txt"), "annotate": ("-L", "1,1", "--", "a.txt"),
+    }
+    assert set(plausible) == set(safegit._DIFFING)
+    for sub, rest in plausible.items():
+        out = safegit.run(root, sub, *rest)
+        assert not isinstance(out, safegit.Refusal), (sub, out)
+        assert out.returncode == 0, (sub, out.stderr)
+
+
+def test_blame_does_not_run_repo_textconv(tmp_path):
+    """Through safegit.run and through the real ``ctx q ... history`` path."""
+    from ctx import searchq
+    from ctx.workspace import resolve_workspace
+
+    root, s = _hostile_repo(tmp_path)
+    _reset(s)
+    _plain(root, "blame", "-L", "1,1", "--porcelain", "--", "a.txt")
+    if not s["textconv"].exists():
+        pytest.skip("this git does not run textconv for blame")  # non-vacuity guard
+    _reset(s)
+    out = safegit.run(root, "blame", "-L", "1,1", "--porcelain", "--", "a.txt")
+    assert not isinstance(out, safegit.Refusal) and out.returncode == 0
+    assert _fired(s) == []
+    ws = resolve_workspace(str(root))
+    row = searchq.last_change(ws, "a.txt", line=1)
+    assert row is not None and row.subject == "init"
+    assert _fired(s) == []
+
+
+# ----------------------------------------- (i) safe.directory / system config
+def test_env_passes_config_locations_and_never_disables_system_config(monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/etc/ctx-sys.gitconfig")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/home/u/.gitconfig")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")  # inherited; must not be re-set or forwarded
+    monkeypatch.setenv("GIT_EXEC_PATH", "/evil")
+    monkeypatch.setenv("GIT_OBJECT_DIRECTORY", "/evil/objects")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", "/")
+    out = safegit.env()
+    assert out["GIT_CONFIG_SYSTEM"] == "/etc/ctx-sys.gitconfig"
+    assert out["GIT_CONFIG_GLOBAL"] == "/home/u/.gitconfig"
+    for k in ("GIT_CONFIG_NOSYSTEM", "GIT_EXEC_PATH", "GIT_OBJECT_DIRECTORY", "GIT_CEILING_DIRECTORIES"):
+        assert k not in out, k
+
+
+def _chown_to_other_uid(path: Path) -> bool:
+    try:
+        shutil.chown(path, user="nobody")
+        for p in path.rglob("*"):
+            shutil.chown(p, user="nobody")
+    except (LookupError, PermissionError, OSError, AttributeError):
+        return False
+    return True
+
+
+def test_system_level_safe_directory_works_through_safegit(tmp_path, monkeypatch):
+    if sys.platform == "win32" or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        pytest.skip("needs root to make the repo owned by another uid")
+    root = tmp_path / "owned"
+    root.mkdir()
+    _plain(root, "init", "-q")
+    (root / "a.txt").write_text("a\n", encoding="utf-8")
+    if not _chown_to_other_uid(root):
+        pytest.skip("cannot chown the fixture to another uid")
+    (tmp_path).chmod(0o755)
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    plain = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=root, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"},
+    )
+    if "dubious ownership" not in plain.stderr:
+        pytest.skip("this git does not enforce safe.directory here")
+    refused = safegit.run(root, "status", "--porcelain", text=True)
+    assert not isinstance(refused, safegit.Refusal) and refused.returncode == 128
+    assert safegit.hardening_check(root) == (False, safegit.DUBIOUS_DETAIL)
+    sysconf = tmp_path / "sys.gitconfig"
+    sysconf.write_text("[safe]\n\tdirectory = *\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(sysconf))
+    ok = safegit.run(root, "status", "--porcelain", text=True)
+    assert not isinstance(ok, safegit.Refusal) and ok.returncode == 0, ok
+    assert safegit.hardening_check(root)[0] is True
+
+
+def _shim(tmp_path: Path, body: str) -> Path:
+    shim = tmp_path / "shimgit"
+    shim.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    shim.chmod(0o755)
+    return shim
+
+
+def test_hardening_check_names_dubious_ownership(tmp_path, monkeypatch):
+    if sys.platform == "win32":
+        pytest.skip("shell shim")
+    shim = _shim(
+        tmp_path,
+        'for a in "$@"; do case "$a" in rev-parse) echo "fatal: detected dubious ownership in repository at \'/r\'" >&2; exit 128;; esac; done\n'
+        "echo 'git version 9.9'\n",
+    )
+    monkeypatch.setenv("CTX_GIT", str(shim))
+    ok, detail = safegit.hardening_check(tmp_path)
+    assert not ok and "dubious ownership (safe.directory)" in detail
+    # without a workspace root only the version is probed
+    assert safegit.hardening_check() == (True, "git version 9.9")
+
+
+def test_hardening_check_non_repo_directory_is_fine(tmp_path):
+    ok, detail = safegit.hardening_check(tmp_path)
+    assert ok and detail.startswith("git version")
+
+
+def test_hardening_check_still_fails_for_real_problems(tmp_path, monkeypatch):
+    if sys.platform == "win32":
+        pytest.skip("shell shim")
+    monkeypatch.setenv("CTX_GIT", str(_shim(tmp_path, "echo 'unknown option: --no-optional-locks' >&2\nexit 129\n")))
+    assert safegit.hardening_check(tmp_path) == (False, "unsafe_git")
+    monkeypatch.setenv("CTX_GIT", str(_shim(tmp_path, "exit 3\n")))
+    assert safegit.hardening_check(tmp_path) == (False, "nonzero_exit")
+    monkeypatch.setattr(safegit, "run", lambda *a, **k: safegit.Refusal("timeout"))
+    assert safegit.hardening_check(tmp_path) == (False, "timeout")

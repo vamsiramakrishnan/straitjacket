@@ -209,7 +209,7 @@ def test_doctor_window_row_assumed_without_token_count(tmp_path, monkeypatch):
     assert "assumed: model not in catalog" in _doctor_rows(tmp_path)["window telemetry"][1]
 
 
-@pytest.mark.parametrize("reason", ["timeout", "spawn_failed", "nonzero_exit", "git_missing", "unsafe_git"])
+@pytest.mark.parametrize("reason", ["timeout", "spawn_failed", "nonzero_exit", "unsafe_git"])
 def test_doctor_git_row_names_the_actual_refusal_reason(tmp_path, monkeypatch, reason):
     from ctx import safegit
 
@@ -219,3 +219,10 @@ def test_doctor_git_row_names_the_actual_refusal_reason(tmp_path, monkeypatch, r
     assert detail == f"refused: {reason}"
     # a timeout is not a missing or outdated git: no such hint is attached to it
     assert "missing or too old" not in detail
+
+
+def test_doctor_git_row_is_ok_when_git_is_not_installed(tmp_path, monkeypatch):
+    monkeypatch.setenv("CTX_GIT", str(tmp_path / "nonexistent"))
+    ok, detail = _doctor_rows(tmp_path)["git hardening"]
+    assert ok is True
+    assert detail == "git not installed; git-backed features use the walk fallback"
