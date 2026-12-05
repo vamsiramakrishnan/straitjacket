@@ -1,0 +1,363 @@
+"""Crash safety and single-writer guarantees for lossless rescue state.
+
+Gate: a kill -9 at any point of a save never loses a frozen ordinal (stubs
+already sent to the model depend on them), a damaged rescue.json is moved
+aside and reported (never a silent reset), and a second live proxy on the same
+state dir is observe-only. Offline: stdlib + pytest, no model, no binaries."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import ctx
+
+_SRC = str(Path(ctx.__file__).resolve().parent.parent)
+
+# (what, nth call, before|after) injected during the SECOND epoch's save, whose
+# order is: open(last_good.tmp) fsync replace(last_good) open(rescue.tmp) fsync
+# replace(rescue) fsync(dir).
+_KILL_POINTS = [
+    ("open", 1, "before"),    # before the last_good copy
+    ("fsync", 1, "before"),   # last_good tmp written, not synced
+    ("replace", 1, "before"),  # last_good tmp durable, not yet renamed
+    ("replace", 1, "after"),  # last_good renamed, rescue.json still the old epoch
+    ("open", 2, "before"),    # before the rescue.json tmp write
+    ("fsync", 2, "before"),   # rescue.json tmp written, not synced
+    ("replace", 2, "before"),  # rescue.json tmp durable, not yet renamed
+    ("replace", 2, "after"),  # new rescue.json in place, directory not synced
+    ("fsync", 3, "before"),   # directory fsync
+]
+
+_CHILD = r"""
+import builtins, json, os, sys
+from pathlib import Path
+from ctx.rescue import RescueState
+
+state, what, nth, when = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4]
+
+def transcript(n, big=3000):
+    msgs = [{"role": "user", "content": "task"}]
+    for i in range(n):
+        # results 0 and 1 read the same file: 0 is superseded by 1 -> a result note
+        name, inp = ("Read", {"file_path": "/w/a.py"}) if i < 2 else ("Bash", {})
+        msgs.append({"role": "assistant", "content": [
+            {"type": "tool_use", "id": f"t{i}", "name": name, "input": inp}]})
+        msgs.append({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": f"t{i}", "content": f"r{i}-" + "x" * big}]})
+    return json.dumps({"messages": msgs}).encode()
+
+rs = RescueState(state, threshold_pct=70, keep_recent=2, min_block_bytes=1024)
+rs.maybe_rescue(transcript(5), 80.0)  # epoch 1, unpatched
+
+seen = {"open": 0, "fsync": 0, "replace": 0}
+def hit(kind, w):
+    seen[kind] += 1
+    if kind == what and seen[kind] == nth and w == when:
+        os._exit(137)
+
+real_open, real_fsync, real_replace = builtins.open, os.fsync, os.replace
+def p_open(file, mode="r", *a, **k):
+    if "w" in mode and str(file).endswith(".tmp"):
+        hit("open", "before")
+    return real_open(file, mode, *a, **k)
+def p_fsync(fd):
+    hit("fsync", "before")
+    return real_fsync(fd)
+def p_replace(src, dst):
+    hit("replace", "before")
+    real_replace(src, dst)
+    if what == "replace" and seen["replace"] == nth and when == "after":
+        os._exit(137)
+builtins.open, os.fsync, os.replace = p_open, p_fsync, p_replace
+rs.maybe_rescue(transcript(8), 80.0)  # epoch 2 -> save runs under injection
+print("completed")
+"""
+
+
+def _run_child(state, what, nth, when):
+    env = dict(os.environ, PYTHONPATH=_SRC + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    return subprocess.run(
+        [sys.executable, "-c", _CHILD, str(state), what, str(nth), when],
+        capture_output=True, text=True, env=env, timeout=60,
+    )
+
+
+def _transcript(n, big=3000):
+    msgs = [{"role": "user", "content": "task"}]
+    for i in range(n):
+        name, inp = ("Read", {"file_path": "/w/a.py"}) if i < 2 else ("Bash", {})
+        msgs.append({"role": "assistant", "content": [
+            {"type": "tool_use", "id": f"t{i}", "name": name, "input": inp}]})
+        msgs.append({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": f"t{i}", "content": f"r{i}-" + "x" * big}]})
+    return json.dumps({"messages": msgs}).encode()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="os._exit kill injection is exercised on POSIX")
+@pytest.mark.parametrize("what,nth,when", _KILL_POINTS)
+def test_kill_at_every_save_point_never_loses_a_frozen_ordinal(tmp_path, what, nth, when):
+    from ctx.rescue import RescueState
+
+    proc = _run_child(tmp_path, what, nth, when)
+    assert proc.returncode == 137, (proc.returncode, proc.stdout, proc.stderr)  # the point was reached
+
+    epoch1 = {0, 1, 2}  # 5 results, keep_recent=2
+    # The notes epoch 1 froze, captured from an uninterrupted in-process run.
+    ref_dir = tmp_path / "ref"
+    ref = RescueState(ref_dir, threshold_pct=70, keep_recent=2, min_block_bytes=1024)
+    ref.maybe_rescue(_transcript(5), 80.0)
+    epoch1_notes = dict(ref._result_notes)
+    assert epoch1_notes.get(0, "").startswith("superseded_read:")  # fixture really yields a note
+
+    reloaded = RescueState(tmp_path, threshold_pct=70, keep_recent=2, min_block_bytes=1024)
+    assert reloaded._elide >= epoch1
+    assert {o: reloaded._result_notes.get(o) for o in epoch1_notes} == epoch1_notes
+    assert reloaded.degraded_reason in (None, "rescue_state_recovered")
+    assert not reloaded.observe_only  # the dead child's lock died with it
+
+
+def _state(tmp_path, **kw):
+    from ctx.rescue import RescueState
+
+    return RescueState(tmp_path, threshold_pct=70, keep_recent=2, min_block_bytes=1024, **kw)
+
+
+def _two_epochs(tmp_path):
+    rs = _state(tmp_path)
+    rs.maybe_rescue(_transcript(5), 80.0)
+    rs.maybe_rescue(_transcript(8), 80.0)
+    return rs
+
+
+def test_save_keeps_previous_generation_as_last_good(tmp_path):
+    rs = _two_epochs(tmp_path)
+    good = json.loads((tmp_path / "rescue.last_good.json").read_text())
+    now = json.loads((tmp_path / "rescue.json").read_text())
+    assert good["epochs"] == 1 and now["epochs"] == 2
+    assert good["elide"] == [0, 1, 2] and now["elide"] == [0, 1, 2, 3, 4, 5]
+    assert rs.degraded_reason is None
+
+
+def test_truncated_rescue_json_falls_back_to_last_good_and_is_reported(tmp_path, capsys):
+    _two_epochs(tmp_path).close()
+    (tmp_path / "rescue.json").write_text('{"epochs": 2, "elide": [0, 1', encoding="utf-8")
+    rs = _state(tmp_path)
+    assert rs.degraded_reason == "rescue_state_recovered"
+    assert rs._elide == {0, 1, 2}  # last good generation, not an empty reset
+    assert (tmp_path / "rescue.json.corrupt").read_text().startswith('{"epochs": 2')
+    assert "rescue_state_recovered" in capsys.readouterr().err
+
+
+def test_both_files_corrupt_is_a_named_reset_not_a_silent_one(tmp_path, capsys):
+    _two_epochs(tmp_path).close()
+    (tmp_path / "rescue.json").write_text("{nope", encoding="utf-8")
+    (tmp_path / "rescue.last_good.json").write_text("[1, 2", encoding="utf-8")
+    rs = _state(tmp_path)
+    assert rs.degraded_reason == "rescue_state_reset"
+    assert rs._elide == set() and rs._epochs == 0
+    assert (tmp_path / "rescue.json.corrupt").is_file()
+    assert "rescue_state_reset" in capsys.readouterr().err
+
+
+def test_non_object_json_is_treated_as_corrupt(tmp_path):
+    (tmp_path / "rescue.json").write_text("[1, 2, 3]", encoding="utf-8")
+    rs = _state(tmp_path)
+    assert rs.degraded_reason == "rescue_state_reset"
+    assert (tmp_path / "rescue.json.corrupt").is_file()
+
+
+def test_missing_current_file_with_backup_recovers(tmp_path):
+    _two_epochs(tmp_path).close()
+    (tmp_path / "rescue.json").unlink()
+    rs = _state(tmp_path)
+    assert rs.degraded_reason == "rescue_state_recovered"
+    assert rs._elide == {0, 1, 2}
+
+
+def test_fresh_state_dir_is_not_degraded(tmp_path):
+    assert _state(tmp_path).degraded_reason is None
+
+
+def test_save_failure_is_named_and_memory_stays_authoritative(tmp_path, monkeypatch, capsys):
+    rs = _state(tmp_path)
+
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if str(dst).endswith(".json"):  # state files only; elided blobs still land
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", boom)
+    out, n = rs.maybe_rescue(_transcript(5), 80.0)
+    assert n == 3 and rs._elide == {0, 1, 2}
+    assert rs.degraded_reason is not None and "rescue_state_save_failed" in rs.degraded_reason
+    assert "rescue_state_save_failed" in capsys.readouterr().err
+    assert not list(tmp_path.glob("*.tmp"))  # no stray temp file left behind
+
+
+def test_second_writer_on_one_state_dir_is_observe_only(tmp_path):
+    pytest.importorskip("fcntl")
+    first = _state(tmp_path)
+    second = _state(tmp_path)  # flock is per open file description: conflicts in-process too
+    assert not first.observe_only and second.observe_only
+
+    body = _transcript(5)
+    out, n = second.maybe_rescue(body, 99.0)
+    assert out == body and n == 0
+    assert not (tmp_path / "rescue.json").exists()  # observe-only never persists
+    assert second.last_stats == {"skipped_not_smaller": 0, "store_errors": 0}
+
+    out, n = first.maybe_rescue(body, 99.0)
+    assert n == 3
+
+    first.close()  # lock released: the next instance becomes the writer
+    third = _state(tmp_path)
+    assert not third.observe_only and third._elide == {0, 1, 2}
+
+
+def test_observe_only_does_not_quarantine_the_writers_files(tmp_path):
+    pytest.importorskip("fcntl")
+    first = _state(tmp_path)
+    (tmp_path / "rescue.json").write_text("{bad", encoding="utf-8")
+    second = _state(tmp_path)
+    assert second.observe_only
+    assert (tmp_path / "rescue.json").read_text() == "{bad"
+    assert not (tmp_path / "rescue.json.corrupt").exists()
+    first.close()
+
+
+def test_missing_fcntl_degrades_explicitly(tmp_path, monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "fcntl", None)  # `import fcntl` -> ImportError
+    rs = _state(tmp_path)
+    assert rs.observe_only is False
+    assert rs.degraded_reason == "rescue_lock_unavailable"
+    assert "rescue_lock_unavailable" in capsys.readouterr().err
+    out, n = rs.maybe_rescue(_transcript(5), 80.0)
+    assert n == 3  # still rescues, just without the exclusion guarantee
+
+
+def test_rescue_json_is_deterministic(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    for d in (a, b):
+        _two_epochs(d).close()
+    for name in ("rescue.json", "rescue.last_good.json"):
+        assert (a / name).read_bytes() == (b / name).read_bytes()
+
+
+def test_hook_import_does_not_pull_in_fcntl_or_rescue():
+    code = "import sys, ctx.hook; print('fcntl' in sys.modules, 'ctx.rescue' in sys.modules)"
+    env = dict(os.environ, PYTHONPATH=_SRC)
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=60)
+    assert out.stdout.split() == ["False", "False"], out.stderr
+
+
+# ---------------------------------------------------------- proxy-facing wire
+def _wire_record(tmp_path, req_obs):
+    from ctx.proxy import _Observer
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    obs = _Observer(tmp_path, "ws")
+    obs.record(path="/v1/messages", status=200, req_obs=req_obs, usage={}, beta_1m_header=False)
+    return (tmp_path / "wire.jsonl").read_text()
+
+
+def test_wire_omits_rescue_counters_unless_nonzero(tmp_path):
+    base = {"req_bytes": 10, "messages": 1, "model": "m"}
+    plain = _wire_record(tmp_path / "a", dict(base))
+    zeros = _wire_record(tmp_path / "b", dict(base, rescue_skipped=0, store_errors=0))
+    assert plain == zeros  # byte-identical when nothing happens
+    rec = json.loads(_wire_record(tmp_path / "c", dict(base, rescue_skipped=2, store_errors=3)))
+    assert rec["rescue_skipped"] == 2 and rec["store_errors"] == 3
+    assert "rescue_skipped" not in json.loads(plain) and "store_errors" not in json.loads(plain)
+
+
+def test_make_server_announces_observe_only_rescue(tmp_path, capsys):
+    pytest.importorskip("fcntl")
+    from ctx.proxy import _make_server
+
+    first = _make_server(0, "http://127.0.0.1:1", tmp_path, "ws", rescue_pct=70.0)
+    second = _make_server(0, "http://127.0.0.1:1", tmp_path, "ws", rescue_pct=70.0)
+    try:
+        assert not first.ctx_rescue.observe_only and second.ctx_rescue.observe_only
+        assert "rescue DISABLED (observe-only)" in capsys.readouterr().err
+    finally:
+        first.server_close()
+        second.server_close()
+
+
+def test_proxy_discloses_skipped_blocks_on_the_wire(tmp_path):
+    """End to end: a block whose stub would not be smaller is left verbatim, and
+    the wire record says so (and only then)."""
+    import http.client
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from ctx.proxy import _make_server
+
+    class _Up(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.server.captured.append(body)
+            resp = json.dumps({"model": "claude-sonnet-5",
+                               "usage": {"input_tokens": 150_000, "output_tokens": 5}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    up = ThreadingHTTPServer(("127.0.0.1", 0), _Up)
+    up.captured = []
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    state = tmp_path / "state"
+    srv = _make_server(0, f"http://127.0.0.1:{up.server_address[1]}", state, "ws", rescue_pct=70.0)
+    srv.ctx_rescue.keep_recent = 1
+    srv.ctx_rescue.min_block_bytes = 10  # let tiny blocks into the epoch so the guard has work
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        body = json.dumps({"model": "claude-sonnet-5", "messages": json.loads(_transcript(5, big=40))["messages"]}).encode()
+
+        def post():
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+            conn.request("POST", "/v1/messages", body=body,
+                         headers={"Content-Type": "application/json", "Content-Length": str(len(body))})
+            conn.getresponse().read()
+            conn.close()
+
+        def wait(pred):
+            end = time.monotonic() + 5
+            while time.monotonic() < end:
+                if pred():
+                    return True
+                time.sleep(0.02)
+            return False
+
+        post()
+        assert wait(lambda: (state / "window.json").is_file())
+        post()  # epoch opens; every candidate block is tiny, so the guard skips them all
+        assert json.loads(up.captured[1]) == json.loads(body)
+        assert wait(lambda: len((state / "wire.jsonl").read_text().splitlines()) >= 2 if (state / "wire.jsonl").is_file() else False)
+        first, second = [json.loads(x) for x in (state / "wire.jsonl").read_text().splitlines()[:2]]
+        assert "rescue_skipped" not in first and "store_errors" not in first
+        assert second["rescue_skipped"] > 0 and "rescued" not in second
+    finally:
+        srv.shutdown(); srv.server_close(); up.shutdown(); up.server_close()
+
+
+def test_degrade_prints_one_stderr_line_per_reason(tmp_path, capsys):
+    rs = _state(tmp_path)
+    rs._degrade("rescue_state_save_failed", "ENOSPC")
+    rs._degrade("rescue_state_save_failed", "ENOSPC")
+    rs._degrade("rescue_state_save_failed", "ENOSPC")
+    err = capsys.readouterr().err
+    assert err.count("rescue_state_save_failed") == 1
+    assert rs.degraded_reason == "rescue_state_save_failed"

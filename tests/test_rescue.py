@@ -130,7 +130,9 @@ def test_rescue_state_latches_epochs(tmp_path):
     out3, n3 = rs.maybe_rescue(grown, 75.0)
     assert n3 == 6  # 8 results, keep_recent=2 → ordinals 0..5
 
-    # State survives a restart (persisted epochs).
+    # State survives a restart (persisted epochs). A restart means the old
+    # writer is gone, so it releases rescue.lock first.
+    rs.close()
     rs2 = RescueState(tmp_path, threshold_pct=70, keep_recent=2, min_block_bytes=1024)
     out4, n4 = rs2.maybe_rescue(grown, 10.0)
     assert n4 == 6
@@ -274,3 +276,153 @@ def test_stub_carries_the_first_line_of_what_it_replaced(tmp_path):
     assert head_line("\n \n") == ""
     assert "first line:" not in stub_for("\n \n" + " " * 1100, "ab" * 32, "p")
     assert stub_for(noisy, "cd" * 32, "p") == stub_for(noisy, "cd" * 32, "p")
+
+
+# ------------------------------------------------- archive-first invariants
+def _sha_of(text):
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def test_truncated_or_corrupt_preexisting_blob_is_repaired(tmp_path):
+    from ctx.rescue import apply_elision
+
+    msgs = _transcript(3)
+    text = msgs[2]["content"][0]["content"]
+    sha = _sha_of(text)
+    blob = tmp_path / "elided" / f"{sha}.txt"
+    blob.parent.mkdir(parents=True)
+    for bad in (text[:10].encode(), b"y" * len(text.encode())):  # truncated, then same-size wrong bytes
+        blob.write_bytes(bad)
+        out, n = apply_elision(msgs, {0}, tmp_path)
+        assert n == 1
+        assert blob.read_bytes() == text.encode("utf-8")
+        assert "ctx rescue: tool_result elided" in out[2]["content"][0]["content"]
+
+
+def test_intact_preexisting_blob_is_not_rewritten(tmp_path):
+    from ctx.rescue import apply_elision
+
+    msgs = _transcript(3)
+    apply_elision(msgs, {0}, tmp_path)
+    blob = next((tmp_path / "elided").glob("*.txt"))
+    before = blob.stat().st_ino
+    apply_elision(msgs, {0}, tmp_path)
+    assert blob.stat().st_ino == before  # os.replace would have swapped the inode
+
+
+def test_unwritable_elided_dir_fails_closed_with_the_body_untouched(tmp_path, monkeypatch):
+    import os
+
+    from ctx.rescue import RescueState
+
+    rs = RescueState(tmp_path, threshold_pct=70, keep_recent=2, min_block_bytes=1024)
+    body = json.dumps({"messages": _transcript(5)}).encode()
+    real = os.replace
+
+    def refuse(src, dst):
+        if "elided" in str(dst):
+            raise PermissionError(13, "read-only")
+        real(src, dst)
+
+    monkeypatch.setattr(os, "replace", refuse)
+    out, n = rs.maybe_rescue(body, 80.0)
+    assert out == body and n == 0  # no archive, no stub: never a dangling reference
+    assert not list((tmp_path / "elided").glob("*.txt"))
+
+
+class _FailingStore:
+    def put_blob(self, data):
+        raise RuntimeError("store down")
+
+
+def test_store_failure_keeps_file_backed_stub_and_is_counted(tmp_path):
+    from ctx.rescue import apply_elision
+
+    msgs = _transcript(4)
+    stats = {}
+    out1, n1 = apply_elision(msgs, {0, 1}, tmp_path, store=_FailingStore(), stats=stats)
+    assert n1 == 2 and stats["store_errors"] == 2
+    stub = out1[2]["content"][0]["content"]
+    assert "blob:" not in stub and "/elided/" in stub
+    sha = _sha_of(msgs[2]["content"][0]["content"])
+    assert (tmp_path / "elided" / f"{sha}.txt").is_file()  # the address the stub cites resolves
+    out2, _ = apply_elision(msgs, {0, 1}, tmp_path, store=_FailingStore())
+    assert json.dumps(out1) == json.dumps(out2)
+
+
+def test_stub_not_smaller_than_content_leaves_block_verbatim(tmp_path):
+    from ctx.rescue import apply_elision
+
+    msgs = _transcript(3, big_bytes=5)  # ~10-byte results: any stub is longer
+    stats = {}
+    out1, n1 = apply_elision(msgs, {0, 1, 2}, tmp_path, stats=stats)
+    assert n1 == 0 and stats["skipped_not_smaller"] == 3
+    assert json.dumps(out1) == json.dumps(msgs)
+    out2, _ = apply_elision(msgs, {0, 1, 2}, tmp_path)
+    assert json.dumps(out1) == json.dumps(out2)
+
+    # Mixed: the big block still elides while the tiny one is skipped.
+    mixed = _transcript(1, big_bytes=5) + _transcript(1, big_bytes=3000)[1:]
+    stats = {}
+    out, n = apply_elision(mixed, {0, 1}, tmp_path, stats=stats)
+    assert n == 1 and stats["skipped_not_smaller"] == 1
+
+
+def test_tool_use_input_not_smaller_is_left_verbatim(tmp_path):
+    from ctx.rescue import apply_elision
+
+    tiny = {"file_path": "a.py", "old_string": "a", "new_string": "b"}
+    msgs = [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "e", "name": "Edit", "input": tiny}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e", "content": "ok"}]},
+    ]
+    out, n = apply_elision(msgs, set(), tmp_path, elide_tool_use={0})
+    assert out == msgs and n == 0
+
+
+def test_elision_preserves_block_counts_and_ids(tmp_path):
+    from ctx.rescue import apply_elision
+
+    def shape(ms):
+        ids = sorted(
+            (b["type"], b.get("id") or b.get("tool_use_id"))
+            for m in ms if isinstance(m["content"], list) for b in m["content"]
+        )
+        return len(ms), ids
+
+    msgs = _transcript(6)
+    out, n = apply_elision(msgs, {0, 1, 2, 3}, tmp_path)
+    assert n == 4 and shape(out) == shape(msgs)
+
+
+def test_maybe_rescue_exposes_per_call_stats(tmp_path):
+    from ctx.rescue import RescueState
+
+    rs = RescueState(tmp_path, threshold_pct=70, keep_recent=1, min_block_bytes=1)
+    assert rs.last_stats == {"skipped_not_smaller": 0, "store_errors": 0}
+    rs.maybe_rescue(json.dumps({"messages": _transcript(3, big_bytes=2)}).encode(), 80.0)
+    assert rs.last_stats["skipped_not_smaller"] == 2 and rs.last_stats["store_errors"] == 0
+    rs.maybe_rescue(b"not json", 80.0)
+    assert rs.last_stats == {"skipped_not_smaller": 0, "store_errors": 0}  # reset per call
+
+
+@pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX file modes")
+def test_elided_blobs_are_owner_only_even_under_umask_zero(tmp_path):
+    import os
+
+    from ctx.rescue import _persist_elided_bytes
+
+    old = os.umask(0)
+    try:
+        edir = tmp_path / "state" / "elided"
+        (tmp_path / "state").mkdir()
+        sha = _sha_of("secret-ish")
+        _persist_elided_bytes(edir, sha, "txt", b"secret-ish")
+    finally:
+        os.umask(old)
+    assert (edir.stat().st_mode & 0o777) == 0o700
+    assert ((edir / f"{sha}.txt").stat().st_mode & 0o777) == 0o600
+    assert (edir / f"{sha}.txt").read_bytes() == b"secret-ish"
+    assert not [p for p in edir.iterdir() if p.name.endswith(".tmp")]

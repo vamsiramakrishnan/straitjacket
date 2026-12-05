@@ -30,18 +30,29 @@ expensive and unsafe:
   default; rescue only runs when the operator opts in (``--rescue-pct``).
 
 Epoch state persists in ``<state_dir>/rescue.json`` so restarts and
-concurrent handler threads agree on the frozen sets.
+concurrent handler threads agree on the frozen sets. It is crash-safe: each
+save is fsynced and atomically renamed over the previous generation, which is
+kept as ``rescue.last_good.json``; a damaged file is moved aside to
+``rescue.json.corrupt`` and the backup is used instead. One live writer per
+state dir is enforced with ``rescue.lock`` (a second proxy is observe-only).
+Every degradation is named in ``RescueState.degraded_reason`` and printed; a
+reset is never silent.
+
+Elided blobs are owner-only (dir 0700, files 0600) but are the verbatim
+bytes: elision moves content out of the prompt, it does not redact it.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import difflib
+import errno
 import hashlib
 import json
 import os
 import posixpath
 import re
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -1203,6 +1214,48 @@ def plan_epoch(
     return list(plan.elide_tool_results)
 
 
+def _bump(stats: dict[str, int] | None, key: str) -> None:
+    if stats is not None:
+        stats[key] = stats.get(key, 0) + 1
+
+
+def _blob_intact(path: Path, sha: str, raw_bytes: bytes) -> bool:
+    """True when ``path`` already holds exactly ``raw_bytes``. The size check
+    short-circuits the common truncated-blob case; only a size match is hashed."""
+    try:
+        if not path.is_file() or path.stat().st_size != len(raw_bytes):
+            return False
+        return hashlib.sha256(path.read_bytes()).hexdigest() == sha
+    except OSError:
+        return False
+
+
+def _write_blob_atomic(elided_dir: Path, path: Path, sha: str, raw_bytes: bytes) -> None:
+    # Owner-only regardless of umask: elided bytes are verbatim transcript
+    # content and may carry secrets (elision does not redact).
+    elided_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = elided_dir / f".{sha}.{os.getpid()}.{threading.get_ident()}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    try:
+        try:
+            fd = os.open(tmp, flags, 0o600)
+        except FileExistsError:
+            # Our own pid+thread name left by a crashed earlier run; nobody else can hold it.
+            tmp.unlink()
+            fd = os.open(tmp, flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())  # the stub must never outlive a blob the disk lost
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _persist_elided_bytes(
     elided_dir: Path,
     sha: str,
@@ -1210,20 +1263,25 @@ def _persist_elided_bytes(
     raw_bytes: bytes,
     *,
     store: Any = None,
+    stats: dict[str, int] | None = None,
 ) -> str | None:
     """Persist raw bytes atomically to ``<elided_dir>/<sha>.<ext>`` and optional
-    CAS ``store`` BEFORE any stub replaces them. Returns ``blob:<short_id>`` or None."""
+    CAS ``store`` BEFORE any stub replaces them. Returns ``blob:<short_id>`` or None.
+
+    A pre-existing blob is verified against ``sha`` and rewritten when truncated
+    or corrupt, so the stub's file-backed address always resolves to the right
+    bytes. File errors propagate (the caller then forwards the body unchanged).
+    A failing ``store`` is not fatal because the file copy is still lossless,
+    but it is counted in ``stats['store_errors']`` instead of vanishing."""
     path = elided_dir / f"{sha}.{ext}"
-    if not path.is_file():  # persist BEFORE replacing
-        elided_dir.mkdir(parents=True, exist_ok=True)
-        tmp = elided_dir / f".{sha}.{os.getpid()}.{threading.get_ident()}.tmp"
-        tmp.write_bytes(raw_bytes)
-        os.replace(tmp, path)
+    if not _blob_intact(path, sha, raw_bytes):  # persist BEFORE replacing
+        _write_blob_atomic(elided_dir, path, sha, raw_bytes)
     if store is not None:
         try:
             blob_id = store.put_blob(raw_bytes)
             return f"blob:{short_id(blob_id)}"
         except Exception:
+            _bump(stats, "store_errors")
             return None
     return None
 
@@ -1237,12 +1295,17 @@ def apply_elision(
     elide_tool_use: set[int] | None = None,
     result_notes: dict[int, str] | None = None,
     tool_use_notes: dict[int, str] | None = None,
+    stats: dict[str, int] | None = None,
 ) -> tuple[list[dict], int]:
     """Replace the selected tool_result and edit tool_use blocks with stubs,
     persisting each block's verbatim bytes first. Returns
     ``(new_messages, blocks_elided)``. Pure with respect to the transcript:
     same input and frozen sets -> byte-identical output and byte-identical
-    prefix as the transcript grows."""
+    prefix as the transcript grows.
+
+    A block whose stub would not be smaller than the bytes it replaces is left
+    verbatim (a pure function of content, so still deterministic). ``stats``,
+    when given, accumulates ``skipped_not_smaller`` and ``store_errors``."""
     elided_dir = Path(state_dir) / "elided"
     is_private = _is_private_state_dir(state_dir)
     prefix = _stub_prefix(state_dir)
@@ -1274,19 +1337,29 @@ def apply_elision(
                         raw_bytes = text.encode("utf-8")
                         sha = hashlib.sha256(raw_bytes).hexdigest()
                         blob_ref = _persist_elided_bytes(
-                            elided_dir, sha, "txt", raw_bytes, store=store
+                            elided_dir, sha, "txt", raw_bytes, store=store, stats=stats
                         )
-                        new_block = dict(block)
-                        new_block["content"] = stub_for(
+                        note = tr_notes.get(tr_ordinal)
+                        stub = stub_for(
                             text,
                             sha,
                             prefix,
                             blob_ref=blob_ref,
                             private=is_private,
-                            note=tr_notes.get(tr_ordinal),
+                            note=note,
                         )
-                        new_content.append(new_block)
-                        n_elided += 1
+                        # A resolved failed edit is elided for what it says, not for its
+                        # size (its tool_use is force-stubbed the same way), so the guard
+                        # does not apply to it.
+                        resolved = bool(note and note.startswith("resolved_failed:"))
+                        if not resolved and len(stub.encode("utf-8")) >= len(raw_bytes):
+                            _bump(stats, "skipped_not_smaller")
+                            new_content.append(block)
+                        else:
+                            new_block = dict(block)
+                            new_block["content"] = stub
+                            new_content.append(new_block)
+                            n_elided += 1
                 else:
                     new_content.append(block)
                 tr_ordinal += 1
@@ -1307,7 +1380,7 @@ def apply_elision(
                         raw_bytes = _canonical_json_bytes(orig_input)
                         sha = hashlib.sha256(raw_bytes).hexdigest()
                         blob_ref = _persist_elided_bytes(
-                            elided_dir, sha, "json", raw_bytes, store=store
+                            elided_dir, sha, "json", raw_bytes, store=store, stats=stats
                         )
                         compacted_input, changed = _compact_edit_input(
                             name,
@@ -1318,7 +1391,14 @@ def apply_elision(
                             private=is_private,
                             note=tu_note,
                         )
-                        if changed:
+                        if (
+                            changed
+                            and not force_stub
+                            and len(_canonical_json_bytes(compacted_input)) >= len(raw_bytes)
+                        ):
+                            _bump(stats, "skipped_not_smaller")
+                            new_content.append(block)
+                        elif changed:
                             new_block = dict(block)
                             new_block["input"] = compacted_input
                             new_content.append(new_block)
@@ -1430,32 +1510,170 @@ class RescueState:
         self.store = store
         self.workspace_id = workspace_id
         self._path = self.state_dir / "rescue.json"
+        self._last_good_path = self.state_dir / "rescue.last_good.json"
         self._elide: set[int] = set()
         self._elide_tool_use: set[int] = set()
         self._result_notes: dict[int, str] = {}
         self._tool_use_notes: dict[int, str] = {}
         self._epochs = 0
+        # Explicit, named degradation: a comma-joined list of reasons, never a
+        # silent reset. None means the state is exactly what was persisted.
+        self.degraded_reason: str | None = None
+        # True when another live RescueState holds rescue.lock: this instance
+        # then observes only and never rewrites or persists anything.
+        self.observe_only = False
+        self._lock_fh: Any = None
+        self._tls = threading.local()  # last_stats is per handler thread
+        self.acquire_writer_lock()
         self._load()
 
-    def _load(self) -> None:
-        try:
-            doc = json.loads(self._path.read_text(encoding="utf-8"))
-            self._elide = {int(x) for x in doc.get("elide") or []}
-            self._elide_tool_use = {int(x) for x in doc.get("elide_tool_use") or []}
-            self._result_notes = {
-                int(k): str(v) for k, v in (doc.get("result_notes") or {}).items()
-            }
-            self._tool_use_notes = {
-                int(k): str(v) for k, v in (doc.get("tool_use_notes") or {}).items()
-            }
-            self._epochs = int(doc.get("epochs") or 0)
-        except Exception:
-            pass
+    @property
+    def last_stats(self) -> dict[str, int]:
+        """Counters from this thread's latest ``maybe_rescue`` call
+        (``skipped_not_smaller``, ``store_errors``); all zero when idle."""
+        stats = getattr(self._tls, "stats", None)
+        return dict(stats) if stats else {"skipped_not_smaller": 0, "store_errors": 0}
 
-    def _save(self) -> None:
+    def _degrade(self, reason: str, detail: str = "") -> None:
+        reasons = self.degraded_reason.split(",") if self.degraded_reason else []
+        if reason in reasons:
+            return  # already reported: one stderr line per reason, not one per epoch
+        reasons.append(reason)
+        self.degraded_reason = ",".join(reasons)
+        suffix = f" ({detail})" if detail else ""
+        print(f"ctx rescue: {reason}{suffix}", file=sys.stderr)
+
+    # ------------------------------------------------------------ writer lock
+    def acquire_writer_lock(self) -> None:
+        """Take the single-writer ``flock`` on ``<state_dir>/rescue.lock`` and keep
+        it for this object's lifetime. A second live holder becomes observe-only:
+        two proxies writing one rescue.json would reorder frozen ordinals and
+        change already-sent stub bytes. Same non-blocking pattern as
+        surface_quarantine._flock, but held rather than scoped."""
+        try:
+            import fcntl
+        except ImportError:  # Windows: no flock; rescue still works, unguarded, and says so
+            self._degrade("rescue_lock_unavailable", "fcntl missing; concurrent writers are not excluded")
+            return
         try:
             self.state_dir.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+            fd = os.open(self.state_dir / "rescue.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as exc:
+            self._degrade("rescue_lock_unavailable", str(exc))
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                self.observe_only = True
+            else:
+                self._degrade("rescue_lock_unavailable", str(exc))
+            return
+        # A file object closes (and so unlocks) when this state is collected.
+        self._lock_fh = os.fdopen(fd, "rb")
+
+    def close(self) -> None:
+        """Release the writer lock (also happens when the object is collected)."""
+        fh, self._lock_fh = self._lock_fh, None
+        if fh is not None:
+            fh.close()
+
+    # ------------------------------------------------------------ persistence
+    @staticmethod
+    def _parse_text(text: str) -> dict[str, Any]:
+        """Parse and validate one rescue state document; raises on any defect.
+        Missing keys are fine (older files predate elide_tool_use and notes)."""
+        doc = json.loads(text)
+        if not isinstance(doc, dict):
+            raise ValueError("rescue state is not a JSON object")
+        return {
+            "elide": {int(x) for x in doc.get("elide") or []},
+            "elide_tool_use": {int(x) for x in doc.get("elide_tool_use") or []},
+            "result_notes": {int(k): str(v) for k, v in (doc.get("result_notes") or {}).items()},
+            "tool_use_notes": {int(k): str(v) for k, v in (doc.get("tool_use_notes") or {}).items()},
+            "epochs": int(doc.get("epochs") or 0),
+        }
+
+    @classmethod
+    def _parse_doc(cls, path: Path) -> dict[str, Any]:
+        return cls._parse_text(path.read_text(encoding="utf-8"))
+
+    def _adopt(self, parsed: dict[str, Any]) -> None:
+        self._elide = parsed["elide"]
+        self._elide_tool_use = parsed["elide_tool_use"]
+        self._result_notes = parsed["result_notes"]
+        self._tool_use_notes = parsed["tool_use_notes"]
+        self._epochs = parsed["epochs"]
+
+    def _quarantine(self, path: Path) -> None:
+        """Keep a damaged file for forensics instead of deleting it. An
+        observe-only instance does not own the files, so it leaves them alone."""
+        if self.observe_only:
+            return
+        try:
+            os.replace(path, path.with_name(path.name + ".corrupt"))
+        except OSError:
+            pass
+
+    def _load(self) -> None:
+        if not self._path.exists() and not self._last_good_path.exists():
+            return  # first run: empty state is the truth, nothing degraded
+        try:
+            self._adopt(self._parse_doc(self._path))
+            return
+        except FileNotFoundError:
+            pass  # current file gone but a backup remains: recover below
+        except Exception as exc:
+            detail = f"{type(exc).__name__}: {exc}"
+            self._quarantine(self._path)
+            print(f"ctx rescue: unreadable {self._path.name} ({detail})", file=sys.stderr)
+        try:
+            self._adopt(self._parse_doc(self._last_good_path))
+        except Exception as exc:
+            if not isinstance(exc, FileNotFoundError):
+                self._quarantine(self._last_good_path)
+            # Epoch state is lost: earlier stubs keep their bytes (they are in the
+            # transcript already) but new epochs may freeze different ordinals.
+            self._degrade("rescue_state_reset", f"no usable {self._path.name} or {self._last_good_path.name}")
+        else:
+            self._degrade("rescue_state_recovered", f"restored from {self._last_good_path.name}")
+
+    @staticmethod
+    def _fsync_dir(directory: Path) -> None:
+        if os.name != "posix":
+            return
+        try:
+            fd = os.open(directory, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+    def _write_atomic(self, path: Path, data: bytes) -> None:
+        tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+
+    def _save(self) -> None:
+        if self.observe_only:
+            return
+        try:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
             payload: dict[str, Any] = {
                 "epochs": self._epochs,
                 "elide": sorted(self._elide),
@@ -1469,17 +1687,53 @@ class RescueState:
                 payload["tool_use_notes"] = {
                     str(k): v for k, v in sorted(self._tool_use_notes.items())
                 }
-            tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-            os.replace(tmp, self._path)
+            # Previous generation first: a torn or lost rescue.json then costs at
+            # most the newest epoch, never the frozen ordinals stubs depend on.
+            try:
+                current = self._path.read_bytes()
+                self._parse_text(current.decode("utf-8"))
+            except Exception:
+                current = None  # missing or already damaged: do not overwrite a good backup
+            if current is not None:
+                self._write_atomic(self._last_good_path, current)
+            self._write_atomic(self._path, json.dumps(payload, sort_keys=True).encode("utf-8"))
+            self._fsync_dir(self.state_dir)
+        except OSError as exc:
+            # In-memory state stays authoritative for this process; the disk copy is behind.
+            self._degrade("rescue_state_save_failed", str(exc))
+
+    def _wants_store(self) -> bool:
+        return bool(
+            self.store is None
+            and self.workspace_id
+            and self.workspace_id.startswith("ws_")
+            and _is_private_state_dir(self.state_dir)
+        )
+
+    def store_unavailable(self) -> bool:
+        """True when a workspace store is expected for blob handles but cannot be
+        opened, so stubs fall back to file-backed addresses (still lossless)."""
+        if not self._wants_store():
+            return False
+        try:
+            from ctx.store import Store
+
+            Store(self.workspace_id).close()
         except Exception:
-            pass
+            return True
+        return False
 
     def maybe_rescue(
         self, body: bytes, window_pct: float | None
     ) -> tuple[bytes, int]:
         """Apply the current epoch's elision to a /messages request body; open
         a new epoch first when pressure has crossed the threshold. Returns
-        (body, blocks_elided) — the original body on any parse problem."""
+        (body, blocks_elided) — the original body on any parse problem. An
+        observe-only instance (another proxy owns rescue.lock) never rewrites."""
+        stats = {"skipped_not_smaller": 0, "store_errors": 0}
+        self._tls.stats = stats
+        if self.observe_only:
+            return body, 0
         try:
             doc = json.loads(body)
             messages = doc.get("messages")
@@ -1519,12 +1773,7 @@ class RescueState:
                 return body, 0
             active_store = self.store
             owned_store = None
-            if (
-                active_store is None
-                and self.workspace_id
-                and self.workspace_id.startswith("ws_")
-                and _is_private_state_dir(self.state_dir)
-            ):
+            if self._wants_store():
                 try:
                     from ctx.store import Store
 
@@ -1532,6 +1781,7 @@ class RescueState:
                     active_store = owned_store
                 except Exception:
                     active_store = None
+                    stats["store_errors"] += 1  # file-backed stubs only; disclosed on the wire
             try:
                 new_messages, n = apply_elision(
                     messages,
@@ -1541,6 +1791,7 @@ class RescueState:
                     elide_tool_use=elide_tool_use,
                     result_notes=result_notes,
                     tool_use_notes=tool_use_notes,
+                    stats=stats,
                 )
             finally:
                 if owned_store is not None:

@@ -69,8 +69,34 @@ against GC.
   byte-identical rewrite; grown transcript → byte-identical shared prefix.
 - *Disclosure everywhere*: `rescued: N` on each wire record, a stderr
   banner on startup ("this mode is not byte-exact"), and the elided files
-  themselves as the audit trail.
+  themselves as the audit trail. Two more fields appear on a wire record only
+  when nonzero (so `wire.jsonl` is byte-identical when nothing happens):
+  `rescue_skipped` (blocks left verbatim because their stub would not have
+  been smaller than the content) and `store_errors` (the CAS store could not
+  be opened or refused a blob; the file-backed stub still resolves, so nothing
+  is lost, but the `blob:` handle was not minted).
+- *Archive first, verified*: a pre-existing `elided/<sha>.<ext>` is size- and
+  hash-checked against its name and rewritten if it is truncated or corrupt,
+  so a stub's address always resolves to the right bytes. If the archive
+  cannot be written, nothing is elided for that request.
+- *Owner-only, not redacted*: a newly created `elided/` directory is `0700`
+  and newly written blobs are `0600` (a directory or intact blob that already
+  exists keeps its mode; ctx does not chmod it), but they hold the verbatim bytes. Elision does not redact
+  secrets; it moves them out of the prompt.
 - *Fail-open*: any parse problem forwards the original body untouched.
+- *Crash-safe state*: `rescue.json` is fsynced and atomically renamed over the
+  previous generation, which stays as `rescue.last_good.json`. A torn or
+  invalid `rescue.json` is moved aside to `rescue.json.corrupt` and the backup
+  is used (`degraded_reason = rescue_state_recovered`); if both are unusable
+  the state starts empty and says `rescue_state_reset`; a failed write says
+  `rescue_state_save_failed`. Each is printed to stderr and shown on the
+  startup banner. A reset is never silent, because frozen ordinals are what
+  keep earlier stubs byte-stable.
+- *One live writer*: `rescue.lock` is held with `flock` for the proxy's
+  lifetime. A second proxy on the same state dir starts observe-only (rescue
+  disabled, banner says so) instead of racing the first one's epochs. Where
+  `fcntl` is unavailable (Windows) rescue still runs and reports
+  `rescue_lock_unavailable`.
 
 **Live validation (real API, threshold forced to 5% so rescue fires on a
 cheap session):** a 10-file read-and-report task under active rescue —
