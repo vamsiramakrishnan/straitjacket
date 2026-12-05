@@ -10,6 +10,7 @@ Authoritative sources:
   - product version   -> Hatch's configured version source
   - ctx ask intents   -> src/ctx/ask.py  INTENTS dict (counted via AST)
   - test total        -> tests/**/*.py   test functions (counted via AST)
+  - MUST traceability -> spec/ACCEPTANCE.md ids vs spec/acceptance-map.json
   - evaluation claims -> committed JSON records plus deterministic replays
 
 The test total was named above as one of the three drifting facts but was
@@ -78,31 +79,120 @@ def intent_count(root: Path) -> int:
     raise RuntimeError("could not find the INTENTS dict in src/ctx/ask.py")
 
 
-def test_count(root: Path) -> int:
-    """Count test functions across tests/ via AST.
+def _test_defs(root: Path):
+    """Yield (posix path relative to root, dotted-free node suffix) per test.
 
-    Counts module-level `def test_*` plus methods named `test_*` inside
-    `class Test*`, which is what pytest collects by default. Parametrised
-    cases expand at run time and are deliberately NOT multiplied out — the
-    figure the README states is "tests written", and a stable definition
-    matters more than matching a pytest tally that moves with every id.
+    The one walk behind both the README's test total and the acceptance map's
+    node check, so the two cannot disagree about what counts as a test:
+    module-level `def test_*` plus methods named `test_*` inside `class Test*`,
+    which is what pytest collects by default. The suffix is `name` or
+    `Class::name`, the tail of a pytest node id.
     """
-    total = 0
     for path in sorted((root / "tests").rglob("*.py")):
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
         except (OSError, SyntaxError):
             continue
+        rel = path.relative_to(root).as_posix()
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if node.name.startswith("test_"):
-                    total += 1
+                    yield rel, node.name
             elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
                 for sub in node.body:
                     if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         if sub.name.startswith("test_"):
-                            total += 1
-    return total
+                            yield rel, f"{node.name}::{sub.name}"
+
+
+def test_count(root: Path) -> int:
+    """Count test functions across tests/ via AST.
+
+    Parametrised cases expand at run time and are deliberately NOT multiplied
+    out — the figure the README states is "tests written", and a stable
+    definition matters more than matching a pytest tally that moves with
+    every id.
+    """
+    return sum(1 for _ in _test_defs(root))
+
+
+def test_nodes(root: Path) -> set[str]:
+    """Every pytest node id (minus parametrisation) the tests/ tree defines."""
+    return {f"{rel}::{suffix}" for rel, suffix in _test_defs(root)}
+
+
+_MUST_BULLET = re.compile(r"^- MUST\b", re.MULTILINE)
+_ID_BULLET = re.compile(r"^- \[(A-[A-Z]+-\d+)\] MUST\b", re.MULTILINE)
+_NODE_ID = re.compile(r"^tests/[\w./-]+\.py::(?:Test\w*::)?test_\w+$")
+
+
+def acceptance_ids(root: Path) -> tuple[list[str], list[str]]:
+    """Ids of spec/ACCEPTANCE.md's MUST bullets, plus problems with the ids.
+
+    Ids are append-only handles that spec/acceptance-map.json points at, so a
+    bullet without one, or two bullets sharing one, would make the map
+    ambiguous.
+    """
+    text = _read(root, "spec/ACCEPTANCE.md")
+    ids = _ID_BULLET.findall(text)
+    problems = [
+        f"spec/ACCEPTANCE.md: MUST bullet without an [A-XXX-n] id: {line.strip()[:80]!r}"
+        for line in text.splitlines()
+        if _MUST_BULLET.match(line)
+    ]
+    for dup in sorted({i for i in ids if ids.count(i) > 1}):
+        problems.append(f"spec/ACCEPTANCE.md: id {dup} is used by more than one MUST bullet.")
+    return ids, problems
+
+
+def acceptance_failures(root: Path) -> list[str]:
+    """Why spec/acceptance-map.json does not honestly cover ACCEPTANCE.md.
+
+    Every MUST id lands in exactly one of `tests` (nodes that exist) or `gaps`
+    (a stated reason). A MUST with neither is the failure this exists to
+    prevent: the spec says "automated" and nothing says by what.
+    """
+    map_rel = "spec/acceptance-map.json"
+    try:
+        ids, failures = acceptance_ids(root)
+    except OSError as exc:
+        return [f"spec/ACCEPTANCE.md: unreadable: {exc}"]
+    try:
+        mapping = json.loads(_read(root, map_rel))
+    except FileNotFoundError:
+        return sorted(failures + [f"{map_rel}: missing; every MUST id needs a test or a stated gap."])
+    except (OSError, ValueError) as exc:
+        return sorted(failures + [f"{map_rel}: unreadable: {exc}"])
+    tests = mapping.get("tests", {}) if isinstance(mapping, dict) else None
+    gaps = mapping.get("gaps", {}) if isinstance(mapping, dict) else None
+    if not isinstance(tests, dict) or not isinstance(gaps, dict):
+        return sorted(failures + [f"{map_rel}: must be an object with 'tests' and 'gaps' objects."])
+
+    known = set(ids)
+    nodes = test_nodes(root)
+    for ident in sorted(known):
+        if ident not in tests and ident not in gaps:
+            failures.append(f"{ident}: MUST is in neither tests nor gaps of {map_rel}.")
+    for ident in sorted(set(tests) & set(gaps)):
+        failures.append(f"{ident}: listed in both tests and gaps of {map_rel}; choose one.")
+    for ident in sorted((set(tests) | set(gaps)) - known):
+        failures.append(f"{ident}: in {map_rel} but no such MUST id in spec/ACCEPTANCE.md (stale).")
+    for ident, listed in sorted(tests.items()):
+        if not isinstance(listed, list) or not listed:
+            failures.append(f"{ident}: tests entry must be a non-empty list of node ids.")
+            continue
+        for node in listed:
+            if not isinstance(node, str) or not _NODE_ID.match(node):
+                failures.append(
+                    f"{ident}: malformed node id {node!r}; use tests/<file>.py::<test> "
+                    "or tests/<file>.py::Test<Class>::<test> (parametrised cases map to the base name)."
+                )
+            elif node not in nodes:
+                failures.append(f"{ident}: mapped test {node} does not exist.")
+    for ident, reason in sorted(gaps.items()):
+        if not isinstance(reason, str) or not reason.strip():
+            failures.append(f"{ident}: gaps entry needs a non-empty reason.")
+    return sorted(failures)
 
 
 _TEST_CLAIM = re.compile(r"(\d[\d,]*)\s+(test functions|tests)\b", re.IGNORECASE)
@@ -173,6 +263,10 @@ def main() -> int:
                 f"README.md: claims '{stated} test functions' but tests/ "
                 f"defines {tests:,}. Update it."
             )
+
+    # 3b. Every MUST in spec/ACCEPTANCE.md names its enforcing tests, or says
+    # why it has none, in spec/acceptance-map.json.
+    failures.extend(acceptance_failures(root))
 
     # 4. Front-door evidence claims must match their committed machine records,
     # and the field headline must still be reproducible with the current code.

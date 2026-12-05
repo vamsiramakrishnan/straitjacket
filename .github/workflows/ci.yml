@@ -9,6 +9,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Fast Tier-0 gate (evals/BENCHMARK.md): the evidence-channel invariants run
+  # on their own, without ripgrep/ctags/extras, so a determinism or hook
+  # regression is named in under a minute instead of inside the full matrix.
+  canary:
+    name: tier-0 canary (py3.11, minimal)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install package (dev extra only)
+        run: pip install -e '.[dev]'
+
+      - name: Run the sj_canary set on builtin engines
+        env:
+          CTX_SEARCH_ENGINE: python
+          CTX_MAP_ENGINE: builtin
+          CTX_CODE_ENGINE: ast
+        run: python -m pytest -m sj_canary -q
+
   package:
     name: built wheel (self-contained)
     runs-on: ubuntu-latest

@@ -16,7 +16,8 @@ change must satisfy to merge.
 | File | What it is |
 |---|---|
 | [`SPEC.md`](SPEC.md) | Draft target invariants, wire contracts, and Antigravity packaging. |
-| [`ACCEPTANCE.md`](ACCEPTANCE.md) | The acceptance suite: the list of MUSTs a release has to satisfy. `tests/` is its executable form — a green suite is the merge gate. |
+| [`ACCEPTANCE.md`](ACCEPTANCE.md) | The acceptance suite: the list of MUSTs a release has to satisfy. `tests/` is its executable form — a green suite is the merge gate. Each MUST has a stable id. |
+| [`acceptance-map.json`](acceptance-map.json) | Maps each `ACCEPTANCE.md` MUST id (`A-DET-1`) to the test nodes that enforce it, or to a stated reason in `gaps`. Checked by `scripts/check_docs_facts.py` and `tests/test_acceptance_map.py`; add the entry in the same change as the MUST. |
 | [`REFERENCES.md`](REFERENCES.md) | External references the integration was designed against (host docs), with a "re-verify before release" note. |
 | [`adr/`](adr/) | Architecture Decision Records — the load-bearing choices and why they were made. |
 | [`schemas/`](schemas/) | JSON Schemas for the wire contracts, validated in CI. |

@@ -79,7 +79,31 @@ CTX_SEARCH_ENGINE=python CTX_MAP_ENGINE=builtin CTX_CODE_ENGINE=ast \
 | determinism / safety invariants | `tests/test_capture_and_determinism.py`, `tests/test_safety_invariant.py` |
 
 The one custom marker is `sj_canary` — the Tier-0 evidence-channel conformance
-tests. Run them as a fast PR gate with `python -m pytest -m sj_canary`.
+tests. Run them as a fast PR gate with `python -m pytest -m sj_canary`; CI runs
+exactly that in the `canary` job (`tier-0 canary (py3.11, minimal)`, builtin
+engines, no ripgrep/ctags/extras), in parallel with the full matrix so a Tier-0
+regression is named in under a minute.
+
+### Tier-0 canary set
+
+Each invariant names the file that enforces it. A file listed here carries a
+module-level `pytestmark = pytest.mark.sj_canary`, and
+`tests/test_canary_set.py` fails — naming the file — if a required one loses it
+or is deleted. Growing the set is fine; shrinking it needs a reason in the PR.
+
+| Invariant | Enforcing test file |
+|---|---|
+| evidence-channel adversaries (EvidenceBench) | `tests/test_evidencebench.py` |
+| text/v1 head/tail window shows the conclusion and declares the omitted middle | `tests/test_headtail_digest.py` |
+| logtemplate/v1 detection, masking, compression and determinism | `tests/test_logprofile.py` |
+| pytest census enumerates every failing test | `tests/test_pytest_census.py` |
+| reflex arc signatures and detectors collapse slicer re-run loops | `tests/test_reflex.py` |
+| capture fidelity and byte-identical digest determinism | `tests/test_capture_and_determinism.py` |
+| a broken PreToolUse guard never becomes permission | `tests/test_hook_fail_closed.py` |
+| over-budget tool results become a bounded digest with a working `ctx get` ref | `tests/test_emission_gate.py` |
+| the emission gate fails closed: bounded plus a retrieval ref on internal error | `tests/test_emission_gate_fail_closed.py` |
+| hook hot path stays stdlib-only within import budgets | `tests/test_hook_hot_path.py` |
+| the harness's resident prefix cost is asserted, not narrated | `tests/test_prefix_budget.py` |
 
 ## Running the evals
 
@@ -114,9 +138,14 @@ These are the invariants every change is reviewed against:
 ## Acceptance suite as merge gate
 
 `spec/ACCEPTANCE.md` is normative and `tests/` is its executable form: a
-green suite is the merge gate. New mechanisms inherit the invariants
-(determinism, budgets, declared omission, telemetry) or they don't merge —
-ship the acceptance tests in the same change as the mechanism.
+green suite is the merge gate. Every MUST carries a stable, append-only id
+(`[A-DET-1]`), and `spec/acceptance-map.json` maps each id to the tests that
+enforce it, or to a stated reason in `gaps` when none does.
+`scripts/check_docs_facts.py` (and `tests/test_acceptance_map.py`) fail on an
+unmapped id, a stale id, or a mapped test that no longer exists, so add a new
+MUST with its id and its map entry in the same change. New mechanisms inherit
+the invariants (determinism, budgets, declared omission, telemetry) or they
+don't merge — ship the acceptance tests in the same change as the mechanism.
 
 ## Building the release artifact
 

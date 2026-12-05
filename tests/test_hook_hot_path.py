@@ -20,8 +20,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from ctx.hook import _LEDGER_DIR_NAME, _failure_available, _symbols_resolvable
 from ctx.substitute import Substitution, collapse
+
+pytestmark = pytest.mark.sj_canary
 
 # Each of these costs milliseconds to import and none is needed at runtime by
 # the guard: `dataclasses` drags in inspect -> ast/dis/tokenize/linecache,

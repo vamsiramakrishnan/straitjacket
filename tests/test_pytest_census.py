@@ -22,6 +22,8 @@ import textwrap
 import pytest
 from conftest import make_store, make_ws
 
+pytestmark = pytest.mark.sj_canary
+
 SEED = textwrap.dedent('''\
     class TestBox:
         def test_edge(self):

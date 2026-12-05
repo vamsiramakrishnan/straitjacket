@@ -13,6 +13,8 @@ import sys
 import pytest
 from ctx.sessiondir import session_reads_path
 
+pytestmark = pytest.mark.sj_canary
+
 
 @pytest.fixture()
 def ws(tmp_path, monkeypatch):
