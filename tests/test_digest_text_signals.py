@@ -49,3 +49,54 @@ def test_weak_keyword_is_a_signal_but_not_decisive():
     assert rank >= 1
     assert rank < 3 or True  # timeout may be weak; refusal lines are decisive
     assert _signal_rank("Warning  BackOff  pod Back-off restarting failed container") == 3
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "ValueError: bad",
+        "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
+        "requests.exceptions.ConnectionError: HTTPSConnectionPool(host='x', port=443)",
+        "E       ValueError: bad",
+        "    KeyError: 'k'",
+        "mypkg.errors.MyAppException: boom",
+        "builtins.TimeoutError",
+        "E   AttributeError",
+    ],
+)
+def test_named_exception_line_ranks_decisive(line):
+    assert _signal_rank(line) == 3
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '    raise ValueError("x")',
+        "ValueErrorCount: 3",
+        "errors: 0",
+        "Warning: deprecated",
+        "UserWarning: x",
+        "DeprecationWarning: x",
+        "x = ValueError: y",
+        "ErrorHandler: x",
+    ],
+)
+def test_lookalike_lines_do_not_become_decisive(line):
+    assert _signal_rank(line) < 3
+
+
+def test_named_exception_rank_is_the_same_on_the_non_ascii_path():
+    from ctx.digest.text import _signal_rank_full
+
+    for line in ("ValueError: bad", "E       ValueError: bad", "UserWarning: x", "ValueErrorCount: 3"):
+        assert _signal_rank_full(line) == _signal_rank(line)
+    assert _signal_rank("ValueError: café") == 3
+
+
+def test_named_exception_regex_is_linear_on_pathological_lines():
+    import time
+
+    for line in ("a." * 100_000 + "x", "E" + " " * 200_000 + "x", "A" * 200_000, "a.b" * 70_000 + "Error x"):
+        t = time.perf_counter()
+        _signal_rank(line)
+        assert time.perf_counter() - t < 1.0
