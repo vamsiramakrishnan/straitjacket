@@ -8,24 +8,24 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 - **Lessons from Microsoft FreeHand and Vercel fx.** Ideas were borrowed, not code. Design review: `docs/LEARNING-FROM-FREEHAND-AND-FX.md`.
   - **Current Claude prices and context windows** (`src/ctx/data/model-prices.json`, `src/ctx/pricing.py`, `src/ctx/data/model-catalog.json`, `src/ctx/catalog.py`, `src/ctx/proxy.py`):
-    - Every row was checked against the live pricing and models pages on 2026-12-05 and carries that `source`.
+    - Every versioned Claude price row was checked against the live pricing page, and every Claude context window against the live models page, on 2026-12-05. Each row names its page in `source`. The five price rows added that day (Opus 4.5, 4.1 and 4, Sonnet 4.5 and 4) and every Claude window row also carry the fetch date.
     - Each Claude model from Fable/Mythos 5.x down to Opus 4, Sonnet 4 and Haiku 4.5 now has its own row, ahead of the old bare `opus`/`sonnet`/`haiku` fallbacks.
     - Price corrections: Opus 5.5 had been priced at $15/$75 per MTok (it is $4/$20), and Opus 4.5 at $15/$75 (it is $5/$25).
-    - Model ids and match strings are normalised the same way: dotted versions, a trailing `[1m]`, gateway prefixes and dated suffixes. A match ending in a digit no longer runs into another digit.
+    - In the price matcher, model ids and match strings are normalised the same way: dotted versions, a trailing `[1m]` and gateway prefixes. A dated suffix is passed over by the boundary match, and the window lookup strips it. A match ending in a digit no longer runs into another digit, so `claude-opus-5` does not price `claude-opus-55`.
     - Haiku 5.5's second rate card (prompts over 100,000 tokens: $0.50/$2.50) is applied per request where per-request usage exists (the scorecard reading `wire.jsonl`). Sites that only see aggregates keep base rates and name the gap in `pricing_caveats`.
     - `pricing.price_match` reports a fallback. The scorecard, usage summary and `ctx gain` list fallback-priced models as `unpriced_models`.
-    - Context windows come from `catalog.context_window_for`. Before, the proxy assumed 200K for every model except Sonnet 5. Now Opus 4.6+, Sonnet 4.6+, Haiku 5.5 and Fable/Mythos are 1M, and Opus 4.5 and earlier, Sonnet 4.5 and earlier, and Haiku 4.5 are 200K.
+    - Context windows come from `catalog.context_window_for`. Before, the proxy assumed 200K for every model, and gave Sonnet 5 1M only when its id carried `[1m]` or the request sent the 1M beta header. Now Opus 4.6+, Sonnet 4.6+, Haiku 5.5 and Fable/Mythos are 1M, and Opus 4.5 and earlier, Sonnet 4.5 and earlier, and Haiku 4.5 are 200K.
     - An unknown model still reads as 200K, with the new additive `window_known: false` in `window.json`. The doctor row then says the window is assumed.
-  - **Claude host lineup** (`src/ctx/hosts.py`): `claude-opus-5-5`, `claude-sonnet-5-5` (default) and `claude-haiku-5-5` (coordinator). CLI aliases are unchanged. The old ids `claude-opus-4.8` and `claude-sonnet-4.6` no longer name host models, so a ledger or config that pins them falls back to the best eligible model on that host.
+  - **Claude host lineup** (`src/ctx/hosts.py`): `claude-opus-5-5`, `claude-sonnet-5-5` (default) and `claude-haiku-5-5` (coordinator). CLI aliases are unchanged. The old ids `claude-opus-4.8` and `claude-sonnet-4.6` no longer name host models. A routed node that pins one of them together with a host falls back to the best eligible model on that host; one that pins only the model is routed across all unattended hosts.
   - **Crash-safe lossless rescue** (`src/ctx/rescue.py`, `src/ctx/proxy.py`, `docs/LOSSLESS-RESCUE.md`):
-    - `rescue.json` is written atomically and keeps `rescue.last_good.json`. A damaged file moves to `rescue.json.corrupt`.
-    - Recovery, reset, save failure, archive write failure and a busy lock are named in `degraded_reason`, with one stderr line each. Nothing resets silently.
+    - `rescue.json` is written atomically and keeps `rescue.last_good.json`. A damaged file moves aside to `<name>.corrupt` (`rescue.json.corrupt` or `rescue.last_good.json.corrupt`).
+    - Recovery, reset, save failure and archive write failure are named in `degraded_reason`, each with a stderr line. A busy lock makes the proxy observe-only, which its startup banner says. Nothing resets silently.
     - A second proxy on the same state directory becomes observe-only and says so in its banner.
-    - Elided bytes are archived before the stub is sent. A damaged archived blob is repaired, the blob rename is made durable, and a block whose stub would not be smaller stays verbatim.
+    - Elided bytes are archived before the stub is sent. A damaged archived blob is repaired, the blob rename is made durable, and a block whose stub would not be smaller stays verbatim. A resolved failed edit is the one exception: it is elided for what it says, not for its size.
     - `elided/` is kept 0700 (tightened if an older version made it wider) and blobs are written 0600. Elision does not redact content.
     - New counters appear in `wire.jsonl` only when nonzero, so the wire is byte-identical otherwise.
   - **Lost background jobs** (`src/ctx/jobs.py`, `src/ctx/commands/execute.py`):
-    - A job whose supervisor died is reported as `lost` (`orphaned_reason=supervisor_gone`) instead of a fake SIGKILL timeout. Its digest starts with a pinned notice that it may have partly run and its effects should be checked before running it again.
+    - A job whose supervisor died is reported as `lost` (`orphaned_reason=supervisor_gone`) instead of a fake SIGKILL timeout. Unless a `--kill` was requested for it, its digest starts with a pinned notice that it may have partly run and its effects should be checked before running it again. A job that was killed keeps the timeout-style result it always had.
     - A capped stream's saved tail is rebuilt from the tail ring, which the supervisor now checkpoints, as it would be for a finished job. When the ring cannot be trusted, the digest says `output incomplete` instead of `output (complete)`, and the manifest gains an additive `outputIncomplete` key.
     - The status line reads `lost (ctx stopped supervising it)` instead of `signal None`.
     - `--kill` on an already-lost job no longer turns the loss into a timeout.
