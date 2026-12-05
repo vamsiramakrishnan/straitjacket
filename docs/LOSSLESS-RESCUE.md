@@ -78,7 +78,12 @@ against GC.
 - *Archive first, verified*: a pre-existing `elided/<sha>.<ext>` is size- and
   hash-checked against its name and rewritten if it is truncated or corrupt,
   so a stub's address always resolves to the right bytes. If the archive
-  cannot be written, nothing is elided for that request.
+  cannot be written, nothing is elided for that request, and the failure is
+  named: `degraded_reason = rescue_archive_write_failed` (one stderr line) plus
+  an `archive_errors` count on that request's `wire.jsonl` row. Blob renames
+  are followed by a best-effort fsync of `elided/`, and the single writer
+  sweeps stale `.*.tmp` files there at startup (an observe-only proxy never
+  deletes).
 - *Owner-only, not redacted*: the `elided/` directory is kept `0700` (tightened
   once if an older version made it wider; if that chmod fails the proxy
   reports `degraded_reason = elided_dir_permissions`) and blobs written by this
