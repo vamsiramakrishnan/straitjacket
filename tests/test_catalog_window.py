@@ -13,17 +13,38 @@ from ctx import catalog
 
 
 @pytest.mark.parametrize("model,long_ctx,expected", [
-    ("claude-sonnet-5", False, (200_000, True)),
+    # 1M with no opt-in (live models page, fetched 2026-12-05): marker/header change nothing
+    ("claude-sonnet-5", False, (1_000_000, True)),
     ("claude-sonnet-5[1m]", False, (1_000_000, True)),
     ("claude-sonnet-5", True, (1_000_000, True)),
-    ("claude-sonnet-5-20261101", False, (200_000, True)),
-    ("anthropic/claude-sonnet-5.5", False, (200_000, True)),
+    ("claude-sonnet-5-20261101", False, (1_000_000, True)),
+    ("anthropic/claude-sonnet-5.5", False, (1_000_000, True)),
+    ("claude-sonnet-5-5", False, (1_000_000, True)),
+    ("claude-sonnet-4-6", False, (1_000_000, True)),
+    ("claude-sonnet-4-6", True, (1_000_000, True)),
+    ("claude-sonnet-4.6", False, (1_000_000, True)),
     ("bedrock/claude-opus-5-5", False, (1_000_000, True)),
     ("claude-opus-5-5-20261101", False, (1_000_000, True)),
-    ("claude-opus-4-6", False, (200_000, True)),
+    ("claude-opus-4-6", False, (1_000_000, True)),
     ("claude-opus-4-6", True, (1_000_000, True)),
-    ("claude-haiku-4-5", True, (200_000, True)),
+    ("claude-opus-4-6[1m]", False, (1_000_000, True)),
+    ("claude-opus-4-6-20260101", False, (1_000_000, True)),
     ("claude-haiku-5-5", False, (1_000_000, True)),
+    # 200K models: no 1M option, so the marker / header do not widen them
+    ("claude-opus-4-5", False, (200_000, True)),
+    ("claude-opus-4-5", True, (200_000, True)),
+    ("claude-opus-4-5-20251101", False, (200_000, True)),
+    ("claude-opus-4-1", False, (200_000, True)),
+    ("claude-opus-4-1-20250805", False, (200_000, True)),
+    ("claude-opus-4", False, (200_000, True)),
+    ("claude-opus-4-20250514", False, (200_000, True)),
+    ("claude-opus-4[1m]", False, (200_000, True)),
+    ("claude-sonnet-4-5", False, (200_000, True)),
+    ("claude-sonnet-4-5-20250929", False, (200_000, True)),
+    ("claude-sonnet-4", False, (200_000, True)),
+    ("claude-sonnet-4-20250514", False, (200_000, True)),
+    ("claude-sonnet-4", True, (200_000, True)),
+    ("claude-haiku-4-5", True, (200_000, True)),
     ("claude-opus-55", False, (200_000, False)),   # `claude-opus-5` must not run into `55`
     ("mystery-model", False, (200_000, False)),
     ("", False, (200_000, False)),
@@ -92,3 +113,20 @@ def test_lint_flags_a_context_window_without_a_source_or_tokens():
         assert any(p.startswith(name) for p in problems), problems
     assert catalog.lint_catalog({"models": [
         {"match": "ok", "context_window": {"tokens": 1, "tokens_1m": None, "source": "s"}}]}) == []
+
+
+def test_1m_marker_and_header_still_widen_a_row_that_declares_tokens_1m():
+    """No shipped row has a 1M opt-in any more; the code path stays for overrides."""
+    tbl = {"models": [{"match": "claude-test-9",
+                       "context_window": {"tokens": 200_000, "tokens_1m": 1_000_000, "source": "s"}}]}
+    assert catalog.context_window_for("claude-test-9", table=tbl) == (200_000, True)
+    assert catalog.context_window_for("claude-test-9[1m]", table=tbl) == (1_000_000, True)
+    assert catalog.context_window_for("claude-test-9", table=tbl, long_context=True) == (1_000_000, True)
+    assert catalog.context_window_for("claude-test-9-20261101", table=tbl, long_context=True) == (1_000_000, True)
+
+
+def test_no_shipped_window_row_declares_a_1m_opt_in():
+    rows = [r for r in catalog.load_catalog()["models"] if "context_window" in r]
+    assert rows and all(r["context_window"].get("tokens_1m") is None for r in rows)
+    for r in rows:
+        assert "fetched 2026-12-05" in r["context_window"]["source"], r["match"]

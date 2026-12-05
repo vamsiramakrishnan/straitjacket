@@ -307,7 +307,7 @@ def test_proxy_discloses_skipped_blocks_on_the_wire(tmp_path):
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             self.server.captured.append(body)
-            resp = json.dumps({"model": "claude-sonnet-5",
+            resp = json.dumps({"model": "claude-sonnet-4-5",
                                "usage": {"input_tokens": 150_000, "output_tokens": 5}}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -324,7 +324,7 @@ def test_proxy_discloses_skipped_blocks_on_the_wire(tmp_path):
     srv.ctx_rescue.min_block_bytes = 10  # let tiny blocks into the epoch so the guard has work
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        body = json.dumps({"model": "claude-sonnet-5", "messages": json.loads(_transcript(5, big=40))["messages"]}).encode()
+        body = json.dumps({"model": "claude-sonnet-4-5", "messages": json.loads(_transcript(5, big=40))["messages"]}).encode()
 
         def post():
             conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
