@@ -82,7 +82,8 @@ The one custom marker is `sj_canary` — the Tier-0 evidence-channel conformance
 tests. Run them as a fast PR gate with `python -m pytest -m sj_canary`; CI runs
 exactly that in the `canary` job (`tier-0 canary (py3.11, minimal)`, builtin
 engines, no ripgrep/ctags/extras), in parallel with the full matrix so a Tier-0
-regression is named in under a minute.
+regression is named early. The set is a subset of the matrix, not a
+replacement for it.
 
 ### Tier-0 canary set
 
@@ -104,6 +105,9 @@ or is deleted. Growing the set is fine; shrinking it needs a reason in the PR.
 | the emission gate fails closed: bounded plus a retrieval ref on internal error | `tests/test_emission_gate_fail_closed.py` |
 | hook hot path stays stdlib-only within import budgets | `tests/test_hook_hot_path.py` |
 | the harness's resident prefix cost is asserted, not narrated | `tests/test_prefix_budget.py` |
+| jobs: backgrounded runs finalize to a real manifest, lost state and blind re-runs are refused | `tests/test_jobs.py` |
+| retrieval refuses the guard's credential files in any case | `tests/test_secret_retrieval.py` |
+| store: a read-only state root falls back to a sticky route | `tests/test_store_fallback.py` |
 
 ## Running the evals
 
