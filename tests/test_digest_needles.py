@@ -190,7 +190,9 @@ def _check(env, mult, position, kind):
     body = window.splitlines()[2:]
     lo = max(1, c["first"] - 1)
     assert body[c["first"] - lo] == f"L{c['first']}: {c['needles'][0]}"
-    return c, exact, handle_ok, roundtrip
+    # Measured, not assumed: did every expected needle line appear verbatim in the digest?
+    survived = all(s in digest for s in shown)
+    return c, exact, handle_ok, roundtrip, survived
 
 
 @pytest.mark.parametrize("mult,position,kind", CASES, ids=lambda v: str(v))
@@ -201,9 +203,11 @@ def test_planted_needle(env, mult, position, kind):
 @pytest.mark.parametrize("mult,position", [(m, p) for m in MULTS for p in POSITIONS], ids=str)
 @pytest.mark.xfail(
     strict=True,
-    reason="evidence map excerpts the Traceback header +/-2 lines, so the final exception line "
-           "(the decisive one) is never shown: src/ctx/hook.py text/v1 error excerpt (digest has "
-           "no omitted-span handle in that mode either)",
+    reason="strong-error regex lacks a '<Name>Error:' alternative, so the decisive 'ValueError: ...' "
+           "line is never ranked or excerpted (only the Traceback header and a frame are shown, "
+           "and no omitted-span handle is emitted): src/ctx/digest/text.py:55 (_STRONG_ERR_RE); "
+           "excerpt window in src/ctx/digest/evidence_map.py via DigestBase.evidence_map "
+           "(src/ctx/digest/base.py:320)",
 )
 def test_traceback_exception_line_is_shown(env, mult, position):
     c = _probe(env, mult, position, "trace")
@@ -262,15 +266,15 @@ def test_single_long_line_straddling_the_cap_with_multibyte_char(env):
 def test_needle_probe_receipt(env):
     rows = []
     for mult, position, kind in CASES:
-        c, exact, handle_ok, roundtrip = _check(env, mult, position, kind)
-        rows.append((mult, position, kind, exact, handle_ok, roundtrip))
+        c, exact, handle_ok, roundtrip, survived = _check(env, mult, position, kind)
+        rows.append((mult, position, kind, exact, handle_ok, roundtrip, survived))
     n = len(rows)
     visible = [r for r in rows if r[3]]
     addressed = [r for r in rows if not r[3]]
-    ht = sum(1 for r in visible)
+    ht = sum(1 for r in visible if r[6])  # needle line text present in the digest
     oa = sum(1 for r in addressed if r[4])
     rt = sum(1 for r in rows if r[5])
-    assert ht == len(visible) and oa == len(addressed) and rt == n
+    assert ht == len(visible) and oa == len(addressed) and rt == n  # each count is measured
     line = (f"needle-probe: n={n} head/tail={ht}/{len(visible)} "
             f"omitted-addressed={oa}/{len(addressed)} roundtrip={rt}/{n}")
     print(line)  # visible with -s; no file is written

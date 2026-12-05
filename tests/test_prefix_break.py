@@ -187,7 +187,8 @@ def test_control_reserialised_message_text_is_reported(run):
     breaks = prefix_breaks([_edit(outputs[20], compact), _edit(outputs[21], spaced)])
     assert breaks == [{"request": 1, "message_index": 4, "reason": "mutated"}]
 
-    # Envelope-only separator changes are not a prefix break, but are reported raw.
+    # Envelope-only separator changes are not cache-visible per message, so prefix_breaks cannot
+    # see them (e.g. a whole-body json.dumps re-serialisation); raw_roundtrip_break is what reports them.
     respaced = json.dumps(json.loads(outputs[21]), separators=(",", ":"), ensure_ascii=False).encode()
     assert respaced != outputs[21]
     assert prefix_breaks([outputs[20], respaced]) == []
