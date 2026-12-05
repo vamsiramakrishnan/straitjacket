@@ -32,7 +32,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from ctx import pricing
+from ctx import pricing, safegit
 from ctx.gitstatus import changed_paths
 from ctx.sessiondir import ledger_file, session_reads_path
 
@@ -740,13 +740,10 @@ def attach_deliverable(sc: dict, workspace_root: Path) -> dict:
     together with edit_share this makes both over-engineering and
     effort-thinning measurable regressions. Fail-open: metrics are absent
     rather than wrong when git is unavailable."""
-    import subprocess
-
     try:
-        num = subprocess.run(
-            ["git", "diff", "HEAD", "--numstat"],
-            cwd=workspace_root, capture_output=True, text=True, timeout=20,
-        )
+        num = safegit.run(workspace_root, "diff", "HEAD", "--numstat", timeout=20, text=True)
+        if isinstance(num, safegit.Refusal):
+            return sc
         ins = dels = files = 0
         if num.returncode == 0:
             for line in num.stdout.splitlines():
@@ -757,10 +754,9 @@ def attach_deliverable(sc: dict, workspace_root: Path) -> dict:
                         ins += int(parts[0])
                     if parts[1].isdigit():
                         dels += int(parts[1])
-        status = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=workspace_root, capture_output=True, timeout=20,
-        )
+        status = safegit.run(workspace_root, "status", "--porcelain", timeout=20)
+        if isinstance(status, safegit.Refusal):
+            return sc
         # One parser (ctx.gitstatus): git quotes any path with a space or a
         # non-ASCII byte, so the old `ln[3:]` counted such files as new but
         # then failed to open them — their lines never reached lines_new.

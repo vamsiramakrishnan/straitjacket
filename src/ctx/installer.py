@@ -1121,6 +1121,12 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
     ]
     check("companion tools", True, "; ".join(tool_parts))
 
+    from ctx import safegit
+
+    git_ok, git_detail = safegit.hardening_check(ws.root)
+    # The refusal reason already names the cause (git_missing, unsafe_git, timeout, ...).
+    check("git hardening", git_ok, git_detail if git_ok else f"refused: {git_detail}")
+
     try:
         import math
         from ctx.proxywindow import read_window_doc

@@ -88,13 +88,16 @@ def enumerate_files(ws: Workspace) -> tuple[list[str], str]:
     forced = os.environ.get("CTX_FILES_ENGINE", "auto")
     git_rung = ws.git is not None and ws.config.workspace.respect_gitignore
     if git_rung and forced != "fd":
-        return ws.list_files(), "git"
+        rels = ws.list_files()
+        # A refused/failed git listing was served by the walk: say so.
+        return rels, ("walk" if ws.list_files_degraded else "git")
     if forced != "python":
         rels = _fd_walk(ws)
         if rels is not None:
             return sorted({r for r in rels if r and not ws.is_ignored(r)}), "fd"
     # forced == "fd" with no binary degrades here, labeled — never errors.
-    return ws.list_files(), ("git" if git_rung else "walk")
+    rels = ws.list_files()
+    return rels, ("git" if git_rung and not ws.list_files_degraded else "walk")
 
 
 def _glob_match(rel: str, glob: str) -> bool:

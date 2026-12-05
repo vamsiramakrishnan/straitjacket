@@ -59,14 +59,13 @@ is unchanged and byte-identical. See :func:`_auto_capture_fails` and
 from __future__ import annotations
 
 from ctx.textutil import clip_redacting  # redaction-aware clips
-from ctx import bounds
+from ctx import bounds, safegit
 
 import contextlib
 import hashlib
 import os
 import re
 import sqlite3
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -288,13 +287,8 @@ def changed_files_snapshot(ws: Workspace) -> list[str]:
     quoted paths are C-unescaped). Deleted paths stay in the set — a
     deletion is a change. Sorted, bounded, fail-open to []."""
     try:
-        out = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=str(ws.root),
-            capture_output=True,
-            timeout=15,
-        )
-        if out.returncode != 0:
+        out = safegit.run(ws.root, "status", "--porcelain", timeout=15)
+        if isinstance(out, safegit.Refusal) or out.returncode != 0:
             return []
         files: set[str] = set()
         for rel in changed_paths(out.stdout, exclude_top=LEDGER_DIR_NAME):

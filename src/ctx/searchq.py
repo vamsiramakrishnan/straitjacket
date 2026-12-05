@@ -22,12 +22,11 @@ history index (``git log -S/-G/--grep``), and the shell-out is bounded by
 
 from __future__ import annotations
 
-import os
 import re
-import subprocess
 from dataclasses import dataclass, field
 from typing import Any
 
+from ctx import safegit
 from ctx.workspace import Workspace
 
 FILTER_KEYS = (
@@ -203,10 +202,9 @@ class CommitRow:
 
 
 def _git(ws: Workspace, argv: list[str], timeout: float = HISTORY_TIMEOUT_S) -> str:
-    proc = subprocess.run(
-        ["git", *argv], cwd=str(ws.root), capture_output=True, text=True,
-        timeout=timeout, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
-    )
+    proc = safegit.run(ws.root, *argv, timeout=timeout, text=True)
+    if isinstance(proc, safegit.Refusal):
+        raise QueryError(f"git refused: {proc.reason}")
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout).strip().splitlines()
         raise QueryError(tail[-1] if tail else "git failed")
@@ -284,7 +282,7 @@ def last_change(ws: Workspace, rel: str, *, line: int | None = None) -> CommitRo
             show = _git(ws, ["show", "-s", "--date=short", "--format=%h%x1f%ad%x1f%an%x1f%s", sha], timeout=10)
         else:
             show = _git(ws, ["log", "-1", "--date=short", "--format=%h%x1f%ad%x1f%an%x1f%s", "--", rel], timeout=10)
-    except (QueryError, subprocess.SubprocessError, OSError):
+    except (QueryError, OSError):
         return None
     parts = show.strip().split("\x1f")
     if len(parts) < 4:

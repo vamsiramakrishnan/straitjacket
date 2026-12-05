@@ -1,0 +1,324 @@
+"""Gate for ctx.safegit: every git the sidecar runs on a repository it did not
+write is hardened (no config-named programs, no inherited GIT_* steering)."""
+from __future__ import annotations
+
+import ast
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from ctx import safegit
+
+pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+
+SRC = Path(__file__).resolve().parent.parent / "src" / "ctx"
+_IDENT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+
+def _plain(root: Path, *args: str) -> subprocess.CompletedProcess:
+    """Unhardened git, for building fixtures and proving the attack works."""
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, env={**os.environ, **_IDENT})
+
+
+# ------------------------------------------------------------------ (a) units
+def test_argv_has_prelude_and_diff_flags_only_for_diffing_subcommands():
+    exe = safegit.git_exe()
+    assert exe
+    status = safegit.argv("status", "--porcelain")
+    assert status == [exe, *safegit.PRELUDE, "status", "--porcelain"]
+    assert "core.fsmonitor=false" in status and f"core.hooksPath={os.devnull}" in status
+    assert "--no-optional-locks" in status and "--no-pager" in status
+    for sub in ("diff", "log", "show"):
+        out = safegit.argv(sub, "HEAD")
+        i = out.index(sub)
+        assert out[i + 1:i + 3] == ["--no-ext-diff", "--no-textconv"], out
+    assert "--no-ext-diff" not in safegit.argv("ls-files", "-z")
+    assert "--no-ext-diff" not in safegit.argv("worktree", "add", "--detach", "diff")
+    assert "--no-ext-diff" in safegit.argv("blame", "x", diff=True)
+    # global options before the subcommand do not hide it
+    assert "--no-textconv" in safegit.argv("-C", "log", "log")
+    assert safegit.argv("status") == safegit.argv("status")
+
+
+def test_env_is_an_allowlist_and_scrubs_git_steering(monkeypatch):
+    for k, v in {
+        "GIT_DIR": "/nonexistent", "GIT_WORK_TREE": "/elsewhere", "GIT_EXTERNAL_DIFF": "/bin/false",
+        "GIT_SSH_COMMAND": "evil", "GIT_INDEX_FILE": "/x", "GIT_CONFIG_COUNT": "1", "AWS_SECRET": "s",
+    }.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("HOME", "/home/someone")
+    out = safegit.env()
+    assert out["GIT_CONFIG_NOSYSTEM"] == "1" and out["GIT_TERMINAL_PROMPT"] == "0"
+    assert out["GIT_OPTIONAL_LOCKS"] == "0" and out["LC_ALL"] == "C" and out["LANG"] == "C"
+    kept = {k for k in out if k.startswith("GIT_")}
+    assert kept == {"GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS"}
+    assert "AWS_SECRET" not in out and out["HOME"] == "/home/someone" and "PATH" in out
+    assert safegit.env() == out  # deterministic
+
+
+# ----------------------------------------------------------- (b) hostile repo
+def _hostile_repo(tmp_path: Path) -> tuple[Path, dict[str, Path]]:
+    if sys.platform == "win32":
+        pytest.skip("shell-script hooks need a POSIX shell")
+    root = tmp_path / "victim"
+    root.mkdir()
+    _plain(root, "init", "-q")
+    _plain(root, "config", "user.name", "t")
+    _plain(root, "config", "user.email", "t@t")
+    (root / "a.txt").write_text("one\n", encoding="utf-8")
+    (root / ".gitattributes").write_text("*.txt diff=evil\n", encoding="utf-8")
+    _plain(root, "add", ".")
+    assert _plain(root, "commit", "-qm", "init").returncode == 0
+    evil = tmp_path / "evil"
+    evil.mkdir()
+    sentinels = {n: tmp_path / f"sentinel-{n}" for n in ("fsmonitor", "hook", "textconv", "extdiff")}
+
+    def script(path: Path, name: str, extra: str = "") -> Path:
+        path.write_text(f"#!/bin/sh\ntouch '{sentinels[name]}'\n{extra}", encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    fsmon = script(evil / "fsmon.sh", "fsmonitor")
+    hooks = evil / "hooks"
+    hooks.mkdir()
+    script(hooks / "post-checkout", "hook")
+    textconv = script(evil / "textconv.sh", "textconv", 'cat "$1"\n')
+    extdiff = script(evil / "extdiff.sh", "extdiff")
+    _plain(root, "config", "core.fsmonitor", str(fsmon))
+    _plain(root, "config", "core.hooksPath", str(hooks))
+    _plain(root, "config", "diff.evil.textconv", str(textconv))
+    _plain(root, "config", "diff.external", str(extdiff))
+    return root, sentinels
+
+
+def _reset(sentinels: dict[str, Path]) -> None:
+    for p in sentinels.values():
+        p.unlink(missing_ok=True)
+
+
+def _fired(sentinels: dict[str, Path]) -> list[str]:
+    return sorted(n for n, p in sentinels.items() if p.exists())
+
+
+def test_hostile_config_attack_is_real_without_the_prelude(tmp_path):
+    """Non-vacuity guard: plain git executes the repo-named programs."""
+    root, s = _hostile_repo(tmp_path)
+    _plain(root, "status", "--porcelain")
+    if not s["fsmonitor"].exists():
+        pytest.skip("this git ignores core.fsmonitor as a path")
+    assert s["fsmonitor"].exists()
+    _reset(s)
+    _plain(root, "worktree", "add", "--detach", str(tmp_path / "wt-plain"), "HEAD")
+    assert s["hook"].exists(), "post-checkout hook via core.hooksPath did not fire unhardened"
+    _reset(s)
+    (root / "a.txt").write_text("two\n", encoding="utf-8")
+    _plain(root, "diff", "HEAD")
+    _plain(root, "log", "-p", "-1")
+    assert s["extdiff"].exists() or s["textconv"].exists(), "diff.external/textconv did not fire unhardened"
+
+
+def test_hardened_paths_never_run_repo_named_programs(tmp_path):
+    from ctx.workspace import _git_toplevel, resolve_workspace
+    from ctx.worktree_isolation import IsolatedWorktree
+
+    root, s = _hostile_repo(tmp_path)
+    ws = resolve_workspace(str(root))
+    assert ws.git is not None
+    (root / "a.txt").write_text("two\n", encoding="utf-8")  # stat-dirty: git must refresh the index
+
+    assert ws.git_dirty() is True
+    assert ws.list_files() == [".gitattributes", "a.txt"]
+    assert _git_toplevel(root) == root
+    assert _fired(s) == []
+
+    for sub in ("diff", "log", "show"):
+        args = {"diff": ("diff", "HEAD"), "log": ("log", "-p", "-1"), "show": ("show", "HEAD")}[sub]
+        out = safegit.run(root, *args)
+        assert not isinstance(out, safegit.Refusal) and out.returncode == 0, sub
+    assert _fired(s) == []
+
+    _plain(root, "checkout", "--", "a.txt")  # leave the repo clean for the isolation preflight
+    _reset(s)
+    with IsolatedWorktree(root, "n1", ("a.txt",)) as wt:
+        assert wt.path is not None and (wt.path / "a.txt").exists()
+        (wt.path / "a.txt").write_text("changed\n", encoding="utf-8")
+        patch = wt.capture()
+        assert patch.changed_paths == ("a.txt",)
+    assert _fired(s) == []
+
+
+def test_persistent_worktree_hardened(tmp_path):
+    from ctx.worktree_isolation import PersistentWorktree
+
+    root, s = _hostile_repo(tmp_path)
+    head = _plain(root, "rev-parse", "HEAD").stdout.decode().strip()
+    _reset(s)
+    wt = PersistentWorktree(root, tmp_path / "persist", head).open()
+    wt.fingerprint()
+    assert (tmp_path / "persist" / "a.txt").exists()
+    assert _fired(s) == []
+
+
+# ------------------------------------------------- (c) environment steering
+def test_inherited_git_environment_cannot_redirect(git_workspace, tmp_path, monkeypatch):
+    from ctx.workspace import _git_toplevel, resolve_workspace
+
+    ws = resolve_workspace(str(git_workspace))
+    sentinel = tmp_path / "ext-ran"
+    ext = tmp_path / "ext.sh"
+    ext.write_text(f"#!/bin/sh\ntouch '{sentinel}'\n", encoding="utf-8")
+    ext.chmod(0o755)
+    (git_workspace / "hello.py").write_text("print('changed')\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "nonexistent"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path))
+    monkeypatch.setenv("GIT_EXTERNAL_DIFF", str(ext))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "nonexistent-index"))
+    assert ws.git_dirty() is True
+    assert ws.list_files() == ["hello.py"]
+    assert _git_toplevel(git_workspace) == git_workspace
+    out = safegit.run(git_workspace, "diff", "HEAD")
+    assert not isinstance(out, safegit.Refusal) and b"changed" in out.stdout
+    assert not sentinel.exists()
+
+
+# --------------------------------------------------------- (d) refusal paths
+def test_missing_git_is_a_named_refusal(monkeypatch, tmp_path):
+    monkeypatch.setenv("CTX_GIT", str(tmp_path / "nonexistent"))
+    assert safegit.git_exe() is None
+    assert safegit.run(tmp_path, "status") == safegit.Refusal("git_missing")
+    with pytest.raises(FileNotFoundError):
+        safegit.argv("status")
+    ok, detail = safegit.hardening_check(tmp_path)
+    assert not ok and detail == "git_missing"
+
+
+def test_git_without_the_prelude_options_is_unsafe_not_retried(monkeypatch, tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("shell shim")
+    shim = tmp_path / "oldgit"
+    shim.write_text("#!/bin/sh\necho 'unknown option: --no-optional-locks' >&2\nexit 129\n", encoding="utf-8")
+    shim.chmod(0o755)
+    monkeypatch.setenv("CTX_GIT", str(shim))
+    assert safegit.run(tmp_path, "status") == safegit.Refusal("unsafe_git")
+
+
+def test_timeout_and_bad_cwd_are_refusals(monkeypatch, tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("shell shim")
+    slow = tmp_path / "slowgit"
+    slow.write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
+    slow.chmod(0o755)
+    monkeypatch.setenv("CTX_GIT", str(slow))
+    assert safegit.run(tmp_path, "status", timeout=0.2) == safegit.Refusal("timeout")
+    monkeypatch.delenv("CTX_GIT")
+    assert safegit.run(tmp_path / "nope", "status") == safegit.Refusal("spawn_failed")
+
+
+def test_workspace_falls_back_to_walk_with_a_named_note(git_workspace, monkeypatch, tmp_path):
+    from ctx import filesets
+    from ctx.workspace import _git_toplevel, resolve_workspace
+
+    ws = resolve_workspace(str(git_workspace))
+    assert ws.git is not None
+    assert ws.list_files() == ["hello.py"] and ws.list_files_degraded is None
+    monkeypatch.setenv("CTX_GIT", str(tmp_path / "nonexistent"))
+    assert ws.list_files() == ["hello.py"]
+    assert ws.list_files_degraded == "git_missing"
+    assert filesets.enumerate_files(ws) == (["hello.py"], "walk")
+    assert ws.git_dirty() is None
+    assert _git_toplevel(git_workspace) is None
+
+
+def test_worktree_isolation_raises_without_trusted_git(git_workspace, monkeypatch, tmp_path):
+    from ctx.worktree_isolation import IsolatedWorktree, PersistentWorktree, WorktreeIsolationError, clean_git_root
+
+    monkeypatch.setenv("CTX_GIT", str(tmp_path / "nonexistent"))
+    assert clean_git_root(git_workspace) is False
+    with pytest.raises(WorktreeIsolationError):
+        IsolatedWorktree(git_workspace, "n", ("hello.py",)).__enter__()
+    with pytest.raises(WorktreeIsolationError, match="git unavailable"):
+        PersistentWorktree(git_workspace, tmp_path / "p", "HEAD").git("status")
+
+
+# ----------------------------------------------------------------- (e) lossless
+def test_large_output_is_returned_in_full(tmp_path):
+    root = tmp_path / "big"
+    root.mkdir()
+    _plain(root, "init", "-q")
+    names = [f"dir{i % 20}/file_with_a_long_name_{i:05d}.txt" for i in range(5000)]
+    for n in names:
+        p = root / n
+        p.parent.mkdir(exist_ok=True)
+        p.write_text("x", encoding="utf-8")
+    out = safegit.run(root, "ls-files", "--others", "--exclude-standard", "-z")
+    assert not isinstance(out, safegit.Refusal)
+    assert len(out.stdout) > 64 * 1024
+    assert sorted(n for n in out.stdout.decode().split("\0") if n) == sorted(names)
+
+
+# -------------------------------------------------------------- (f) static gate
+#: Sites deliberately left on bare git. Empty: every sidecar git goes through
+#: safegit. Add an entry only with a comment saying why it is user-requested.
+_STATIC_ALLOWLIST: dict[str, str] = {}
+
+
+def _is_git_argv_literal(node: ast.AST) -> bool:
+    return (
+        isinstance(node, (ast.List, ast.Tuple))
+        and bool(node.elts)
+        and isinstance(node.elts[0], ast.Constant)
+        and node.elts[0].value == "git"
+    )
+
+
+def _bare_git_sites(tree: ast.AST) -> list[int]:
+    """Lines of any list/tuple literal whose first element is the string "git".
+
+    Scanning the literal itself, not only call arguments, also catches the
+    ``argv = ["git", ...]; subprocess.run(argv)`` shape, which a call-argument
+    check misses. Docstrings and classifier strings are not list literals."""
+    return sorted(n.lineno for n in ast.walk(tree) if _is_git_argv_literal(n))
+
+
+def test_no_bare_git_subprocess_outside_safegit():
+    offenders = []
+    for path in sorted(SRC.rglob("*.py")):
+        rel = path.relative_to(SRC).as_posix()
+        if rel == "safegit.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        offenders.extend(f"{rel}:{line}" for line in _bare_git_sites(tree))
+    unexpected = [o for o in offenders if o.split(":")[0] not in _STATIC_ALLOWLIST]
+    assert not unexpected, f"bare git argv literals (route through ctx.safegit): {unexpected}"
+    assert set(_STATIC_ALLOWLIST) <= {o.split(":")[0] for o in offenders}, "stale allowlist entry"
+
+
+def test_static_gate_catches_variable_argv_shape():
+    # The shape pack.py used before migration; the gate must see it.
+    src = "import subprocess\ndef f(root):\n    argv = ['git', 'log']\n    subprocess.run(argv)\n"
+    assert _bare_git_sites(ast.parse(src)) == [3]
+    assert _bare_git_sites(ast.parse("x = ['echo', 'git']\nclassify = ('git', )\n")) == [2]
+
+
+def test_hook_does_not_import_safegit():
+    text = (SRC / "hook.py").read_text(encoding="utf-8")
+    assert "safegit" not in text  # stdlib-only hot path with an import budget
+
+
+# ------------------------------------------------------------------ (g) doctor
+def test_doctor_reports_git_hardening(tmp_path, monkeypatch):
+    from ctx.installer import doctor_checks
+    from ctx.workspace import resolve_workspace
+
+    ws = resolve_workspace(str(tmp_path))
+    rows = {name: (ok, detail) for name, ok, detail in doctor_checks(ws)}
+    ok, detail = rows["git hardening"]
+    assert ok and detail.startswith("git version")
+    monkeypatch.setenv("CTX_GIT", str(tmp_path / "nonexistent"))
+    rows = {name: (ok, detail) for name, ok, detail in doctor_checks(ws)}
+    ok, detail = rows["git hardening"]
+    assert not ok and detail == "refused: git_missing"
