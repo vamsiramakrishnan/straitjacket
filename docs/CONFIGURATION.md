@@ -606,6 +606,11 @@ rule above, under which `.env.example` is refused too.)
 remove a built-in secret or `.git/**` denial. `ctx init` seeds it with the secret
 list plus common noise (`node_modules`, `.venv`, `dist`, `build`).
 
+Tier-1 rescue (`--rescue-pct`) keeps the full bytes of every elided block under
+`<state_dir>/elided/`. The directory is `0700` and the blobs are `0600`, but they are
+verbatim copies: elision moves content out of the prompt and does not redact it, so
+treat that directory like the transcript it came from.
+
 ## Linked worktrees, private ledgers, and window telemetry
 
 When running multiple branches or agents in parallel across linked Git worktrees

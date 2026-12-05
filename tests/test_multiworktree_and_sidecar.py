@@ -730,8 +730,8 @@ def test_rescue_stores_blob_handle_and_never_leaks_private_host_path(tmp_path, m
             {
                 "role": "user",
                 "content": [
-                    {"type": "tool_result", "tool_use_id": "t1", "content": "A" * 200},
-                    {"type": "tool_result", "tool_use_id": "t2", "content": "B" * 200},
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "A" * 2000},
+                    {"type": "tool_result", "tool_use_id": "t2", "content": "B" * 2000},
                 ],
             }
         ],
@@ -754,7 +754,7 @@ def test_rescue_stores_blob_handle_and_never_leaks_private_host_path(tmp_path, m
         assert str(state) not in stub2
         m = re.search(r"blob:([0-9a-f]{12})", stub2)
         assert m, stub2
-        assert store.get_blob(m.group(1)).decode("utf-8") == "A" * 200
+        assert store.get_blob(m.group(1)).decode("utf-8") == "A" * 2000
     finally:
         store.close()
 
