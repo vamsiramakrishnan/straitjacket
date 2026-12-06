@@ -223,3 +223,12 @@ Not done:
 - Remote MCP servers are not wrapped.
 - Host plugin skills cannot be hidden.
 - These mechanisms were checked with fake host binaries only. They have not yet been run against live Claude Code, Codex or Antigravity sessions.
+
+## Backend MCP environment inheritance (`env_mode`)
+
+Configured stdio MCP servers accept an optional `env_mode` setting (`"inherit"` or `"allowlist"`):
+
+- **`"inherit"` (current default):** passes the full ambient host environment merged with the server's `env` block. At spawn time (`ctx.surface.spawn_params`), `ctx` emits one deterministic stderr warning per spawn naming any non-empty secret-like ambient variables (`*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, etc., never values) that are exposed.
+- **`"allowlist"`:** expands `${VAR}` references declared in the server's `env` map, then filters the ambient base down to minimal OS/locale/XDG/TLS base variables and standard proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY`, upper and lower case) plus declared `env` entries. Unrecognized `env_mode` values fail closed at spawn time with `ValueError`.
+
+Gateway snapshots (`.ctx-surface/backends.json`) carry `env_mode`, live `"allowlist"` settings cannot be weakened by a snapshot, and `ctx surface inventory`, `ctx surface explain`, and gateway `surface_index` display each server's `env_mode`. A future release plans to flip the default from `"inherit"` to `"allowlist"` after this warn-first rollout; configure `"env_mode": "allowlist"` explicitly for servers that do not require ambient host credentials.

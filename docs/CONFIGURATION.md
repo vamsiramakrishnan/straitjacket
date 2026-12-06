@@ -673,3 +673,12 @@ session ledger mode, and window telemetry) and exits non-zero if any fail. See
 ---
 
 [Getting started](GETTING-STARTED.md) · [CLI guide](CLI.md) · [Troubleshooting](TROUBLESHOOTING.md) · [Concepts](CONCEPTS.md)
+
+## MCP server `env_mode`
+
+Each configured stdio MCP server entry (for example in `.mcp.json`, `.codex/config.toml`, `.gemini/settings.json`, or `.ctx-surface/backends.json`) accepts `"env_mode"`:
+
+- `"inherit"` (current default): forwards the ambient process environment merged with `env`, emitting one deterministic warning on stderr naming secret-like ambient variables (never their values) on each spawn.
+- `"allowlist"`: restricts inherited ambient variables to essential runtime/locale/TLS/proxy variables (`PATH`, `HOME`, `USER`, `LANG`, `TZ`, `TMPDIR`, `XDG_*`, `SSL_CERT_*`, `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`/`ALL_PROXY`, etc.) plus variables explicitly declared in the server's `env` block (expanded before filtering).
+
+Any unrecognized `env_mode` value raises `ValueError` at spawn time rather than inheriting secrets silently. A future release plans to change the default from `"inherit"` to `"allowlist"`; see [CAPABILITY-SURFACE.md](CAPABILITY-SURFACE.md#backend-mcp-environment-inheritance-env_mode).

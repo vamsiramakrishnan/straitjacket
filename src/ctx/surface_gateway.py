@@ -309,6 +309,14 @@ def gateway_backend_specs(ws_root: Path | str, backends_file: Path | str | None 
             s.env = dict(src.env)
             s.cwd = src.cwd
             s.approved = src.approved
+            if src.env_mode not in ("inherit", "allowlist"):
+                s.env_mode = src.env_mode
+            elif src.env_mode == "allowlist" or s.env_mode == "allowlist":
+                s.env_mode = "allowlist"
+            elif s.env_mode not in ("inherit", "allowlist"):
+                pass  # keep unrecognized snapshot value so spawn_params fails closed
+            else:
+                s.env_mode = src.env_mode
             specs[name] = s
     return {n: s for n, s in specs.items() if not _is_gateway_argv(s.argv)}
 
@@ -588,6 +596,9 @@ class Gateway:
             lines.append("  also revealed: " + ", ".join(
                 sorted(self.revealed_servers)
                 + [f"mcp__{s_}__{t_}" for s_, t_ in sorted(self.revealed_tools)]))
+        if self.specs:
+            lines.append("  env_mode: " + ", ".join(
+                f"{n}={self.specs[n].env_mode}" for n in sorted(self.specs)))
         lines.append("● revealed  ○ available · surface_index query=<words> finds tools")
         return self._text("\n".join(lines))
 

@@ -362,9 +362,18 @@ def install_gateway(ws: "Workspace", host: str, *, apply: bool = False) -> str:
     exe = _ctx_executable()
     lines: list[str] = []
 
-    backends = {n: {"command": a[0], "args": a[1:]}
-                for n, a in surface._mcp_server_commands(root).items()
-                if not _is_gateway_argv(a)}
+    specs_by_name: dict[str, surface.ServerSpec] = {}
+    for s in surface.mcp_server_specs(root):
+        specs_by_name.setdefault(s.name, s)
+    backends = {
+        n: {
+            "command": a[0],
+            "args": a[1:],
+            "env_mode": specs_by_name[n].env_mode if n in specs_by_name else "inherit",
+        }
+        for n, a in surface._mcp_server_commands(root).items()
+        if not _is_gateway_argv(a)
+    }
     # An MCP stdio entry is one executable plus args: the fallback
     # `<python> -P -m ctx` must be split, never written as one "command".
     exe_argv = shlex.split(exe)
