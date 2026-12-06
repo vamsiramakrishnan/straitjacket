@@ -42,7 +42,9 @@ destruction (the quiet-needle drop), and a per-request latency tax.
   Tier-1 opt-in, so the Tier-0 observer's byte-exact invariant is untouched.
 
 **The mechanism (`ctx.rescue`, v0.10.0; edit-aware supersession added 2026-11-29):**
-when proxy-observed window fullness crosses the opt-in threshold, one epoch
+when proxy-observed fullness of the working budget (the context window, at
+most 200K tokens by default; see `CTX_WORKING_BUDGET_TOKENS` in
+[CONFIGURATION.md](CONFIGURATION.md)) crosses the opt-in threshold, one epoch
 freezes a deterministic elision set covering both `tool_result` ordinals (older
 than the most recent 6 and larger than 1 KiB, plus superseded pre-edit `Read`
 results down to 512 B and resolved failed edit errors) and bulky/superseded edit
@@ -80,8 +82,12 @@ against GC.
   so a stub's address always resolves to the right bytes. If the archive
   cannot be written, nothing is elided for that request, and the failure is
   named: `degraded_reason = rescue_archive_write_failed` (one stderr line) plus
-  an `archive_errors` count on that request's `wire.jsonl` row. Blob renames
-  are followed by a best-effort fsync of `elided/`, and the single writer
+  an `archive_errors` count on that request's `wire.jsonl` row. Each blob's
+  data is fsynced before its rename (concurrently, when an epoch archives
+  several), and `elided/` is fsynced once after the renames, before any stub
+  is sent. A blob this process has already checked is re-checked by its file
+  identity (inode, size, mtime, ctime) rather than re-hashed on every request;
+  any change to the file brings the full hash check back. The single writer
   sweeps stale `.*.tmp` files there at startup (an observe-only proxy never
   deletes).
 - *Owner-only, not redacted*: the `elided/` directory is kept `0700` (tightened

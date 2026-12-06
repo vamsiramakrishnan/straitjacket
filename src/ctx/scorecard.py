@@ -574,7 +574,7 @@ def render_scorecard(sc: dict) -> str:
         f"· connect {sc['timing_s']['connect']}s",
     ]
     if sc.get("unpriced_models"):
-        lines.append("  priced at fallback rates: " + ", ".join(sc["unpriced_models"]))
+        lines.append("  no price row (estimated rates): " + ", ".join(sc["unpriced_models"]))
     if sc["tools"]:
         census = " ".join(f"{k}×{v}" for k, v in list(sc["tools"].items())[:8])
         lines.append(f"  effort: edit-share {sc['edit_share_pct']}% · {census}")

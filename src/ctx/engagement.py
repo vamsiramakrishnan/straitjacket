@@ -45,7 +45,7 @@ import re
 
 # ctx.sessiondir imports `os` only, and ctx.proxywindow adds `json` (already
 # loaded here) on top of it — for exactly this reason.
-from ctx.proxywindow import read_window_doc
+from ctx.proxywindow import budget_pct, read_window_doc
 from ctx.sessiondir import ensure_ledger_gitignore, session_reads_dir
 
 # Hot path: `note_call` runs on every intercepted tool call, so this module is
@@ -179,7 +179,7 @@ def note_call(
     import math
 
     window_doc = read_window_doc(workspace_root)
-    pct = window_doc.get("window_pct")
+    pct = budget_pct(window_doc)
     window_hot = (
         isinstance(pct, (int, float))
         and not isinstance(pct, bool)

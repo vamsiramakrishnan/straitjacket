@@ -40,9 +40,11 @@ class ActualUsage:
     # How ctx priced the tokens, when it did (``cost_basis == "priced_tokens"``
     # from a parsed host envelope). ``price_matched`` is None when ctx did not
     # price this attempt (host-reported cost, injected usage): there is nothing
-    # to say about its price row. False means the model fell through to the
-    # vendor-neutral fallback row. ``pricing_caveat`` names a billing rule the
-    # aggregate token counts here cannot honour (a long-context rate card).
+    # to say about its price row. False means the figure is a guess: the model
+    # fell through to the vendor-neutral fallback row, or a versioned id only
+    # matched a generic family row. ``pricing_caveat`` names how a long-context
+    # rate card was handled on these aggregate counts (estimated from the mean
+    # prompt per turn, or not applied when the turn count is unknown).
     model: str = ""
     price_matched: bool | None = None
     pricing_caveat: str = ""
@@ -120,27 +122,30 @@ def _priced(
             turns=max(0, int(turns)),
         )
     # These are session totals, not per-request usage, so a model's long-context
-    # rate card cannot be applied (no per-request prompt size): base rates, and
-    # the caveat is named on the record instead of guessed around.
+    # rate card can only be estimated, from the mean prompt per turn; the
+    # caveat on the record says so (and says how far off it can be when the
+    # turn count is unknown).
     table = pricing.load_table(workspace_root)
     price, matched = pricing.price_match(model, table=table)
+    cost, caveat = price.cost_usd_aggregate(
+        input_tokens=tokens["input"],
+        cache_read_tokens=tokens["cache_read"],
+        cache_write_tokens=tokens["cache_write"],
+        output_tokens=tokens["output"],
+        requests=max(0, int(turns)),
+    )
     return ActualUsage(
         input_tokens=tokens["input"],
         cache_read_tokens=tokens["cache_read"],
         cache_write_tokens=tokens["cache_write"],
         output_tokens=tokens["output"],
-        cost_usd=price.cost_usd(
-            input_tokens=tokens["input"],
-            cache_read_tokens=tokens["cache_read"],
-            cache_write_tokens=tokens["cache_write"],
-            output_tokens=tokens["output"],
-        ),
+        cost_usd=cost,
         cost_basis="priced_tokens",
         source=source,
         turns=max(0, int(turns)),
         model=model or "",
         price_matched=matched,
-        pricing_caveat=price.long_context_caveat(),
+        pricing_caveat=caveat,
     )
 
 

@@ -37,7 +37,17 @@ import os
 
 from ctx.sessiondir import session_reads_dir
 
-__all__ = ["PROXY_SUBDIR", "WINDOW_FILENAME", "read_window_doc", "window_path"]
+__all__ = [
+    "DEFAULT_WORKING_BUDGET_TOKENS",
+    "PROXY_SUBDIR",
+    "WINDOW_FILENAME",
+    "WORKING_BUDGET_ENV",
+    "budget_pct",
+    "read_window_doc",
+    "window_path",
+    "working_budget_cap",
+    "working_budget_tokens",
+]
 
 #: The proxy's state directory, inside the house ledger directory. Named here
 #: because both ends of the contract need it: ``ctx wrap`` creates it and the
@@ -46,6 +56,79 @@ PROXY_SUBDIR = "proxy"
 #: The snapshot file itself — :mod:`ctx.proxy` writes it (atomically, via a
 #: sibling ``.tmp``), everything else only ever reads it.
 WINDOW_FILENAME = "window.json"
+
+#: The working budget: how many prompt tokens ctx treats as "full" when it
+#: decides how hard to trim output (guard budgets, ``ctx run``'s inline cap,
+#: ``ctx get``'s result budget, digest engagement, opt-in rescue). It is
+#: ``min(context window, this)``, so a 200K-window model is unaffected and a
+#: 1M-window model is trimmed from the same token counts as before 1.3.0 read
+#: its real window. Warnings about the window itself (status line, checkpoint
+#: advice) still use the real ``window_pct``.
+DEFAULT_WORKING_BUDGET_TOKENS = 200_000
+#: Override: a positive token count, or ``window`` to trim against the full
+#: context window (1.3.0's behaviour on 1M models).
+WORKING_BUDGET_ENV = "CTX_WORKING_BUDGET_TOKENS"
+
+
+def working_budget_cap() -> int | None:
+    """The configured cap in tokens: ``CTX_WORKING_BUDGET_TOKENS`` or 200,000.
+    None when the override is ``window`` (or ``0``): trim against the full
+    context window. A malformed override is ignored."""
+    raw = os.environ.get(WORKING_BUDGET_ENV, "").strip().lower()
+    if raw in ("window", "0"):
+        return None
+    if raw:
+        try:
+            val = int(raw.replace("_", "").replace(",", ""))
+        except ValueError:
+            val = 0
+        if val > 0:
+            return val
+    return DEFAULT_WORKING_BUDGET_TOKENS
+
+
+def working_budget_tokens(context_limit) -> int:
+    """``min(context_limit, working_budget_cap())``. Never raises; a
+    non-positive or non-numeric ``context_limit`` yields the cap (or the
+    200,000 default when the cap is the window itself)."""
+    cap = working_budget_cap()
+    try:
+        limit = 0 if isinstance(context_limit, bool) else int(context_limit)
+    except (TypeError, ValueError, OverflowError):
+        limit = 0
+    if limit <= 0:
+        return cap or DEFAULT_WORKING_BUDGET_TOKENS
+    return limit if cap is None else min(limit, cap)
+
+
+def _finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if val == val and val not in (float("inf"), float("-inf")) else None
+
+
+def budget_pct(doc) -> float | None:
+    """How full the working budget is, in percent: the number every output
+    trimming rule compares with ``window_pressure_pct``.
+
+    Prefers the proxy's own ``budget_pct``. A document without it (an older
+    proxy, an external gateway via ``CTX_WINDOW_FILE``) is recomputed from its
+    token count and ``context_limit`` when both are present, and otherwise
+    falls back to ``window_pct``. None when the document carries no usable
+    number, so no pressure is applied because telemetry is missing."""
+    if not isinstance(doc, dict):
+        return None
+    own = _finite_number(doc.get("budget_pct"))
+    if own is not None:
+        return own
+    tokens = _finite_number(doc.get("context_tokens"))
+    if tokens is None:
+        tokens = _finite_number(doc.get("last_input_tokens"))
+    limit = _finite_number(doc.get("context_limit"))
+    if tokens is not None and tokens > 0 and limit is not None and limit > 0:
+        return round(100 * tokens / working_budget_tokens(int(limit)), 1)
+    return _finite_number(doc.get("window_pct"))
 
 
 def window_path(workspace_root) -> str:

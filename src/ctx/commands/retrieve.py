@@ -113,9 +113,17 @@ def cmd_stats(ws, ns) -> int:
                 lines.append(f"model: {model}")
             pct = win.get("window_pct")
             if isinstance(pct, (int, float)) and not isinstance(pct, bool) and math.isfinite(float(pct)):
+                from ctx.proxywindow import budget_pct
+
                 thr = ws.config.budgets.window_pressure_pct
-                state = "pressure active" if float(pct) >= thr else "normal"
-                lines.append(f"window: {float(pct):g}% ({state}, threshold {thr}%)")
+                bpct = budget_pct(win)
+                if bpct is None or abs(bpct - float(pct)) < 0.05:
+                    state = "pressure active" if float(pct) >= thr else "normal"
+                    lines.append(f"window: {float(pct):g}% ({state}, threshold {thr}%)")
+                else:
+                    state = "pressure active" if bpct >= thr else "normal"
+                    lines.append(f"window: {float(pct):g}%")
+                    lines.append(f"working budget: {bpct:g}% ({state}, threshold {thr}%)")
             tok = win.get("context_tokens") or win.get("last_input_tokens")
             lim = win.get("context_limit")
             if isinstance(tok, (int, float)) and not isinstance(tok, bool) and math.isfinite(float(tok)):

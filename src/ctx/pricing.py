@@ -151,6 +151,63 @@ class Price:
             + output_tokens * lc.output
         ) / 1_000_000
 
+    def cost_usd_aggregate(
+        self,
+        *,
+        input_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        output_tokens: int = 0,
+        requests: int = 0,
+    ) -> tuple[float, str]:
+        """``(cost, caveat)`` for AGGREGATE usage over ``requests`` requests.
+
+        Without a ``long_context`` card this is :meth:`cost_usd` and no caveat.
+        With one, per-request prompt sizes are unknown, so the card is chosen
+        by the MEAN prompt per request (input + cache write + cache read,
+        divided by ``requests``): above the threshold the long card prices the
+        whole aggregate, otherwise the base card does. That is an estimate
+        either way, and the caveat says so. With ``requests`` unknown (0) the
+        base card is used and the caveat says the figure may be low, and by
+        how much at most. Per-request usage (the scorecard) is exact."""
+        kw = dict(
+            input_tokens=input_tokens, cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens, output_tokens=output_tokens,
+        )
+        lc = self.long_context
+        if lc is None:
+            return self.cost_usd(**kw), self.long_context_caveat()
+        if requests <= 0:
+            ratio = self.long_context_ratio()
+            return self.cost_usd(**kw), (
+                f"{self.match}: long-context rate card not applied to aggregate usage "
+                f"(request count unknown): may be up to {ratio:g}x low"
+            )
+        mean_prompt = (input_tokens + cache_read_tokens + cache_write_tokens) / requests
+        caveat = (
+            f"{self.match}: long-context rate card chosen for aggregate usage by the "
+            f"mean prompt per request (an estimate; ctx scorecard is exact)"
+        )
+        if mean_prompt <= lc.above_prompt_tokens:
+            return self.cost_usd(**kw), caveat
+        return (
+            input_tokens * lc.input
+            + cache_read_tokens * lc.cache_read
+            + cache_write_tokens * lc.cache_write
+            + output_tokens * lc.output
+        ) / 1_000_000, caveat
+
+    def long_context_ratio(self) -> float:
+        """The largest long-card / base-card rate ratio (1.0 without a card)."""
+        lc = self.long_context
+        if lc is None:
+            return 1.0
+        pairs = (
+            (lc.input, self.input), (lc.output, self.output),
+            (lc.cache_write, self.cache_write), (lc.cache_read, self.cache_read),
+        )
+        return max([1.0] + [hi / lo for hi, lo in pairs if lo > 0])
+
     def long_context_caveat(self) -> str:
         """Named caveat for a site that prices AGGREGATE usage at this row's
         base rates although the row has a long-context card; "" otherwise."""
@@ -266,15 +323,28 @@ def price_match(
 ) -> tuple[Price, bool]:
     """Like :func:`price_for`, but also says whether a real row matched.
 
-    ``matched`` is False when the model fell through to the vendor-neutral
-    fallback, i.e. the dollar figure is a guess. Callers surface that as an
-    explicit "unpriced" signal instead of presenting the guess as a price."""
+    ``matched`` is False when the dollar figure is a guess, so callers surface
+    an explicit "unpriced" signal instead of presenting it as a price:
+
+    - the model fell through to the vendor-neutral fallback; or
+    - a versioned id (one with a digit, such as a future ``claude-opus-6``)
+      matched only a generic, unversioned family row (``opus``, ``gpt``). That
+      row's price is returned, but it is an old list price for some other
+      version, not this one's."""
     tbl = table if table is not None else load_table(workspace_root)
     if (model or "").strip():
         for row in tbl.get("models") or []:
-            if _token_matches(str(row.get("match", "")), model):
-                return _price_from_row(row), True
+            match = str(row.get("match", ""))
+            if _token_matches(match, model):
+                return _price_from_row(row), not _is_generic_guess(match, model)
     return _price_from_row(tbl.get("fallback") or _EMBEDDED_FALLBACK), False
+
+
+def _is_generic_guess(row_match: str, model: str) -> bool:
+    """True when an unversioned family row stands in for a versioned id."""
+    return not any(ch.isdigit() for ch in row_match) and any(
+        ch.isdigit() for ch in _normalize(model)
+    )
 
 
 def price_for(

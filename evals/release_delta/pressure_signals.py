@@ -811,10 +811,13 @@ def child(a) -> None:
         msgs.append({"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": tid, "content": body_txt}]})
     body = json.dumps({"model": model, "messages": msgs}).encode()
-    new_body, n_elided = rs.maybe_rescue(body, obs.last_window_pct)
+    # What the tree's own relay handler passes: last_budget_pct where the
+    # proxy has it, else last_window_pct.
+    fed = getattr(obs, "last_budget_pct", obs.last_window_pct)
+    new_body, n_elided = rs.maybe_rescue(body, fed)
     cell["rescue"] = {
         "rescue_pct": RESCUE_PCT,
-        "window_pct_fed": obs.last_window_pct,
+        "window_pct_fed": fed,
         "fired": n_elided > 0,
         "blocks_elided": n_elided,
         "request_bytes_before": len(body),

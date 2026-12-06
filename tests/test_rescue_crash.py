@@ -497,3 +497,94 @@ def test_observe_only_instance_never_sweeps(tmp_path):
 def test_sweep_without_an_elided_dir_is_a_noop(tmp_path):
     _state(tmp_path)
     assert not (tmp_path / "elided").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="directory fsync is POSIX only")
+def test_an_epoch_fsyncs_every_blob_before_its_rename_and_the_dir_once_after(tmp_path, monkeypatch):
+    import threading
+
+    import ctx.rescue as rescue
+
+    events, lock = [], threading.Lock()
+    real_replace, real_fsync, real_fsync_dir = os.replace, os.fsync, rescue._fsync_dir
+
+    def replace(src, dst):
+        real_replace(src, dst)
+        if Path(dst).parent.name == "elided":
+            with lock:
+                events.append(("replace", Path(src).name.split(".")[1]))
+
+    def fsync(fd):
+        name = os.readlink(f"/proc/self/fd/{fd}") if os.path.exists("/proc/self/fd") else ""
+        real_fsync(fd)
+        if ".tmp" in name:
+            with lock:
+                events.append(("fsync", Path(name).name.split(".")[1]))
+
+    def fsync_dir(directory):
+        with lock:
+            events.append(("fsync_dir", Path(directory).name))
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(rescue, "_fsync_dir", fsync_dir)
+    rs = _state(tmp_path)
+    _, n = rs.maybe_rescue(_transcript(8), 80.0)
+    assert n == 6
+    blob_events = [e for e in events if e != ("fsync_dir", tmp_path.name)]
+    renames = [sha for kind, sha in blob_events if kind == "replace"]
+    assert len(renames) == 6
+    if os.path.exists("/proc/self/fd"):
+        for sha in renames:  # each blob's data is durable before its rename
+            assert blob_events.index(("fsync", sha)) < blob_events.index(("replace", sha))
+    dir_syncs = [e for e in blob_events if e[0] == "fsync_dir"]
+    assert dir_syncs == [("fsync_dir", "elided")]  # once per epoch, not once per blob
+    assert blob_events[-1] == ("fsync_dir", "elided")  # after every rename
+    for sha in renames:
+        assert (tmp_path / "elided" / f"{sha}.txt").is_file()
+
+
+def test_a_verified_blob_is_not_rehashed_until_it_changes(tmp_path, monkeypatch):
+    import hashlib
+
+    import ctx.rescue as rescue
+
+    raw = b"payload " * 512
+    sha = hashlib.sha256(raw).hexdigest()
+    path = tmp_path / f"{sha}.txt"
+    path.write_bytes(raw)
+    rescue._VERIFIED_BLOBS.clear()
+    hashed = []
+    real_sha256 = hashlib.sha256
+
+    def counting_sha256(data=b""):
+        hashed.append(len(data))
+        return real_sha256(data)
+
+    monkeypatch.setattr(rescue.hashlib, "sha256", counting_sha256)
+    assert rescue._blob_intact(path, sha, raw) and len(hashed) == 1
+    assert rescue._blob_intact(path, sha, raw) and len(hashed) == 1  # identity unchanged
+    # Same size, different bytes, written in place: the identity changes and
+    # the full check comes back and catches it.
+    path.write_bytes(b"X" * len(raw))
+    os.utime(path, ns=(1, 1))
+    assert not rescue._blob_intact(path, sha, raw) and len(hashed) == 2
+    path.unlink()
+    assert not rescue._blob_intact(path, sha, raw)
+
+
+def test_identical_bytes_archived_as_result_and_edit_input_both_land(tmp_path):
+    import hashlib
+
+    from ctx.rescue import _BlobBatch
+
+    raw = b'{"x": 1}' * 100
+    sha = hashlib.sha256(raw).hexdigest()
+    batch = _BlobBatch()
+    edir = tmp_path / "elided"
+    batch.add(edir, edir / f"{sha}.txt", sha, raw)
+    batch.add(edir, edir / f"{sha}.json", sha, raw)
+    batch.flush()
+    assert (edir / f"{sha}.txt").read_bytes() == raw == (edir / f"{sha}.json").read_bytes()
+    assert not list(edir.glob(".*.tmp"))

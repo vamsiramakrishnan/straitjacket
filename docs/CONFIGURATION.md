@@ -73,7 +73,7 @@ ceiling is captured and shown as a bounded digest instead.
 | `max_matches` | `80` | Maximum match count returned by a search. |
 | `session_read_budget_bytes` | `262144` (256 KiB) | Cumulative native-read budget per session before graduated pressure kicks in. |
 | `max_tool_output_bytes` | `16384` | Emission gate (output side): a tool result larger than this is digested before it reaches the model. Measured on the result's text (a Read's lines, a Grep/Glob listing), not its JSON wrapper. A Read window the guard bounded is cut to whole lines that fit instead of digested. |
-| `window_pressure_pct` | `70` | Context-window fullness (%) at which budgets start tightening. |
+| `window_pressure_pct` | `70` | Fullness (%) of the working budget at which budgets start tightening. The working budget is the context window, capped at 200,000 tokens by default (`CTX_WORKING_BUDGET_TOKENS`, below), so a 1M-window model is trimmed from the same token counts as a 200K one. |
 | `failure_budget_factor` | `2.0` | Failing runs get this multiple of the standard digest budget — a failure carries the evidence you need. |
 | `digest_head_lines` | `5` | Head lines shown for a generic text flood. |
 | `digest_tail_lines` | `5` | Tail lines shown for a generic text flood. |
@@ -635,9 +635,23 @@ When running multiple branches or agents in parallel across linked Git worktrees
   `CTX_WINDOW_FILE` at a JSON file updated by an API gateway or proxy (for
   example `{"window_pct": 84, "model": "claude-sonnet-4", "contained_tokens": 18200}`).
   Hooks and retrieval tighten budgets automatically under pressure, suggest
-  `ctx checkpoint` once fill reaches `80%`, and surface the metrics in
-  `ctx statusline` and `ctx stats --session`. Malformed or non-finite values
+  `ctx checkpoint` once the window itself reaches `80%`, and surface the
+  metrics in `ctx statusline` and `ctx stats --session`. Budgets follow
+  `budget_pct` when the file has it; otherwise it is computed from
+  `last_input_tokens` (or `context_tokens`) and `context_limit` when both are
+  present, and otherwise `window_pct` is used. Malformed or non-finite values
   (`NaN`/`Infinity`) fail open and are ignored.
+- **Working budget (`CTX_WORKING_BUDGET_TOKENS`)**: every output-trimming
+  rule (guard budgets, `ctx run`'s inline cap, `ctx get`'s result budget,
+  digest engagement and opt-in rescue) measures pressure against
+  `min(context window, 200000)` tokens, which the proxy writes to
+  `window.json` as `working_budget` and `budget_pct`. On a 1M-window model
+  that is the same point in the session as on a 200K one, so a session is
+  trimmed from about 140K prompt tokens rather than 700K. Set a positive token
+  count to move the cap, or `window` to trim against the full context window.
+  Read by the proxy (`ctx wrap`) and, for telemetry without `budget_pct`, by
+  the hook. Warnings about the window itself (the status line's mark, the
+  checkpoint hint) still use the real `window_pct`.
 
 ## Verifying your configuration
 

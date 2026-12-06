@@ -1,0 +1,122 @@
+"""The working budget: output trimming follows absolute prompt tokens.
+
+v1.3.0 read the real 1M window of Opus/Sonnet/Haiku 5.5, which moved every
+trimming rule (guard budgets, ``ctx run`` inline cap, ``ctx get`` budget,
+digest engagement, opt-in rescue) from about 140K prompt tokens to 700K. The
+proxy now also writes ``budget_pct`` against ``min(window, 200K)``; trimming
+reads that, while ``window_pct`` stays the real window for warnings."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from ctx import proxywindow
+from ctx.proxywindow import budget_pct, working_budget_cap, working_budget_tokens
+
+
+@pytest.fixture(autouse=True)
+def _no_override(monkeypatch):
+    monkeypatch.delenv(proxywindow.WORKING_BUDGET_ENV, raising=False)
+    monkeypatch.delenv("CTX_WINDOW_FILE", raising=False)
+
+
+def test_default_budget_caps_a_1m_window_at_200k():
+    assert working_budget_tokens(1_000_000) == 200_000
+    assert working_budget_tokens(200_000) == 200_000
+    assert working_budget_tokens(128_000) == 128_000  # never above the window
+
+
+@pytest.mark.parametrize("raw,cap", [("window", None), ("0", None), ("400000", 400_000),
+                                     ("400_000", 400_000), ("junk", 200_000), ("-5", 200_000)])
+def test_override(monkeypatch, raw, cap):
+    monkeypatch.setenv(proxywindow.WORKING_BUDGET_ENV, raw)
+    assert working_budget_cap() == cap
+    assert working_budget_tokens(1_000_000) == (1_000_000 if cap is None else cap)
+
+
+def test_budget_pct_prefers_the_proxy_value_then_recomputes_then_falls_back():
+    assert budget_pct({"budget_pct": 125.0, "window_pct": 25.0}) == 125.0
+    # an older proxy or a gateway: recomputed from tokens and the limit
+    assert budget_pct({"last_input_tokens": 250_000, "context_limit": 1_000_000,
+                       "window_pct": 25.0}) == 125.0
+    assert budget_pct({"window_pct": 42.0}) == 42.0  # nothing else to go on
+    assert budget_pct({}) is None and budget_pct({"window_pct": "x"}) is None
+
+
+def _observe(tmp_path, model, prompt_tokens):
+    from ctx.proxy import _Observer
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    obs = _Observer(tmp_path, "ws_test")
+    obs._write_window({"model": model}, {"input_tokens": prompt_tokens}, False)
+    return obs, json.loads((tmp_path / "window.json").read_text())
+
+
+def test_proxy_writes_both_numbers_for_a_1m_model(tmp_path):
+    obs, doc = _observe(tmp_path, "claude-sonnet-5-5", 250_000)
+    assert doc["context_limit"] == 1_000_000 and doc["window_pct"] == 25.0
+    assert doc["working_budget"] == 200_000 and doc["budget_pct"] == 125.0
+    assert obs.last_budget_pct == 125.0 and obs.last_window_pct == 25.0
+
+
+def test_proxy_numbers_agree_on_a_200k_model(tmp_path):
+    _, doc = _observe(tmp_path, "claude-sonnet-4-5", 150_000)
+    assert doc["window_pct"] == doc["budget_pct"] == 75.0
+
+
+def _ws_with_window(tmp_path, doc):
+    from ctx.proxywindow import PROXY_SUBDIR, WINDOW_FILENAME
+    from ctx.sessiondir import session_reads_dir
+
+    path = session_reads_dir(tmp_path, PROXY_SUBDIR, WINDOW_FILENAME)
+    import os
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh)
+    return str(tmp_path)
+
+
+def test_guard_tightens_on_budget_pressure_and_hints_on_the_real_window(tmp_path):
+    from ctx import hook
+
+    ws = _ws_with_window(tmp_path, {"window_pct": 25.0, "budget_pct": 125.0,
+                                    "context_limit": 1_000_000, "last_input_tokens": 250_000})
+    policy = {"window_pressure_pct": 70, "max_inline_bytes": 16384}
+    tight = hook._apply_window_pressure(policy, ws)
+    assert tight["max_inline_bytes"] == 4096  # floor: a quarter
+    assert "working budget 125% full (window 25%)" in tight["_window_note"]
+    assert "consider ctx checkpoint" not in tight["_window_note"]  # the window is 25% full
+
+
+def test_guard_note_is_unchanged_when_the_window_is_the_budget(tmp_path):
+    from ctx import hook
+
+    ws = _ws_with_window(tmp_path, {"window_pct": 84.0, "budget_pct": 84.0})
+    tight = hook._apply_window_pressure({"window_pressure_pct": 70}, ws)
+    assert tight["_window_note"] == " (consider ctx checkpoint) [window 84% full — budgets tightened]"
+
+
+def test_window_override_restores_full_window_trimming(tmp_path, monkeypatch):
+    monkeypatch.setenv(proxywindow.WORKING_BUDGET_ENV, "window")
+    _, doc = _observe(tmp_path, "claude-opus-5-5", 250_000)
+    assert doc["budget_pct"] == doc["window_pct"] == 25.0
+
+
+def test_rescue_runs_on_budget_pressure(tmp_path):
+    from ctx.rescue import RescueState
+
+    obs, _ = _observe(tmp_path / "p", "claude-opus-5-5", 150_000)
+    rs = RescueState(tmp_path / "r", threshold_pct=70, keep_recent=1, min_block_bytes=1024)
+    msgs = [{"role": "user", "content": "task"}]
+    for i in range(3):
+        msgs.append({"role": "assistant", "content": [
+            {"type": "tool_use", "id": f"t{i}", "name": "Bash", "input": {}}]})
+        msgs.append({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": f"t{i}", "content": "x" * 4000}]})
+    body = json.dumps({"messages": msgs}).encode()
+    assert obs.last_window_pct == 15.0  # the window alone would not open an epoch
+    _, n = rs.maybe_rescue(body, obs.last_budget_pct)
+    assert n == 2

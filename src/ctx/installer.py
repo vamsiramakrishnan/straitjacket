@@ -1130,7 +1130,7 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
 
     try:
         import math
-        from ctx.proxywindow import read_window_doc
+        from ctx.proxywindow import budget_pct, read_window_doc
 
         win_env = os.environ.get("CTX_WINDOW_FILE", "").strip()
         win_doc = read_window_doc(ws.root)
@@ -1145,10 +1145,18 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
         if win_doc:
             src_label = "CTX_WINDOW_FILE (gateway)" if win_env else "local proxy (window.json)"
             parts = [src_label]
+            budget_val = budget_pct(win_doc)
             if pct_val is not None:
                 thr = ws.config.budgets.window_pressure_pct
-                pstate = "pressure active" if pct_val >= thr else "normal"
-                parts.append(f"window={pct_val:g}% ({pstate}, threshold={thr}%)")
+                if budget_val is None or abs(budget_val - pct_val) < 0.05:
+                    pstate = "pressure active" if pct_val >= thr else "normal"
+                    parts.append(f"window={pct_val:g}% ({pstate}, threshold={thr}%)")
+                else:
+                    # A window larger than the working budget: trimming follows
+                    # the budget, so say both numbers rather than one.
+                    pstate = "pressure active" if budget_val >= thr else "normal"
+                    parts.append(f"window={pct_val:g}%")
+                    parts.append(f"working budget={budget_val:g}% ({pstate}, threshold={thr}%)")
             tok_raw = win_doc.get("context_tokens") or win_doc.get("last_input_tokens")
             lim_raw = win_doc.get("context_limit")
             # window.json's additive `window_known` is False when the proxy fell

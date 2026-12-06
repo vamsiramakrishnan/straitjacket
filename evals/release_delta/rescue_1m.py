@@ -339,7 +339,9 @@ def worker(model: str, beta: bool, pct: float, out_path: str, prefix_break_path:
             raw_bytes_msgs = sum(msg_bytes[:n_msgs])
             raw_tokens = (SYSTEM_BYTES + raw_bytes_msgs) // BYTES_PER_TOKEN
             body = request_body(model, system, sub)
-            win_in = obs.last_window_pct
+            # The value the tree's own relay handler hands to maybe_rescue:
+            # last_budget_pct where the proxy has it, else last_window_pct.
+            win_in = getattr(obs, "last_budget_pct", obs.last_window_pct)
             ep0 = rs._epochs
             new_body, n_elided = rs.maybe_rescue(body, win_in)
             ep1 = rs._epochs

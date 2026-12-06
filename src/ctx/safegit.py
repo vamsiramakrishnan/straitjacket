@@ -22,6 +22,15 @@ exactly when it works in plain git. ``GIT_CONFIG_SYSTEM`` and
 ``GIT_CONFIG_GLOBAL`` (which only relocate those trusted files) pass through.
 When git refuses a repo as "dubious ownership", ``ctx doctor`` names it.
 
+fsmonitor: the prelude's ``core.fsmonitor=false`` is the default, but
+:func:`fsmonitor_setting` keeps a setting that cannot run a repository-chosen
+program, so a large repo that relies on fsmonitor does not lose it on every
+sidecar ``git status``: git's own daemon (a boolean ``true`` in any config) or
+a program named in the user's own global or system config. A program named in
+the repository's config is still never run. ``include`` directives are not
+followed when reading these files; a setting only reachable through one falls
+back to ``false``.
+
 Known residual: clean/smudge filter drivers named by ``.gitattributes`` plus
 ``filter.<name>.*`` config still run on commands that touch file content
 (``status`` on a stat-dirty file, ``add``, ``checkout``). Disabling them needs
@@ -110,6 +119,123 @@ def env() -> dict[str, str]:
     return out
 
 
+_FSMONITOR_OFF = "core.fsmonitor=false"
+_SECTION = re.compile(r'^\s*\[\s*([A-Za-z0-9.-]+)\s*(?:"(?:[^"\\]|\\.)*"\s*)?\]\s*(.*)$')
+_GIT_TRUE = frozenset({"true", "yes", "on", "1"})
+_GIT_FALSE = frozenset({"false", "no", "off", "0", ""})
+
+
+def _config_value(raw: str) -> str:
+    """A git config value with quotes and a trailing comment removed."""
+    out, quoted = [], False
+    for ch in raw.strip():
+        if ch == '"':
+            quoted = not quoted
+            continue
+        if ch in "#;" and not quoted:
+            break
+        out.append(ch)
+    return "".join(out).strip()
+
+
+def _fsmonitor_values(path: Path) -> list[str]:
+    """Every ``core.fsmonitor`` value in one config file, in file order (a bare
+    key is ``true``). Unreadable or absent: none."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    values: list[str] = []
+    in_core = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        m = _SECTION.match(line)
+        if m:
+            in_core = m.group(1).lower() == "core" and '"' not in line.split("]", 1)[0]
+            line = m.group(2).strip()
+        if not in_core or not line or line[0] in "#;":
+            continue
+        key, sep, value = line.partition("=")
+        if key.strip().lower() != "fsmonitor":
+            continue
+        values.append(_config_value(value) if sep else "true")
+    return values
+
+
+def _git_dir(root: Path) -> tuple[Path, Path] | None:
+    """``(git_dir, common_dir)`` for the repository containing ``root``, found
+    by walking up to a ``.git`` directory or ``gitdir:`` file; None outside one."""
+    for here in (root, *root.parents):
+        dot = here / ".git"
+        if dot.is_dir():
+            git_dir = dot
+        elif dot.is_file():
+            try:
+                line = dot.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                return None
+            if not line.startswith("gitdir:"):
+                return None
+            git_dir = Path(line[len("gitdir:"):].strip())
+            if not git_dir.is_absolute():
+                git_dir = here / git_dir
+        else:
+            continue
+        common = git_dir
+        try:
+            ref = (git_dir / "commondir").read_text(encoding="utf-8").strip()
+            common = Path(ref) if Path(ref).is_absolute() else git_dir / ref
+        except OSError:
+            pass
+        return git_dir, common
+    return None
+
+
+def _trusted_config_files() -> list[Path]:
+    """System then global config, lowest precedence first (as git reads them)."""
+    files = [Path(os.environ.get("GIT_CONFIG_SYSTEM") or "/etc/gitconfig")]
+    if os.environ.get("GIT_CONFIG_GLOBAL"):
+        files.append(Path(os.environ["GIT_CONFIG_GLOBAL"]))
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+        files.append(Path(xdg) / "git" / "config")
+        files.append(Path(os.path.expanduser("~")) / ".gitconfig")
+    return files
+
+
+def fsmonitor_setting(root: str | os.PathLike[str] | None) -> str:
+    """The ``core.fsmonitor`` value hardened git runs with in ``root``.
+
+    ``false`` unless the effective setting cannot run a program the
+    repository chose: ``true`` when the winning value is a boolean true (git's
+    built-in daemon), or the program path itself when the user's own global
+    or system config names it and the repository's config does not override
+    it. A program named in the repository's (or worktree's) config gives
+    ``false``. Never raises."""
+    if root is None:
+        return "false"
+    try:
+        dirs = _git_dir(Path(os.fspath(root)).resolve())
+        local: list[str] = []
+        if dirs is not None:
+            git_dir, common = dirs
+            local = _fsmonitor_values(common / "config") + _fsmonitor_values(git_dir / "config.worktree")
+        if local:
+            value = local[-1]
+            return "true" if value.lower() in _GIT_TRUE else "false"
+        trusted = [v for f in _trusted_config_files() for v in _fsmonitor_values(f)]
+        if not trusted:
+            return "false"
+        value = trusted[-1]
+        if value.lower() in _GIT_TRUE:
+            return "true"
+        if value.lower() in _GIT_FALSE:
+            return "false"
+        return value
+    except Exception:
+        return "false"
+
+
 def _subcommand_index(args: tuple[str, ...]) -> int | None:
     i = 0
     while i < len(args):
@@ -122,10 +248,14 @@ def _subcommand_index(args: tuple[str, ...]) -> int | None:
     return None
 
 
-def argv(*args: str, diff: bool = False, exe: str | None = None) -> list[str]:
+def argv(
+    *args: str, diff: bool = False, exe: str | None = None,
+    root: str | os.PathLike[str] | None = None,
+) -> list[str]:
     """``[git, *PRELUDE, *args]``; for the diffing subcommands (``_DIFFING``, or
     any with ``diff=True``) the external-diff and textconv switches that
-    subcommand accepts are inserted right after it. Raises
+    subcommand accepts are inserted right after it. With ``root``, the
+    prelude's fsmonitor value is :func:`fsmonitor_setting` for it. Raises
     ``FileNotFoundError`` when there is no git."""
     exe = exe or git_exe()
     if exe is None:
@@ -134,7 +264,11 @@ def argv(*args: str, diff: bool = False, exe: str | None = None) -> list[str]:
     at = _subcommand_index(args)
     if at is not None and (diff or args[at] in _DIFFING):
         tail[at + 1:at + 1] = _DIFFING.get(args[at], _DIFF_FLAGS)
-    return [exe, *PRELUDE, *tail]
+    prelude = list(PRELUDE)
+    fsmonitor = fsmonitor_setting(root)
+    if fsmonitor != "false":
+        prelude[prelude.index(_FSMONITOR_OFF)] = f"core.fsmonitor={fsmonitor}"
+    return [exe, *prelude, *tail]
 
 
 def run(
@@ -151,7 +285,7 @@ def run(
         return Refusal("git_missing")
     try:
         proc = subprocess.run(
-            argv(*args, exe=exe), cwd=os.fspath(root), env=env(),
+            argv(*args, exe=exe, root=root), cwd=os.fspath(root), env=env(),
             input=input_bytes, capture_output=True, timeout=timeout, text=text,
         )
     except subprocess.TimeoutExpired:

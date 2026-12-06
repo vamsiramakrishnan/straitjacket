@@ -118,3 +118,11 @@ false means no sourced row matched and the 200k default is an assumption.
 `window_pct` stays numeric either way, and no consumer gates on
 `window_known` yet; it exists so a reader can tell a measured percentage from
 an assumed one.
+
+`window_pct` says how full the window is; it is not what output trimming
+follows. Trimming follows `budget_pct`, the prompt's share of the working
+budget, `min(context window, 200000)` tokens (`CTX_WORKING_BUDGET_TOKENS`).
+For a 200K model the two are equal. For a 1M model, 250K prompt tokens are
+`window_pct` 25 and `budget_pct` 125: the window is far from full, but the
+prompt already costs what a full 200K window does on every cached read, so
+trimming applies as it did before 1.3.0 read the real window.

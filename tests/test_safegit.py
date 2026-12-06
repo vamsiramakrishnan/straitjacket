@@ -513,3 +513,41 @@ def test_hardening_check_still_fails_for_real_problems(tmp_path, monkeypatch):
     assert safegit.hardening_check(tmp_path) == (False, "nonzero_exit")
     monkeypatch.setattr(safegit, "run", lambda *a, **k: safegit.Refusal("timeout"))
     assert safegit.hardening_check(tmp_path) == (False, "timeout")
+
+
+# ----------------------------------------------- (c) fsmonitor kept when safe
+def _repo_with(tmp_path: Path, local: str | None, global_value: str | None, monkeypatch) -> Path:
+    root = tmp_path / "repo"
+    root.mkdir()
+    _plain(root, "init", "-q")
+    if local is not None:
+        _plain(root, "config", "core.fsmonitor", local)
+    gcfg = tmp_path / "global.gitconfig"
+    gcfg.write_text(f"[core]\n\tfsmonitor = {global_value}\n" if global_value is not None else "",
+                    encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gcfg))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(tmp_path / "no-system-config"))
+    return root
+
+
+@pytest.mark.parametrize("local,global_value,want", [
+    (None, None, "false"),                       # nothing configured: off, as before
+    ("true", None, "true"),                      # the repo asked for git's own daemon
+    (None, "true", "true"),                      # the user asked for it globally
+    ("/repo/chosen/program", None, "false"),     # a repo-named program never runs
+    ("/repo/chosen/program", "true", "false"),   # ...even over a trusted setting
+    (None, "/usr/bin/user-watchman-hook", "/usr/bin/user-watchman-hook"),  # user's own program
+    ("false", "true", "false"),                  # the repo turned it off
+])
+def test_fsmonitor_setting_keeps_only_what_cannot_run_a_repo_program(tmp_path, monkeypatch, local,
+                                                                     global_value, want):
+    root = _repo_with(tmp_path, local, global_value, monkeypatch)
+    assert safegit.fsmonitor_setting(root) == want
+    assert safegit.fsmonitor_setting(root / "sub" if (root / "sub").exists() else root) == want
+    out = safegit.argv("status", root=root)
+    assert f"core.fsmonitor={want}" in out and out.count("-c") == len(safegit.PRELUDE) // 2 - 1
+
+
+def test_fsmonitor_setting_is_false_outside_a_repo_and_without_a_root(tmp_path):
+    assert safegit.fsmonitor_setting(None) == "false"
+    assert safegit.fsmonitor_setting(tmp_path / "not-a-repo") == "false"

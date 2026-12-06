@@ -505,7 +505,7 @@ def cmd_gain(ws, ns=None) -> int:
             )
 
         if unpriced_models:
-            print(f"priced at fallback rates: {', '.join(unpriced_models)}")
+            print(f"no price row (estimated rates): {', '.join(unpriced_models)}")
         for caveat in pricing_caveats:
             print(f"pricing caveat: {caveat}")
 

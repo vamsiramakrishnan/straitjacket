@@ -45,7 +45,7 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from ctx.proxywindow import read_window_doc
+from ctx.proxywindow import budget_pct, read_window_doc
 from ctx.sessiondir import session_reads_path
 
 # --------------------------------------------------------------------------
@@ -125,6 +125,8 @@ DEFAULT_HARD_CEILING = 1_000_000
 class EnvironmentSignals:
     """The LADDERS signal record, environment half: proxy ground truth."""
 
+    # Budget fullness in percent (see read_window); window_pct for any
+    # window no larger than the working budget.
     window_pct: float | None = None
     model_id: str | None = None
 
@@ -187,7 +189,12 @@ class DeliveryPlan:
 
 # --------------------------------------------------------- signal readers
 def read_window(ws_root: Path | str | None) -> tuple[float | None, str | None]:
-    """The Tier-0 proxy's ground truth as (window_pct, model_id).
+    """The Tier-0 proxy's ground truth as (pressure pct, model_id).
+
+    The percentage is :func:`ctx.proxywindow.budget_pct`: how full the
+    working budget (``min(window, 200K)`` by default) is. It equals the
+    document's ``window_pct`` whenever the window is no larger than the
+    budget, so the field keeps its name.
 
     The read itself is :func:`ctx.proxywindow.read_window_doc` — one
     fail-open reader shared with the guard, the emission governor, the
@@ -197,7 +204,9 @@ def read_window(ws_root: Path | str | None) -> tuple[float | None, str | None]:
 
     Any missing/corrupt telemetry → (None, None)."""
     doc = read_window_doc(ws_root)
-    pct_raw = doc.get("window_pct")
+    # The working budget's fullness drives every budget decision; on a
+    # window no larger than the budget it equals window_pct.
+    pct_raw = budget_pct(doc)
     pct: float | None = None
     if isinstance(pct_raw, (int, float)) and not isinstance(pct_raw, bool):
         val = float(pct_raw)

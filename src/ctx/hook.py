@@ -101,10 +101,12 @@ never counted. Projects should add ``.ctx-session-reads/`` to their
 
 Window-pressure loop: the Tier-0 observer proxy writes ground truth about
 context-window fullness to ``<workspace>/.ctx-session-reads/proxy/window.json``
-(``{"window_pct": float, ...}``). When ``window_pct`` reaches
+(``{"window_pct": float, "budget_pct": float, ...}``). ``budget_pct`` is the
+prompt's share of the working budget, ``min(window, 200K)`` by default (see
+:func:`ctx.proxywindow.budget_pct`). When it reaches
 ``[budgets] window_pressure_pct`` (default 70), the guard tightens: the
 effective ``max_inline_bytes``, ``session_read_budget_bytes``, and head/tail
-``-n`` cap are scaled by ``max(0.25, 1 - (window_pct - threshold)/100*2)``
+``-n`` cap are scaled by ``max(0.25, 1 - (budget_pct - threshold)/100*2)``
 and affected reason strings gain a suffix like
 `` [window 84% full — budgets tightened]``. Reading the window file is
 fail-open (missing/corrupt → no pressure); below the threshold behavior is
@@ -145,7 +147,7 @@ from ctx import governance as _gov
 
 # The house ledger directory, named and joined in exactly one place
 # (ctx.sessiondir). That module imports `os` only, for this contract.
-from ctx.proxywindow import read_window_doc
+from ctx.proxywindow import budget_pct, read_window_doc
 from ctx.sessiondir import LEDGER_DIR_NAME as _LEDGER_DIR_NAME
 from ctx.sessiondir import session_reads_dir
 from ctx.secretpaths import CREDENTIAL_PATTERN as _CREDENTIAL_PATTERN
@@ -803,6 +805,22 @@ def _window_pct(workspace_root: str | None) -> float | None:
     return val if math.isfinite(val) else None
 
 
+def _pressure_pcts(workspace_root: str | None) -> tuple[float | None, float | None]:
+    """``(budget_pct, window_pct)`` from one read of the proxy's window file.
+    Budgets tighten on the first (how full the working budget is, see
+    :func:`ctx.proxywindow.budget_pct`); the checkpoint hint uses the second.
+    Fail-open: either is None when the telemetry does not carry it."""
+    doc = read_window_doc(workspace_root)
+    pressure = budget_pct(doc)
+    win = doc.get("window_pct")
+    window = None
+    if not isinstance(win, bool) and isinstance(win, (int, float)) and math.isfinite(float(win)):
+        window = float(win)
+    if pressure is not None and not math.isfinite(pressure):
+        pressure = None
+    return pressure, window
+
+
 def _apply_window_pressure(
     policy: dict[str, Any], workspace_root: str | None
 ) -> dict[str, Any]:
@@ -819,8 +837,8 @@ def _apply_window_pressure(
     (threshold 70: 84% full → factor 0.72; ≥ 107.5% would floor at 0.25).
     The factor scales ``max_inline_bytes``, ``session_read_budget_bytes``,
     and the head/tail ``-n`` cap; affected reasons carry ``_window_note``."""
-    pct = _window_pct(workspace_root)
-    if pct is None or not math.isfinite(pct):
+    pct, window_pct = _pressure_pcts(workspace_root)
+    if pct is None:
         return policy
     threshold = int(policy.get("window_pressure_pct", _WINDOW_PRESSURE_PCT_DEFAULT))
     if pct < threshold:
@@ -842,8 +860,17 @@ def _apply_window_pressure(
         int(int(policy.get("max_tool_output_bytes", _MAX_TOOL_OUTPUT_BYTES_DEFAULT)) * factor),
     )
     tightened["_head_tail_max"] = max(1, int(_HEAD_TAIL_MAX * factor))
-    checkpoint_hint = " (consider ctx checkpoint)" if pct >= 80 else ""
-    tightened["_window_note"] = f"{checkpoint_hint} [window {pct:g}% full — budgets tightened]"
+    # The checkpoint hint is about the window itself filling up, so it reads
+    # the real window_pct; the budgets above follow the working budget.
+    window_for_hint = pct if window_pct is None else window_pct
+    checkpoint_hint = " (consider ctx checkpoint)" if window_for_hint >= 80 else ""
+    if window_pct is None or abs(window_pct - pct) < 0.05:
+        tightened["_window_note"] = f"{checkpoint_hint} [window {pct:g}% full — budgets tightened]"
+    else:
+        tightened["_window_note"] = (
+            f"{checkpoint_hint} [working budget {pct:g}% full (window {window_pct:g}%)"
+            " — budgets tightened]"
+        )
     return tightened
 
 

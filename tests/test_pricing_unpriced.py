@@ -67,13 +67,15 @@ def test_as_dict_adds_pricing_fields_only_when_ctx_priced(tmp_path):
 
 
 def test_aggregate_usage_on_haiku_5_5_names_the_long_context_caveat(tmp_path):
-    # Session totals far above 100K: base rates are used (an aggregate has no
-    # per-request prompt size to decide on) and the caveat is named, not guessed.
+    # Session totals far above 100K with no turn count: base rates are used (no
+    # way to tell how many requests were above 100K) and the caveat names the
+    # bound on the error instead of guessing.
     row = _parse("claude-haiku-5-5", tmp_path, input_tokens=2_000_000, output_tokens=10_000)
     assert row.cost_usd == pytest.approx((2_000_000 * 0.10 + 10_000 * 0.50) / 1e6)
     summary = summarize_usage([row])
     assert summary["pricing_caveats"] == [
-        "claude-haiku-5-5: long-context rate card not applied to aggregate usage"
+        "claude-haiku-5-5: long-context rate card not applied to aggregate usage "
+        "(request count unknown): may be up to 5x low"
     ]
     assert summary["unpriced_models"] == []
     other = _parse("claude-sonnet-5-5", tmp_path, input_tokens=1)
@@ -111,7 +113,7 @@ def test_scorecard_unpriced_models_lists_only_the_unknown_one(tmp_path):
     ])
     sc = compute_scorecard(d)
     assert sc["unpriced_models"] == ["mystery-model-9"]
-    assert "priced at fallback rates: mystery-model-9" in render_scorecard(sc)
+    assert "no price row (estimated rates): mystery-model-9" in render_scorecard(sc)
 
 
 def test_scorecard_unpriced_models_empty_when_all_known(tmp_path):
@@ -123,7 +125,7 @@ def test_scorecard_unpriced_models_empty_when_all_known(tmp_path):
     ])
     sc = compute_scorecard(d)
     assert sc["unpriced_models"] == []
-    assert "fallback rates" not in render_scorecard(sc)
+    assert "no price row" not in render_scorecard(sc)
 
 
 def test_scorecard_unpriced_models_sorted_and_names_a_missing_model(tmp_path):
@@ -226,3 +228,49 @@ def test_doctor_git_row_is_ok_when_git_is_not_installed(tmp_path, monkeypatch):
     ok, detail = _doctor_rows(tmp_path)["git hardening"]
     assert ok is True
     assert detail == "git not installed; git-backed features use the walk fallback"
+
+
+def _parse_turns(model, tmp_path, turns, **usage):
+    doc = json.dumps({"type": "result", "result": "ok", "num_turns": turns, "usage": usage})
+    return parse_claude_json(doc, model=model, workspace_root=tmp_path)[1]
+
+
+def test_aggregate_haiku_5_5_uses_the_long_card_when_the_mean_prompt_is_above_100k(tmp_path):
+    # 10 turns, 2M prompt tokens: a mean of 200K per request, above the 100K line.
+    row = _parse_turns("claude-haiku-5-5", tmp_path, 10, input_tokens=2_000_000, output_tokens=10_000)
+    assert row.cost_usd == pytest.approx((2_000_000 * 0.50 + 10_000 * 2.50) / 1e6)
+    assert "mean prompt per request" in row.pricing_caveat
+    assert "estimate" in row.pricing_caveat
+
+
+def test_aggregate_haiku_5_5_keeps_base_rates_when_the_mean_prompt_is_at_most_100k(tmp_path):
+    # 40 turns, 2M prompt tokens: a mean of 50K per request.
+    row = _parse_turns("claude-haiku-5-5", tmp_path, 40, input_tokens=1_000_000,
+                       cache_read_input_tokens=1_000_000, output_tokens=10_000)
+    assert row.cost_usd == pytest.approx((1_000_000 * 0.10 + 1_000_000 * 0.01 + 10_000 * 0.50) / 1e6)
+    assert "mean prompt per request" in row.pricing_caveat
+
+
+def test_aggregate_without_a_long_card_is_unchanged_by_turns(tmp_path):
+    a = _parse_turns("claude-sonnet-5-5", tmp_path, 3, input_tokens=900_000, output_tokens=1_000)
+    b = _parse("claude-sonnet-5-5", tmp_path, input_tokens=900_000, output_tokens=1_000)
+    assert a.cost_usd == b.cost_usd and a.pricing_caveat == b.pricing_caveat == ""
+
+
+@pytest.mark.parametrize("model,row", [
+    ("claude-opus-6", "opus"), ("claude-sonnet-7-1", "sonnet"), ("claude-haiku-6", "haiku"),
+])
+def test_versioned_id_on_a_generic_family_row_is_flagged_unpriced(model, row, tmp_path):
+    from ctx import pricing
+
+    price, matched = pricing.price_match(model)
+    assert price.match == row and matched is False
+    summary = summarize_usage([_parse(model, tmp_path, input_tokens=10, output_tokens=1)])
+    assert summary["unpriced_models"] == [model]
+
+
+def test_unversioned_family_name_still_counts_as_matched():
+    from ctx import pricing
+
+    assert pricing.price_match("opus") == (pricing.price_for("opus"), True)
+    assert pricing.price_match("claude-opus-5-5")[1] is True

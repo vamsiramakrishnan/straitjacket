@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from ctx.proxywindow import WINDOW_FILENAME
+from ctx.proxywindow import WINDOW_FILENAME, working_budget_cap, working_budget_tokens
 
 _CHUNK = 8192  # relay granularity: small enough to preserve SSE latency
 _OBSERVE_CAP = 8 * 1024 * 1024  # stop accumulating response bytes for observation
@@ -251,7 +251,11 @@ class _Observer:
         # The first request that carried a tool catalogue: the session's
         # prefix shape, surfaced in window.json for `ctx doctor`/scorecards.
         self._prefix: dict | None = None
-        self.last_window_pct: float | None = None  # read by the rescue tier
+        self.last_window_pct: float | None = None
+        # How full the working budget is (min(window, CTX_WORKING_BUDGET_TOKENS
+        # or 200K)); the rescue tier opens epochs on this, like every other
+        # trimming rule, so a 1M window does not delay it to 700K tokens.
+        self.last_budget_pct: float | None = None
 
     def record(
         self,
@@ -333,13 +337,17 @@ class _Observer:
             # silently disengage the guard's window-pressure throttle exactly
             # when the window may be full — so skip the update entirely.
             return
+        budget = working_budget_tokens(limit)
         self.last_window_pct = round(100 * last_input / limit, 1)
+        self.last_budget_pct = round(100 * last_input / budget, 1)
         doc = {
             "model": model,
             "last_input_tokens": last_input,
             "context_limit": limit,
-            "window_pct": round(100 * last_input / limit, 1),
+            "window_pct": self.last_window_pct,
             "window_known": window_known,
+            "working_budget": budget,
+            "budget_pct": self.last_budget_pct,
             "requests": self._requests,
             "cum_cache_read": self._cum["cache_read"],
             "cum_cache_creation": self._cum["cache_creation"],
@@ -395,7 +403,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
             # Tier-1 (opt-in) lossless rescue: deterministic epoch-latched
             # elision; the default observer never enters this branch.
             body, rescued = server.ctx_rescue.maybe_rescue(
-                body, server.ctx_observer.last_window_pct
+                body, server.ctx_observer.last_budget_pct
             )
             rescue_stats = server.ctx_rescue.last_stats
         resp = conn = None
@@ -638,8 +646,11 @@ def serve_proxy(
     print(f"ctx proxy: listening on {host}:{bound_port} -> {upstream}", file=sys.stderr)
     if server.ctx_rescue is not None and not server.ctx_rescue.observe_only:
         degraded = server.ctx_rescue.degraded_reason
+        cap = working_budget_cap()
+        budget_label = f"the window, at most {cap:,} tokens" if cap is not None else "the full window"
         print(
-            f"ctx proxy: Tier-1 rescue ENABLED at {rescue_pct:g}% window — "
+            f"ctx proxy: Tier-1 rescue ENABLED at {rescue_pct:g}% of the working budget "
+            f"({budget_label}) — "
             "old large tool_results elide to file-backed stubs (lossless); "
             "this mode is not byte-exact"
             + (f" [degraded: {degraded}]" if degraded else ""),

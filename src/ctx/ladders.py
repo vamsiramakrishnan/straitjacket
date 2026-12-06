@@ -157,8 +157,12 @@ LADDERS: tuple[Ladder, ...] = (
         rungs=("calm", "70%", "84%", "floor 1/4"),
         traversed_by="hook",
         latching="flaps freely (economic)",
-        signal=Signal(ledger="proxy/window.json", field="window_pct",
-                      note="observed window fullness; bucketed onto the rungs"),
+        signal=Signal(ledger="proxy/window.json", field="budget_pct",
+                      note=(
+                          "observed working-budget fullness (window_pct when "
+                          "the window is no larger than the budget); bucketed "
+                          "onto the rungs"
+                      )),
     ),
     Ladder(
         key="guard",
@@ -442,13 +446,26 @@ def measure(root: Path | str, lad: Ladder) -> dict[str, Any]:
             for rung in _epoch_rung(rec, lad.rungs):
                 counts[rung] = counts.get(rung, 0) + 1
             continue
+        if lad.key == "pressure":
+            # Older window files carry only window_pct; budget_pct() reads
+            # either, so they still count.
+            from ctx.proxywindow import budget_pct
+
+            raw = budget_pct(flat)
+            if raw is None:
+                continue
+            seen += 1
+            rung = _bucket_pressure(raw, lad.rungs)
+            if rung in counts:
+                counts[rung] += 1
+            else:
+                unmapped += 1
+            continue
         if lad.signal.field not in flat:
             continue
         seen += 1
         raw = flat[lad.signal.field]
-        if lad.key == "pressure":
-            rung = _bucket_pressure(raw, lad.rungs)
-        elif lad.key == "emission":
+        if lad.key == "emission":
             rung = _bucket_emission(raw, lad.rungs)
         else:
             rung = lad.signal.resolve(str(raw))
