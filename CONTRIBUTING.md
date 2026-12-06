@@ -228,3 +228,9 @@ pretend an integration exists to make the prose vendor-neutral.
 Edit canonical sources. Regenerate site or command-reference projections through
 the repository's existing build. Check links and examples against the current
 checkout. Report local, simulated, and live-provider verification separately.
+
+## Swallowed-error ratchet
+
+`python3 scripts/check_swallowed_errors.py` (wired into the `minimal` CI job in `.github/workflows/ci.yml`) scans `src/ctx/**/*.py` with Python's stdlib `ast` for broad exception handlers (`except:`, `except Exception:`, `except BaseException:`, or a tuple containing one) whose body contains no `raise`, and enforces that no file exceeds `scripts/swallowed_errors_baseline.json`. Documented fail-open modules (`FAIL_OPEN_MODULES` in `scripts/check_swallowed_errors.py`) may exempt an intentional handler with `# fail-open: <reason>` on the `except` line; other modules cannot. Lower counts with `python3 scripts/check_swallowed_errors.py --update` (which refuses to raise any file's count).
+
+This ratchet is separate from `.ctx-debt.jsonl` (`ctx debt`), which tracks runtime/architectural technical-debt tickets with owners and milestones rather than static AST handler counts.
