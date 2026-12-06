@@ -21,6 +21,12 @@ effects. Its [offline receipt](cache-ab-2026-11-23.md) records token delivery,
 retrieval fidelity, and referee calibration. Provider billing remains pending
 explicit approval; `cache_ab.py plan` is non-billable and `live` is gated.
 
+The [release-delta runners](release_delta/) compare two ctx-harness source
+trees on the same inputs: window and pressure signals, rescue prompt-cache
+breaks, dollar figures, digests, and wall-clock time. Their
+[v1.2.2 → v1.3.0 receipt](release-delta-1.3.0-2026-12-06.md) is model-free;
+no provider billed anything.
+
 ## How to run an eval
 
 Every runnable script lives directly in `evals/` and has a `__main__` block, so

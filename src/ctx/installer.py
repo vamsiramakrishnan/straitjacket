@@ -1129,26 +1129,26 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
     check("git hardening", git_ok, git_detail if git_ok else f"refused: {git_detail}")
 
     try:
-        import math
-        from ctx.proxywindow import read_window_doc
+        from ctx.proxywindow import budget_pct, finite_number, read_window_doc
 
         win_env = os.environ.get("CTX_WINDOW_FILE", "").strip()
         win_doc = read_window_doc(ws.root)
-        pct_raw = win_doc.get("window_pct")
-        pct_val = (
-            float(pct_raw)
-            if isinstance(pct_raw, (int, float))
-            and not isinstance(pct_raw, bool)
-            and math.isfinite(float(pct_raw))
-            else None
-        )
+        pct_val = finite_number(win_doc.get("window_pct"))
         if win_doc:
             src_label = "CTX_WINDOW_FILE (gateway)" if win_env else "local proxy (window.json)"
             parts = [src_label]
+            budget_val = budget_pct(win_doc)
             if pct_val is not None:
                 thr = ws.config.budgets.window_pressure_pct
-                pstate = "pressure active" if pct_val >= thr else "normal"
-                parts.append(f"window={pct_val:g}% ({pstate}, threshold={thr}%)")
+                if budget_val is None or abs(budget_val - pct_val) < 0.05:
+                    pstate = "pressure active" if pct_val >= thr else "normal"
+                    parts.append(f"window={pct_val:g}% ({pstate}, threshold={thr}%)")
+                else:
+                    # A window larger than the working budget: trimming follows
+                    # the budget, so say both numbers rather than one.
+                    pstate = "pressure active" if budget_val >= thr else "normal"
+                    parts.append(f"window={pct_val:g}%")
+                    parts.append(f"working budget={budget_val:g}% ({pstate}, threshold={thr}%)")
             tok_raw = win_doc.get("context_tokens") or win_doc.get("last_input_tokens")
             lim_raw = win_doc.get("context_limit")
             # window.json's additive `window_known` is False when the proxy fell
@@ -1156,14 +1156,14 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
             # absent (older files) or True is shown as before.
             assumed = " (assumed: model not in catalog)" if win_doc.get("window_known") is False else ""
             assumed_shown = False
-            if isinstance(tok_raw, (int, float)) and not isinstance(tok_raw, bool) and math.isfinite(float(tok_raw)):
-                if isinstance(lim_raw, (int, float)) and not isinstance(lim_raw, bool) and math.isfinite(float(lim_raw)) and lim_raw > 0:
+            if finite_number(tok_raw) is not None:
+                if finite_number(lim_raw) is not None and lim_raw > 0:
                     parts.append(f"tokens={int(tok_raw):,}/{int(lim_raw):,}{assumed}")
                     assumed_shown = True
                 else:
                     parts.append(f"tokens={int(tok_raw):,}")
             if assumed and not assumed_shown:
-                if isinstance(lim_raw, (int, float)) and not isinstance(lim_raw, bool) and math.isfinite(float(lim_raw)) and lim_raw > 0:
+                if finite_number(lim_raw) is not None and lim_raw > 0:
                     parts.append(f"limit={int(lim_raw):,}{assumed}")
                 else:
                     parts.append("window limit assumed: model not in catalog")

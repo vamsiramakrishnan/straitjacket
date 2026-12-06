@@ -388,8 +388,14 @@ def _interventions_v2(session_reads_dir: Path) -> dict | None:
 _PREFIX_TAX_MIN_TOOLS = 24
 
 
-def compute_scorecard(proxy_state_dir: Path) -> dict | None:
+def compute_scorecard(
+    proxy_state_dir: Path, workspace_root: Path | str | None = None
+) -> dict | None:
     """Fold wire.jsonl into a scorecard dict. None when no observations.
+
+    ``workspace_root`` lets the repo's ``.ctx-prices.json`` override the
+    shipped price rows, as every other priced figure does; None prices from
+    the shipped table alone.
 
     When the session dir's parent (``.ctx-session-reads/``) carries
     behavioral ledgers with events, the dict gains an ``anomalies`` section
@@ -415,7 +421,7 @@ def compute_scorecard(proxy_state_dir: Path) -> dict | None:
     est_cost = 0.0
     # Models costed at the vendor-neutral fallback row (a guess, not a price).
     # One table load for the whole log: price_match is called per request.
-    price_table = pricing.load_table()
+    price_table = pricing.load_table(workspace_root)
     unpriced: set[str] = set()
     first_rescued_round: int | None = None
     rescued_blocks = 0
@@ -574,7 +580,7 @@ def render_scorecard(sc: dict) -> str:
         f"· connect {sc['timing_s']['connect']}s",
     ]
     if sc.get("unpriced_models"):
-        lines.append("  priced at fallback rates: " + ", ".join(sc["unpriced_models"]))
+        lines.append("  price row missing, generic or unusable (estimated rates): " + ", ".join(sc["unpriced_models"]))
     if sc["tools"]:
         census = " ".join(f"{k}×{v}" for k, v in list(sc["tools"].items())[:8])
         lines.append(f"  effort: edit-share {sc['edit_share_pct']}% · {census}")

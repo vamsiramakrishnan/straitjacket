@@ -147,10 +147,12 @@ def _effective_result_tokens(ws: Workspace | None, budget) -> int:
         return base
     try:
         import math
-        from ctx.proxywindow import read_window_doc
+        from ctx.proxywindow import budget_pct, read_window_doc
 
         doc = read_window_doc(getattr(ws, "root", None))
-        pct = doc.get("window_pct")
+        # How full the working budget is, not the window: a 1M window must
+        # not postpone trimming to 700K tokens (see ctx.proxywindow).
+        pct = budget_pct(doc)
         raw_pressure = bounds.explicit(getattr(budget, "window_pressure_pct", None), 70)
         pressure = float(raw_pressure) if isinstance(raw_pressure, (int, float)) else 70.0
         if (

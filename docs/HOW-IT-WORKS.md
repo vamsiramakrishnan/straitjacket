@@ -105,11 +105,12 @@ prompt caches hot:
   [Capability surface](CAPABILITY-SURFACE.md).
 - **Offload aging results without losing them:** mark clean boundaries with
   `ctx checkpoint`, or opt into epoch-latched rescue (`--rescue-pct` on the
-  Claude proxy). When window fullness crosses the threshold, older oversized
-  tool results are saved to disk and replaced in one frozen epoch — freeing
-  runway before lossy host compaction triggers, while keeping every handle
-  retrievable even after compaction runs. Note that the first request after a
-  rescue rewrite can incur a one-time cache miss.
+  Claude proxy). When the working budget (the context window, at most
+  `CTX_WORKING_BUDGET_TOKENS`, default 200K tokens) fills past the threshold,
+  older oversized tool results are saved to disk and replaced in one frozen
+  epoch — freeing runway before lossy host compaction triggers, while keeping
+  every handle retrievable even after compaction runs. Note that the first
+  request after a rescue rewrite can incur a one-time cache miss.
   [Lossless rescue](LOSSLESS-RESCUE.md).
 
 Replaying the same capture with the same profile, policy, and focus produces

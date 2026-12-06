@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ctx import pricing
-from ctx.proxywindow import read_window_doc
+from ctx.proxywindow import finite_number, read_window_doc
 from ctx.sessiondir import session_reads_path
 from ctx.textutil import fmt_tokens_compact
 
@@ -36,10 +36,9 @@ _DEFAULT_WINDOW_PRESSURE_PCT = 70.0
 
 
 def _finite_float(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    f = float(value)
-    return f if math.isfinite(f) else None
+    # One parser for telemetry numbers: an int too large for a float (a
+    # corrupt or hostile window file) is unusable, not a crash.
+    return finite_number(value)
 
 
 def _dig(obj: Any, *paths: str) -> Any:

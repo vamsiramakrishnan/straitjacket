@@ -1,0 +1,5386 @@
+{
+ "schema": "ctx.release-delta/v1",
+ "scope": "model-free; no model calls, live agent turns or provider billing",
+ "agent_turns": null,
+ "provider_cost": null,
+ "base": {
+  "tag": "v1.2.2",
+  "commit": "627db89"
+ },
+ "head": {
+  "tag": "v1.3.0",
+  "commit": "d394c23"
+ },
+ "runner_commit": "c2fda13120e9",
+ "runners": {
+  "rescue_1m": {
+   "probe": "rescue_1m",
+   "rows": [
+    {
+     "name": "Proxy window limit, claude-opus-5-5 (window.json context_limit)",
+     "unit": "tokens",
+     "base": 200000,
+     "head": 1000000,
+     "change": "+800,000 (+400.0%, 5.00x)"
+    },
+    {
+     "name": "Proxy window limit, claude-sonnet-5-5 (window.json context_limit)",
+     "unit": "tokens",
+     "base": 200000,
+     "head": 1000000,
+     "change": "+800,000 (+400.0%, 5.00x)"
+    },
+    {
+     "name": "Proxy window limit, claude-haiku-5-5 (window.json context_limit)",
+     "unit": "tokens",
+     "base": 200000,
+     "head": 1000000,
+     "change": "+800,000 (+400.0%, 5.00x)"
+    },
+    {
+     "name": "Proxy window limit, claude-sonnet-4-5 (window.json context_limit)",
+     "unit": "tokens",
+     "base": 200000,
+     "head": 200000,
+     "change": "+0 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "Proxy window limit, claude-sonnet-5-5 + 1M beta header",
+     "unit": "tokens",
+     "base": 1000000,
+     "head": 1000000,
+     "change": "+0 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "window_known flag in window.json, claude-opus-5-5",
+     "unit": "bool/absent",
+     "base": "n/a (field absent in this tree)",
+     "head": true,
+     "change": "differs"
+    },
+    {
+     "name": "First rescue epoch opens at request [70]",
+     "unit": "request #",
+     "base": 69,
+     "head": 285,
+     "change": "+216 (+313.0%, 4.13x)"
+    },
+    {
+     "name": "Window pct handed to maybe_rescue at the first epoch [70]",
+     "unit": "percent",
+     "base": 70.8,
+     "head": 70.0,
+     "change": "-0.8000 (-1.1%, 0.99x)"
+    },
+    {
+     "name": "Raw (un-rescued) prompt size at the request that opens the first epoch [70]",
+     "unit": "tokens",
+     "base": 142516,
+     "head": 700641,
+     "change": "+558,125 (+391.6%, 4.92x)"
+    },
+    {
+     "name": "Rewritten prompt size right after the first epoch [70]",
+     "unit": "tokens",
+     "base": 48689,
+     "head": 115719,
+     "change": "+67,030 (+137.7%, 2.38x)"
+    },
+    {
+     "name": "Rescue epochs opened over 360 turns [70]",
+     "unit": "count",
+     "base": 32,
+     "head": 1,
+     "change": "-31 (-96.9%, 0.03x)"
+    },
+    {
+     "name": "Tool blocks elided by end of session (tool_result + edit tool_use) [70]",
+     "unit": "blocks",
+     "base": 366,
+     "head": 278,
+     "change": "-88 (-24.0%, 0.76x)"
+    },
+    {
+     "name": "  of which tool_results [70]",
+     "unit": "blocks",
+     "base": 267,
+     "head": 205,
+     "change": "-62 (-23.2%, 0.77x)"
+    },
+    {
+     "name": "  of which tool_uses [70]",
+     "unit": "blocks",
+     "base": 99,
+     "head": 73,
+     "change": "-26 (-26.3%, 0.74x)"
+    },
+    {
+     "name": "Bytes archived to the elided/ directory [70]",
+     "unit": "bytes",
+     "base": 3086362,
+     "head": 2396109,
+     "change": "-690,253 (-22.4%, 0.78x)"
+    },
+    {
+     "name": "Archived blob files [70]",
+     "unit": "files",
+     "base": 363,
+     "head": 278,
+     "change": "-85 (-23.4%, 0.77x)"
+    },
+    {
+     "name": "Prompt-cache prefix-break requests (prefix_break.py) [70]",
+     "unit": "count",
+     "base": 32,
+     "head": 1,
+     "change": "-31 (-96.9%, 0.03x)"
+    },
+    {
+     "name": "Undeclared breaks (mutated/shrunk, no epoch boundary) [70]",
+     "unit": "count",
+     "base": 0,
+     "head": 0,
+     "change": "+0"
+    },
+    {
+     "name": "Breaks with no declared epoch [70]",
+     "unit": "count",
+     "base": 0,
+     "head": 0,
+     "change": "+0"
+    },
+    {
+     "name": "Declared epochs with no actual break [70]",
+     "unit": "count",
+     "base": 0,
+     "head": 0,
+     "change": "+0"
+    },
+    {
+     "name": "Median first-diverging message index at breaks [70]",
+     "unit": "message index",
+     "base": 606,
+     "head": 2,
+     "change": "-604 (-99.7%, 0.00x)"
+    },
+    {
+     "name": "Mean forced cache-write tokens per break [70]",
+     "unit": "tokens",
+     "base": 18339,
+     "head": 98952,
+     "change": "+80,613 (+439.6%, 5.40x)"
+    },
+    {
+     "name": "Forced cache-write tokens from breaks [70]",
+     "unit": "tokens",
+     "base": 586878,
+     "head": 98952,
+     "change": "-487,926 (-83.1%, 0.17x)"
+    },
+    {
+     "name": "Forced cache-write cost, claude-opus-5-5 (HEAD price table) [70]",
+     "unit": "USD",
+     "base": 2.9344,
+     "head": 0.4948,
+     "change": "-2.4396 (-83.1%, 0.17x)"
+    },
+    {
+     "name": "Forced cache-write cost, claude-sonnet-5-5 [70]",
+     "unit": "USD",
+     "base": 1.4672,
+     "head": 0.2474,
+     "change": "-1.2198 (-83.1%, 0.17x)"
+    },
+    {
+     "name": "Forced cache-write cost, claude-haiku-5-5 (per-request long-context card) [70]",
+     "unit": "USD",
+     "base": 0.2861,
+     "head": 0.0618,
+     "change": "-0.2243 (-78.4%, 0.22x)"
+    },
+    {
+     "name": "Forced cache-write cost, claude-haiku-5-5 at base write rate [70]",
+     "unit": "USD",
+     "base": 0.0734,
+     "head": 0.0124,
+     "change": "-0.0610 (-83.1%, 0.17x)"
+    },
+    {
+     "name": "Whole-session cache read+write cost, claude-opus-5-5 [70]",
+     "unit": "USD",
+     "base": 15.0216,
+     "head": 27.3744,
+     "change": "+12.3528 (+82.2%, 1.82x)"
+    },
+    {
+     "name": "Whole-session cache read+write cost, claude-sonnet-5-5 [70]",
+     "unit": "USD",
+     "base": 7.5108,
+     "head": 13.6872,
+     "change": "+6.1764 (+82.2%, 1.82x)"
+    },
+    {
+     "name": "Whole-session cache read+write cost, claude-haiku-5-5 (long-context card) [70]",
+     "unit": "USD",
+     "base": 2.3407,
+     "head": 6.0625,
+     "change": "+3.7218 (+159.0%, 2.59x)"
+    },
+    {
+     "name": "No-rescue reference cache read+write cost, claude-opus-5-5 [70]",
+     "unit": "USD",
+     "base": 35.791,
+     "head": 35.791,
+     "change": "+0.0000 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "No-rescue reference cache read+write cost, claude-sonnet-5-5 [70]",
+     "unit": "USD",
+     "base": 17.8955,
+     "head": 17.8955,
+     "change": "+0.0000 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "No-rescue reference cache read+write cost, claude-haiku-5-5 [70]",
+     "unit": "USD",
+     "base": 8.2284,
+     "head": 8.2284,
+     "change": "+0.0000 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "Total cache-read tokens [70]",
+     "unit": "tokens",
+     "base": 38004567,
+     "head": 111966879,
+     "change": "+73,962,312 (+194.6%, 2.95x)"
+    },
+    {
+     "name": "Total cache-write tokens [70]",
+     "unit": "tokens",
+     "base": 1484140,
+     "head": 996214,
+     "change": "-487,926 (-32.9%, 0.67x)"
+    },
+    {
+     "name": "Peak prompt size sent to the model [70]",
+     "unit": "tokens",
+     "base": 145813,
+     "head": 699559,
+     "change": "+553,746 (+379.8%, 4.80x)"
+    },
+    {
+     "name": "Mean prompt size sent to the model [70]",
+     "unit": "tokens",
+     "base": 109690,
+     "head": 313786,
+     "change": "+204,096 (+186.1%, 2.86x)"
+    },
+    {
+     "name": "Final-request prompt size (raw is 897,401) [70]",
+     "unit": "tokens",
+     "base": 145250,
+     "head": 312479,
+     "change": "+167,229 (+115.1%, 2.15x)"
+    },
+    {
+     "name": "Models (sonnet-5-5, haiku-5-5) whose structural metrics differ from opus-5-5 [70]",
+     "unit": "count",
+     "base": 0,
+     "head": 0,
+     "change": "+0"
+    },
+    {
+     "name": "claude-sonnet-4-5 control (200K): first epoch request [70]",
+     "unit": "request #",
+     "base": 69,
+     "head": 69,
+     "change": "+0 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "claude-sonnet-4-5 control (200K): epochs [70]",
+     "unit": "count",
+     "base": 32,
+     "head": 32,
+     "change": "+0 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "claude-sonnet-4-5 control (200K): blocks elided [70]",
+     "unit": "blocks",
+     "base": 366,
+     "head": 366,
+     "change": "+0 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "claude-sonnet-4-5 control (200K): prefix-break requests [70]",
+     "unit": "count",
+     "base": 32,
+     "head": 32,
+     "change": "+0 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "claude-sonnet-4-5 control (200K): forced cache-write tokens [70]",
+     "unit": "tokens",
+     "base": 586878,
+     "head": 586878,
+     "change": "+0 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "claude-sonnet-4-5 control (200K): forced cache-write cost [70]",
+     "unit": "USD",
+     "base": 2.2008,
+     "head": 2.2008,
+     "change": "+0.0000 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "claude-sonnet-4-5 control (200K): whole-session cache read+write cost [70]",
+     "unit": "USD",
+     "base": 16.9669,
+     "head": 16.9669,
+     "change": "+0.0000 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "claude-sonnet-4-5 control (200K): peak prompt tokens [70]",
+     "unit": "tokens",
+     "base": 145813,
+     "head": 145813,
+     "change": "+0 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "claude-sonnet-5-5 + 1M beta header (supplementary): first epoch request [70]",
+     "unit": "request #",
+     "base": 285,
+     "head": 285,
+     "change": "+0 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "claude-sonnet-5-5 + 1M beta header (supplementary): epochs [70]",
+     "unit": "count",
+     "base": 1,
+     "head": 1,
+     "change": "+0 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "claude-sonnet-5-5 + 1M beta header (supplementary): blocks elided [70]",
+     "unit": "blocks",
+     "base": 278,
+     "head": 278,
+     "change": "+0 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "claude-sonnet-5-5 + 1M beta header (supplementary): forced cache-write tokens [70]",
+     "unit": "tokens",
+     "base": 98952,
+     "head": 98952,
+     "change": "+0 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "claude-sonnet-5-5 + 1M beta header (supplementary): forced cache-write cost [70]",
+     "unit": "USD",
+     "base": 0.2474,
+     "head": 0.2474,
+     "change": "+0.0000 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "claude-sonnet-5-5 + 1M beta header (supplementary): whole-session cache read+write cost [70]",
+     "unit": "USD",
+     "base": 13.6872,
+     "head": 13.6872,
+     "change": "+0.0000 (+0.0%, 1.00x)"
+    },
+    {
+     "name": "Sensitivity: first rescue epoch request, claude-sonnet-5-5 [25]",
+     "unit": "request #",
+     "base": 23,
+     "head": 112,
+     "change": "+89 (+387.0%, 4.87x)"
+    },
+    {
+     "name": "Sensitivity: rescue epochs, claude-sonnet-5-5 [25]",
+     "unit": "count",
+     "base": 262,
+     "head": 5,
+     "change": "-257 (-98.1%, 0.02x)"
+    },
+    {
+     "name": "Sensitivity: blocks elided, claude-sonnet-5-5 [25]",
+     "unit": "blocks",
+     "base": 366,
+     "head": 349,
+     "change": "-17 (-4.6%, 0.95x)"
+    },
+    {
+     "name": "Sensitivity: forced cache-write tokens, claude-sonnet-5-5 [25]",
+     "unit": "tokens",
+     "base": 3013866,
+     "head": 256082,
+     "change": "-2,757,784 (-91.5%, 0.08x)"
+    },
+    {
+     "name": "Sensitivity: forced cache-write cost, claude-sonnet-5-5 [25]",
+     "unit": "USD",
+     "base": 7.5347,
+     "head": 0.6402,
+     "change": "-6.8945 (-91.5%, 0.08x)"
+    },
+    {
+     "name": "Sensitivity: whole-session cache read+write cost, claude-sonnet-5-5 [25]",
+     "unit": "USD",
+     "base": 12.5075,
+     "head": 8.3259,
+     "change": "-4.1816 (-33.4%, 0.67x)"
+    },
+    {
+     "name": "Sensitivity: first rescue epoch request, claude-sonnet-5-5 [50]",
+     "unit": "request #",
+     "base": 51,
+     "head": 205,
+     "change": "+154 (+302.0%, 4.02x)"
+    },
+    {
+     "name": "Sensitivity: rescue epochs, claude-sonnet-5-5 [50]",
+     "unit": "count",
+     "base": 142,
+     "head": 1,
+     "change": "-141 (-99.3%, 0.01x)"
+    },
+    {
+     "name": "Sensitivity: blocks elided, claude-sonnet-5-5 [50]",
+     "unit": "blocks",
+     "base": 366,
+     "head": 199,
+     "change": "-167 (-45.6%, 0.54x)"
+    },
+    {
+     "name": "Sensitivity: forced cache-write tokens, claude-sonnet-5-5 [50]",
+     "unit": "tokens",
+     "base": 1779747,
+     "head": 78213,
+     "change": "-1,701,534 (-95.6%, 0.04x)"
+    },
+    {
+     "name": "Sensitivity: forced cache-write cost, claude-sonnet-5-5 [50]",
+     "unit": "USD",
+     "base": 4.4494,
+     "head": 0.1955,
+     "change": "-4.2539 (-95.6%, 0.04x)"
+    },
+    {
+     "name": "Sensitivity: whole-session cache read+write cost, claude-sonnet-5-5 [50]",
+     "unit": "USD",
+     "base": 9.8675,
+     "head": 11.6833,
+     "change": "+1.8158 (+18.4%, 1.18x)"
+    },
+    {
+     "name": "Sensitivity: first rescue epoch request, claude-sonnet-5-5 [85]",
+     "unit": "request #",
+     "base": 82,
+     "head": 339,
+     "change": "+257 (+313.4%, 4.13x)"
+    },
+    {
+     "name": "Sensitivity: rescue epochs, claude-sonnet-5-5 [85]",
+     "unit": "count",
+     "base": 11,
+     "head": 1,
+     "change": "-10 (-90.9%, 0.09x)"
+    },
+    {
+     "name": "Sensitivity: blocks elided, claude-sonnet-5-5 [85]",
+     "unit": "blocks",
+     "base": 353,
+     "head": 341,
+     "change": "-12 (-3.4%, 0.97x)"
+    },
+    {
+     "name": "Sensitivity: forced cache-write tokens, claude-sonnet-5-5 [85]",
+     "unit": "tokens",
+     "base": 322232,
+     "head": 116861,
+     "change": "-205,371 (-63.7%, 0.36x)"
+    },
+    {
+     "name": "Sensitivity: forced cache-write cost, claude-sonnet-5-5 [85]",
+     "unit": "USD",
+     "base": 0.8056,
+     "head": 0.2922,
+     "change": "-0.5134 (-63.7%, 0.36x)"
+    },
+    {
+     "name": "Sensitivity: whole-session cache read+write cost, claude-sonnet-5-5 [85]",
+     "unit": "USD",
+     "base": 7.3297,
+     "head": 16.5978,
+     "change": "+9.2681 (+126.4%, 2.26x)"
+    }
+   ],
+   "ctx_files": {
+    "base": "ctx/__init__.py",
+    "head": "ctx/__init__.py"
+   },
+   "ctx_versions": {
+    "base": "1.2.2",
+    "head": "1.3.0"
+   },
+   "price_ctx_files": {
+    "head_src": "ctx/__init__.py"
+   },
+   "price_ctx_version": "1.3.0",
+   "environment": {
+    "python": "3.13.18",
+    "python_implementation": "CPython",
+    "git": "git version 2.43.0",
+    "cpu_count": 4,
+    "platform": "Linux-6.18.44-fc-v1252-x86_64-with-glibc2.39",
+    "tmp_fs_type": "ext2/ext3",
+    "load_avg_before": [
+     0.98,
+     0.85,
+     0.71
+    ],
+    "load_avg_after": [
+     2.66,
+     1.88,
+     1.16
+    ]
+   },
+   "inputs": {
+    "seed": 20261205,
+    "turns": 360,
+    "target_final_raw_prompt_tokens": 900000,
+    "system_bytes": 60000,
+    "bytes_per_token": 4,
+    "models": [
+     {
+      "model": "claude-opus-5-5",
+      "beta_1m_header": false
+     },
+     {
+      "model": "claude-sonnet-5-5",
+      "beta_1m_header": false
+     },
+     {
+      "model": "claude-haiku-5-5",
+      "beta_1m_header": false
+     },
+     {
+      "model": "claude-sonnet-4-5",
+      "beta_1m_header": false
+     },
+     {
+      "model": "claude-sonnet-5-5",
+      "beta_1m_header": true
+     }
+    ],
+    "rescue_pcts": [
+     70.0,
+     25.0,
+     50.0,
+     85.0
+    ],
+    "primary_pct": 70.0,
+    "state_dir_layout": "<temp workspace>/<LEDGER_DIR_NAME>/proxy",
+    "stub_prefix": ".ctx-session-reads/proxy",
+    "workspace_id": "ws",
+    "defaults": {
+     "keep_recent": 6,
+     "min_block_bytes": 1024,
+     "superseded_min_bytes": 512
+    },
+    "samples": "n/a (deterministic)",
+    "runtime_s": 208.6
+   }
+  },
+  "pressure_signals": {
+   "probe": "pressure_signals",
+   "rows": [
+    {
+     "name": "window.json context_limit for claude-opus-5-5 / sonnet-5-5 / haiku-5-5 (no beta header, no [1m])",
+     "unit": "tokens",
+     "base": "200,000",
+     "head": "1,000,000",
+     "change": "5.0x larger (window_known: absent -> true)"
+    },
+    {
+     "name": "window_pct written by proxy for a 1M model at 100K/180K/250K/400K/700K/950K prompt",
+     "unit": "% (true value: 10/18/25/40/70/95)",
+     "base": "50 / 90 / 125 / 200 / 350 / 475",
+     "head": "10 / 18 / 25 / 40 / 70 / 95",
+     "change": "identical across the three models; 12/18 BASE cells exceed 100%, HEAD 0/18"
+    },
+    {
+     "name": "window_pct above 100% cells (three 5.5 models at 100K-950K)",
+     "unit": "cells",
+     "base": "12 / 18",
+     "head": "0 / 18",
+     "change": "12 -> 0"
+    },
+    {
+     "name": "Statusline ctx segment (fallback path, no host used_percentage), spurious warning mark",
+     "unit": "cells with warn mark while true window < 70%",
+     "base": "9 / 12",
+     "head": "0 / 12",
+     "change": "9 -> 0"
+    },
+    {
+     "name": "Statusline ctx segment text at 250K (claude-opus-5-5)",
+     "unit": "text",
+     "base": "ctx 125% \u26a0",
+     "head": "ctx 25%",
+     "change": "-"
+    },
+    {
+     "name": "ctx doctor 'window telemetry' row says 'pressure active'",
+     "unit": "cells reporting 'pressure active' while true window < 70%",
+     "base": "9 / 12",
+     "head": "0 / 12",
+     "change": "9 -> 0"
+    },
+    {
+     "name": "ctx doctor 'window telemetry' row at 250K (claude-opus-5-5)",
+     "unit": "text",
+     "base": "local proxy (window.json) \u00b7 window=125% (pressure active, threshold=70%) \u00b7 tokens=250,000/200,000 \u00b7 model=claude-opus-5-5",
+     "head": "local proxy (window.json) \u00b7 window=25% (normal, threshold=70%) \u00b7 tokens=250,000/1,000,000 \u00b7 model=claude-opus-5-5",
+     "change": "-"
+    },
+    {
+     "name": "Guard budget tightening (hook._apply_window_pressure) active",
+     "unit": "cells active while true window < 70%",
+     "base": "9 / 12",
+     "head": "0 / 12",
+     "change": "9 -> 0"
+    },
+    {
+     "name": "Guard budgets at 250K (claude-opus-5-5): max_inline / max_tool_output / session_read / head_tail",
+     "unit": "bytes / bytes / bytes / lines",
+     "base": "4096/4096/65536/100",
+     "head": "16384/16384/262144/400",
+     "change": "-"
+    },
+    {
+     "name": "Guard budgets at 950K (claude-opus-5-5): max_inline / max_tool_output / session_read / head_tail",
+     "unit": "bytes / bytes / bytes / lines",
+     "base": "4096/4096/65536/100",
+     "head": "8192/8192/131072/200",
+     "change": "-"
+    },
+    {
+     "name": "Compaction advice '(consider ctx checkpoint)' appended to guard note",
+     "unit": "cells with the advice while true window < 80%",
+     "base": "12 / 15",
+     "head": "0 / 15",
+     "change": "12 -> 0"
+    },
+    {
+     "name": "Graduated engagement activated early by window_pressure (digests gain 'next:' lines)",
+     "unit": "cells 'active' after first hook call while true window < 35%",
+     "base": "9 / 9",
+     "head": "0 / 9",
+     "change": "9 -> 0"
+    },
+    {
+     "name": "Delivery-plan digest token budget (resolver.resolve_delivery) at 250K",
+     "unit": "tokens",
+     "base": "success 120 / failure 480",
+     "head": "success 480 / failure 960",
+     "change": "4.0x (success) and 2.0x (failure) larger in HEAD"
+    },
+    {
+     "name": "Delivery-plan success token budget per size (claude-opus-5-5, 100K..950K)",
+     "unit": "tokens",
+     "base": "480 / 288 / 120 / 120 / 120 / 120",
+     "head": "480 / 480 / 480 / 480 / 480 / 240",
+     "change": "-"
+    },
+    {
+     "name": "Digest size shown by `ctx run` at 250K (10 KB-output / 100 KB-output commands)",
+     "unit": "model-visible tokens (est)",
+     "base": "135 / 146",
+     "head": "310 / 363",
+     "change": "+175 / +217 tokens in HEAD"
+    },
+    {
+     "name": "Digest size shown by `ctx run` at 950K (10 KB-output / 100 KB-output commands)",
+     "unit": "model-visible tokens (est)",
+     "base": "135 / 146",
+     "head": "255 / 250",
+     "change": "-"
+    },
+    {
+     "name": "PostToolUse output gate on a 12,000-byte Bash result at 250K (claude-opus-5-5)",
+     "unit": "model-visible tokens (est) for that result",
+     "base": 266,
+     "head": 3000,
+     "change": "digest replaces raw result"
+    },
+    {
+     "name": "PostToolUse gate shapes the 12,000-byte Bash result",
+     "unit": "cells shaped while true window < 70%",
+     "base": "9 / 12",
+     "head": "0 / 12",
+     "change": "9 -> 0"
+    },
+    {
+     "name": "Native Read of a 12,160-byte, 640-line file at 180K (claude-code PreToolUse rewrite)",
+     "unit": "line limit rewrite",
+     "base": "240 lines (limit rewritten)",
+     "head": "none (whole file allowed)",
+     "change": "-"
+    },
+    {
+     "name": "Native Read of the 12 KB file rewritten to a line limit",
+     "unit": "cells rewritten while true window < 70%",
+     "base": "9 / 12",
+     "head": "0 / 12",
+     "change": "9 -> 0"
+    },
+    {
+     "name": "Read content tokens delivered per BASE-spurious cell (12 KB file, bytes//4)",
+     "unit": "tokens (mean over spurious cells)",
+     "base": "1140",
+     "head": "3040",
+     "change": "BASE withholds 1900 tokens per spurious cell"
+    },
+    {
+     "name": "hook.classify of `head -n 300 big.txt` at 250K",
+     "unit": "decision",
+     "base": "deny",
+     "head": "allow",
+     "change": "-"
+    },
+    {
+     "name": "hook.classify of `head -n 300 big.txt` denied",
+     "unit": "cells denied while true window < 70%",
+     "base": "9 / 12",
+     "head": "0 / 12",
+     "change": "9 -> 0"
+    },
+    {
+     "name": "Retrieval result budget for `ctx get` (_effective_result_tokens) at 250K",
+     "unit": "tokens per call",
+     "base": 1200,
+     "head": 2800,
+     "change": "2.33x larger single-call retrieval in HEAD"
+    },
+    {
+     "name": "Retrieval result budget per size (claude-opus-5-5, 100K..950K)",
+     "unit": "tokens per call",
+     "base": "2800 / 1200 / 1200 / 1200 / 1200 / 1200",
+     "head": "2800 / 2800 / 2800 / 2800 / 1200 / 1200",
+     "change": "-"
+    },
+    {
+     "name": "Inline threshold bytes for command output (toolresult._inline_thresholds) at 250K",
+     "unit": "bytes",
+     "base": 8192,
+     "head": 24576,
+     "change": "3.0x"
+    },
+    {
+     "name": "Inline threshold bytes per size (claude-opus-5-5, 100K..950K)",
+     "unit": "bytes",
+     "base": "24576 / 8192 / 8192 / 8192 / 8192 / 8192",
+     "head": "24576 / 24576 / 24576 / 24576 / 8192 / 8192",
+     "change": "-"
+    },
+    {
+     "name": "ctx ladders 'Window pressure' rung at 250K (claude-opus-5-5)",
+     "unit": "rung",
+     "base": "floor 1/4",
+     "head": "calm",
+     "change": "-"
+    },
+    {
+     "name": "ctx ladders 'Window pressure' rung per size (claude-opus-5-5, 100K..950K)",
+     "unit": "rung",
+     "base": "calm / 84% / floor 1/4 / floor 1/4 / floor 1/4 / floor 1/4",
+     "head": "calm / calm / calm / calm / 70% / 84%",
+     "change": "-"
+    },
+    {
+     "name": "ctx ladders 'Window pressure' rung not calm",
+     "unit": "cells non-calm while true window < 70%",
+     "base": "9 / 12",
+     "head": "0 / 12",
+     "change": "9 -> 0"
+    },
+    {
+     "name": "Opt-in Tier-1 rescue (--rescue-pct 70) fires on the synthetic transcript",
+     "unit": "cells fired while true window < 70%",
+     "base": "9 / 12",
+     "head": "0 / 12",
+     "change": "9 -> 0"
+    },
+    {
+     "name": "Rescue blocks elided at 250K (claude-opus-5-5, synthetic transcript)",
+     "unit": "tool_result blocks",
+     "base": 56,
+     "head": 0,
+     "change": "request bytes 1061915 -> 131518 in BASE"
+    },
+    {
+     "name": "Spurious model-visible text injected by BASE (mean over BASE-spurious cells)",
+     "unit": "tokens (est, bytes//4)",
+     "base": "Read note 60 + head deny reason 14 + next: lines 30 (only below 35% true, per digest)",
+     "head": "0",
+     "change": "over 9 cells"
+    },
+    {
+     "name": "Legitimate high-pressure signals (true window >= 70%, cells at 700K/950K)",
+     "unit": "signals firing in 6 cells",
+     "base": "guard 6/6, statusline mark 6/6, rescue 6/6",
+     "head": "guard 6/6, statusline mark 6/6, rescue 6/6; checkpoint advice 3/3 at >=80%",
+     "change": "no missed warnings in HEAD"
+    },
+    {
+     "name": "Control: claude-sonnet-4-5 (200K) at 100K/180K, and claude-sonnet-5-5 with beta_1m_header at 250K/700K",
+     "unit": "cells whose fields differ between trees (after dropping ctx_file and window_known)",
+     "base": "-",
+     "head": "-",
+     "change": "0 of 4 cells differ"
+    }
+   ],
+   "ctx_files": {
+    "base": "ctx/__init__.py",
+    "head": "ctx/__init__.py"
+   },
+   "ctx_versions": {
+    "base": "1.2.2",
+    "head": "1.3.0"
+   },
+   "environment": {
+    "python": "3.13.18 CPython",
+    "git": "git version 2.43.0",
+    "cpu_count": 4,
+    "platform": "Linux-6.18.44-fc-v1252-x86_64-with-glibc2.39",
+    "tempdir_fs_type": "ext2/ext3",
+    "load_average_before": [
+     0.76,
+     0.76,
+     0.67
+    ],
+    "load_average_after": [
+     0.98,
+     0.85,
+     0.71
+    ],
+    "runtime_s": 100.4
+   },
+   "inputs": {
+    "sizes": [
+     100000,
+     180000,
+     250000,
+     400000,
+     700000,
+     950000
+    ],
+    "models": [
+     [
+      "claude-opus-5-5",
+      1000000
+     ],
+     [
+      "claude-sonnet-5-5",
+      1000000
+     ],
+     [
+      "claude-haiku-5-5",
+      1000000
+     ],
+     [
+      "claude-sonnet-4-5",
+      200000
+     ]
+    ],
+    "beta_arm": [
+     [
+      "claude-sonnet-5-5",
+      1000000,
+      250000
+     ],
+     [
+      "claude-sonnet-5-5",
+      1000000,
+      700000
+     ]
+    ],
+    "rescue_pct": 70.0,
+    "token_estimate": "utf8 bytes // 4 (ctx's own guard heuristic)",
+    "cells_per_tree": 22,
+    "seeds": {
+     "workspace": 1234,
+     "post_tool_output": 99,
+     "ctx_run_small": 5,
+     "ctx_run_big": 6,
+     "rescue_transcript": 2024
+    },
+    "thresholds_pct": {
+     "pressure": 70,
+     "checkpoint": 80,
+     "early_engagement": 35,
+     "engagement_window_pressure": 70
+    }
+   }
+  },
+  "cost_accuracy": {
+   "probe": "cost_accuracy",
+   "rows": [
+    {
+     "name": "Scorecard est_cost_usd, typical60, claude-opus-5-5",
+     "unit": "USD / x vs per-request oracle",
+     "base": "$9.0011 (4.63x too high)",
+     "head": "$1.9443 (1.00x; raw 1.0)",
+     "change": "4.63x overcount -> exact"
+    },
+    {
+     "name": "Scorecard est_cost_usd, typical60, claude-opus-4-5",
+     "unit": "USD / x vs per-request oracle",
+     "base": "$9.0011 (3.00x too high)",
+     "head": "$3.0004 (1.00x; raw 1.0)",
+     "change": "3.00x overcount -> exact"
+    },
+    {
+     "name": "Scorecard est_cost_usd, typical60, claude-sonnet-5-5",
+     "unit": "USD / x vs per-request oracle",
+     "base": "$1.8002 (1.85x too high)",
+     "head": "$0.9722 (1.00x; raw 1.0)",
+     "change": "1.85x overcount -> exact"
+    },
+    {
+     "name": "Scorecard est_cost_usd, typical60, claude-haiku-5-5",
+     "unit": "USD / x vs per-request oracle",
+     "base": "$0.6001 (10.00x too high)",
+     "head": "$0.0600 (1.00x; raw 0.9999)",
+     "change": "10.00x overcount -> exact"
+    },
+    {
+     "name": "Scorecard est_cost_usd, typical60, sonnet-4-5 / haiku-4-5",
+     "unit": "USD / x vs per-request oracle",
+     "base": "$1.8002 (1.00x; raw 1.0) / $0.6001 (1.00x; raw 1.0)",
+     "head": "$1.8002 (1.00x; raw 1.0) / $0.6001 (1.00x; raw 1.0)",
+     "change": "unchanged, already correct"
+    },
+    {
+     "name": "Scorecard est_cost_usd, longctx60 (44/60 requests over 100K), claude-haiku-5-5",
+     "unit": "USD / x vs per-request oracle",
+     "base": "$1.3383 (2.47x too high)",
+     "head": "$0.5410 (1.00x; raw 0.9999)",
+     "change": "2.47x overcount -> exact"
+    },
+    {
+     "name": "Scorecard est_cost_usd, longctx60, opus-5-5 / opus-4-5 / sonnet-5-5",
+     "unit": "USD / x vs per-request oracle",
+     "base": "$20.0747 (5.33x too high) / $20.0747 (3.00x too high) / $4.0149 (2.13x too high)",
+     "head": "$3.7657 (1.00x; raw 1.0) / $6.6916 (1.00x; raw 1.0) / $1.8829 (1.00x; raw 1.0)",
+     "change": "5.33x overcount -> exact / 3.00x overcount -> exact / 2.13x overcount -> exact"
+    },
+    {
+     "name": "Scorecard est_cost_usd, longctx60, sonnet-4-5 / haiku-4-5",
+     "unit": "USD / x vs per-request oracle",
+     "base": "$4.0149 (1.00x; raw 1.0) / $1.3383 (1.00x; raw 1.0)",
+     "head": "$4.0149 (1.00x; raw 1.0) / $1.3383 (1.00x; raw 1.0)",
+     "change": "unchanged, already correct"
+    },
+    {
+     "name": "Error factor per model, aggregate pricing.cost_usd vs aggregate oracle, typical60",
+     "unit": "x vs correct",
+     "base": "opus-5-5 4.63x; sonnet-5-5 1.85x; haiku-5-5 10.00x; opus-4-5 3.00x; sonnet-4-5 1.00x; haiku-4-5 1.00x",
+     "head": "opus-5-5 1.00x; sonnet-5-5 1.00x; haiku-5-5 1.00x; opus-4-5 1.00x; sonnet-4-5 1.00x; haiku-4-5 1.00x",
+     "change": "3 of 3 current-generation (5.5) models wrong in base; head within 0.005x on 6 of 6"
+    },
+    {
+     "name": "Error factor per model, aggregate pricing.cost_usd vs aggregate oracle, longctx60",
+     "unit": "x vs correct",
+     "base": "opus-5-5 5.33x; sonnet-5-5 2.13x; haiku-5-5 10.00x; opus-4-5 3.00x; sonnet-4-5 1.00x; haiku-4-5 1.00x",
+     "head": "opus-5-5 1.00x; sonnet-5-5 1.00x; haiku-5-5 1.00x; opus-4-5 1.00x; sonnet-4-5 1.00x; haiku-4-5 1.00x",
+     "change": "3 of 3 current-generation (5.5) models wrong in base; head within 0.005x on 6 of 6"
+    },
+    {
+     "name": "Usage summary (parse_claude_json + summarize_usage) on longctx60 haiku-5-5",
+     "unit": "USD / x vs per-request oracle",
+     "base": "$1.3383 (2.47x vs per-request $0.5410; 10.00x vs aggregate), no caveat field",
+     "head": "$0.1338 (0.2474x of per-request $0.5410; 1.00x vs aggregate), pricing_caveats=['claude-haiku-5-5: long-context rate card not applied to aggregate usage']",
+     "change": "2.47x over -> 4.04x under, but now disclosed"
+    },
+    {
+     "name": "Usage summary (parse_claude_json + summarize_usage) on typical60 haiku-5-5",
+     "unit": "USD / x vs per-request oracle",
+     "base": "$0.6001 (10.00x vs per-request $0.0600; 10.00x vs aggregate), no caveat field",
+     "head": "$0.0600 (1.0000x of per-request $0.0600; 1.00x vs aggregate), pricing_caveats=['claude-haiku-5-5: long-context rate card not applied to aggregate usage']",
+     "change": "10.00x over -> exact, but now disclosed"
+    },
+    {
+     "name": "ctx gain est_spend_avoided_usd (1,873,656 est tokens saved), claude-opus-5-5",
+     "unit": "USD saved / x vs oracle",
+     "base": "$28.1048 (3.75x inflated)",
+     "head": "$7.4946 (1.00x)",
+     "change": "-73% reported savings"
+    },
+    {
+     "name": "ctx gain est_spend_avoided_usd, other models",
+     "unit": "USD saved / x vs oracle",
+     "base": "sonnet-5-5 $5.6210 (1.50x); haiku-5-5 $1.8737 (10.00x); opus-4-5 $28.1048 (3.00x); sonnet-4-5 $5.6210 (1.00x); haiku-4-5 $1.8737 (1.00x)",
+     "head": "sonnet-5-5 $3.7473 (1.00x); haiku-5-5 $0.1874 (1.00x); opus-4-5 $9.3683 (1.00x); sonnet-4-5 $5.6210 (1.00x); haiku-4-5 $1.8737 (1.00x)",
+     "change": "sonnet-5-5 -33%; haiku-5-5 -90%; opus-4-5 -67%; sonnet-4-5 +0%; haiku-4-5 +0%"
+    },
+    {
+     "name": "ctx gain est_spend_avoided_cached_usd (cache-read-rate bound), all models",
+     "unit": "USD saved / x vs oracle",
+     "base": "opus-5-5 $2.8105 (7.50x); sonnet-5-5 $0.5621 (3.00x); haiku-5-5 $0.1874 (10.00x); opus-4-5 $2.8105 (3.00x); sonnet-4-5 $0.5621 (1.00x); haiku-4-5 $0.1874 (1.00x)",
+     "head": "opus-5-5 $0.3747 (1.00x); sonnet-5-5 $0.1874 (1.00x); haiku-5-5 $0.0187 (1.00x); opus-4-5 $0.9368 (1.00x); sonnet-4-5 $0.5621 (1.00x); haiku-4-5 $0.1874 (1.00x)",
+     "change": "opus-5-5 cache-read bound 7.50x -> 1.00x"
+    },
+    {
+     "name": "Fallback-priced model visibility (unpriced_models)",
+     "unit": "field present / value",
+     "base": "absent from scorecard, usage summary and ctx gain JSON; unknown ids: acme-model-1 matched=ABSENT unpriced=ABSENT, claude-nonesuch-9 matched=ABSENT unpriced=ABSENT",
+     "head": "present on scorecard, usage_summary, ctx_gain_json; claude models flagged: none; unknown ids: acme-model-1 matched=False unpriced=['acme-model-1'], claude-nonesuch-9 matched=False unpriced=['claude-nonesuch-9']",
+     "change": "no signal -> explicit signal"
+    },
+    {
+     "name": "Long-context caveat visibility",
+     "unit": "field present",
+     "base": "none (no pricing_caveats field, no caveat line)",
+     "head": "usage_summary/typical60: ['claude-haiku-5-5: long-context rate card not applied to aggregate usage']; usage_summary/longctx60: ['claude-haiku-5-5: long-context rate card not applied to aggregate usage']; ctx_gain_json: ['claude-haiku-5-5: long-context rate card not applied to aggregate usage']; ctx_gain_text_line: ['claude-haiku-5-5']",
+     "change": "silent -> named"
+    },
+    {
+     "name": "Haiku 5.5 boundary check (cost_usd_request, 1,000 output tokens)",
+     "unit": "USD",
+     "base": "n/a (no per-request API)",
+     "head": "prompt 100,000 -> $0.0015 (oracle $0.0015); prompt 100,001 -> $0.00750005 (oracle $0.00750005); all match oracle",
+     "change": "threshold is strict (> 100,000); 100,001 costs 5.0x 100,000"
+    }
+   ],
+   "ctx_files": {
+    "base": "ctx/__init__.py",
+    "head": "ctx/__init__.py"
+   },
+   "ctx_versions": {
+    "base": "1.2.2",
+    "head": "1.3.0"
+   },
+   "environment": {
+    "python": "3.13.18 CPython",
+    "git": "git version 2.43.0",
+    "cpu_count": 4,
+    "platform": "Linux-6.18.44-fc-v1252-x86_64-with-glibc2.39",
+    "tmp_fs_type": "ext2/ext3",
+    "load_avg_before": [
+     0.74267578125,
+     0.75830078125,
+     0.66552734375
+    ],
+    "load_avg_after": [
+     0.763671875,
+     0.7626953125,
+     0.66748046875
+    ]
+   },
+   "oracle": {
+    "rates_per_mtok": {
+     "claude-opus-5-5": {
+      "in": 4.0,
+      "out": 20.0,
+      "cache_read": 0.2,
+      "cache_write": 5
+     },
+     "claude-sonnet-5-5": {
+      "in": 2.0,
+      "out": 10.0,
+      "cache_read": 0.1,
+      "cache_write": 2.5
+     },
+     "claude-haiku-5-5": {
+      "in": 0.1,
+      "out": 0.5,
+      "cache_read": 0.01,
+      "cache_write": 0.125
+     },
+     "claude-opus-4-5": {
+      "in": 5.0,
+      "out": 25.0,
+      "cache_read": 0.5,
+      "cache_write": 6.25
+     },
+     "claude-sonnet-4-5": {
+      "in": 3.0,
+      "out": 15.0,
+      "cache_read": 0.3,
+      "cache_write": 3.75
+     },
+     "claude-haiku-4-5": {
+      "in": 1.0,
+      "out": 5.0,
+      "cache_read": 0.1,
+      "cache_write": 1.25
+     }
+    },
+    "long_context_above_prompt_tokens": 100000,
+    "per_request_usd": {
+     "longctx60/claude-opus-5-5": 3.7657394,
+     "longctx60/claude-sonnet-5-5": 1.8828697,
+     "longctx60/claude-haiku-5-5": 0.5410496300000001,
+     "longctx60/claude-opus-4-5": 6.6915585,
+     "longctx60/claude-sonnet-4-5": 4.0149351,
+     "longctx60/claude-haiku-4-5": 1.3383117,
+     "typical60/claude-opus-5-5": 1.9443296,
+     "typical60/claude-sonnet-5-5": 0.9721648,
+     "typical60/claude-haiku-5-5": 0.060007555000000004,
+     "typical60/claude-opus-4-5": 3.00037775,
+     "typical60/claude-sonnet-4-5": 1.80022665,
+     "typical60/claude-haiku-4-5": 0.60007555
+    },
+    "aggregate_usd": {
+     "longctx60/claude-opus-5-5": 3.7657394,
+     "longctx60/claude-sonnet-5-5": 1.8828697,
+     "longctx60/claude-haiku-5-5": 0.13383116999999997,
+     "longctx60/claude-opus-4-5": 6.6915585,
+     "longctx60/claude-sonnet-4-5": 4.0149351,
+     "longctx60/claude-haiku-4-5": 1.3383117000000002,
+     "typical60/claude-opus-5-5": 1.9443296,
+     "typical60/claude-sonnet-5-5": 0.9721648,
+     "typical60/claude-haiku-5-5": 0.060007555,
+     "typical60/claude-opus-4-5": 3.00037775,
+     "typical60/claude-sonnet-4-5": 1.80022665,
+     "typical60/claude-haiku-4-5": 0.60007555
+    },
+    "gain_spend_avoided_usd": {
+     "claude-opus-5-5": 7.494624,
+     "claude-sonnet-5-5": 3.747312,
+     "claude-haiku-5-5": 0.1873656,
+     "claude-opus-4-5": 9.36828,
+     "claude-sonnet-4-5": 5.620968,
+     "claude-haiku-4-5": 1.873656
+    },
+    "gain_spend_avoided_cached_usd": {
+     "claude-opus-5-5": 0.3747312,
+     "claude-sonnet-5-5": 0.1873656,
+     "claude-haiku-5-5": 0.018736560000000003,
+     "claude-opus-4-5": 0.936828,
+     "claude-sonnet-4-5": 0.5620968,
+     "claude-haiku-4-5": 0.1873656
+    }
+   },
+   "inputs": {
+    "seed": 20261205,
+    "profile_seeds": {
+     "typical60": 20261205,
+     "longctx60": 20261206
+    },
+    "gain_event_seed": 20261212,
+    "models": [
+     "claude-opus-5-5",
+     "claude-sonnet-5-5",
+     "claude-haiku-5-5",
+     "claude-opus-4-5",
+     "claude-sonnet-4-5",
+     "claude-haiku-4-5"
+    ],
+    "requests_per_profile": 60,
+    "profile_totals": {
+     "longctx60": {
+      "input": 203,
+      "cache_read": 7937537,
+      "cache_write": 208076,
+      "output": 56852
+     },
+     "typical60": {
+      "input": 208,
+      "cache_read": 2279863,
+      "cache_write": 64413,
+      "output": 58273
+     }
+    },
+    "profile_cache_read_share": {
+     "longctx60": 0.9677,
+     "typical60": 0.9489
+    },
+    "gain_inputs": {
+     "est_tokens_saved": 1873656,
+     "events": 40,
+     "saved_bytes": 7494625
+    },
+    "oracle_prices": "<head-src>/ctx/data/model-prices.json",
+    "ctx_versions": {
+     "base": "1.2.2",
+     "head": "1.3.0"
+    }
+   }
+  },
+  "digest_quality": {
+   "probe": "digest_quality",
+   "rows": [
+    {
+     "name": "Needle test-contract (HEAD's own assertions), all kinds",
+     "unit": "cells passing of 27",
+     "base": 18,
+     "head": 27,
+     "change": "+9"
+    },
+    {
+     "name": "Needle test-contract, quiet cells",
+     "unit": "cells passing of 9",
+     "base": 9,
+     "head": 9,
+     "change": "unchanged"
+    },
+    {
+     "name": "Needle test-contract, signal cells",
+     "unit": "cells passing of 9",
+     "base": 9,
+     "head": 9,
+     "change": "unchanged"
+    },
+    {
+     "name": "Needle test-contract, trace cells",
+     "unit": "cells passing of 9",
+     "base": 0,
+     "head": 9,
+     "change": "+9"
+    },
+    {
+     "name": "Needle decisive line shown verbatim with its real L<n> (all kinds)",
+     "unit": "cells of 27",
+     "base": 15,
+     "head": 24,
+     "change": "+9"
+    },
+    {
+     "name": "Needle decisive line addressed by omitted-span handle (all kinds)",
+     "unit": "cells of 27",
+     "base": 3,
+     "head": 3,
+     "change": "unchanged"
+    },
+    {
+     "name": "Needle decisive line lost (neither shown nor addressed)",
+     "unit": "cells of 27",
+     "base": 9,
+     "head": 0,
+     "change": "-9"
+    },
+    {
+     "name": "Traceback needle: exception line (`ValueError: needle-..`) shown",
+     "unit": "cells of 9",
+     "base": 0,
+     "head": 9,
+     "change": "+9"
+    },
+    {
+     "name": "Traceback needle: exception line addressed",
+     "unit": "cells of 9",
+     "base": 0,
+     "head": 0,
+     "change": "unchanged"
+    },
+    {
+     "name": "Traceback needle: exception line lost",
+     "unit": "cells of 9",
+     "base": 9,
+     "head": 0,
+     "change": "-9"
+    },
+    {
+     "name": "Traceback needle: planted traceback lines visible (6 lines x 9 cells = 54)",
+     "unit": "lines",
+     "base": 27,
+     "head": 54,
+     "change": "+27"
+    },
+    {
+     "name": "Quiet needle recall: shown verbatim",
+     "unit": "cells of 9",
+     "base": 6,
+     "head": 6,
+     "change": "unchanged"
+    },
+    {
+     "name": "Quiet needle recall: addressed by handle",
+     "unit": "cells of 9",
+     "base": 3,
+     "head": 3,
+     "change": "unchanged"
+    },
+    {
+     "name": "Signal needle recall: shown verbatim",
+     "unit": "cells of 9",
+     "base": 9,
+     "head": 9,
+     "change": "unchanged"
+    },
+    {
+     "name": "Stored stream byte round-trip and `ctx get --lines` read-back",
+     "unit": "cells of 27",
+     "base": 27,
+     "head": 27,
+     "change": "unchanged"
+    },
+    {
+     "name": "Determinism, same state (byte-identical)",
+     "unit": "1 = holds",
+     "base": 1,
+     "head": 1,
+     "change": "unchanged"
+    },
+    {
+     "name": "Determinism, fresh state (run id masked)",
+     "unit": "1 = holds",
+     "base": 1,
+     "head": 1,
+     "change": "unchanged"
+    },
+    {
+     "name": "Check: multibyte filler signal shown and stored",
+     "unit": "1 = holds",
+     "base": 1,
+     "head": 1,
+     "change": "unchanged"
+    },
+    {
+     "name": "Check: single long line utf8 safe bounded stored",
+     "unit": "1 = holds",
+     "base": 1,
+     "head": 1,
+     "change": "unchanged"
+    },
+    {
+     "name": "Needle-matrix digest bytes, 27 cells",
+     "unit": "bytes",
+     "base": 18173,
+     "head": 19753,
+     "change": "+1,580 (+8.7%)"
+    },
+    {
+     "name": "Needle-matrix digest bytes, quiet cells (9)",
+     "unit": "bytes",
+     "base": 6981,
+     "head": 6981,
+     "change": "unchanged"
+    },
+    {
+     "name": "Needle-matrix digest bytes, signal cells (9)",
+     "unit": "bytes",
+     "base": 5440,
+     "head": 5440,
+     "change": "unchanged"
+    },
+    {
+     "name": "Needle-matrix digest bytes, trace cells (9)",
+     "unit": "bytes",
+     "base": 5752,
+     "head": 7332,
+     "change": "+1,580 (+27.5%)"
+    },
+    {
+     "name": "Needle-matrix largest single digest",
+     "unit": "bytes (cap 16,384)",
+     "base": 791,
+     "head": 857,
+     "change": "+66 (+8.3%)"
+    },
+    {
+     "name": "Needle-matrix digest tokens, ctx estimate (bytes//4 per digest)",
+     "unit": "tokens",
+     "base": 4532,
+     "head": 4927,
+     "change": "+395 (+8.7%)"
+    },
+    {
+     "name": "Needle-matrix digest tokens, tiktoken cl100k_base (+-15 run to run)",
+     "unit": "tokens",
+     "base": 6308,
+     "head": 6886,
+     "change": "+578 (+9.2%)"
+    },
+    {
+     "name": "Corpus total digest bytes via real `ctx run` (38 inputs, 1,012,818 raw B)",
+     "unit": "bytes",
+     "base": 56773,
+     "head": 57999,
+     "change": "+1,226 (+2.2%)"
+    },
+    {
+     "name": "Corpus total digest bytes via real `ctx run`, excluding the stress-error-log inputs",
+     "unit": "bytes",
+     "base": 52841,
+     "head": 52841,
+     "change": "unchanged"
+    },
+    {
+     "name": "Corpus digest tokens via real `ctx run`, ctx estimate (bytes//4 per digest)",
+     "unit": "tokens",
+     "base": 14179,
+     "head": 14486,
+     "change": "+307 (+2.2%)"
+    },
+    {
+     "name": "Corpus digest tokens via real `ctx run`, tiktoken cl100k_base (+-15 run to run)",
+     "unit": "tokens",
+     "base": 19504,
+     "head": 19942,
+     "change": "+438 (+2.2%)"
+    },
+    {
+     "name": "Corpus digest tokens via real `ctx run`, tiktoken, excluding stress (+-15 run to run)",
+     "unit": "tokens",
+     "base": 18208,
+     "head": 18188,
+     "change": "-20 (-0.1%)"
+    },
+    {
+     "name": "Corpus total digest bytes via real PostToolUse hook (38 inputs, 1,012,818 raw B)",
+     "unit": "bytes",
+     "base": 133864,
+     "head": 135090,
+     "change": "+1,226 (+0.9%)"
+    },
+    {
+     "name": "Corpus total digest bytes via real PostToolUse hook, excluding the stress-error-log inputs",
+     "unit": "bytes",
+     "base": 118571,
+     "head": 118571,
+     "change": "unchanged"
+    },
+    {
+     "name": "Corpus digest tokens via real PostToolUse hook, ctx estimate (bytes//4 per digest)",
+     "unit": "tokens",
+     "base": 33452,
+     "head": 33759,
+     "change": "+307 (+0.9%)"
+    },
+    {
+     "name": "Corpus digest tokens via real PostToolUse hook, tiktoken cl100k_base (+-15 run to run)",
+     "unit": "tokens",
+     "base": 43788,
+     "head": 44210,
+     "change": "+422 (+1.0%)"
+    },
+    {
+     "name": "Corpus digest tokens via real PostToolUse hook, tiktoken, excluding stress (+-15 run to run)",
+     "unit": "tokens",
+     "base": 39704,
+     "head": 39713,
+     "change": "+9 (+0.0%)"
+    },
+    {
+     "name": "Corpus inputs passed through untouched by the hook (under the cap)",
+     "unit": "inputs",
+     "base": 24,
+     "head": 24,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, ctx run path: test-runner (rust) (2 inputs)",
+     "unit": "bytes",
+     "base": 1133,
+     "head": 1133,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, ctx run path: package listing (1 inputs)",
+     "unit": "bytes",
+     "base": 1672,
+     "head": 1672,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, ctx run path: process table (1 inputs)",
+     "unit": "bytes",
+     "base": 905,
+     "head": 905,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, ctx run path: directory tree (1 inputs)",
+     "unit": "bytes",
+     "base": 823,
+     "head": 823,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, ctx run path: container table (2 inputs)",
+     "unit": "bytes",
+     "base": 1803,
+     "head": 1803,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, ctx run path: forge listing (1 inputs)",
+     "unit": "bytes",
+     "base": 2397,
+     "head": 2397,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, ctx run path: test-runner (jvm) (1 inputs)",
+     "unit": "bytes",
+     "base": 1933,
+     "head": 1933,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, ctx run path: test-runner (ruby) (1 inputs)",
+     "unit": "bytes",
+     "base": 1211,
+     "head": 1211,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, ctx run path: cloud json (1 inputs)",
+     "unit": "bytes",
+     "base": 447,
+     "head": 447,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, ctx run path: pytest-failure (15 inputs)",
+     "unit": "bytes",
+     "base": 28530,
+     "head": 28530,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, ctx run path: control-pass (1 inputs)",
+     "unit": "bytes",
+     "base": 355,
+     "head": 355,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, ctx run path: python-traceback (6 inputs)",
+     "unit": "bytes",
+     "base": 8276,
+     "head": 8276,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, ctx run path: node-traceback (1 inputs)",
+     "unit": "bytes",
+     "base": 342,
+     "head": 342,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, ctx run path: jvm-traceback (1 inputs)",
+     "unit": "bytes",
+     "base": 3014,
+     "head": 3014,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, ctx run path: stress-error-log (3 inputs)",
+     "unit": "bytes",
+     "base": 3932,
+     "head": 5158,
+     "change": "+1,226 (+31.2%)"
+    },
+    {
+     "name": "Per-family digest bytes, hook path: test-runner (rust) (2 inputs)",
+     "unit": "bytes",
+     "base": 17736,
+     "head": 17736,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, hook path: package listing (1 inputs)",
+     "unit": "bytes",
+     "base": 1586,
+     "head": 1586,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, hook path: process table (1 inputs)",
+     "unit": "bytes",
+     "base": 904,
+     "head": 904,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, hook path: directory tree (1 inputs)",
+     "unit": "bytes",
+     "base": 822,
+     "head": 822,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, hook path: container table (2 inputs)",
+     "unit": "bytes",
+     "base": 18889,
+     "head": 18889,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, hook path: forge listing (1 inputs)",
+     "unit": "bytes",
+     "base": 2298,
+     "head": 2298,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, hook path: test-runner (jvm) (1 inputs)",
+     "unit": "bytes",
+     "base": 1945,
+     "head": 1945,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, hook path: test-runner (ruby) (1 inputs)",
+     "unit": "bytes",
+     "base": 1128,
+     "head": 1128,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, hook path: cloud json (1 inputs)",
+     "unit": "bytes",
+     "base": 446,
+     "head": 446,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, hook path: pytest-failure (15 inputs)",
+     "unit": "bytes",
+     "base": 45071,
+     "head": 45071,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, hook path: control-pass (1 inputs)",
+     "unit": "bytes",
+     "base": 354,
+     "head": 354,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, hook path: python-traceback (6 inputs)",
+     "unit": "bytes",
+     "base": 21893,
+     "head": 21893,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, hook path: node-traceback (1 inputs)",
+     "unit": "bytes",
+     "base": 2595,
+     "head": 2595,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, hook path: jvm-traceback (1 inputs)",
+     "unit": "bytes",
+     "base": 2904,
+     "head": 2904,
+     "change": "unchanged"
+    },
+    {
+     "name": "Per-family digest bytes, hook path: stress-error-log (3 inputs)",
+     "unit": "bytes",
+     "base": 15293,
+     "head": 16519,
+     "change": "+1,226 (+8.0%)"
+    },
+    {
+     "name": "Inputs whose digest changed (of 38; run id masked)",
+     "unit": "inputs",
+     "base": "0 of 76 digests differ between two BASE runs (noise floor)",
+     "head": "3 inputs, 4 digests (corpus idx 28, 29, 37)",
+     "change": "3/38 changed; 35 byte-identical"
+    },
+    {
+     "name": "Exception-line visibility on the real-traceback corpus items (crude substring check)",
+     "unit": "items",
+     "base": "ctx run 11/20, hook 19/20",
+     "head": "ctx run 11/20, hook 19/20",
+     "change": "unchanged"
+    }
+   ],
+   "ctx_files": {
+    "base": "ctx/__init__.py",
+    "head": "ctx/__init__.py"
+   },
+   "ctx_versions": {
+    "base": "1.2.2",
+    "head": "1.3.0"
+   },
+   "environment": {
+    "python": "3.13.18 CPython",
+    "git": "git version 2.43.0",
+    "cpu_count": 4,
+    "platform": "Linux-6.18.44-fc-v1252-x86_64-with-glibc2.39",
+    "tmp_fs_type": "ext2/ext3",
+    "load_avg_before": [
+     2.6630859375,
+     1.87744140625,
+     1.162109375
+    ],
+    "load_avg_after": [
+     1.3681640625,
+     1.6455078125,
+     1.14453125
+    ]
+   },
+   "inputs": {
+    "seeds": null,
+    "seeds_note": "no randomness: fixed filler, fixed needle seeds (<mult>-<position>-<kind>), fixed corpus",
+    "needle_matrix": {
+     "multiples_of_cap": [
+      2,
+      10,
+      100
+     ],
+     "positions": [
+      "head",
+      "middle",
+      "tail"
+     ],
+     "kinds": [
+      "quiet",
+      "signal",
+      "trace"
+     ],
+     "cap_bytes": 16384,
+     "cells": 27
+    },
+    "corpus": {
+     "items": 38,
+     "raw_bytes": 1012818,
+     "sha256": "85ce2959f5d334b2f16f96b5a521670214f2a5d6d2843d1c6ad6b568079caa50",
+     "file": "corpus.json",
+     "by_family": {
+      "test-runner (rust)": 2,
+      "package listing": 1,
+      "process table": 1,
+      "directory tree": 1,
+      "container table": 2,
+      "forge listing": 1,
+      "test-runner (jvm)": 1,
+      "test-runner (ruby)": 1,
+      "cloud json": 1,
+      "pytest-failure": 15,
+      "control-pass": 1,
+      "python-traceback": 6,
+      "node-traceback": 1,
+      "jvm-traceback": 1,
+      "stress-error-log": 3
+     },
+     "by_source": {
+      "coverage_corpus/live": 5,
+      "coverage_corpus/replay": 6,
+      "live": 20,
+      "synthetic": 5,
+      "replay": 2
+     },
+     "frozen_input": false,
+     "pytest_version": "9.2.0",
+     "pytest_variants_skipped": [],
+     "provenance": [
+      {
+       "idx": 0,
+       "name": "cargo test (6 of 150 failing)",
+       "family": "test-runner (rust)",
+       "source": "coverage_corpus/live",
+       "raw_bytes": 13059
+      },
+      {
+       "idx": 1,
+       "name": "cargo test (150 passing)",
+       "family": "test-runner (rust)",
+       "source": "coverage_corpus/live",
+       "raw_bytes": 4677
+      },
+      {
+       "idx": 2,
+       "name": "pip list",
+       "family": "package listing",
+       "source": "coverage_corpus/live",
+       "raw_bytes": 1586
+      },
+      {
+       "idx": 3,
+       "name": "ps aux",
+       "family": "process table",
+       "source": "coverage_corpus/live",
+       "raw_bytes": 69161
+      },
+      {
+       "idx": 4,
+       "name": "find src tests -type f",
+       "family": "directory tree",
+       "source": "coverage_corpus/live",
+       "raw_bytes": 16549
+      },
+      {
+       "idx": 5,
+       "name": "docker ps -a (40 containers)",
+       "family": "container table",
+       "source": "coverage_corpus/replay",
+       "raw_bytes": 6088
+      },
+      {
+       "idx": 6,
+       "name": "kubectl get pods (180 pods)",
+       "family": "container table",
+       "source": "coverage_corpus/replay",
+       "raw_bytes": 12801
+      },
+      {
+       "idx": 7,
+       "name": "gh pr list (30 PRs)",
+       "family": "forge listing",
+       "source": "coverage_corpus/replay",
+       "raw_bytes": 2298
+      },
+      {
+       "idx": 8,
+       "name": "mvn test (3,360 tests, 4 failing)",
+       "family": "test-runner (jvm)",
+       "source": "coverage_corpus/replay",
+       "raw_bytes": 19127
+      },
+      {
+       "idx": 9,
+       "name": "rspec (132 examples, 2 failing)",
+       "family": "test-runner (ruby)",
+       "source": "coverage_corpus/replay",
+       "raw_bytes": 1128
+      },
+      {
+       "idx": 10,
+       "name": "aws ec2 describe-instances (120)",
+       "family": "cloud json",
+       "source": "coverage_corpus/replay",
+       "raw_bytes": 66992
+      },
+      {
+       "idx": 11,
+       "name": "pytest -q: 1 failing test, traceback depth 3",
+       "family": "pytest-failure",
+       "source": "live(pytest 9.2.0)",
+       "raw_bytes": 902
+      },
+      {
+       "idx": 12,
+       "name": "pytest -q: 1 failing test, traceback depth 12",
+       "family": "pytest-failure",
+       "source": "live(pytest 9.2.0)",
+       "raw_bytes": 1553
+      },
+      {
+       "idx": 13,
+       "name": "pytest -q: 1 failing test, traceback depth 40",
+       "family": "pytest-failure",
+       "source": "live(pytest 9.2.0)",
+       "raw_bytes": 3642
+      },
+      {
+       "idx": 14,
+       "name": "pytest -q: 1 failing test, traceback depth 120",
+       "family": "pytest-failure",
+       "source": "live(pytest 9.2.0)",
+       "raw_bytes": 9825
+      },
+      {
+       "idx": 15,
+       "name": "pytest -q: 1 failing test, traceback depth 400",
+       "family": "pytest-failure",
+       "source": "live(pytest 9.2.0)",
+       "raw_bytes": 32097
+      },
+      {
+       "idx": 16,
+       "name": "pytest -q: 8 failing tests, depth 4 each",
+       "family": "pytest-failure",
+       "source": "live(pytest 9.2.0)",
+       "raw_bytes": 6987
+      },
+      {
+       "idx": 17,
+       "name": "pytest -q: 40 failing tests, depth 4 each",
+       "family": "pytest-failure",
+       "source": "live(pytest 9.2.0)",
+       "raw_bytes": 34309
+      },
+      {
+       "idx": 18,
+       "name": "pytest -q: 150 failing tests, depth 4 each",
+       "family": "pytest-failure",
+       "source": "live(pytest 9.2.0)",
+       "raw_bytes": 129550
+      },
+      {
+       "idx": 19,
+       "name": "pytest -q: 400 tests, 60 failing (assert msgs)",
+       "family": "pytest-failure",
+       "source": "live(pytest 9.2.0)",
+       "raw_bytes": 31018
+      },
+      {
+       "idx": 20,
+       "name": "pytest -q: chained exception (from)",
+       "family": "pytest-failure",
+       "source": "live(pytest 9.2.0)",
+       "raw_bytes": 1100
+      },
+      {
+       "idx": 21,
+       "name": "pytest -q: RecursionError",
+       "family": "pytest-failure",
+       "source": "live(pytest 9.2.0)",
+       "raw_bytes": 2062
+      },
+      {
+       "idx": 22,
+       "name": "pytest -q: dict/list assert diff",
+       "family": "pytest-failure",
+       "source": "live(pytest 9.2.0)",
+       "raw_bytes": 1386
+      },
+      {
+       "idx": 23,
+       "name": "pytest --tb=short: depth 40",
+       "family": "pytest-failure",
+       "source": "live(pytest 9.2.0)",
+       "raw_bytes": 3451
+      },
+      {
+       "idx": 24,
+       "name": "pytest --tb=native: depth 12",
+       "family": "pytest-failure",
+       "source": "live(pytest 9.2.0)",
+       "raw_bytes": 5319
+      },
+      {
+       "idx": 25,
+       "name": "pytest --tb=line: 150 failing",
+       "family": "pytest-failure",
+       "source": "live(pytest 9.2.0)",
+       "raw_bytes": 26792
+      },
+      {
+       "idx": 26,
+       "name": "pytest -v: 300 tests all passing (control)",
+       "family": "control-pass",
+       "source": "live(pytest 9.2.0)",
+       "raw_bytes": 24370
+      },
+      {
+       "idx": 27,
+       "name": "python script crash, traceback depth 3 (stderr)",
+       "family": "python-traceback",
+       "source": "live(python)",
+       "raw_bytes": 3390
+      },
+      {
+       "idx": 28,
+       "name": "python script crash, traceback depth 15 (stderr)",
+       "family": "python-traceback",
+       "source": "live(python)",
+       "raw_bytes": 4569
+      },
+      {
+       "idx": 29,
+       "name": "python script crash, traceback depth 80 (stderr)",
+       "family": "python-traceback",
+       "source": "live(python)",
+       "raw_bytes": 11053
+      },
+      {
+       "idx": 30,
+       "name": "python script crash, chained exception (stderr)",
+       "family": "python-traceback",
+       "source": "live(python)",
+       "raw_bytes": 1311
+      },
+      {
+       "idx": 31,
+       "name": "service log 3000 lines, traceback depth 6 in the middle",
+       "family": "python-traceback",
+       "source": "synthetic",
+       "raw_bytes": 189013
+      },
+      {
+       "idx": 32,
+       "name": "service log 3000 lines, traceback depth 30 in the middle",
+       "family": "python-traceback",
+       "source": "synthetic",
+       "raw_bytes": 190994
+      },
+      {
+       "idx": 33,
+       "name": "jest failure, 35-frame TypeError stack",
+       "family": "node-traceback",
+       "source": "replay",
+       "raw_bytes": 2595
+      },
+      {
+       "idx": 34,
+       "name": "java stack trace with Caused by (50 frames)",
+       "family": "jvm-traceback",
+       "source": "replay",
+       "raw_bytes": 2904
+      },
+      {
+       "idx": 35,
+       "name": "stress: retry log, 134 distinct <Name>Error lines in 534",
+       "family": "stress-error-log",
+       "source": "synthetic",
+       "raw_bytes": 43693
+      },
+      {
+       "idx": 36,
+       "name": "stress: 250 identical ConnectionError lines in 500",
+       "family": "stress-error-log",
+       "source": "synthetic",
+       "raw_bytes": 12000
+      },
+      {
+       "idx": 37,
+       "name": "stress: 300 distinct pytest-gutter `E   ValueError:` lines",
+       "family": "stress-error-log",
+       "source": "synthetic",
+       "raw_bytes": 23467
+      }
+     ]
+    },
+    "tokenizer": "tiktoken cl100k_base (OpenAI BPE; a proxy, not Claude's tokenizer)",
+    "noise_floor_run": true,
+    "ctx_versions": {
+     "base": "1.2.2",
+     "head": "1.3.0"
+    },
+    "head_corpus_source": "<head-src>/../evals/coverage_corpus.py"
+   }
+  },
+  "timing_hook": {
+   "probe": "timing_hook",
+   "rows": [
+    {
+     "name": "[nopyc_prescribed] PreToolUse Bash `ls -la` (full process)",
+     "unit": "ms",
+     "base_median": 115.432,
+     "base_p90": 130.558,
+     "head_median": 119.5,
+     "head_p90": 129.125,
+     "delta_ms": 4.068,
+     "delta_pct": 3.52,
+     "noise_floor": 6.025,
+     "noise_floor_halves": 6.025,
+     "noise_floor_even_odd": 2.597,
+     "paired_median_delta_ms": 0.705,
+     "head_slower_pair_fraction": 0.575,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[nopyc_prescribed] PreToolUse Read small file",
+     "unit": "ms",
+     "base_median": 114.953,
+     "base_p90": 119.192,
+     "head_median": 114.946,
+     "head_p90": 129.714,
+     "delta_ms": -0.007,
+     "delta_pct": -0.01,
+     "noise_floor": 1.406,
+     "noise_floor_halves": 0.724,
+     "noise_floor_even_odd": 1.406,
+     "paired_median_delta_ms": 0.353,
+     "head_slower_pair_fraction": 0.575,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[nopyc_prescribed] PreToolUse Read 102 KB file (guard rewrites to updatedInput limit=240)",
+     "unit": "ms",
+     "base_median": 185.041,
+     "base_p90": 194.846,
+     "head_median": 184.958,
+     "head_p90": 196.461,
+     "delta_ms": -0.084,
+     "delta_pct": -0.05,
+     "noise_floor": 8.875,
+     "noise_floor_halves": 8.875,
+     "noise_floor_even_odd": 7.139,
+     "paired_median_delta_ms": -2.633,
+     "head_slower_pair_fraction": 0.475,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[nopyc_prescribed] PreToolUse Bash `git log` under steering=deny (deny)",
+     "unit": "ms",
+     "base_median": 110.22,
+     "base_p90": 121.809,
+     "head_median": 110.638,
+     "head_p90": 119.273,
+     "delta_ms": 0.418,
+     "delta_pct": 0.38,
+     "noise_floor": 6.992,
+     "noise_floor_halves": 6.992,
+     "noise_floor_even_odd": 4.593,
+     "paired_median_delta_ms": -1.221,
+     "head_slower_pair_fraction": 0.5,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[nopyc_prescribed] PostToolUse Bash 1 KB (pass-through)",
+     "unit": "ms",
+     "base_median": 98.368,
+     "base_p90": 107.0,
+     "head_median": 97.755,
+     "head_p90": 107.157,
+     "delta_ms": -0.613,
+     "delta_pct": -0.62,
+     "noise_floor": 6.599,
+     "noise_floor_halves": 6.599,
+     "noise_floor_even_odd": 2.244,
+     "paired_median_delta_ms": -0.466,
+     "head_slower_pair_fraction": 0.45,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[nopyc_prescribed] PostToolUse Bash 2x cap (35 KB in)",
+     "unit": "ms",
+     "base_median": 351.891,
+     "base_p90": 407.667,
+     "head_median": 346.071,
+     "head_p90": 386.89,
+     "delta_ms": -5.82,
+     "delta_pct": -1.65,
+     "noise_floor": 25.563,
+     "noise_floor_halves": 25.563,
+     "noise_floor_even_odd": 24.259,
+     "paired_median_delta_ms": -8.875,
+     "head_slower_pair_fraction": 0.333,
+     "verdict": "within noise",
+     "samples": "30 per arm, interleaved"
+    },
+    {
+     "name": "[nopyc_prescribed] PostToolUse Bash 10x cap (174 KB in)",
+     "unit": "ms",
+     "base_median": 383.905,
+     "base_p90": 431.712,
+     "head_median": 418.246,
+     "head_p90": 426.536,
+     "delta_ms": 34.341,
+     "delta_pct": 8.95,
+     "noise_floor": 14.154,
+     "noise_floor_halves": 8.856,
+     "noise_floor_even_odd": 14.154,
+     "paired_median_delta_ms": 5.9,
+     "head_slower_pair_fraction": 0.7,
+     "verdict": "slower",
+     "samples": "20 per arm, interleaved"
+    },
+    {
+     "name": "[nopyc_prescribed] PostToolUse Bash 100x cap (1.74 MB in)",
+     "unit": "ms",
+     "base_median": 771.065,
+     "base_p90": 825.731,
+     "head_median": 773.535,
+     "head_p90": 805.158,
+     "delta_ms": 2.47,
+     "delta_pct": 0.32,
+     "noise_floor": 15.411,
+     "noise_floor_halves": 9.335,
+     "noise_floor_even_odd": 15.411,
+     "paired_median_delta_ms": 4.711,
+     "head_slower_pair_fraction": 0.75,
+     "verdict": "within noise",
+     "samples": "12 per arm, interleaved"
+    },
+    {
+     "name": "[nopyc_prescribed] import ctx.hook, cumulative `ctx.hook` line of -X importtime",
+     "unit": "ms",
+     "base_median": 77.237,
+     "base_p90": 83.429,
+     "head_median": 77.221,
+     "head_p90": 88.332,
+     "delta_ms": -0.016,
+     "delta_pct": -0.02,
+     "noise_floor": 1.911,
+     "noise_floor_halves": 1.911,
+     "noise_floor_even_odd": 0.582,
+     "paired_median_delta_ms": 0.899,
+     "head_slower_pair_fraction": 0.525,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] PreToolUse Bash `ls -la` (full process)",
+     "unit": "ms",
+     "base_median": 37.13,
+     "base_p90": 40.456,
+     "head_median": 37.365,
+     "head_p90": 40.856,
+     "delta_ms": 0.235,
+     "delta_pct": 0.63,
+     "noise_floor": 2.294,
+     "noise_floor_halves": 1.242,
+     "noise_floor_even_odd": 2.294,
+     "paired_median_delta_ms": 0.544,
+     "head_slower_pair_fraction": 0.55,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] PreToolUse Read small file",
+     "unit": "ms",
+     "base_median": 34.15,
+     "base_p90": 39.929,
+     "head_median": 33.973,
+     "head_p90": 41.451,
+     "delta_ms": -0.177,
+     "delta_pct": -0.52,
+     "noise_floor": 1.098,
+     "noise_floor_halves": 0.052,
+     "noise_floor_even_odd": 1.098,
+     "paired_median_delta_ms": -0.163,
+     "head_slower_pair_fraction": 0.425,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] PreToolUse Read 102 KB file (guard rewrites to updatedInput limit=240)",
+     "unit": "ms",
+     "base_median": 145.028,
+     "base_p90": 155.283,
+     "head_median": 145.794,
+     "head_p90": 169.624,
+     "delta_ms": 0.765,
+     "delta_pct": 0.53,
+     "noise_floor": 0.732,
+     "noise_floor_halves": 0.606,
+     "noise_floor_even_odd": 0.732,
+     "paired_median_delta_ms": 1.485,
+     "head_slower_pair_fraction": 0.625,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] PreToolUse Bash `git log` under steering=deny (deny)",
+     "unit": "ms",
+     "base_median": 33.602,
+     "base_p90": 34.999,
+     "head_median": 33.664,
+     "head_p90": 34.426,
+     "delta_ms": 0.062,
+     "delta_pct": 0.18,
+     "noise_floor": 0.482,
+     "noise_floor_halves": 0.482,
+     "noise_floor_even_odd": 0.028,
+     "paired_median_delta_ms": -0.033,
+     "head_slower_pair_fraction": 0.425,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] PostToolUse Bash 1 KB (pass-through)",
+     "unit": "ms",
+     "base_median": 32.126,
+     "base_p90": 32.774,
+     "head_median": 32.229,
+     "head_p90": 35.582,
+     "delta_ms": 0.103,
+     "delta_pct": 0.32,
+     "noise_floor": 0.178,
+     "noise_floor_halves": 0.168,
+     "noise_floor_even_odd": 0.178,
+     "paired_median_delta_ms": 0.033,
+     "head_slower_pair_fraction": 0.525,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] PostToolUse Bash 2x cap (35 KB in)",
+     "unit": "ms",
+     "base_median": 320.93,
+     "base_p90": 326.395,
+     "head_median": 320.589,
+     "head_p90": 327.233,
+     "delta_ms": -0.341,
+     "delta_pct": -0.11,
+     "noise_floor": 5.753,
+     "noise_floor_halves": 5.753,
+     "noise_floor_even_odd": 1.025,
+     "paired_median_delta_ms": -0.634,
+     "head_slower_pair_fraction": 0.467,
+     "verdict": "within noise",
+     "samples": "30 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] PostToolUse Bash 10x cap (174 KB in)",
+     "unit": "ms",
+     "base_median": 388.231,
+     "base_p90": 423.453,
+     "head_median": 385.985,
+     "head_p90": 431.986,
+     "delta_ms": -2.246,
+     "delta_pct": -0.58,
+     "noise_floor": 9.5,
+     "noise_floor_halves": 4.405,
+     "noise_floor_even_odd": 9.5,
+     "paired_median_delta_ms": 1.177,
+     "head_slower_pair_fraction": 0.55,
+     "verdict": "within noise",
+     "samples": "20 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] PostToolUse Bash 100x cap (1.74 MB in)",
+     "unit": "ms",
+     "base_median": 859.285,
+     "base_p90": 871.302,
+     "head_median": 852.774,
+     "head_p90": 907.357,
+     "delta_ms": -6.51,
+     "delta_pct": -0.76,
+     "noise_floor": 9.971,
+     "noise_floor_halves": 9.971,
+     "noise_floor_even_odd": 6.589,
+     "paired_median_delta_ms": -2.003,
+     "head_slower_pair_fraction": 0.5,
+     "verdict": "within noise",
+     "samples": "12 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] import ctx.hook, cumulative `ctx.hook` line of -X importtime",
+     "unit": "ms",
+     "base_median": 18.802,
+     "base_p90": 19.482,
+     "head_median": 18.894,
+     "head_p90": 19.424,
+     "delta_ms": 0.091,
+     "delta_pct": 0.49,
+     "noise_floor": 0.706,
+     "noise_floor_halves": 0.408,
+     "noise_floor_even_odd": 0.706,
+     "paired_median_delta_ms": -0.055,
+     "head_slower_pair_fraction": 0.475,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    }
+   ],
+   "ctx_files": {
+    "base": "ctx/__init__.py",
+    "head": "ctx/__init__.py"
+   },
+   "ctx_hook_files": {
+    "base": "ctx/hook.py",
+    "head": "ctx/hook.py"
+   },
+   "ctx_versions": {
+    "base": "1.2.2",
+    "head": "1.3.0"
+   },
+   "environment": {
+    "python": "Python 3.13.18",
+    "parent_python": "3.13.18",
+    "git": "git version 2.43.0",
+    "cpu_count": 4,
+    "platform": "Linux-6.18.44-fc-v1252-x86_64-with-glibc2.39",
+    "temp_dir_fs_type": "ext2/ext3",
+    "loadavg_before": [
+     1.37,
+     1.65,
+     1.14
+    ],
+    "loadavg_after": [
+     1.01,
+     1.29,
+     1.1
+    ]
+   },
+   "inputs": {
+    "regimes": [
+     "nopyc_prescribed",
+     "pyc_warm"
+    ],
+    "samples_override": null,
+    "warmups_per_arm_per_cell": 4,
+    "default_samples": {
+     "pre_bash_ls": 40,
+     "pre_read_small": 40,
+     "pre_read_big_rewrite": 40,
+     "pre_bash_deny": 40,
+     "post_1KB_passthrough": 40,
+     "post_2x_cap": 30,
+     "post_10x_cap": 20,
+     "post_100x_cap": 12,
+     "import_cumulative": 40
+    },
+    "cap_bytes": 16384,
+    "post_command": "python svc.py",
+    "filler": "frame NNNNNN ok",
+    "needle": "6-line ValueError traceback planted mid-output, seed carries cell+sample index",
+    "pre_deny_cfg": "ctx.toml [guard] steering = \"deny\" (command: git log)",
+    "pre_read_big_rewrite": "default steering; Read of a 102,000-byte file -> updatedInput limit=240",
+    "pair_order": "alternates per iteration (base,head / head,base); no randomness anywhere",
+    "verdict_rule": "noise_floor = max over both arms of max(|median(first half) - median(second half)|, |median(even-index) - median(odd-index)|); slower/faster only if |median(head)-median(base)| > 2*noise_floor",
+    "arm_path": "<dir of sys.executable>:/usr/bin:/bin",
+    "post_session_id": "per cell ('post-<cell>'), as in the original probe; pre ids per sample",
+    "src_existing_pyc_files": {
+     "base": 0,
+     "head": 0
+    },
+    "pyc_prime": {
+     "base": {
+      "rc": 0,
+      "pyc_files_in_prefix": 273,
+      "stderr_tail": ""
+     },
+     "head": {
+      "rc": 0,
+      "pyc_files_in_prefix": 274,
+      "stderr_tail": ""
+     }
+    }
+   },
+   "reference": {
+    "nopyc_prescribed": {
+     "python_c_pass_median_ms": {
+      "base": 11.106,
+      "head": 11.038
+     }
+    },
+    "pyc_warm": {
+     "python_c_pass_median_ms": {
+      "base": 11.509,
+      "head": 11.517
+     }
+    }
+   },
+   "modules": {
+    "nopyc_prescribed": {
+     "after_import_ctx_hook": {
+      "base_count": 73,
+      "head_count": 73,
+      "only_in_base": [],
+      "only_in_head": []
+     },
+     "entrypoint_importtime_single_run": {
+      "pre_bash_ls": {
+       "base_modules": 86,
+       "head_modules": 86,
+       "only_in_base": [],
+       "only_in_head": []
+      },
+      "pre_bash_deny": {
+       "base_modules": 84,
+       "head_modules": 84,
+       "only_in_base": [],
+       "only_in_head": []
+      },
+      "pre_read_big_rewrite": {
+       "base_modules": 148,
+       "head_modules": 149,
+       "only_in_base": [],
+       "only_in_head": [
+        "ctx.safegit"
+       ]
+      },
+      "post_1KB": {
+       "base_modules": 81,
+       "head_modules": 81,
+       "only_in_base": [],
+       "only_in_head": []
+      },
+      "post_2x": {
+       "base_modules": 236,
+       "head_modules": 237,
+       "only_in_base": [],
+       "only_in_head": [
+        "ctx.safegit"
+       ]
+      },
+      "post_10x": {
+       "base_modules": 236,
+       "head_modules": 237,
+       "only_in_base": [],
+       "only_in_head": [
+        "ctx.safegit"
+       ]
+      }
+     }
+    },
+    "pyc_warm": {
+     "after_import_ctx_hook": {
+      "base_count": 73,
+      "head_count": 73,
+      "only_in_base": [],
+      "only_in_head": []
+     },
+     "entrypoint_importtime_single_run": {
+      "pre_bash_ls": {
+       "base_modules": 86,
+       "head_modules": 86,
+       "only_in_base": [],
+       "only_in_head": []
+      },
+      "pre_bash_deny": {
+       "base_modules": 84,
+       "head_modules": 84,
+       "only_in_base": [],
+       "only_in_head": []
+      },
+      "pre_read_big_rewrite": {
+       "base_modules": 148,
+       "head_modules": 149,
+       "only_in_base": [],
+       "only_in_head": [
+        "ctx.safegit"
+       ]
+      },
+      "post_1KB": {
+       "base_modules": 81,
+       "head_modules": 81,
+       "only_in_base": [],
+       "only_in_head": []
+      },
+      "post_2x": {
+       "base_modules": 236,
+       "head_modules": 237,
+       "only_in_base": [],
+       "only_in_head": [
+        "ctx.safegit"
+       ]
+      },
+      "post_10x": {
+       "base_modules": 236,
+       "head_modules": 237,
+       "only_in_base": [],
+       "only_in_head": [
+        "ctx.safegit"
+       ]
+      }
+     }
+    }
+   },
+   "load_log": [
+    {
+     "t": 1796517864.1,
+     "loadavg": [
+      1.37,
+      1.65,
+      1.14
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796517866.0,
+     "loadavg": [
+      1.34,
+      1.63,
+      1.14
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796517876.6,
+     "loadavg": [
+      1.29,
+      1.61,
+      1.14
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796517886.9,
+     "loadavg": [
+      1.24,
+      1.59,
+      1.14
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796517903.1,
+     "loadavg": [
+      1.19,
+      1.56,
+      1.14
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796517913.0,
+     "loadavg": [
+      1.16,
+      1.54,
+      1.13
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796517922.0,
+     "loadavg": [
+      1.13,
+      1.53,
+      1.13
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796517946.3,
+     "loadavg": [
+      1.09,
+      1.48,
+      1.13
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796517965.4,
+     "loadavg": [
+      1.15,
+      1.48,
+      1.13
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796517992.7,
+     "loadavg": [
+      1.09,
+      1.43,
+      1.12
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796518003.2,
+     "loadavg": [
+      1.07,
+      1.41,
+      1.12
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796518006.7,
+     "loadavg": [
+      1.07,
+      1.41,
+      1.12
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796518009.9,
+     "loadavg": [
+      1.07,
+      1.41,
+      1.12
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796518023.1,
+     "loadavg": [
+      1.05,
+      1.39,
+      1.12
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796518026.1,
+     "loadavg": [
+      1.05,
+      1.38,
+      1.12
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796518029.1,
+     "loadavg": [
+      1.05,
+      1.38,
+      1.12
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796518051.2,
+     "loadavg": [
+      1.03,
+      1.35,
+      1.11
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796518069.8,
+     "loadavg": [
+      1.02,
+      1.33,
+      1.11
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796518098.6,
+     "loadavg": [
+      1.01,
+      1.3,
+      1.1
+     ],
+     "waited": false
+    }
+   ]
+  },
+  "timing_safegit": {
+   "probe": "timing_safegit",
+   "valid": true,
+   "rows": [
+    {
+     "name": "workspace._git_toplevel (rev-parse --show-toplevel)",
+     "unit": "ms per call",
+     "base_median": 1.429,
+     "base_p90": 1.623,
+     "head_median": 1.308,
+     "head_p90": 1.484,
+     "delta_ms": -0.121,
+     "delta_pct": -8.48,
+     "noise_floor": 0.049,
+     "paired_median_delta": -0.117,
+     "frac_pairs_head_slower": 0.175,
+     "verdict": "faster",
+     "samples": "120 per arm, interleaved"
+    },
+    {
+     "name": "Workspace.git_dirty (status --porcelain)",
+     "unit": "ms per call",
+     "base_median": 2.035,
+     "base_p90": 2.459,
+     "head_median": 1.881,
+     "head_p90": 2.152,
+     "delta_ms": -0.154,
+     "delta_pct": -7.57,
+     "noise_floor": 0.083,
+     "paired_median_delta": -0.156,
+     "frac_pairs_head_slower": 0.175,
+     "verdict": "within noise",
+     "samples": "120 per arm, interleaved"
+    },
+    {
+     "name": "Workspace.list_files (ls-files -z, 300 tracked + 5 untracked, includes Python post-processing)",
+     "unit": "ms per call",
+     "base_median": 6.967,
+     "base_p90": 7.527,
+     "head_median": 6.767,
+     "head_p90": 7.586,
+     "delta_ms": -0.2,
+     "delta_pct": -2.88,
+     "noise_floor": 0.097,
+     "paired_median_delta": -0.201,
+     "frac_pairs_head_slower": 0.2,
+     "verdict": "faster",
+     "samples": "120 per arm, interleaved"
+    },
+    {
+     "name": "searchq.history type:commit (log --grep --name-only, max 50)",
+     "unit": "ms per call",
+     "base_median": 5.92,
+     "base_p90": 6.473,
+     "head_median": 5.543,
+     "head_p90": 6.086,
+     "delta_ms": -0.377,
+     "delta_pct": -6.38,
+     "noise_floor": 0.115,
+     "paired_median_delta": -0.316,
+     "frac_pairs_head_slower": 0.117,
+     "verdict": "faster",
+     "samples": "120 per arm, interleaved"
+    },
+    {
+     "name": "searchq.history type:diff (log -G needle_17)",
+     "unit": "ms per call",
+     "base_median": 11.902,
+     "base_p90": 12.873,
+     "head_median": 11.552,
+     "head_p90": 12.356,
+     "delta_ms": -0.35,
+     "delta_pct": -2.94,
+     "noise_floor": 0.261,
+     "paired_median_delta": -0.423,
+     "frac_pairs_head_slower": 0.183,
+     "verdict": "within noise",
+     "samples": "120 per arm, interleaved"
+    },
+    {
+     "name": "searchq.last_change(rel) (log -1 -- file)",
+     "unit": "ms per call",
+     "base_median": 6.388,
+     "base_p90": 6.949,
+     "head_median": 6.069,
+     "head_p90": 6.534,
+     "delta_ms": -0.319,
+     "delta_pct": -4.99,
+     "noise_floor": 0.096,
+     "paired_median_delta": -0.34,
+     "frac_pairs_head_slower": 0.133,
+     "verdict": "faster",
+     "samples": "120 per arm, interleaved"
+    },
+    {
+     "name": "searchq.last_change(rel, line=3) (git blame + git show: 2 spawns)",
+     "unit": "ms per call",
+     "base_median": 8.658,
+     "base_p90": 9.464,
+     "head_median": 8.061,
+     "head_p90": 9.228,
+     "delta_ms": -0.598,
+     "delta_pct": -6.9,
+     "noise_floor": 0.17,
+     "paired_median_delta": -0.56,
+     "frac_pairs_head_slower": 0.125,
+     "verdict": "faster",
+     "samples": "120 per arm, interleaved"
+    },
+    {
+     "name": "ISOLATION (HEAD worker): rev-parse HEAD, safegit.run vs bare absolute-path git",
+     "unit": "ms per call",
+     "base_median": 1.241,
+     "base_p90": 1.381,
+     "head_median": 1.238,
+     "head_p90": 1.416,
+     "delta_ms": -0.003,
+     "delta_pct": -0.23,
+     "noise_floor": 0.053,
+     "paired_median_delta": 0.001,
+     "frac_pairs_head_slower": 0.513,
+     "verdict": "within noise",
+     "samples": "150 per arm, interleaved"
+    },
+    {
+     "name": "ISOLATION (HEAD worker): status --porcelain, safegit.run vs bare absolute-path git",
+     "unit": "ms per call",
+     "base_median": 1.8,
+     "base_p90": 2.039,
+     "head_median": 1.726,
+     "head_p90": 1.937,
+     "delta_ms": -0.074,
+     "delta_pct": -4.13,
+     "noise_floor": 0.123,
+     "paired_median_delta": -0.058,
+     "frac_pairs_head_slower": 0.307,
+     "verdict": "within noise",
+     "samples": "150 per arm, interleaved"
+    },
+    {
+     "name": "ISOLATION (HEAD worker): log --grep (history argv), safegit.run vs bare absolute-path git",
+     "unit": "ms per call",
+     "base_median": 5.087,
+     "base_p90": 5.717,
+     "head_median": 5.136,
+     "head_p90": 5.605,
+     "delta_ms": 0.049,
+     "delta_pct": 0.96,
+     "noise_floor": 0.257,
+     "paired_median_delta": 0.005,
+     "frac_pairs_head_slower": 0.513,
+     "verdict": "within noise",
+     "samples": "150 per arm, interleaved"
+    }
+   ],
+   "ctx_files": {
+    "base": "ctx/__init__.py",
+    "head": "ctx/__init__.py"
+   },
+   "ctx_versions": {
+    "base": "1.2.2",
+    "head": "1.3.0"
+   },
+   "versions_equal": false,
+   "environment": {
+    "python": "3.13.18",
+    "git": "git version 2.43.0",
+    "cpu_count": 4,
+    "platform": "Linux-6.18.44-fc-v1252-x86_64-with-glibc2.39",
+    "work_dir_fs_type": "ext2/ext3",
+    "loadavg_before": [
+     1.01,
+     1.29,
+     1.1
+    ],
+    "loadavg_after": [
+     1.16,
+     1.3,
+     1.11
+    ]
+   },
+   "inputs": {
+    "seed": 20240611,
+    "commits": 200,
+    "tracked_files": 300,
+    "dirs": 20,
+    "repo_head": "27be73bf2b341a47bd056e689becc2fb7dac03f2",
+    "repo_state": "5 modified tracked + 5 untracked files (dirty), index refreshed",
+    "rel_file": "d03/f0103.py",
+    "samples_per_op_per_arm": 120,
+    "iso_samples_per_variant": 150,
+    "warmups_discarded": 15,
+    "pair_order": "op order shuffled per round (fixed seed); arm that goes first alternates every round",
+    "verdict_rule": "noise_floor = max over both arms of max(|median(first half) - median(second half)|, |median(even-index) - median(odd-index)|); slower/faster only if |median(head)-median(base)| > 2*noise_floor; rows are paired by round (paired_median_delta, frac_pairs_head_slower)",
+    "isolation_rows": "base = bare absolute-path subprocess.run git, head = safegit.run (both in the HEAD worker)",
+    "git_by_name_in_worker_is_the_absolute_git": {
+     "base": true,
+     "head": true
+    },
+    "arm_env": "inherited env minus CTX_*/PYTHON*/XDG_*/GIT_* keys, plus the set documented in the module docstring"
+   },
+   "digest_equal": {
+    "workspace._git_toplevel (rev-parse --show-toplevel)": true,
+    "Workspace.git_dirty (status --porcelain)": true,
+    "Workspace.list_files (ls-files -z, 300 tracked + 5 untracked, includes Python post-processing)": true,
+    "searchq.history type:commit (log --grep --name-only, max 50)": true,
+    "searchq.history type:diff (log -G needle_17)": true,
+    "searchq.last_change(rel) (log -1 -- file)": true,
+    "searchq.last_change(rel, line=3) (git blame + git show: 2 spawns)": true
+   },
+   "isolation_digest_equal": {
+    "ISOLATION (HEAD worker): rev-parse HEAD, safegit.run vs bare absolute-path git": true,
+    "ISOLATION (HEAD worker): status --porcelain, safegit.run vs bare absolute-path git": true,
+    "ISOLATION (HEAD worker): log --grep (history argv), safegit.run vs bare absolute-path git": true
+   },
+   "diagnostic_digest_equal": {
+    "workspace._git_toplevel (rev-parse --show-toplevel)": true,
+    "Workspace.git_dirty (status --porcelain)": true,
+    "Workspace.list_files (ls-files -z, 300 tracked + 5 untracked, includes Python post-processing)": true,
+    "searchq.history type:commit (log --grep --name-only, max 50)": true,
+    "searchq.history type:diff (log -G needle_17)": true,
+    "searchq.last_change(rel) (log -1 -- file)": true,
+    "searchq.last_change(rel, line=3) (git blame + git show: 2 spawns)": true
+   },
+   "isolation_variants": {
+    "rev-parse HEAD | safegit.run": {
+     "n": 150,
+     "median_ms": 1.2385,
+     "p90_ms": 1.4155,
+     "min_ms": 1.1078,
+     "noise_floor_ms": 0.0534,
+     "delta_vs_bare_abs_ms": -0.0029
+    },
+    "rev-parse HEAD | bare abs git, inherited env": {
+     "n": 150,
+     "median_ms": 1.2414,
+     "p90_ms": 1.3814,
+     "min_ms": 1.1258,
+     "noise_floor_ms": 0.0413
+    },
+    "rev-parse HEAD | bare 'git' by name, inherited env": {
+     "n": 150,
+     "median_ms": 1.3612,
+     "p90_ms": 1.5506,
+     "min_ms": 1.2305,
+     "noise_floor_ms": 0.1437,
+     "delta_vs_bare_abs_ms": 0.1199
+    },
+    "rev-parse HEAD | bare + scrubbed env only": {
+     "n": 150,
+     "median_ms": 1.215,
+     "p90_ms": 1.3713,
+     "min_ms": 1.0758,
+     "noise_floor_ms": 0.0797,
+     "delta_vs_bare_abs_ms": -0.0264
+    },
+    "rev-parse HEAD | bare + prelude -c flags only": {
+     "n": 150,
+     "median_ms": 1.2518,
+     "p90_ms": 1.4307,
+     "min_ms": 1.1489,
+     "noise_floor_ms": 0.075,
+     "delta_vs_bare_abs_ms": 0.0105
+    },
+    "rev-parse HEAD | bare + prelude + scrubbed env": {
+     "n": 150,
+     "median_ms": 1.2119,
+     "p90_ms": 1.3605,
+     "min_ms": 1.0886,
+     "noise_floor_ms": 0.0933,
+     "delta_vs_bare_abs_ms": -0.0294
+    },
+    "status --porcelain | safegit.run": {
+     "n": 150,
+     "median_ms": 1.7261,
+     "p90_ms": 1.9372,
+     "min_ms": 1.561,
+     "noise_floor_ms": 0.0919,
+     "delta_vs_bare_abs_ms": -0.0744
+    },
+    "status --porcelain | bare abs git, inherited env": {
+     "n": 150,
+     "median_ms": 1.8005,
+     "p90_ms": 2.0389,
+     "min_ms": 1.6024,
+     "noise_floor_ms": 0.1226
+    },
+    "status --porcelain | bare + scrubbed env only": {
+     "n": 150,
+     "median_ms": 1.7133,
+     "p90_ms": 1.9748,
+     "min_ms": 1.5003,
+     "noise_floor_ms": 0.1214,
+     "delta_vs_bare_abs_ms": -0.0872
+    },
+    "status --porcelain | bare + prelude only": {
+     "n": 150,
+     "median_ms": 1.7433,
+     "p90_ms": 1.994,
+     "min_ms": 1.5453,
+     "noise_floor_ms": 0.0843,
+     "delta_vs_bare_abs_ms": -0.0571
+    },
+    "status --porcelain | bare + --no-optional-locks only": {
+     "n": 150,
+     "median_ms": 1.7596,
+     "p90_ms": 2.0017,
+     "min_ms": 1.5493,
+     "noise_floor_ms": 0.1312,
+     "delta_vs_bare_abs_ms": -0.0409
+    },
+    "status --porcelain | bare + prelude + scrubbed env": {
+     "n": 150,
+     "median_ms": 1.7163,
+     "p90_ms": 1.9753,
+     "min_ms": 1.5089,
+     "noise_floor_ms": 0.0975,
+     "delta_vs_bare_abs_ms": -0.0842
+    },
+    "log --grep | safegit.run": {
+     "n": 150,
+     "median_ms": 5.1358,
+     "p90_ms": 5.6049,
+     "min_ms": 4.7889,
+     "noise_floor_ms": 0.2574,
+     "delta_vs_bare_abs_ms": 0.0488
+    },
+    "log --grep | bare abs git, inherited env (BASE-style)": {
+     "n": 150,
+     "median_ms": 5.087,
+     "p90_ms": 5.7173,
+     "min_ms": 4.8021,
+     "noise_floor_ms": 0.2551
+    },
+    "log --grep | bare + scrubbed env only": {
+     "n": 150,
+     "median_ms": 5.0724,
+     "p90_ms": 5.6716,
+     "min_ms": 4.8129,
+     "noise_floor_ms": 0.2459,
+     "delta_vs_bare_abs_ms": -0.0146
+    },
+    "log --grep | bare + prelude -c flags only (no diff flags)": {
+     "n": 150,
+     "median_ms": 5.0963,
+     "p90_ms": 5.7511,
+     "min_ms": 4.7674,
+     "noise_floor_ms": 0.3184,
+     "delta_vs_bare_abs_ms": 0.0093
+    },
+    "log --grep | bare + --no-ext-diff --no-textconv only": {
+     "n": 150,
+     "median_ms": 5.1382,
+     "p90_ms": 5.8017,
+     "min_ms": 4.7849,
+     "noise_floor_ms": 0.3483,
+     "delta_vs_bare_abs_ms": 0.0512
+    },
+    "log --grep | bare + prelude + diff flags + scrubbed env (= safegit)": {
+     "n": 150,
+     "median_ms": 5.0811,
+     "p90_ms": 5.7273,
+     "min_ms": 4.7747,
+     "noise_floor_ms": 0.3172,
+     "delta_vs_bare_abs_ms": -0.0059
+    },
+    "py-only safegit.git_exe()": {
+     "n": 150,
+     "median_ms": 0.0078,
+     "p90_ms": 0.015,
+     "min_ms": 0.0029,
+     "noise_floor_ms": 0.0017,
+     "median_us": 7.82
+    },
+    "py-only safegit.env()": {
+     "n": 150,
+     "median_ms": 0.0195,
+     "p90_ms": 0.0283,
+     "min_ms": 0.0098,
+     "noise_floor_ms": 0.0012,
+     "median_us": 19.54
+    },
+    "py-only safegit.argv('rev-parse','HEAD')": {
+     "n": 150,
+     "median_ms": 0.0109,
+     "p90_ms": 0.0186,
+     "min_ms": 0.0037,
+     "noise_floor_ms": 0.0027,
+     "median_us": 10.94
+    }
+   },
+   "python_only_us": {
+    "py-only safegit.git_exe()": 7.82,
+    "py-only safegit.env()": 19.54,
+    "py-only safegit.argv('rev-parse','HEAD')": 10.94
+   },
+   "diagnostics": {
+    "note": "three-way interleave in the BASE and HEAD workers; base_abs_git = BASE code with argv[0] 'git' rewritten to the absolute git path by a swapped subprocess.run (outside the timed window)",
+    "base_by_name_vs_base_abs_git": [
+     {
+      "name": "workspace._git_toplevel (rev-parse --show-toplevel)",
+      "unit": "ms per call",
+      "base_median": 1.533,
+      "base_p90": 1.88,
+      "head_median": 1.403,
+      "head_p90": 1.816,
+      "delta_ms": -0.13,
+      "delta_pct": -8.49,
+      "noise_floor": 0.062,
+      "paired_median_delta": -0.144,
+      "frac_pairs_head_slower": 0.292,
+      "verdict": "faster",
+      "samples": "120 per arm, interleaved 3-way"
+     },
+     {
+      "name": "Workspace.git_dirty (status --porcelain)",
+      "unit": "ms per call",
+      "base_median": 2.195,
+      "base_p90": 2.42,
+      "head_median": 2.119,
+      "head_p90": 2.422,
+      "delta_ms": -0.076,
+      "delta_pct": -3.48,
+      "noise_floor": 0.096,
+      "paired_median_delta": -0.075,
+      "frac_pairs_head_slower": 0.4,
+      "verdict": "within noise",
+      "samples": "120 per arm, interleaved 3-way"
+     },
+     {
+      "name": "Workspace.list_files (ls-files -z, 300 tracked + 5 untracked, includes Python post-processing)",
+      "unit": "ms per call",
+      "base_median": 7.152,
+      "base_p90": 7.808,
+      "head_median": 7.026,
+      "head_p90": 7.626,
+      "delta_ms": -0.126,
+      "delta_pct": -1.76,
+      "noise_floor": 0.145,
+      "paired_median_delta": -0.137,
+      "frac_pairs_head_slower": 0.358,
+      "verdict": "within noise",
+      "samples": "120 per arm, interleaved 3-way"
+     },
+     {
+      "name": "searchq.history type:commit (log --grep --name-only, max 50)",
+      "unit": "ms per call",
+      "base_median": 6.207,
+      "base_p90": 6.723,
+      "head_median": 6.085,
+      "head_p90": 6.727,
+      "delta_ms": -0.122,
+      "delta_pct": -1.97,
+      "noise_floor": 0.253,
+      "paired_median_delta": -0.099,
+      "frac_pairs_head_slower": 0.367,
+      "verdict": "within noise",
+      "samples": "120 per arm, interleaved 3-way"
+     },
+     {
+      "name": "searchq.history type:diff (log -G needle_17)",
+      "unit": "ms per call",
+      "base_median": 12.635,
+      "base_p90": 13.858,
+      "head_median": 12.447,
+      "head_p90": 13.043,
+      "delta_ms": -0.188,
+      "delta_pct": -1.49,
+      "noise_floor": 0.432,
+      "paired_median_delta": -0.319,
+      "frac_pairs_head_slower": 0.367,
+      "verdict": "within noise",
+      "samples": "120 per arm, interleaved 3-way"
+     },
+     {
+      "name": "searchq.last_change(rel) (log -1 -- file)",
+      "unit": "ms per call",
+      "base_median": 6.758,
+      "base_p90": 7.517,
+      "head_median": 6.685,
+      "head_p90": 7.2,
+      "delta_ms": -0.073,
+      "delta_pct": -1.08,
+      "noise_floor": 0.234,
+      "paired_median_delta": -0.116,
+      "frac_pairs_head_slower": 0.392,
+      "verdict": "within noise",
+      "samples": "120 per arm, interleaved 3-way"
+     },
+     {
+      "name": "searchq.last_change(rel, line=3) (git blame + git show: 2 spawns)",
+      "unit": "ms per call",
+      "base_median": 9.229,
+      "base_p90": 10.259,
+      "head_median": 8.938,
+      "head_p90": 9.738,
+      "delta_ms": -0.292,
+      "delta_pct": -3.16,
+      "noise_floor": 0.374,
+      "paired_median_delta": -0.295,
+      "frac_pairs_head_slower": 0.275,
+      "verdict": "within noise",
+      "samples": "120 per arm, interleaved 3-way"
+     }
+    ],
+    "base_abs_git_vs_head": [
+     {
+      "name": "workspace._git_toplevel (rev-parse --show-toplevel)",
+      "unit": "ms per call",
+      "base_median": 1.403,
+      "base_p90": 1.816,
+      "head_median": 1.518,
+      "head_p90": 1.774,
+      "delta_ms": 0.116,
+      "delta_pct": 8.24,
+      "noise_floor": 0.071,
+      "paired_median_delta": 0.089,
+      "frac_pairs_head_slower": 0.7,
+      "verdict": "within noise",
+      "samples": "120 per arm, interleaved 3-way"
+     },
+     {
+      "name": "Workspace.git_dirty (status --porcelain)",
+      "unit": "ms per call",
+      "base_median": 2.119,
+      "base_p90": 2.422,
+      "head_median": 2.138,
+      "head_p90": 2.448,
+      "delta_ms": 0.02,
+      "delta_pct": 0.92,
+      "noise_floor": 0.096,
+      "paired_median_delta": -0.02,
+      "frac_pairs_head_slower": 0.467,
+      "verdict": "within noise",
+      "samples": "120 per arm, interleaved 3-way"
+     },
+     {
+      "name": "Workspace.list_files (ls-files -z, 300 tracked + 5 untracked, includes Python post-processing)",
+      "unit": "ms per call",
+      "base_median": 7.026,
+      "base_p90": 7.626,
+      "head_median": 7.123,
+      "head_p90": 9.328,
+      "delta_ms": 0.097,
+      "delta_pct": 1.38,
+      "noise_floor": 0.145,
+      "paired_median_delta": 0.116,
+      "frac_pairs_head_slower": 0.608,
+      "verdict": "within noise",
+      "samples": "120 per arm, interleaved 3-way"
+     },
+     {
+      "name": "searchq.history type:commit (log --grep --name-only, max 50)",
+      "unit": "ms per call",
+      "base_median": 6.085,
+      "base_p90": 6.727,
+      "head_median": 6.057,
+      "head_p90": 6.588,
+      "delta_ms": -0.028,
+      "delta_pct": -0.46,
+      "noise_floor": 0.169,
+      "paired_median_delta": -0.062,
+      "frac_pairs_head_slower": 0.433,
+      "verdict": "within noise",
+      "samples": "120 per arm, interleaved 3-way"
+     },
+     {
+      "name": "searchq.history type:diff (log -G needle_17)",
+      "unit": "ms per call",
+      "base_median": 12.447,
+      "base_p90": 13.043,
+      "head_median": 12.284,
+      "head_p90": 13.113,
+      "delta_ms": -0.163,
+      "delta_pct": -1.31,
+      "noise_floor": 0.227,
+      "paired_median_delta": -0.116,
+      "frac_pairs_head_slower": 0.425,
+      "verdict": "within noise",
+      "samples": "120 per arm, interleaved 3-way"
+     },
+     {
+      "name": "searchq.last_change(rel) (log -1 -- file)",
+      "unit": "ms per call",
+      "base_median": 6.685,
+      "base_p90": 7.2,
+      "head_median": 6.517,
+      "head_p90": 6.93,
+      "delta_ms": -0.168,
+      "delta_pct": -2.51,
+      "noise_floor": 0.234,
+      "paired_median_delta": -0.152,
+      "frac_pairs_head_slower": 0.383,
+      "verdict": "within noise",
+      "samples": "120 per arm, interleaved 3-way"
+     },
+     {
+      "name": "searchq.last_change(rel, line=3) (git blame + git show: 2 spawns)",
+      "unit": "ms per call",
+      "base_median": 8.938,
+      "base_p90": 9.738,
+      "head_median": 8.728,
+      "head_p90": 9.639,
+      "delta_ms": -0.21,
+      "delta_pct": -2.35,
+      "noise_floor": 0.374,
+      "paired_median_delta": -0.242,
+      "frac_pairs_head_slower": 0.283,
+      "verdict": "within noise",
+      "samples": "120 per arm, interleaved 3-way"
+     }
+    ]
+   },
+   "load_log": [
+    {
+     "t": 1796518103.8,
+     "loadavg": [
+      1.01,
+      1.29,
+      1.1
+     ],
+     "waited": false
+    },
+    {
+     "timed_out": false,
+     "waited_s": 0,
+     "final_load1": 1.01
+    }
+   ]
+  },
+  "timing_rescue_save": {
+   "probe": "timing_rescue_save",
+   "rows": [
+    {
+     "name": "epoch_first_5 (opens epoch 1, elides 5x16KB, fresh state)",
+     "unit": "ms per call",
+     "base_median": 1.868,
+     "base_p90": 2.102,
+     "head_median": 4.864,
+     "head_p90": 5.607,
+     "delta_ms": 2.996,
+     "delta_pct": 160.38,
+     "paired_median_delta": 2.991,
+     "frac_pairs_head_slower": 1.0,
+     "noise_floor": 0.453,
+     "verdict": "slower",
+     "samples": "40 per arm, interleaved",
+     "correct": true
+    },
+    {
+     "name": "epoch_first_50 (opens epoch 1, elides 50x16KB, fresh state)",
+     "unit": "ms per call",
+     "base_median": 7.454,
+     "base_p90": 8.012,
+     "head_median": 33.318,
+     "head_p90": 39.324,
+     "delta_ms": 25.864,
+     "delta_pct": 346.97,
+     "paired_median_delta": 25.793,
+     "frac_pairs_head_slower": 1.0,
+     "noise_floor": 1.268,
+     "verdict": "slower",
+     "samples": "40 per arm, interleaved",
+     "correct": true
+    },
+    {
+     "name": "epoch_second_5 (epoch 2 elides 5 more; last-good and rescue.json already exist)",
+     "unit": "ms per call",
+     "base_median": 2.192,
+     "base_p90": 2.438,
+     "head_median": 6.33,
+     "head_p90": 7.267,
+     "delta_ms": 4.138,
+     "delta_pct": 188.74,
+     "paired_median_delta": 4.104,
+     "frac_pairs_head_slower": 1.0,
+     "noise_floor": 0.261,
+     "verdict": "slower",
+     "samples": "40 per arm, interleaved",
+     "correct": true
+    },
+    {
+     "name": "epoch_second_50 (epoch 2 elides 50 more; last-good and rescue.json already exist)",
+     "unit": "ms per call",
+     "base_median": 14.292,
+     "base_p90": 15.46,
+     "head_median": 47.104,
+     "head_p90": 51.052,
+     "delta_ms": 32.812,
+     "delta_pct": 229.58,
+     "paired_median_delta": 32.577,
+     "frac_pairs_head_slower": 1.0,
+     "noise_floor": 0.666,
+     "verdict": "slower",
+     "samples": "40 per arm, interleaved",
+     "correct": true
+    },
+    {
+     "name": "steady_below_5 (in-epoch request, window 50%, re-applies 5 elisions, no save)",
+     "unit": "ms per call",
+     "base_median": 1.087,
+     "base_p90": 1.427,
+     "head_median": 1.232,
+     "head_p90": 1.36,
+     "delta_ms": 0.145,
+     "delta_pct": 13.34,
+     "paired_median_delta": 0.12,
+     "frac_pairs_head_slower": 0.85,
+     "noise_floor": 0.084,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved",
+     "correct": true
+    },
+    {
+     "name": "steady_below_5 (in-epoch request, window 50%, re-applies 5 elisions, no save, second consecutive call)",
+     "unit": "ms per call",
+     "base_median": 1.085,
+     "base_p90": 1.43,
+     "head_median": 1.177,
+     "head_p90": 1.361,
+     "delta_ms": 0.093,
+     "delta_pct": 8.56,
+     "paired_median_delta": 0.109,
+     "frac_pairs_head_slower": 0.775,
+     "noise_floor": 0.094,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved, second call in the same state",
+     "correct": true
+    },
+    {
+     "name": "steady_below_50 (in-epoch request, window 50%, re-applies 50 elisions, no save)",
+     "unit": "ms per call",
+     "base_median": 4.679,
+     "base_p90": 5.241,
+     "head_median": 5.936,
+     "head_p90": 6.666,
+     "delta_ms": 1.257,
+     "delta_pct": 26.85,
+     "paired_median_delta": 1.277,
+     "frac_pairs_head_slower": 1.0,
+     "noise_floor": 0.593,
+     "verdict": "slower",
+     "samples": "40 per arm, interleaved",
+     "correct": true
+    },
+    {
+     "name": "steady_below_50 (in-epoch request, window 50%, re-applies 50 elisions, no save, second consecutive call)",
+     "unit": "ms per call",
+     "base_median": 4.599,
+     "base_p90": 5.127,
+     "head_median": 5.656,
+     "head_p90": 6.443,
+     "delta_ms": 1.057,
+     "delta_pct": 22.98,
+     "paired_median_delta": 1.095,
+     "frac_pairs_head_slower": 1.0,
+     "noise_floor": 0.356,
+     "verdict": "slower",
+     "samples": "40 per arm, interleaved, second call in the same state",
+     "correct": true
+    },
+    {
+     "name": "steady_above_5 (in-epoch, window 95%, planner runs, nothing new, no save)",
+     "unit": "ms per call",
+     "base_median": 1.29,
+     "base_p90": 1.395,
+     "head_median": 1.394,
+     "head_p90": 1.558,
+     "delta_ms": 0.104,
+     "delta_pct": 8.04,
+     "paired_median_delta": 0.099,
+     "frac_pairs_head_slower": 0.7,
+     "noise_floor": 0.171,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved",
+     "correct": true
+    },
+    {
+     "name": "steady_above_5 (in-epoch, window 95%, planner runs, nothing new, no save, second consecutive call)",
+     "unit": "ms per call",
+     "base_median": 1.296,
+     "base_p90": 1.386,
+     "head_median": 1.359,
+     "head_p90": 1.531,
+     "delta_ms": 0.063,
+     "delta_pct": 4.83,
+     "paired_median_delta": 0.063,
+     "frac_pairs_head_slower": 0.675,
+     "noise_floor": 0.236,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved, second call in the same state",
+     "correct": true
+    },
+    {
+     "name": "steady_above_50 (in-epoch, window 95%, planner runs, nothing new, no save)",
+     "unit": "ms per call",
+     "base_median": 4.883,
+     "base_p90": 5.524,
+     "head_median": 6.134,
+     "head_p90": 7.79,
+     "delta_ms": 1.251,
+     "delta_pct": 25.62,
+     "paired_median_delta": 1.235,
+     "frac_pairs_head_slower": 0.975,
+     "noise_floor": 0.737,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved",
+     "correct": true
+    },
+    {
+     "name": "steady_above_50 (in-epoch, window 95%, planner runs, nothing new, no save, second consecutive call)",
+     "unit": "ms per call",
+     "base_median": 4.594,
+     "base_p90": 5.037,
+     "head_median": 5.853,
+     "head_p90": 7.364,
+     "delta_ms": 1.258,
+     "delta_pct": 27.38,
+     "paired_median_delta": 1.191,
+     "frac_pairs_head_slower": 1.0,
+     "noise_floor": 0.531,
+     "verdict": "slower",
+     "samples": "40 per arm, interleaved, second call in the same state",
+     "correct": true
+    },
+    {
+     "name": "save_repeat_5 (RescueState._save alone, prior rescue.json present, 5 ordinals)",
+     "unit": "ms per call",
+     "base_median": 0.29,
+     "base_p90": 0.336,
+     "head_median": 1.182,
+     "head_p90": 1.27,
+     "delta_ms": 0.893,
+     "delta_pct": 308.17,
+     "paired_median_delta": 0.887,
+     "frac_pairs_head_slower": 1.0,
+     "noise_floor": 0.059,
+     "verdict": "slower",
+     "samples": "40 per arm, interleaved",
+     "correct": true
+    },
+    {
+     "name": "save_repeat_50 (RescueState._save alone, prior rescue.json present, 50 ordinals)",
+     "unit": "ms per call",
+     "base_median": 0.482,
+     "base_p90": 0.575,
+     "head_median": 1.279,
+     "head_p90": 1.463,
+     "delta_ms": 0.797,
+     "delta_pct": 165.18,
+     "paired_median_delta": 0.793,
+     "frac_pairs_head_slower": 1.0,
+     "noise_floor": 0.055,
+     "verdict": "slower",
+     "samples": "40 per arm, interleaved",
+     "correct": true
+    },
+    {
+     "name": "save_first_50 (_save with no files on disk, so no last-good step, 50 ordinals)",
+     "unit": "ms per call",
+     "base_median": 0.351,
+     "base_p90": 0.403,
+     "head_median": 0.753,
+     "head_p90": 0.891,
+     "delta_ms": 0.402,
+     "delta_pct": 114.44,
+     "paired_median_delta": 0.415,
+     "frac_pairs_head_slower": 1.0,
+     "noise_floor": 0.035,
+     "verdict": "slower",
+     "samples": "40 per arm, interleaved",
+     "correct": true
+    },
+    {
+     "name": "blob_persist_16k (_persist_elided_bytes, one new 16 KB blob, new elided/ dir)",
+     "unit": "ms per call",
+     "base_median": 0.467,
+     "base_p90": 0.499,
+     "head_median": 1.243,
+     "head_p90": 1.37,
+     "delta_ms": 0.777,
+     "delta_pct": 166.51,
+     "paired_median_delta": 0.794,
+     "frac_pairs_head_slower": 1.0,
+     "noise_floor": 0.035,
+     "verdict": "slower",
+     "samples": "40 per arm, interleaved",
+     "correct": true
+    },
+    {
+     "name": "construct_empty (RescueState() on an empty dir)",
+     "unit": "ms per call",
+     "base_median": 0.045,
+     "base_p90": 0.048,
+     "head_median": 0.366,
+     "head_p90": 0.429,
+     "delta_ms": 0.322,
+     "delta_pct": 720.07,
+     "paired_median_delta": 0.321,
+     "frac_pairs_head_slower": 1.0,
+     "noise_floor": 0.032,
+     "verdict": "slower",
+     "samples": "40 per arm, interleaved",
+     "correct": true
+    },
+    {
+     "name": "construct_existing_50 (RescueState() loading an existing 50-ordinal state)",
+     "unit": "ms per call",
+     "base_median": 0.18,
+     "base_p90": 0.24,
+     "head_median": 0.298,
+     "head_p90": 0.346,
+     "delta_ms": 0.118,
+     "delta_pct": 65.9,
+     "paired_median_delta": 0.116,
+     "frac_pairs_head_slower": 0.9,
+     "noise_floor": 0.019,
+     "verdict": "slower",
+     "samples": "40 per arm, interleaved",
+     "correct": true
+    }
+   ],
+   "ctx_files": {
+    "base": "ctx/__init__.py",
+    "head": "ctx/__init__.py"
+   },
+   "ctx_versions": {
+    "base": "1.2.2",
+    "head": "1.3.0"
+   },
+   "environment": {
+    "python": "3.13.18",
+    "git": "git version 2.43.0",
+    "cpu_count": 4,
+    "platform": "Linux-6.18.44-fc-v1252-x86_64-with-glibc2.39",
+    "temp_dir_fs_type": "ext2/ext3",
+    "loadavg_before": [
+     1.16,
+     1.3,
+     1.11
+    ],
+    "loadavg_after": [
+     1.05,
+     1.24,
+     1.1
+    ],
+    "load_log": [
+     {
+      "t": 1796518150.6,
+      "loadavg": [
+       1.16,
+       1.3,
+       1.11
+      ],
+      "waited": false
+     }
+    ],
+    "quiet_machine": true
+   },
+   "inputs": {
+    "seeds": "1000 + sample index, same for both arms",
+    "cells": [
+     {
+      "cell": "epoch_first",
+      "n": 5
+     },
+     {
+      "cell": "epoch_first",
+      "n": 50
+     },
+     {
+      "cell": "epoch_second",
+      "n": 5
+     },
+     {
+      "cell": "epoch_second",
+      "n": 50
+     },
+     {
+      "cell": "steady_below",
+      "n": 5
+     },
+     {
+      "cell": "steady_below",
+      "n": 50
+     },
+     {
+      "cell": "steady_above",
+      "n": 5
+     },
+     {
+      "cell": "steady_above",
+      "n": 50
+     },
+     {
+      "cell": "save_repeat",
+      "n": 5
+     },
+     {
+      "cell": "save_repeat",
+      "n": 50
+     },
+     {
+      "cell": "save_first",
+      "n": 50
+     },
+     {
+      "cell": "blob_persist_16k",
+      "n": 1
+     },
+     {
+      "cell": "construct_empty",
+      "n": 0
+     },
+     {
+      "cell": "construct_existing",
+      "n": 50
+     }
+    ],
+    "samples_per_cell_per_arm": 40,
+    "warmups_per_cell_per_arm": 3,
+    "block_bytes": 16384,
+    "keep_recent": {
+     "base": 6,
+     "head": 6
+    },
+    "window_pct": {
+     "threshold": 80.0,
+     "above": 95.0,
+     "below": 50.0
+    },
+    "state_dir_layout": {
+     "base": ".ctx-session-reads/proxy",
+     "head": ".ctx-session-reads/proxy"
+    },
+    "all_cells_correct": true
+   }
+  },
+  "timing_jobs": {
+   "probe": "timing_jobs",
+   "rows": [
+    {
+     "name": "1MB:e2e_s",
+     "unit": "s",
+     "base_median": 0.772059952,
+     "base_p90": 0.849628998,
+     "head_median": 0.786803539,
+     "head_p90": 0.854611257,
+     "delta_ms_or_unit": 0.014743587000000002,
+     "delta_pct": 1.9096427630791037,
+     "noise_floor": 0.03072374000000011,
+     "noise_floor_halves": 0.03072374000000011,
+     "noise_floor_parity": 0.019182623499999996,
+     "paired_median_delta": 0.004755750500000044,
+     "frac_pairs_head_slower": 0.55,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "1MB:launch_cli_s",
+     "unit": "s",
+     "base_median": 0.26632866600000005,
+     "base_p90": 0.297109332,
+     "head_median": 0.2777151435,
+     "head_p90": 0.29824587,
+     "delta_ms_or_unit": 0.011386477499999936,
+     "delta_pct": 4.275348076875786,
+     "noise_floor": 0.02435057150000003,
+     "noise_floor_halves": 0.008928540999999957,
+     "noise_floor_parity": 0.02435057150000003,
+     "paired_median_delta": 0.0019575420000000066,
+     "frac_pairs_head_slower": 0.525,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "1MB:wait_cli_s",
+     "unit": "s",
+     "base_median": 0.5195776565,
+     "base_p90": 0.558987171,
+     "head_median": 0.5164901024999999,
+     "head_p90": 0.555824694,
+     "delta_ms_or_unit": -0.003087554000000048,
+     "delta_pct": -0.594243028231536,
+     "noise_floor": 0.028156878999999968,
+     "noise_floor_halves": 0.028156878999999968,
+     "noise_floor_parity": 0.02746616800000007,
+     "paired_median_delta": 0.0014668840000000016,
+     "frac_pairs_head_slower": 0.55,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "1MB:child_run_s",
+     "unit": "s",
+     "base_median": 0.01683676242828369,
+     "base_p90": 0.01795482635498047,
+     "head_median": 0.016866564750671387,
+     "head_p90": 0.018051862716674805,
+     "delta_ms_or_unit": 2.9802322387695312e-05,
+     "delta_pct": 0.17700744139283617,
+     "noise_floor": 9.417533874511719e-05,
+     "noise_floor_halves": 9.417533874511719e-05,
+     "noise_floor_parity": 4.9948692321777344e-05,
+     "paired_median_delta": 5.257129669189453e-05,
+     "frac_pairs_head_slower": 0.575,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "1MB:post_end_lag_s",
+     "unit": "s",
+     "base_median": 0.4385606050491333,
+     "base_p90": 0.48177385330200195,
+     "head_median": 0.4263026714324951,
+     "head_p90": 0.47456884384155273,
+     "delta_ms_or_unit": -0.012257933616638184,
+     "delta_pct": -2.7950375559302434,
+     "noise_floor": 0.029398679733276367,
+     "noise_floor_halves": 0.029398679733276367,
+     "noise_floor_parity": 0.027556657791137695,
+     "paired_median_delta": -0.00443577766418457,
+     "frac_pairs_head_slower": 0.4,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "1MB:tput_e2e_MBps",
+     "unit": "MiB/s",
+     "base_median": 1.2952362105530335,
+     "base_p90": 1.356060713816067,
+     "head_median": 1.2709696628369322,
+     "head_p90": 1.366987959005491,
+     "delta_ms_or_unit": -0.02426654771610126,
+     "delta_pct": -1.8735229542216127,
+     "noise_floor": 0.050043346330371996,
+     "noise_floor_halves": 0.050043346330371996,
+     "noise_floor_parity": 0.031202146246397167,
+     "paired_median_delta": -0.007776694054383748,
+     "frac_pairs_head_slower": 0.55,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "1MB:tput_child_MBps",
+     "unit": "MiB/s",
+     "base_median": 59.39388958042568,
+     "base_p90": 60.71222407179562,
+     "head_median": 59.28889615797915,
+     "head_p90": 60.5160080220462,
+     "delta_ms_or_unit": -0.1049934224465261,
+     "delta_pct": -0.17677478809390615,
+     "noise_floor": 0.33045712723937015,
+     "noise_floor_halves": 0.33045712723937015,
+     "noise_floor_parity": 0.17597005417066214,
+     "paired_median_delta": -0.18555496788469839,
+     "frac_pairs_head_slower": 0.575,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "1MB:status_cli_s",
+     "unit": "s",
+     "base_median": 0.267931606,
+     "base_p90": 0.299189135,
+     "head_median": 0.285888139,
+     "head_p90": 0.308424683,
+     "delta_ms_or_unit": 0.017956532999999997,
+     "delta_pct": 6.701909217832254,
+     "noise_floor": 0.03049393049999999,
+     "noise_floor_halves": 0.008989300000000033,
+     "noise_floor_parity": 0.03049393049999999,
+     "paired_median_delta": 0.007217436500000007,
+     "frac_pairs_head_slower": 0.725,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "1MB:job_status_inproc_ms",
+     "unit": "ms",
+     "base_median": 1.04182125,
+     "base_p90": 1.200765,
+     "head_median": 1.0636815,
+     "head_p90": 1.186349,
+     "delta_ms_or_unit": 0.021860250000000025,
+     "delta_pct": 2.098272616343737,
+     "noise_floor": 0.09572974999999984,
+     "noise_floor_halves": 0.09572974999999984,
+     "noise_floor_parity": 0.04279350000000015,
+     "paired_median_delta": 0.0038884999999999614,
+     "frac_pairs_head_slower": 0.55,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "1MB:finalize_cached_inproc_ms",
+     "unit": "ms",
+     "base_median": 0.07061875000000001,
+     "base_p90": 0.084675,
+     "head_median": 0.0741955,
+     "head_p90": 0.0859945,
+     "delta_ms_or_unit": 0.0035767499999999897,
+     "delta_pct": 5.064872997610393,
+     "noise_floor": 0.009434250000000005,
+     "noise_floor_halves": 0.009434250000000005,
+     "noise_floor_parity": 0.0015320000000000056,
+     "paired_median_delta": -0.00018524999999999792,
+     "frac_pairs_head_slower": 0.475,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB:e2e_s",
+     "unit": "s",
+     "base_median": 4.778270471,
+     "base_p90": 4.970509591,
+     "head_median": 4.7427416964999995,
+     "head_p90": 4.935442271,
+     "delta_ms_or_unit": -0.03552877450000036,
+     "delta_pct": -0.7435488366686132,
+     "noise_floor": 0.12139318249999942,
+     "noise_floor_halves": 0.12139318249999942,
+     "noise_floor_parity": 0.06558296699999921,
+     "paired_median_delta": 0.005677185999999779,
+     "frac_pairs_head_slower": 0.55,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB:launch_cli_s",
+     "unit": "s",
+     "base_median": 0.28190092499999997,
+     "base_p90": 0.305253091,
+     "head_median": 0.28396916699999997,
+     "head_p90": 0.299947116,
+     "delta_ms_or_unit": 0.002068241999999998,
+     "delta_pct": 0.7336769114893816,
+     "noise_floor": 0.02879681150000002,
+     "noise_floor_halves": 0.02879681150000002,
+     "noise_floor_parity": 0.01189396900000006,
+     "paired_median_delta": 0.0027869574999999924,
+     "frac_pairs_head_slower": 0.55,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB:wait_cli_s",
+     "unit": "s",
+     "base_median": 4.5100444915,
+     "base_p90": 4.677850751,
+     "head_median": 4.470414605,
+     "head_p90": 4.64826458,
+     "delta_ms_or_unit": -0.03962988650000021,
+     "delta_pct": -0.8787027838570095,
+     "noise_floor": 0.1057151730000001,
+     "noise_floor_halves": 0.1057151730000001,
+     "noise_floor_parity": 0.0810412669999998,
+     "paired_median_delta": 0.018156426500000045,
+     "frac_pairs_head_slower": 0.55,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB:child_run_s",
+     "unit": "s",
+     "base_median": 0.06638002395629883,
+     "base_p90": 0.06749629974365234,
+     "head_median": 0.0661921501159668,
+     "head_p90": 0.06716609001159668,
+     "delta_ms_or_unit": -0.00018787384033203125,
+     "delta_pct": -0.2830276778081877,
+     "noise_floor": 0.0001888275146484375,
+     "noise_floor_halves": 0.0001888275146484375,
+     "noise_floor_parity": 0.00011491775512695312,
+     "paired_median_delta": -0.00015413761138916016,
+     "frac_pairs_head_slower": 0.375,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB:post_end_lag_s",
+     "unit": "s",
+     "base_median": 4.373655915260315,
+     "base_p90": 4.5608789920806885,
+     "head_median": 4.348211288452148,
+     "head_p90": 4.517033815383911,
+     "delta_ms_or_unit": -0.025444626808166504,
+     "delta_pct": -0.5817702009750364,
+     "noise_floor": 0.11422765254974365,
+     "noise_floor_halves": 0.11422765254974365,
+     "noise_floor_parity": 0.06988084316253662,
+     "paired_median_delta": 0.010674476623535156,
+     "frac_pairs_head_slower": 0.55,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB:tput_e2e_MBps",
+     "unit": "MiB/s",
+     "base_median": 4.185664166988291,
+     "base_p90": 4.390311966195001,
+     "head_median": 4.21702198560186,
+     "head_p90": 4.3973005861715135,
+     "delta_ms_or_unit": 0.03135781861356879,
+     "delta_pct": 0.749171872432653,
+     "noise_floor": 0.10527913097167918,
+     "noise_floor_halves": 0.10527913097167918,
+     "noise_floor_parity": 0.05733582558924866,
+     "paired_median_delta": -0.004843286850895634,
+     "frac_pairs_head_slower": 0.55,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB:tput_child_MBps",
+     "unit": "MiB/s",
+     "base_median": 301.2954628755563,
+     "base_p90": 303.51938287417954,
+     "head_median": 302.15063238717914,
+     "head_p90": 304.4877839846969,
+     "delta_ms_or_unit": 0.8551695116228188,
+     "delta_pct": 0.2838308627222934,
+     "noise_floor": 0.8617897288214635,
+     "noise_floor_halves": 0.8617897288214635,
+     "noise_floor_parity": 0.5236691336643275,
+     "paired_median_delta": 0.7061561701958965,
+     "frac_pairs_head_slower": 0.375,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB:status_cli_s",
+     "unit": "s",
+     "base_median": 0.287924317,
+     "base_p90": 0.305096243,
+     "head_median": 0.2853586145,
+     "head_p90": 0.309106294,
+     "delta_ms_or_unit": -0.002565702499999989,
+     "delta_pct": -0.8911030949845021,
+     "noise_floor": 0.024121324,
+     "noise_floor_halves": 0.024121324,
+     "noise_floor_parity": 0.01012799999999997,
+     "paired_median_delta": 0.002660997499999984,
+     "frac_pairs_head_slower": 0.575,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB:job_status_inproc_ms",
+     "unit": "ms",
+     "base_median": 12.3326905,
+     "base_p90": 13.6389625,
+     "head_median": 12.519585249999999,
+     "head_p90": 13.4298735,
+     "delta_ms_or_unit": 0.18689474999999867,
+     "delta_pct": 1.5154418251232258,
+     "noise_floor": 1.172292999999998,
+     "noise_floor_halves": 1.172292999999998,
+     "noise_floor_parity": 0.12166725000000156,
+     "paired_median_delta": -0.0458899999999991,
+     "frac_pairs_head_slower": 0.475,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB:finalize_cached_inproc_ms",
+     "unit": "ms",
+     "base_median": 0.1019815,
+     "base_p90": 0.123873,
+     "head_median": 0.10888225,
+     "head_p90": 0.1278465,
+     "delta_ms_or_unit": 0.006900749999999997,
+     "delta_pct": 6.76666846437834,
+     "noise_floor": 0.022729,
+     "noise_floor_halves": 0.022729,
+     "noise_floor_parity": 0.00584925,
+     "paired_median_delta": 0.0037619999999999945,
+     "frac_pairs_head_slower": 0.675,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "100MB:e2e_s",
+     "unit": "s",
+     "base_median": 1.1521703005,
+     "base_p90": 1.215386825,
+     "head_median": 1.131717759,
+     "head_p90": 1.219757245,
+     "delta_ms_or_unit": -0.020452541499999866,
+     "delta_pct": -1.7751318091712838,
+     "noise_floor": 0.09593287100000025,
+     "noise_floor_halves": 0.09593287100000025,
+     "noise_floor_parity": 0.050421878499999906,
+     "paired_median_delta": -0.013809204000000075,
+     "frac_pairs_head_slower": 0.45,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "100MB:launch_cli_s",
+     "unit": "s",
+     "base_median": 0.2674528435,
+     "base_p90": 0.299585546,
+     "head_median": 0.286342252,
+     "head_p90": 0.301102534,
+     "delta_ms_or_unit": 0.018889408500000038,
+     "delta_pct": 7.06270617758455,
+     "noise_floor": 0.03688174799999999,
+     "noise_floor_halves": 0.03688174799999999,
+     "noise_floor_parity": 0.029991112999999958,
+     "paired_median_delta": 0.006252163500000019,
+     "frac_pairs_head_slower": 0.725,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "100MB:wait_cli_s",
+     "unit": "s",
+     "base_median": 0.890557295,
+     "base_p90": 0.92373361,
+     "head_median": 0.8470036455000001,
+     "head_p90": 0.919458267,
+     "delta_ms_or_unit": -0.04355364949999996,
+     "delta_pct": -4.890606111985187,
+     "noise_floor": 0.0776941605,
+     "noise_floor_halves": 0.0776941605,
+     "noise_floor_parity": 0.044339620999999996,
+     "paired_median_delta": -0.022480873000000012,
+     "frac_pairs_head_slower": 0.4,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "100MB:child_run_s",
+     "unit": "s",
+     "base_median": 0.19629573822021484,
+     "base_p90": 0.19959354400634766,
+     "head_median": 0.1974637508392334,
+     "head_p90": 0.20321369171142578,
+     "delta_ms_or_unit": 0.0011680126190185547,
+     "delta_pct": 0.5950269881601896,
+     "noise_floor": 0.0031588077545166016,
+     "noise_floor_halves": 0.0031588077545166016,
+     "noise_floor_parity": 0.0003565549850463867,
+     "paired_median_delta": -0.00012958049774169922,
+     "frac_pairs_head_slower": 0.475,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "100MB:post_end_lag_s",
+     "unit": "s",
+     "base_median": 0.6301232576370239,
+     "base_p90": 0.6631147861480713,
+     "head_median": 0.5885268449783325,
+     "head_p90": 0.6566543579101562,
+     "delta_ms_or_unit": -0.041596412658691406,
+     "delta_pct": -6.6013136564231685,
+     "noise_floor": 0.07680177688598633,
+     "noise_floor_halves": 0.07680177688598633,
+     "noise_floor_parity": 0.029614567756652832,
+     "paired_median_delta": -0.028072476387023926,
+     "frac_pairs_head_slower": 0.325,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "100MB:tput_e2e_MBps",
+     "unit": "MiB/s",
+     "base_median": 86.79273042073402,
+     "base_p90": 93.13281613259456,
+     "head_median": 88.36134781062142,
+     "head_p90": 94.68134090983398,
+     "delta_ms_or_unit": 1.5686173898874074,
+     "delta_pct": 1.807314255794721,
+     "noise_floor": 7.596559973466668,
+     "noise_floor_halves": 7.596559973466668,
+     "noise_floor_parity": 3.882092967433195,
+     "paired_median_delta": 1.1100938498161739,
+     "frac_pairs_head_slower": 0.45,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "100MB:tput_child_MBps",
+     "unit": "MiB/s",
+     "base_median": 509.435545074781,
+     "base_p90": 516.333876630507,
+     "head_median": 506.4220832467847,
+     "head_p90": 516.7486373806169,
+     "delta_ms_or_unit": -3.0134618279962524,
+     "delta_pct": -0.5915295579843964,
+     "noise_floor": 8.179799903602316,
+     "noise_floor_halves": 8.179799903602316,
+     "noise_floor_parity": 0.9255917341312738,
+     "paired_median_delta": 0.3381505722114184,
+     "frac_pairs_head_slower": 0.475,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "100MB:status_cli_s",
+     "unit": "s",
+     "base_median": 0.2746853445,
+     "base_p90": 0.298056574,
+     "head_median": 0.28673868,
+     "head_p90": 0.302048766,
+     "delta_ms_or_unit": 0.01205333550000004,
+     "delta_pct": 4.388051907880379,
+     "noise_floor": 0.04049463550000004,
+     "noise_floor_halves": 0.04049463550000004,
+     "noise_floor_parity": 0.017140239,
+     "paired_median_delta": 0.002791146999999994,
+     "frac_pairs_head_slower": 0.625,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "100MB:job_status_inproc_ms",
+     "unit": "ms",
+     "base_median": 37.8843835,
+     "base_p90": 41.365525,
+     "head_median": 39.315227750000005,
+     "head_p90": 40.97551,
+     "delta_ms_or_unit": 1.430844250000007,
+     "delta_pct": 3.7768708840147998,
+     "noise_floor": 3.8058064999999957,
+     "noise_floor_halves": 3.8058064999999957,
+     "noise_floor_parity": 3.6845432500000044,
+     "paired_median_delta": 0.13221249999999785,
+     "frac_pairs_head_slower": 0.525,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "100MB:finalize_cached_inproc_ms",
+     "unit": "ms",
+     "base_median": 0.1280525,
+     "base_p90": 0.1499605,
+     "head_median": 0.13518975,
+     "head_p90": 0.1487005,
+     "delta_ms_or_unit": 0.007137249999999984,
+     "delta_pct": 5.573690478514658,
+     "noise_floor": 0.016862500000000002,
+     "noise_floor_halves": 0.016862500000000002,
+     "noise_floor_parity": 0.01613649999999997,
+     "paired_median_delta": 0.003767249999999986,
+     "frac_pairs_head_slower": 0.525,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB_cap4MiB:e2e_s",
+     "unit": "s",
+     "base_median": 0.6538137715,
+     "base_p90": 0.709670089,
+     "head_median": 0.6573191635,
+     "head_p90": 0.705816879,
+     "delta_ms_or_unit": 0.003505391999999996,
+     "delta_pct": 0.5361453295726422,
+     "noise_floor": 0.04790373950000004,
+     "noise_floor_halves": 0.04485578050000005,
+     "noise_floor_parity": 0.04790373950000004,
+     "paired_median_delta": 0.002780306499999996,
+     "frac_pairs_head_slower": 0.525,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB_cap4MiB:launch_cli_s",
+     "unit": "s",
+     "base_median": 0.2829351685,
+     "base_p90": 0.300698072,
+     "head_median": 0.27770511,
+     "head_p90": 0.299458165,
+     "delta_ms_or_unit": -0.005230058500000023,
+     "delta_pct": -1.8485006751643966,
+     "noise_floor": 0.03849799750000005,
+     "noise_floor_halves": 0.03849799750000005,
+     "noise_floor_parity": 0.024013267500000046,
+     "paired_median_delta": 0.001139207500000003,
+     "frac_pairs_head_slower": 0.575,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB_cap4MiB:wait_cli_s",
+     "unit": "s",
+     "base_median": 0.372306805,
+     "base_p90": 0.41825252,
+     "head_median": 0.384889967,
+     "head_p90": 0.411874676,
+     "delta_ms_or_unit": 0.012583161999999981,
+     "delta_pct": 3.3797829722720163,
+     "noise_floor": 0.02977371350000002,
+     "noise_floor_halves": 0.023639021000000038,
+     "noise_floor_parity": 0.02977371350000002,
+     "paired_median_delta": 0.004250435000000025,
+     "frac_pairs_head_slower": 0.575,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB_cap4MiB:child_run_s",
+     "unit": "s",
+     "base_median": 0.06702125072479248,
+     "base_p90": 0.06789588928222656,
+     "head_median": 0.0672527551651001,
+     "head_p90": 0.06815695762634277,
+     "delta_ms_or_unit": 0.0002315044403076172,
+     "delta_pct": 0.34541945696930887,
+     "noise_floor": 0.02759242057800293,
+     "noise_floor_halves": 0.02759242057800293,
+     "noise_floor_parity": 0.02744460105895996,
+     "paired_median_delta": 0.00015592575073242188,
+     "frac_pairs_head_slower": 0.575,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB_cap4MiB:post_end_lag_s",
+     "unit": "s",
+     "base_median": 0.26521825790405273,
+     "base_p90": 0.2958536148071289,
+     "head_median": 0.25716710090637207,
+     "head_p90": 0.28391098976135254,
+     "delta_ms_or_unit": -0.008051156997680664,
+     "delta_pct": -3.0356722275859713,
+     "noise_floor": 0.0134965181350708,
+     "noise_floor_halves": 0.010672926902770996,
+     "noise_floor_parity": 0.0134965181350708,
+     "paired_median_delta": -0.00048732757568359375,
+     "frac_pairs_head_slower": 0.5,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB_cap4MiB:tput_e2e_MBps",
+     "unit": "MiB/s",
+     "base_median": 30.590034584573317,
+     "base_p90": 33.798238296909204,
+     "head_median": 30.426701194878934,
+     "head_p90": 32.55403260140849,
+     "delta_ms_or_unit": -0.16333338969438316,
+     "delta_pct": -0.5339431351174505,
+     "noise_floor": 2.293297699080245,
+     "noise_floor_halves": 2.0704543153174058,
+     "noise_floor_parity": 2.293297699080245,
+     "paired_median_delta": -0.14481994980039303,
+     "frac_pairs_head_slower": 0.525,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB_cap4MiB:tput_child_MBps",
+     "unit": "MiB/s",
+     "base_median": 298.4131918896088,
+     "base_p90": 572.9414737762357,
+     "head_median": 297.38633438477234,
+     "head_p90": 568.8503112581883,
+     "delta_ms_or_unit": -1.026857504836471,
+     "delta_pct": -0.3441059352417415,
+     "noise_floor": 205.7528614858535,
+     "noise_floor_halves": 205.7528614858535,
+     "noise_floor_parity": 205.1003663584973,
+     "paired_median_delta": -0.7394813929483917,
+     "frac_pairs_head_slower": 0.575,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB_cap4MiB:status_cli_s",
+     "unit": "s",
+     "base_median": 0.282706934,
+     "base_p90": 0.295153246,
+     "head_median": 0.279037463,
+     "head_p90": 0.297865098,
+     "delta_ms_or_unit": -0.0036694710000000352,
+     "delta_pct": -1.2979770068179632,
+     "noise_floor": 0.03577433350000003,
+     "noise_floor_halves": 0.026674918999999964,
+     "noise_floor_parity": 0.03577433350000003,
+     "paired_median_delta": 0.003569841500000004,
+     "frac_pairs_head_slower": 0.65,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB_cap4MiB:job_status_inproc_ms",
+     "unit": "ms",
+     "base_median": 2.9191755,
+     "base_p90": 3.351645,
+     "head_median": 2.408697,
+     "head_p90": 2.6758665,
+     "delta_ms_or_unit": -0.5104785000000001,
+     "delta_pct": -17.48707811503625,
+     "noise_floor": 0.4544302500000006,
+     "noise_floor_halves": 0.4544302500000006,
+     "noise_floor_parity": 0.16428149999999997,
+     "paired_median_delta": -0.48914974999999994,
+     "frac_pairs_head_slower": 0.025,
+     "verdict": "within noise",
+     "samples": "40+40"
+    },
+    {
+     "name": "20MB_cap4MiB:finalize_cached_inproc_ms",
+     "unit": "ms",
+     "base_median": 0.07622224999999999,
+     "base_p90": 0.09611,
+     "head_median": 0.08215349999999999,
+     "head_p90": 0.095168,
+     "delta_ms_or_unit": 0.005931249999999999,
+     "delta_pct": 7.7815204877840785,
+     "noise_floor": 0.017330000000000012,
+     "noise_floor_halves": 0.017330000000000012,
+     "noise_floor_parity": 0.00347225000000001,
+     "paired_median_delta": -0.0005900000000000072,
+     "frac_pairs_head_slower": 0.5,
+     "verdict": "within noise",
+     "samples": "40+40"
+    }
+   ],
+   "ctx_files": {
+    "base": "ctx/__init__.py",
+    "head": "ctx/__init__.py"
+   },
+   "ctx_versions": {
+    "base": "1.2.2",
+    "head": "1.3.0"
+   },
+   "environment": {
+    "python": "3.13.18",
+    "git": "git version 2.43.0",
+    "cpu_count": 4,
+    "platform": "Linux-6.18.44-fc-v1252-x86_64-with-glibc2.39",
+    "temp_dir_fs": "ext2/ext3",
+    "load1_before": 1.01,
+    "load1_after": 1.09,
+    "load1_max_between_rounds": 1.15,
+    "rounds_with_load_above_gate": 0,
+    "wall_s": 879.5556826591492
+   },
+   "inputs": {
+    "seed": 20261205,
+    "emitter_sizes_mib": {
+     "1MB": 1,
+     "20MB": 20,
+     "100MB": 100,
+     "20MB_cap4MiB": 20
+    },
+    "max_capture_bytes_by_cell": {
+     "1MB": null,
+     "20MB": null,
+     "100MB": null,
+     "20MB_cap4MiB": 4194304
+    },
+    "timed_rounds": 40,
+    "warmup_rounds": 3,
+    "worker_reps": 20,
+    "order": "alternating each round: base,head / head,base",
+    "load_gate_1min": 1.5
+   },
+   "checks": {
+    "has_checkpointed_spool": {
+     "base": [
+      false
+     ],
+     "head": [
+      true
+     ]
+    },
+    "arms_differ_in_checkpointed_spool": true,
+    "versions_equal": false,
+    "stdout_identical_between_arms": {
+     "1MB": true,
+     "20MB": true,
+     "100MB": true,
+     "20MB_cap4MiB": true
+    },
+    "stdout_line_per_cell": {
+     "1MB": [
+      [
+       "stdout: 16,384 lines \u00b7 1.0 MiB \u00b7 est 262,144 tokens",
+       ""
+      ]
+     ],
+     "20MB": [
+      [
+       "stdout: 327,680 lines \u00b7 20.0 MiB \u00b7 est 5,242,880 tokens",
+       ""
+      ]
+     ],
+     "100MB": [
+      [
+       "stdout: captured 67,108,800 of 104,857,600 bytes \u00b7 1,638,400 lines in all",
+       "capture: capped \u00b7 captured 67,108,800 of 104,857,600 bytes (64.0 MiB of 100.0 MiB)"
+      ]
+     ],
+     "20MB_cap4MiB": [
+      [
+       "stdout: captured 4,194,240 of 20,971,520 bytes \u00b7 327,680 lines in all",
+       "capture: capped \u00b7 captured 4,194,240 of 20,971,520 bytes (4.0 MiB of 20.0 MiB)"
+      ]
+     ]
+    },
+    "leftover_processes_before_kill_total": 0,
+    "arms_valid": true,
+    "problems": []
+   }
+  },
+  "timing_doctor": {
+   "probe": "timing_doctor",
+   "rows": [
+    {
+     "name": "ctx --version",
+     "unit": "ms",
+     "base_median": 47.35,
+     "base_p90": 52.18,
+     "head_median": 47.54,
+     "head_p90": 54.05,
+     "delta_ms": 0.18,
+     "delta_pct": 0.39,
+     "noise_floor": 2.86,
+     "verdict": "within noise",
+     "samples": 40,
+     "paired_median_delta": 0.29,
+     "paired_head_slower_fraction": 0.525,
+     "base_min": 45.56,
+     "head_min": 45.28
+    },
+    {
+     "name": "ctx doctor (text)",
+     "unit": "ms",
+     "base_median": 384.34,
+     "base_p90": 411.81,
+     "head_median": 364.21,
+     "head_p90": 415.65,
+     "delta_ms": -20.12,
+     "delta_pct": -5.24,
+     "noise_floor": 14.89,
+     "verdict": "within noise",
+     "samples": 40,
+     "paired_median_delta": -3.51,
+     "paired_head_slower_fraction": 0.475,
+     "base_min": 343.87,
+     "head_min": 349.93
+    },
+    {
+     "name": "ctx doctor --json",
+     "unit": "ms",
+     "base_median": 380.01,
+     "base_p90": 420.42,
+     "head_median": 366.07,
+     "head_p90": 427.78,
+     "delta_ms": -13.94,
+     "delta_pct": -3.67,
+     "noise_floor": 25.27,
+     "verdict": "within noise",
+     "samples": 40,
+     "paired_median_delta": 5.47,
+     "paired_head_slower_fraction": 0.65,
+     "base_min": 348.39,
+     "head_min": 351.27
+    },
+    {
+     "name": "ctx get <stored run> --lines 100:140",
+     "unit": "ms",
+     "base_median": 147.15,
+     "base_p90": 163.58,
+     "head_median": 150.18,
+     "head_p90": 169.38,
+     "delta_ms": 3.03,
+     "delta_pct": 2.06,
+     "noise_floor": 8.72,
+     "verdict": "within noise",
+     "samples": 40,
+     "paired_median_delta": 3.38,
+     "paired_head_slower_fraction": 0.725,
+     "base_min": 140.42,
+     "head_min": 143.14
+    },
+    {
+     "name": "ctx q 'search def'",
+     "unit": "ms",
+     "base_median": 314.52,
+     "base_p90": 358.75,
+     "head_median": 316.44,
+     "head_p90": 363.57,
+     "delta_ms": 1.92,
+     "delta_pct": 0.61,
+     "noise_floor": 21.93,
+     "verdict": "within noise",
+     "samples": 40,
+     "paired_median_delta": 1.48,
+     "paired_head_slower_fraction": 0.525,
+     "base_min": 298.19,
+     "head_min": 296.67
+    }
+   ],
+   "ctx_files": {
+    "base": "ctx/__init__.py",
+    "head": "ctx/__init__.py"
+   },
+   "ctx_versions": {
+    "base": "1.2.2",
+    "head": "1.3.0"
+   },
+   "environment": {
+    "python": "3.13.18",
+    "git": "git version 2.43.0",
+    "cpu_count": 4,
+    "platform": "Linux-6.18.44-fc-v1252-x86_64-with-glibc2.39",
+    "tempdir_fs_type": "ext2/ext3",
+    "load_before": 1.05419921875,
+    "load_after": 1.005859375,
+    "load_log": [
+     "load1 at start 1.05"
+    ]
+   },
+   "inputs": {
+    "samples_per_cell_per_arm": 40,
+    "warmup_per_cell_per_arm": 3,
+    "repo": "5 tiny .py files, one commit, fixed identity and dates",
+    "stored_run_output": "for i in range(400): print('line', i, 'value', i*7)\nprint('ERROR: done')",
+    "cells": {
+     "version": "-m ctx --version",
+     "doctor": "-m ctx doctor",
+     "doctor_json": "-m ctx doctor --json",
+     "get_run": "-m ctx get <HANDLE> --lines 100:140",
+     "q_sites": "-m ctx q search def"
+    },
+    "return_codes": {
+     "base:version": 0,
+     "head:version": 0,
+     "base:doctor": 1,
+     "head:doctor": 1,
+     "base:doctor_json": 1,
+     "head:doctor_json": 1,
+     "base:get_run": 0,
+     "head:get_run": 0,
+     "base:q_sites": 0,
+     "head:q_sites": 0
+    },
+    "get_output_identical_modulo_handle": true,
+    "doctor_rows": {
+     "base_count": 20,
+     "head_count": 21,
+     "only_in_head": [
+      "git hardening"
+     ],
+     "only_in_base": [],
+     "head_new_row_detail": {
+      "git hardening": "git version 2.43.0"
+     },
+     "detail_changed_in_common_rows": {
+      "workspace resolved": {
+       "base": "id=ws_0782853a4137bf95 root=<workspace>",
+       "head": "id=ws_b88c16ff6767f5c0 root=<workspace>"
+      }
+     },
+     "failing_rows_base": [
+      "an agent is wrapped"
+     ],
+     "failing_rows_head": [
+      "an agent is wrapped"
+     ]
+    }
+   }
+  }
+ },
+ "reruns": {
+  "timing_hook": {
+   "probe": "timing_hook",
+   "rows": [
+    {
+     "name": "[nopyc_prescribed] PreToolUse Bash `ls -la` (full process)",
+     "unit": "ms",
+     "base_median": 112.873,
+     "base_p90": 125.337,
+     "head_median": 113.316,
+     "head_p90": 131.589,
+     "delta_ms": 0.444,
+     "delta_pct": 0.39,
+     "noise_floor": 5.201,
+     "noise_floor_halves": 5.201,
+     "noise_floor_even_odd": 1.058,
+     "paired_median_delta_ms": 0.747,
+     "head_slower_pair_fraction": 0.575,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[nopyc_prescribed] PreToolUse Read small file",
+     "unit": "ms",
+     "base_median": 99.919,
+     "base_p90": 116.599,
+     "head_median": 100.017,
+     "head_p90": 105.431,
+     "delta_ms": 0.098,
+     "delta_pct": 0.1,
+     "noise_floor": 3.929,
+     "noise_floor_halves": 3.929,
+     "noise_floor_even_odd": 2.373,
+     "paired_median_delta_ms": -0.781,
+     "head_slower_pair_fraction": 0.4,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[nopyc_prescribed] PreToolUse Read 102 KB file (guard rewrites to updatedInput limit=240)",
+     "unit": "ms",
+     "base_median": 158.23,
+     "base_p90": 161.95,
+     "head_median": 160.373,
+     "head_p90": 163.423,
+     "delta_ms": 2.143,
+     "delta_pct": 1.35,
+     "noise_floor": 0.781,
+     "noise_floor_halves": 0.781,
+     "noise_floor_even_odd": 0.393,
+     "paired_median_delta_ms": 1.453,
+     "head_slower_pair_fraction": 0.75,
+     "verdict": "slower",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[nopyc_prescribed] PreToolUse Bash `git log` under steering=deny (deny)",
+     "unit": "ms",
+     "base_median": 98.073,
+     "base_p90": 112.421,
+     "head_median": 98.19,
+     "head_p90": 107.684,
+     "delta_ms": 0.117,
+     "delta_pct": 0.12,
+     "noise_floor": 0.579,
+     "noise_floor_halves": 0.564,
+     "noise_floor_even_odd": 0.579,
+     "paired_median_delta_ms": 0.437,
+     "head_slower_pair_fraction": 0.65,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[nopyc_prescribed] PostToolUse Bash 1 KB (pass-through)",
+     "unit": "ms",
+     "base_median": 94.225,
+     "base_p90": 99.409,
+     "head_median": 94.291,
+     "head_p90": 97.466,
+     "delta_ms": 0.066,
+     "delta_pct": 0.07,
+     "noise_floor": 3.721,
+     "noise_floor_halves": 2.094,
+     "noise_floor_even_odd": 3.721,
+     "paired_median_delta_ms": 1.096,
+     "head_slower_pair_fraction": 0.55,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[nopyc_prescribed] PostToolUse Bash 2x cap (35 KB in)",
+     "unit": "ms",
+     "base_median": 349.906,
+     "base_p90": 377.189,
+     "head_median": 352.631,
+     "head_p90": 379.712,
+     "delta_ms": 2.725,
+     "delta_pct": 0.78,
+     "noise_floor": 14.756,
+     "noise_floor_halves": 14.756,
+     "noise_floor_even_odd": 6.533,
+     "paired_median_delta_ms": 4.07,
+     "head_slower_pair_fraction": 0.567,
+     "verdict": "within noise",
+     "samples": "30 per arm, interleaved"
+    },
+    {
+     "name": "[nopyc_prescribed] PostToolUse Bash 10x cap (174 KB in)",
+     "unit": "ms",
+     "base_median": 367.078,
+     "base_p90": 387.382,
+     "head_median": 376.07,
+     "head_p90": 391.564,
+     "delta_ms": 8.992,
+     "delta_pct": 2.45,
+     "noise_floor": 18.467,
+     "noise_floor_halves": 18.467,
+     "noise_floor_even_odd": 6.993,
+     "paired_median_delta_ms": 0.021,
+     "head_slower_pair_fraction": 0.55,
+     "verdict": "within noise",
+     "samples": "20 per arm, interleaved"
+    },
+    {
+     "name": "[nopyc_prescribed] PostToolUse Bash 100x cap (1.74 MB in)",
+     "unit": "ms",
+     "base_median": 826.946,
+     "base_p90": 912.251,
+     "head_median": 787.191,
+     "head_p90": 910.139,
+     "delta_ms": -39.755,
+     "delta_pct": -4.81,
+     "noise_floor": 77.955,
+     "noise_floor_halves": 77.955,
+     "noise_floor_even_odd": 37.712,
+     "paired_median_delta_ms": 2.278,
+     "head_slower_pair_fraction": 0.667,
+     "verdict": "within noise",
+     "samples": "12 per arm, interleaved"
+    },
+    {
+     "name": "[nopyc_prescribed] import ctx.hook, cumulative `ctx.hook` line of -X importtime",
+     "unit": "ms",
+     "base_median": 78.679,
+     "base_p90": 82.976,
+     "head_median": 72.635,
+     "head_p90": 80.573,
+     "delta_ms": -6.044,
+     "delta_pct": -7.68,
+     "noise_floor": 8.569,
+     "noise_floor_halves": 1.157,
+     "noise_floor_even_odd": 8.569,
+     "paired_median_delta_ms": -3.116,
+     "head_slower_pair_fraction": 0.375,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] PreToolUse Bash `ls -la` (full process)",
+     "unit": "ms",
+     "base_median": 35.487,
+     "base_p90": 36.434,
+     "head_median": 35.43,
+     "head_p90": 36.248,
+     "delta_ms": -0.058,
+     "delta_pct": -0.16,
+     "noise_floor": 0.398,
+     "noise_floor_halves": 0.398,
+     "noise_floor_even_odd": 0.392,
+     "paired_median_delta_ms": -0.189,
+     "head_slower_pair_fraction": 0.425,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] PreToolUse Read small file",
+     "unit": "ms",
+     "base_median": 34.104,
+     "base_p90": 40.048,
+     "head_median": 34.212,
+     "head_p90": 39.94,
+     "delta_ms": 0.108,
+     "delta_pct": 0.32,
+     "noise_floor": 0.263,
+     "noise_floor_halves": 0.263,
+     "noise_floor_even_odd": 0.153,
+     "paired_median_delta_ms": 0.074,
+     "head_slower_pair_fraction": 0.525,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] PreToolUse Read 102 KB file (guard rewrites to updatedInput limit=240)",
+     "unit": "ms",
+     "base_median": 159.773,
+     "base_p90": 175.603,
+     "head_median": 160.641,
+     "head_p90": 180.996,
+     "delta_ms": 0.868,
+     "delta_pct": 0.54,
+     "noise_floor": 14.623,
+     "noise_floor_halves": 14.623,
+     "noise_floor_even_odd": 7.926,
+     "paired_median_delta_ms": -0.601,
+     "head_slower_pair_fraction": 0.475,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] PreToolUse Bash `git log` under steering=deny (deny)",
+     "unit": "ms",
+     "base_median": 39.459,
+     "base_p90": 42.529,
+     "head_median": 39.539,
+     "head_p90": 49.738,
+     "delta_ms": 0.08,
+     "delta_pct": 0.2,
+     "noise_floor": 3.442,
+     "noise_floor_halves": 3.442,
+     "noise_floor_even_odd": 1.541,
+     "paired_median_delta_ms": -0.083,
+     "head_slower_pair_fraction": 0.475,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] PostToolUse Bash 1 KB (pass-through)",
+     "unit": "ms",
+     "base_median": 38.278,
+     "base_p90": 39.63,
+     "head_median": 38.648,
+     "head_p90": 46.369,
+     "delta_ms": 0.37,
+     "delta_pct": 0.97,
+     "noise_floor": 1.206,
+     "noise_floor_halves": 1.206,
+     "noise_floor_even_odd": 1.105,
+     "paired_median_delta_ms": 0.584,
+     "head_slower_pair_fraction": 0.55,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] PostToolUse Bash 2x cap (35 KB in)",
+     "unit": "ms",
+     "base_median": 367.752,
+     "base_p90": 389.177,
+     "head_median": 357.626,
+     "head_p90": 416.14,
+     "delta_ms": -10.125,
+     "delta_pct": -2.75,
+     "noise_floor": 31.16,
+     "noise_floor_halves": 17.979,
+     "noise_floor_even_odd": 31.16,
+     "paired_median_delta_ms": 1.441,
+     "head_slower_pair_fraction": 0.533,
+     "verdict": "within noise",
+     "samples": "30 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] PostToolUse Bash 10x cap (174 KB in)",
+     "unit": "ms",
+     "base_median": 388.234,
+     "base_p90": 414.55,
+     "head_median": 392.212,
+     "head_p90": 446.106,
+     "delta_ms": 3.978,
+     "delta_pct": 1.02,
+     "noise_floor": 13.061,
+     "noise_floor_halves": 13.061,
+     "noise_floor_even_odd": 4.691,
+     "paired_median_delta_ms": 2.142,
+     "head_slower_pair_fraction": 0.5,
+     "verdict": "within noise",
+     "samples": "20 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] PostToolUse Bash 100x cap (1.74 MB in)",
+     "unit": "ms",
+     "base_median": 858.916,
+     "base_p90": 913.569,
+     "head_median": 851.993,
+     "head_p90": 865.876,
+     "delta_ms": -6.922,
+     "delta_pct": -0.81,
+     "noise_floor": 18.437,
+     "noise_floor_halves": 18.437,
+     "noise_floor_even_odd": 7.193,
+     "paired_median_delta_ms": -7.207,
+     "head_slower_pair_fraction": 0.333,
+     "verdict": "within noise",
+     "samples": "12 per arm, interleaved"
+    },
+    {
+     "name": "[pyc_warm] import ctx.hook, cumulative `ctx.hook` line of -X importtime",
+     "unit": "ms",
+     "base_median": 19.224,
+     "base_p90": 19.67,
+     "head_median": 19.156,
+     "head_p90": 19.734,
+     "delta_ms": -0.068,
+     "delta_pct": -0.35,
+     "noise_floor": 0.183,
+     "noise_floor_halves": 0.183,
+     "noise_floor_even_odd": 0.137,
+     "paired_median_delta_ms": -0.051,
+     "head_slower_pair_fraction": 0.45,
+     "verdict": "within noise",
+     "samples": "40 per arm, interleaved"
+    }
+   ],
+   "ctx_files": {
+    "base": "ctx/__init__.py",
+    "head": "ctx/__init__.py"
+   },
+   "ctx_hook_files": {
+    "base": "ctx/hook.py",
+    "head": "ctx/hook.py"
+   },
+   "ctx_versions": {
+    "base": "1.2.2",
+    "head": "1.3.0"
+   },
+   "environment": {
+    "python": "Python 3.13.18",
+    "parent_python": "3.13.18",
+    "git": "git version 2.43.0",
+    "cpu_count": 4,
+    "platform": "Linux-6.18.44-fc-v1252-x86_64-with-glibc2.39",
+    "temp_dir_fs_type": "ext2/ext3",
+    "loadavg_before": [
+     0.51,
+     0.9,
+     0.99
+    ],
+    "loadavg_after": [
+     1.02,
+     1.0,
+     1.0
+    ]
+   },
+   "inputs": {
+    "regimes": [
+     "nopyc_prescribed",
+     "pyc_warm"
+    ],
+    "samples_override": null,
+    "warmups_per_arm_per_cell": 4,
+    "default_samples": {
+     "pre_bash_ls": 40,
+     "pre_read_small": 40,
+     "pre_read_big_rewrite": 40,
+     "pre_bash_deny": 40,
+     "post_1KB_passthrough": 40,
+     "post_2x_cap": 30,
+     "post_10x_cap": 20,
+     "post_100x_cap": 12,
+     "import_cumulative": 40
+    },
+    "cap_bytes": 16384,
+    "post_command": "python svc.py",
+    "filler": "frame NNNNNN ok",
+    "needle": "6-line ValueError traceback planted mid-output, seed carries cell+sample index",
+    "pre_deny_cfg": "ctx.toml [guard] steering = \"deny\" (command: git log)",
+    "pre_read_big_rewrite": "default steering; Read of a 102,000-byte file -> updatedInput limit=240",
+    "pair_order": "alternates per iteration (base,head / head,base); no randomness anywhere",
+    "verdict_rule": "noise_floor = max over both arms of max(|median(first half) - median(second half)|, |median(even-index) - median(odd-index)|); slower/faster only if |median(head)-median(base)| > 2*noise_floor",
+    "arm_path": "<dir of sys.executable>:/usr/bin:/bin",
+    "post_session_id": "per cell ('post-<cell>'), as in the original probe; pre ids per sample",
+    "src_existing_pyc_files": {
+     "base": 0,
+     "head": 0
+    },
+    "pyc_prime": {
+     "base": {
+      "rc": 0,
+      "pyc_files_in_prefix": 273,
+      "stderr_tail": ""
+     },
+     "head": {
+      "rc": 0,
+      "pyc_files_in_prefix": 274,
+      "stderr_tail": ""
+     }
+    }
+   },
+   "reference": {
+    "nopyc_prescribed": {
+     "python_c_pass_median_ms": {
+      "base": 11.234,
+      "head": 11.232
+     }
+    },
+    "pyc_warm": {
+     "python_c_pass_median_ms": {
+      "base": 10.994,
+      "head": 11.066
+     }
+    }
+   },
+   "modules": {
+    "nopyc_prescribed": {
+     "after_import_ctx_hook": {
+      "base_count": 73,
+      "head_count": 73,
+      "only_in_base": [],
+      "only_in_head": []
+     },
+     "entrypoint_importtime_single_run": {
+      "pre_bash_ls": {
+       "base_modules": 86,
+       "head_modules": 86,
+       "only_in_base": [],
+       "only_in_head": []
+      },
+      "pre_bash_deny": {
+       "base_modules": 84,
+       "head_modules": 84,
+       "only_in_base": [],
+       "only_in_head": []
+      },
+      "pre_read_big_rewrite": {
+       "base_modules": 148,
+       "head_modules": 149,
+       "only_in_base": [],
+       "only_in_head": [
+        "ctx.safegit"
+       ]
+      },
+      "post_1KB": {
+       "base_modules": 81,
+       "head_modules": 81,
+       "only_in_base": [],
+       "only_in_head": []
+      },
+      "post_2x": {
+       "base_modules": 236,
+       "head_modules": 237,
+       "only_in_base": [],
+       "only_in_head": [
+        "ctx.safegit"
+       ]
+      },
+      "post_10x": {
+       "base_modules": 236,
+       "head_modules": 237,
+       "only_in_base": [],
+       "only_in_head": [
+        "ctx.safegit"
+       ]
+      }
+     }
+    },
+    "pyc_warm": {
+     "after_import_ctx_hook": {
+      "base_count": 73,
+      "head_count": 73,
+      "only_in_base": [],
+      "only_in_head": []
+     },
+     "entrypoint_importtime_single_run": {
+      "pre_bash_ls": {
+       "base_modules": 86,
+       "head_modules": 86,
+       "only_in_base": [],
+       "only_in_head": []
+      },
+      "pre_bash_deny": {
+       "base_modules": 84,
+       "head_modules": 84,
+       "only_in_base": [],
+       "only_in_head": []
+      },
+      "pre_read_big_rewrite": {
+       "base_modules": 148,
+       "head_modules": 149,
+       "only_in_base": [],
+       "only_in_head": [
+        "ctx.safegit"
+       ]
+      },
+      "post_1KB": {
+       "base_modules": 81,
+       "head_modules": 81,
+       "only_in_base": [],
+       "only_in_head": []
+      },
+      "post_2x": {
+       "base_modules": 236,
+       "head_modules": 237,
+       "only_in_base": [],
+       "only_in_head": [
+        "ctx.safegit"
+       ]
+      },
+      "post_10x": {
+       "base_modules": 236,
+       "head_modules": 237,
+       "only_in_base": [],
+       "only_in_head": [
+        "ctx.safegit"
+       ]
+      }
+     }
+    }
+   },
+   "load_log": [
+    {
+     "t": 1796519256.9,
+     "loadavg": [
+      0.51,
+      0.9,
+      0.99
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519258.7,
+     "loadavg": [
+      0.79,
+      0.95,
+      1.01
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519269.0,
+     "loadavg": [
+      0.82,
+      0.95,
+      1.01
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519278.1,
+     "loadavg": [
+      0.85,
+      0.95,
+      1.01
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519292.3,
+     "loadavg": [
+      0.88,
+      0.96,
+      1.0
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519301.3,
+     "loadavg": [
+      0.97,
+      0.97,
+      1.01
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519309.6,
+     "loadavg": [
+      0.98,
+      0.97,
+      1.01
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519333.6,
+     "loadavg": [
+      0.99,
+      0.98,
+      1.01
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519352.1,
+     "loadavg": [
+      0.99,
+      0.98,
+      1.01
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519380.5,
+     "loadavg": [
+      1.0,
+      0.98,
+      1.0
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519390.7,
+     "loadavg": [
+      1.0,
+      0.98,
+      1.0
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519393.9,
+     "loadavg": [
+      1.0,
+      0.98,
+      1.0
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519397.1,
+     "loadavg": [
+      1.0,
+      0.98,
+      1.0
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519411.8,
+     "loadavg": [
+      1.0,
+      0.98,
+      1.0
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519415.4,
+     "loadavg": [
+      1.0,
+      0.98,
+      1.0
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519418.9,
+     "loadavg": [
+      1.0,
+      0.98,
+      1.0
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519444.0,
+     "loadavg": [
+      1.06,
+      1.0,
+      1.0
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519463.0,
+     "loadavg": [
+      1.04,
+      1.0,
+      1.0
+     ],
+     "waited": false
+    },
+    {
+     "t": 1796519492.1,
+     "loadavg": [
+      1.02,
+      1.0,
+      1.0
+     ],
+     "waited": false
+    }
+   ]
+  }
+ }
+}

@@ -8,6 +8,7 @@ normalises them to the categories used by :mod:`ctx.pricing`.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -40,9 +41,11 @@ class ActualUsage:
     # How ctx priced the tokens, when it did (``cost_basis == "priced_tokens"``
     # from a parsed host envelope). ``price_matched`` is None when ctx did not
     # price this attempt (host-reported cost, injected usage): there is nothing
-    # to say about its price row. False means the model fell through to the
-    # vendor-neutral fallback row. ``pricing_caveat`` names a billing rule the
-    # aggregate token counts here cannot honour (a long-context rate card).
+    # to say about its price row. False means the figure is a guess: the model
+    # fell through to the vendor-neutral fallback row, or a versioned id only
+    # matched a generic family row. ``pricing_caveat`` names how a long-context
+    # rate card was handled on these aggregate counts (estimated from the API
+    # request count, or not applied when that count is unknown).
     model: str = ""
     price_matched: bool | None = None
     pricing_caveat: str = ""
@@ -76,16 +79,35 @@ class ActualUsage:
         return out
 
 
+#: No real usage count comes near this. A corrupt envelope's count is held
+#: to it, so every figure priced from it stays finite and still trips a budget.
+_TOKEN_CEILING = 10**15
+
+
 def _number(value: Any) -> int:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return max(0, int(value))
-    return 0
+    """A token or turn count from a host envelope. Never raises: ``json``
+    accepts ``Infinity``, ``NaN`` and integers too large for a float, and
+    ``int(inf)`` or a 400-digit count used to fail the node launch."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if isinstance(value, float):
+        if math.isnan(value):
+            return 0
+        if math.isinf(value):
+            return _TOKEN_CEILING if value > 0 else 0
+    return max(0, min(int(value), _TOKEN_CEILING))
 
 
 def _money(value: Any) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return max(0.0, float(value))
-    return None
+    """A host-reported dollar figure, or None when it is not a usable one
+    (not a number, NaN, infinite, or too large for a float)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        money = float(value)
+    except OverflowError:
+        return None
+    return max(0.0, money) if math.isfinite(money) else None
 
 
 def _priced(
@@ -99,7 +121,12 @@ def _priced(
     output_tokens: int = 0,
     reported_cost: float | None = None,
     turns: int = 0,
+    requests: int = 0,
 ) -> ActualUsage | None:
+    """``requests`` is the number of API requests the totals span, when the
+    host reports it (0 = unknown). It is not ``turns``: a Codex turn is one
+    user turn and spans many requests, so a count of turns would overstate the
+    mean prompt per request."""
     tokens = {
         "input": max(0, input_tokens),
         "cache_read": max(0, cache_read_tokens),
@@ -120,27 +147,30 @@ def _priced(
             turns=max(0, int(turns)),
         )
     # These are session totals, not per-request usage, so a model's long-context
-    # rate card cannot be applied (no per-request prompt size): base rates, and
-    # the caveat is named on the record instead of guessed around.
+    # rate card can only be estimated, from the API request count, assuming
+    # the prompts grew evenly; the caveat on the record says so and bounds the
+    # error (base rates, and how low they can be, when the count is unknown).
     table = pricing.load_table(workspace_root)
     price, matched = pricing.price_match(model, table=table)
+    cost, caveat = price.cost_usd_aggregate(
+        input_tokens=tokens["input"],
+        cache_read_tokens=tokens["cache_read"],
+        cache_write_tokens=tokens["cache_write"],
+        output_tokens=tokens["output"],
+        requests=max(0, int(requests)),
+    )
     return ActualUsage(
         input_tokens=tokens["input"],
         cache_read_tokens=tokens["cache_read"],
         cache_write_tokens=tokens["cache_write"],
         output_tokens=tokens["output"],
-        cost_usd=price.cost_usd(
-            input_tokens=tokens["input"],
-            cache_read_tokens=tokens["cache_read"],
-            cache_write_tokens=tokens["cache_write"],
-            output_tokens=tokens["output"],
-        ),
+        cost_usd=cost,
         cost_basis="priced_tokens",
         source=source,
         turns=max(0, int(turns)),
         model=model or "",
         price_matched=matched,
-        pricing_caveat=price.long_context_caveat(),
+        pricing_caveat=caveat,
     )
 
 
@@ -192,6 +222,9 @@ def parse_claude_json(
         output_tokens=_number(usage.get("output_tokens")),
         reported_cost=_money(doc.get("total_cost_usd")),
         turns=_number(doc.get("num_turns")),
+        # Claude Code's num_turns counts the agent loop's model turns, about
+        # one API request each, so it stands in for the request count.
+        requests=_number(doc.get("num_turns")),
     )
     result = doc.get("result")
     if not isinstance(result, str):
@@ -258,6 +291,8 @@ def parse_codex_jsonl(
             cache_write_tokens=totals["cache_write"],
             output_tokens=totals["output"],
             turns=turns,
+            # No request count: each turn.completed closes a user turn of
+            # many API requests, and Codex reports no per-request count.
         )
     return (messages[-1] if messages else stdout), measured
 

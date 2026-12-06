@@ -42,7 +42,9 @@ destruction (the quiet-needle drop), and a per-request latency tax.
   Tier-1 opt-in, so the Tier-0 observer's byte-exact invariant is untouched.
 
 **The mechanism (`ctx.rescue`, v0.10.0; edit-aware supersession added 2026-11-29):**
-when proxy-observed window fullness crosses the opt-in threshold, one epoch
+when proxy-observed fullness of the working budget (the context window, at
+most 200K tokens by default; see `CTX_WORKING_BUDGET_TOKENS` in
+[CONFIGURATION.md](CONFIGURATION.md)) crosses the opt-in threshold, one epoch
 freezes a deterministic elision set covering both `tool_result` ordinals (older
 than the most recent 6 and larger than 1 KiB, plus superseded pre-edit `Read`
 results down to 512 B and resolved failed edit errors) and bulky/superseded edit
@@ -80,8 +82,20 @@ against GC.
   so a stub's address always resolves to the right bytes. If the archive
   cannot be written, nothing is elided for that request, and the failure is
   named: `degraded_reason = rescue_archive_write_failed` (one stderr line) plus
-  an `archive_errors` count on that request's `wire.jsonl` row. Blob renames
-  are followed by a best-effort fsync of `elided/`, and the single writer
+  an `archive_errors` count on that request's `wire.jsonl` row. Each blob's
+  data is fsynced before its rename (up to 8 at a time, when an epoch archives
+  several), and then `elided/` gets one best-effort fsync (POSIX only; an
+  error there is ignored) before that request's stubs are sent. A blob found
+  intact by hashing, which another request may have renamed but not yet
+  covered, gets the same directory fsync first. A blob this process has
+  already hashed is re-checked by its file identity (device, inode, size,
+  mtime, ctime) instead of being re-read, but only once its timestamps are
+  older than that check by more than the filesystem's timestamp granularity
+  (2 s on whole-second timestamps, else 50 ms), since a same-size rewrite
+  within one timestamp tick keeps every field. Until then, as just after an
+  epoch, it is hashed on every request, as in 1.3.0. Damage that leaves all of
+  those fields unchanged, such as a bad disk sector, is caught only by the
+  hash, which then runs once per proxy process. The single writer
   sweeps stale `.*.tmp` files there at startup (an observe-only proxy never
   deletes).
 - *Owner-only, not redacted*: the `elided/` directory is kept `0700` (tightened

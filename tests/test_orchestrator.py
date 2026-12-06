@@ -796,3 +796,58 @@ def test_gemini_4_sdk_route_pin_reaches_worker_argv(state_home, git_workspace, m
     assert len(commands) == 1
     assert commands[0][0] == "/usr/bin/ctx-agy"
     assert commands[0][commands[0].index("--model") + 1] == model
+
+
+# A Claude result envelope with token usage but no total_cost_usd, so ctx
+# prices the tokens itself.
+_CLAUDE_TOKENS_ONLY = json.dumps({
+    "type": "result", "result": "done", "num_turns": 2,
+    "usage": {"input_tokens": 1_000_000, "output_tokens": 100_000},
+})
+# Opus 5.5's own row ($4/M in, $20/M out), not the bare `opus` row ($15/$75).
+_OPUS_5_5_COST = (1_000_000 * 4.0 + 100_000 * 20.0) / 1e6
+
+
+def test_claude_launch_prices_by_the_model_id_not_the_cli_alias(monkeypatch, tmp_path):
+    from subprocess import CompletedProcess
+
+    host = next(h for h in _hosts("claude") if h.name == "claude")
+    seen = {}
+
+    def run(argv, **kwargs):
+        seen["argv"], seen["env"] = argv, kwargs.get("env") or {}
+        return CompletedProcess(argv, 0, _CLAUDE_TOKENS_ONLY, "")
+
+    monkeypatch.setattr("ctx.orchestrator._run_bounded", run)
+    code, out, _err, usage = _launch_host(host, tmp_path, "task", "ctx", timeout=5,
+                                          model="opus", model_id="claude-opus-5-5")
+    assert (code, out) == (0, "done")
+    assert seen["argv"][seen["argv"].index("--model") + 1] == "opus"  # the CLI alias
+    assert usage.model == "claude-opus-5-5" and usage.price_matched is True
+    assert usage.cost_usd == pytest.approx(_OPUS_5_5_COST)
+    # the hooks label edit-outcome rows by the same id the ledger claims under
+    assert seen["env"]["CTX_MODEL"] == "claude-opus-5-5"
+
+
+def test_claude_route_node_is_priced_by_its_model_id(state_home, git_workspace, monkeypatch):
+    from subprocess import CompletedProcess
+
+    ws = make_ws(git_workspace)
+    plan = build_route_plan("Review parser", {"nodes": [{
+        "id": "review", "goal": "Review parser", "role": "review",
+        "min_tier": "frontier", "host": "claude", "model": "claude-opus-5-5",
+    }]}, _hosts("claude"), ws.config.orchestrate)
+    commands = []
+
+    def run(argv, **kwargs):
+        commands.append(argv)
+        return CompletedProcess(argv, 0, _CLAUDE_TOKENS_ONLY, "")
+
+    monkeypatch.setattr("ctx.orchestrator._run_bounded", run)
+    result = run_route(ws, plan, ws.config.orchestrate)
+    assert result.outcomes[0].status == "ok"
+    assert commands[0][commands[0].index("--model") + 1] == "opus"
+    usage = result.outcomes[0].usage_attempts[0]
+    assert usage.model == "claude-opus-5-5" and usage.price_matched is True
+    assert result.actual_usage["cost_usd"] == pytest.approx(_OPUS_5_5_COST)
+    assert result.actual_usage["unpriced_models"] == []

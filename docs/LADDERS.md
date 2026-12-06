@@ -81,7 +81,7 @@ it; "latching" says whether it can flap.
 | Capture ladder | how work executes | native → `run` → pipeline (`--shell`) → `seq` → `eval` → `job` (this wave) | model (taught) + hook (steered) | command shape | n/a | ⚠️ **receives no records** — the substitutions that wrote `collapse.jsonl` rungs are retired, so `ctx ladders` has nothing to show for this ladder |
 | Emission budgets | how much rides | inline-complete → digest → failure×2 → truncation note | harness | output size, exit code | no (per event) | ✅ **measured (derived)** — `plan-emissions.jsonl` `visible_tokens`, bucketed against the configured budgets. The tier a size falls under, not a record of which check bound it |
 | Graduated engagement | affordance surface | passive → active | harness | call count ≥ 8, truncation events, model tier | latches up per session | ✅ **measured** (point sample) — `engagement.json` carries the current level; still no transition history |
-| Window pressure | residency defense | normal → tightened budgets → epoch-latched rescue | harness (hook + proxy) | window.json fullness % | rescue latches | ✅ **measured** — proxy `window.json` fullness, bucketed onto the rungs |
+| Window pressure | residency defense | normal → tightened budgets → epoch-latched rescue | harness (hook + proxy) | window.json working-budget fullness % | rescue latches | ✅ **measured** — proxy `window.json` `budget_pct` (its `window_pct` when the window is no larger than the working budget), bucketed onto the rungs by the factor the guard applies at the workspace's `window_pressure_pct`; the floor rung only once that factor reaches 1/4 |
 | Guard modes | steering strength | advisory → guarded → strict (strict has no code path of its own; it behaves as guarded); allow → ask → force_ask → deny | static config | none at runtime | static | ✅ **measured** — `guard-policy-cache.json` `policy.mode`; one value per workspace, so use `ctx ladders --corpus` for the distribution |
 | Policy epochs | per-command trust | unknown → promoted / demoted | compiler (offline) | run telemetry: bounded-output reliability | committed epochs | ✅ **measured** — promoted/demoted command counts in the committed policy. (`planMode` is a *different* axis and is deliberately not read here) |
 | Deployment tiers | enforcement depth | skill → plugin → native → hardened | human | none | static | ✅ **measured (probe)** — read from what `ctx wrap` actually installed, not from a ledger |
@@ -100,7 +100,7 @@ Two observations fall out of just writing the table:
    nothing to compare.)
 2. **Latching discipline is inconsistent.** Rescue latches (deliberately,
    to protect the cache prefix); engagement latches up; pressure
-   tightening un-latches freely (flaps with window %); failure budgets are
+   tightening un-latches freely (flaps with working-budget %); failure budgets are
    memoryless. Nobody wrote down which behavior each axis *should* have.
 
 ## 2 · Do they stack? (mostly orthogonal, one real conflict, one gap)

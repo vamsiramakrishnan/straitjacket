@@ -783,6 +783,7 @@ def _launch_host(
     *,
     timeout: float,
     model: str = "",
+    model_id: str = "",
     max_turns: int = 0,
     idle_timeout: float = 0.0,
     edit_attempt: str = "",
@@ -792,11 +793,16 @@ def _launch_host(
     workspace. Claude gets the ephemeral --settings hook injection; Codex /
     Antigravity discover their hooks from the workspace tree. ``model`` pins the
     model via the host's model flag (used for the cheap coordinator).
-    ``max_turns`` > 0 hard-bounds a Claude node (``--max-turns``); other hosts
-    expose no equivalent and are bounded by observation only. ``idle_timeout``
-    > 0 kills a node that emits nothing for that long (``NodeStalled``), and
-    switches Claude to ``stream-json`` so its per-event lines are the beacon;
-    Codex ``exec --json`` already streams. Never raises."""
+    ``model_id`` is the catalogue id behind ``model`` when the CLI is given an
+    alias (Claude Code's ``opus``/``sonnet``/``haiku``); empty means ``model``
+    is the id. Usage is priced and recorded under it, and the hooks are told
+    it, because a bare alias only matches the old unversioned price rows and
+    names no version. ``max_turns`` > 0 hard-bounds a Claude node
+    (``--max-turns``); other hosts expose no equivalent and are bounded by
+    observation only. ``idle_timeout`` > 0 kills a node that emits nothing
+    for that long (``NodeStalled``), and switches Claude to ``stream-json`` so
+    its per-event lines are the beacon; Codex ``exec --json`` already streams.
+    Never raises."""
     spec = host.spec
     task_env = {k: v for k, v in os.environ.items()
                 if k not in ("CTX_TASK_CONTEXT_FILE", "CTX_TASK_QUERY")}
@@ -888,8 +894,10 @@ def _launch_host(
             argv = [*prefix, "--json", *spec.print_flag, prompt]
         # Name the model and host for the hooks the launched process will
         # run: the edit-outcome ledger splits by model, and a PostToolUse
-        # payload carries no model of its own.
-        env = {**task_env, "CTX_MODEL": model or spec.default_model or "",
+        # payload carries no model of its own. The catalogue id, not the CLI
+        # alias, so its rows join the ledger's claim rows and the edit policy.
+        named_model = model_id or model or spec.default_model
+        env = {**task_env, "CTX_MODEL": named_model or "",
                "CTX_HOST": spec.name, "CTX_EDIT_ATTEMPT": edit_attempt}
         if spec.name == "claude":
             # Print mode kills background subagents 600 s after the main
@@ -903,7 +911,7 @@ def _launch_host(
         stdout, usage = parse_host_output(
             spec.name,
             proc.stdout or "",
-            model=model or spec.default_model,
+            model=named_model,
             workspace_root=ws_root,
         )
         return proc.returncode, stdout, proc.stderr or "", usage
@@ -1775,6 +1783,9 @@ def run_route(
         extra: dict = {}
         if launch is _launch_host:
             extra["task_query"] = task_query
+            # The CLI gets launch_id (an alias for Claude); usage is priced
+            # by the catalogue id, which names the versioned price row.
+            extra["model_id"] = model.id
             if edit_attempt:
                 extra["edit_attempt"] = edit_attempt
             if turn_ceiling > 0:

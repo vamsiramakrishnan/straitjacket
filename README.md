@@ -168,10 +168,12 @@ through active, lossless context management:
    every turn's context budget without deleting anything.
 3. **Offload aging tool results without losing them:** mark task boundaries with
    `ctx checkpoint` or enable opt-in epoch-latched rescue (`--rescue-pct` on the
-   Claude proxy). When window fullness crosses the threshold, older oversized
-   tool results are persisted to disk and replaced in one frozen,
-   cache-friendly epoch — freeing runway before host compaction triggers, while
-   keeping every original byte recoverable by handle even after compaction runs.
+   Claude proxy). When the working budget (the context window, at most
+   `CTX_WORKING_BUDGET_TOKENS`, default 200K tokens) fills past the threshold,
+   older oversized tool results are persisted to disk and replaced in one
+   frozen, cache-friendly epoch — freeing runway before host compaction
+   triggers, while keeping every original byte recoverable by handle even after
+   compaction runs.
 
 [Lossless mid-session rescue](docs/LOSSLESS-RESCUE.md) · [How context stays lean](docs/HOW-IT-WORKS.md).
 

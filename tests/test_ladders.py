@@ -192,6 +192,52 @@ def test_window_pressure_buckets_a_number_onto_its_rungs(tmp_path):
     assert m["rungs"]["84%"] == 1
 
 
+@pytest.mark.parametrize("pct,rung", [
+    (69.9, "calm"), (70.0, "70%"), (83.9, "70%"), (84.0, "84%"),
+    # the guard's factor at 100% is 0.4, not the floor; it floors at 107.5
+    (100.0, "84%"), (107.4, "84%"), (107.5, "floor 1/4"), (150.0, "floor 1/4"),
+])
+def test_pressure_rungs_follow_the_factor_the_guard_applies(pct, rung):
+    assert L._bucket_pressure(pct, L.BY_KEY["pressure"].rungs) == rung
+
+
+@pytest.mark.parametrize("pct", [100.0, 107.5])
+def test_the_floor_rung_is_where_the_guard_floors_budgets(tmp_path, pct):
+    """The rung a report shows and the budgets the hook applied must agree."""
+    from ctx import hook
+    from ctx.sessiondir import LEDGER_DIR_NAME
+
+    proxy = tmp_path / LEDGER_DIR_NAME / "proxy"
+    proxy.mkdir(parents=True)
+    (proxy / "window.json").write_text(json.dumps({"window_pct": pct}))
+    tight = hook._apply_window_pressure(
+        {"window_pressure_pct": 70, "max_inline_bytes": 16384}, str(tmp_path))
+    floored = tight["max_inline_bytes"] == 16384 // 4
+    m = L.measure(tmp_path, L.BY_KEY["pressure"])
+    assert (m["rungs"]["floor 1/4"] == 1) is floored
+
+
+@pytest.mark.parametrize("threshold,pct,rung", [
+    (50, 60.0, "70%"),    # tightened at a lower configured threshold
+    (50, 87.5, "floor 1/4"),
+    (90, 85.0, "calm"),   # not yet tightened at a higher one
+    (90, 104.0, "84%"),
+])
+def test_pressure_rungs_follow_the_configured_threshold(tmp_path, threshold, pct, rung):
+    """Read from the guard's policy cache, as the guard ladder reads mode."""
+    from ctx.sessiondir import LEDGER_DIR_NAME
+
+    ledger = tmp_path / LEDGER_DIR_NAME
+    (ledger / "proxy").mkdir(parents=True)
+    (ledger / "proxy" / "window.json").write_text(json.dumps({"window_pct": pct}))
+    (ledger / "guard-policy-cache.json").write_text(
+        json.dumps({"key": [], "policy": {"window_pressure_pct": threshold}}),
+        encoding="utf-8",
+    )
+    m = L.measure(tmp_path, L.BY_KEY["pressure"])
+    assert m["rungs"][rung] == 1 and m["records"] == 1
+
+
 # ------------------------------------------------------------ the consumers
 def test_the_diagram_generator_reads_the_registry():
     """Not a copy of it.
