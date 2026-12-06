@@ -26,7 +26,9 @@ Real code driven, per tree (each arm in its own subprocess, PYTHONPATH=<arm src>
     (LEDGER_DIR_NAME imported from ctx.sessiondir inside the worker), so rescue's
     _stub_prefix yields the constant workspace-relative prefix
     '<LEDGER_DIR_NAME>/proxy' and the results do not depend on the temp path. The
-    worker fails if _stub_prefix returns anything else. workspace_id is "ws" (not
+    worker fails if _stub_prefix returns anything else, or if the temp path has a
+    'ledgers' component (rescue then treats the dir as a private ledger and words
+    stubs differently). workspace_id is "ws" (not
     "ws_...": no workspace store), i.e. stubs are file-backed addresses.
     Token counts are bytes/4 (ctx.textutil.estimate_tokens convention); no tokenizer
     is involved, so there is no tokenizer wobble.
@@ -42,7 +44,8 @@ How to run
     Launch it with a Python 3.11+ that has ctx's dependencies installed: the arm
     workers and the price helper reuse sys.executable. The parent process is
     stdlib-only and never imports ctx. This runner does not read /proc; the
-    environment record uses GNU `stat -f` and says "unavailable" where absent.
+    environment record uses GNU `stat -f` and says "unavailable" where it is
+    missing or fails.
     Writes <out-dir>/rescue_1m/{base,head}/cells/*.json (raw per-request rows and
     per-cell summaries) and <out-dir>/rescue_1m/summary.json (no absolute machine
     paths: ctx files are recorded relative to each arm's src, plus each arm's
@@ -298,7 +301,7 @@ def worker(model: str, beta: bool, pct: float, out_path: str, prefix_break_path:
     """One (model, beta, pct) cell, run inside an arm subprocess (ctx from that arm)."""
     import ctx
     from ctx.proxy import _Observer
-    from ctx.rescue import RescueState, _stub_prefix
+    from ctx.rescue import RescueState, _is_private_state_dir, _stub_prefix
     from ctx.sessiondir import LEDGER_DIR_NAME
 
     pb = _load_prefix_break(prefix_break_path)
@@ -316,6 +319,9 @@ def worker(model: str, beta: bool, pct: float, out_path: str, prefix_break_path:
         if stub_prefix != f"{LEDGER_DIR_NAME}/{STATE_SUBDIR}":
             raise RuntimeError(f"rescue._stub_prefix returned {stub_prefix!r}, expected the "
                                f"workspace-relative {LEDGER_DIR_NAME}/{STATE_SUBDIR}")
+        if _is_private_state_dir(state_dir):  # a 'ledgers' path component changes the stub text
+            raise RuntimeError("the temp state dir reads as a private ledger dir (a 'ledgers' path "
+                               "component); set TMPDIR to a path without one")
         obs = _Observer(state_dir, WORKSPACE_ID)
         rs = RescueState(state_dir, pct, workspace_id=WORKSPACE_ID)
 
@@ -505,12 +511,17 @@ def _run(step: str, cmd: list[str], env: dict, timeout: int, input_text: str | N
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     with _LIVE_LOCK:
         _LIVE.add(p)
+    if _ABORT.is_set():  # an abort that ran between the check above and the add
+        _kill_group(p)
     try:
         try:
             out, err = p.communicate(input_text, timeout=timeout)
         except subprocess.TimeoutExpired:
             _kill_group(p)
-            p.communicate()
+            try:  # bounded: a setsid'd grandchild may still hold the pipes open
+                p.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
             raise SystemExit(f"{step}: timed out after {timeout}s") from None
         if p.returncode != 0:
             raise SystemExit(f"{step}: exited with status {p.returncode}: {(err or '')[-2000:]}")
@@ -800,7 +811,9 @@ def _run_tool(name: str, args: list[str]) -> str:
         return "unavailable"
     try:
         p = subprocess.run([exe] + args, capture_output=True, text=True, timeout=20)
-        return (p.stdout or p.stderr).strip() or "unavailable"
+        if p.returncode != 0:
+            return f"unavailable (exit {p.returncode})"
+        return p.stdout.strip() or "unavailable"
     except Exception as e:  # pragma: no cover
         return f"unavailable ({type(e).__name__})"
 
@@ -896,6 +909,8 @@ def main() -> None:
     if not os.path.isfile(prefix_break):
         ap.error("HEAD tree has no evals/prefix_break.py (expected next to its src directory)")
     pcts = [float(x) for x in a.pcts.split(",") if x.strip()]
+    if not pcts:
+        ap.error("--pcts must name at least one percentage")
     if PRIMARY_PCT not in pcts:
         print(f"note: primary rescue-pct {PRIMARY_PCT:g} not in --pcts; only sensitivity rows will be produced",
               file=sys.stderr)

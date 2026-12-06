@@ -68,8 +68,10 @@ How to run (from the repo root)
     most 3 minutes, 10 s steps) for the 1-minute load average to fall to 1.5
     first and records in summary load_log whether it gave up waiting. Every
     subprocess has a timeout and workers run in their own process group, which
-    is killed on failure. A digest mismatch between arms, a safegit Refusal or a
-    failed git call fails the run (summary.json is still written, valid=false).
+    is killed on failure. A digest mismatch between arms fails the run, but
+    summary.json and the raw files are still written (valid=false). A safegit
+    Refusal, a failed git call or a timeout stops the run with an error naming
+    the op and arm, and writes no summary.
 
     Verdict rule (one rule for every row): noise_floor = max over the two arms of
     BOTH |median(first half) - median(second half)| AND |median(even-index
@@ -84,10 +86,9 @@ How to run (from the repo root)
 Limits
     The A/B rows compare whole trees, not just safegit: BASE and HEAD also differ
     in call-site env handling and surrounding workspace/searchq code, so only the
-    isolation and diagnostics rows say where a difference comes from. Effects are
-    0.1 to 0.8 ms on 1.5 to 13 ms calls, close to what 120 samples and the
-    half-split floor can resolve: 'within noise' means "not resolvable here", and
-    rows near the 2x line can flip between runs. The repo and state dirs are
+    isolation and diagnostics rows say where a difference comes from. 'within
+    noise' means "not resolvable here" with these samples and the noise floor,
+    and rows near the 2x line can flip between runs. The repo and state dirs are
     built once per run, not per sample (all operations are read-only).
 """
 from __future__ import annotations
@@ -669,7 +670,9 @@ def main() -> int:
         for o in common_ops:   # warm-up, discarded
             for _ in range(a.warmups):
                 for n in ("base", "head"):
-                    arms[n].call(o)
+                    r = arms[n].call(o)
+                    if not r["ok"]:
+                        raise SystemExit(f"A/B op {o!r} failed in warm-up in the {n} arm: {r.get('error')}")
         print(f"A/B: {a.samples} samples x {len(common_ops)} ops x 2 arms", flush=True)
         for i in range(a.samples):
             ops_i = common_ops[:]
@@ -708,9 +711,10 @@ def main() -> int:
         diag_digests: dict = {}
         for o in common_ops:
             for _ in range(a.warmups):
-                arms["base"].call(o, abs_git=True)
-                arms["base"].call(o)
-                arms["head"].call(o)
+                for n, kw in (("base_abs_git", {"abs_git": True}), ("base", {}), ("head", {})):
+                    r = arms["head" if n == "head" else "base"].call(o, **kw)
+                    if not r["ok"]:
+                        raise SystemExit(f"diagnostic op {o!r} failed in warm-up ({n}): {r.get('error')}")
         print(f"diagnostics: {a.samples} samples x {len(common_ops)} ops x 3 variants", flush=True)
         perms = [("base", "base_abs_git", "head"), ("head", "base_abs_git", "base"),
                  ("base_abs_git", "head", "base"), ("base", "head", "base_abs_git"),

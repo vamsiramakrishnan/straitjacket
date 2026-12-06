@@ -27,8 +27,10 @@ python evals/release_delta/cost_accuracy.py \
 ```
 
 Launch the runners with a Python 3.11 or later that has ctx's dependencies
-installed (`pip install -e '.[dev]'` is enough): each arm reuses that
-interpreter. They are written for Linux; some use `/proc` to find and clean
+installed in its own site-packages; a virtualenv with `pip install -e '.[dev]'`
+is enough. Each arm reuses that interpreter, but drops `PYTHON*` variables
+and gets a fresh `HOME`, so packages reachable only through `PYTHONPATH` or
+a `pip install --user` are not visible to the arms. They are written for Linux; some use `/proc` to find and clean
 up leftover processes. Remove the worktrees afterwards with
 `git worktree remove`.
 

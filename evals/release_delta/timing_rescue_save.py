@@ -53,8 +53,10 @@ Arm environment
     directory is not put on sys.path.
 
 How to run
-    Launch it with a Python 3.11+ that has ctx's dependencies installed: the
-    arms reuse sys.executable. Linux only (arm identity and process cleanup
+    Launch it with a Python 3.11+ that has ctx's dependencies installed in its
+    own site-packages (a virtualenv): the arms reuse sys.executable, but drop
+    PYTHON* variables and get a fresh HOME, so packages reachable only through
+    PYTHONPATH or a pip --user install are not visible to them. Linux only (arm identity and process cleanup
     rely on POSIX process groups; load gating reads os.getloadavg). From the
     repo root:
         git fetch --tags origin
@@ -443,13 +445,17 @@ class Arm:
              "--root", root],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=arm_env(src, state, home), cwd=root,
             start_new_session=True)   # worker stderr is inherited from this process
-        raw = self._readline("start the worker and import ctx")
         try:
-            self.ready = json.loads(raw)
-        except ValueError:
-            raise RuntimeError(f"worker {name} wrote a non-JSON first line (its stderr is shown above): {raw!r}")
-        if not Path(os.path.realpath(self.ready["ctx_file"])).is_relative_to(os.path.realpath(src)):
-            raise RuntimeError(f"worker {name} imported ctx from {self.ready['ctx_file']}, not under {src}")
+            raw = self._readline("start the worker and import ctx")
+            try:
+                self.ready = json.loads(raw)
+            except ValueError:
+                raise RuntimeError(f"worker {name} wrote a non-JSON first line (its stderr is shown above): {raw!r}")
+            if not Path(os.path.realpath(self.ready["ctx_file"])).is_relative_to(os.path.realpath(src)):
+                raise RuntimeError(f"worker {name} imported ctx from {self.ready['ctx_file']}, not under {src}")
+        except BaseException:
+            kill_group(self.p)   # the caller never gets this Arm, so its finally cannot close it
+            raise
 
     def _readline(self, step: str) -> str:
         r, _, _ = select.select([self.p.stdout], [], [], CALL_TIMEOUT_S)
@@ -468,7 +474,11 @@ class Arm:
             self.p.stdin.flush()
         except OSError as exc:
             raise RuntimeError(f"worker {self.name} is gone ({exc}) before: {step}")
-        r = json.loads(self._readline(step))
+        raw = self._readline(step)
+        try:
+            r = json.loads(raw)
+        except ValueError:
+            raise RuntimeError(f"worker {self.name} wrote a non-JSON line during {step}: {raw[:400]!r}")
         if "error" in r:
             raise RuntimeError(f"worker {self.name} failed on {cmd}:\n{r['error']}")
         return r

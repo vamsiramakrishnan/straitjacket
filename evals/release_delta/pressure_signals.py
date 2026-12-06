@@ -128,7 +128,16 @@ def run_group(cmd, step: str, timeout: float, *, input=None, cwd=None, env=None)
         out, err = p.communicate(input=input, timeout=timeout)
     except subprocess.TimeoutExpired:
         kill()
-        p.communicate()
+        try:  # bounded: a setsid'd grandchild may still hold the pipes open
+            p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            for fh in (p.stdout, p.stderr):
+                if fh:
+                    fh.close()
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
         raise SystemExit(f"timeout after {timeout}s in step: {step}") from None
     except BaseException:
         kill()

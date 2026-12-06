@@ -77,32 +77,49 @@ ARM_TIMEOUT_S = 900
 SUB_TIMEOUT_S = 120
 
 
-def run_group(cmd, cwd, env, timeout, step, check=False):
-    """subprocess.run in its own session; on timeout kill the whole process group."""
+def run_group(cmd, cwd, env, timeout, step, check=False, new_session=True):
+    """subprocess.run with a timeout that kills what the step started.
+
+    new_session=True (the parent's arm workers and probes): the child leads its own
+    process group and the whole group is killed on timeout, failure or exit.
+    new_session=False (the worker's own git and ctx gain calls): the child stays in
+    the arm worker's group, so the parent's kill of that group on ARM_TIMEOUT_S or
+    on an interrupt reaches it too; on timeout only the child itself is killed.
+    """
     if not cmd or cmd[0] is None:
         raise SystemExit(f"{step}: executable not found")
     cmd = [str(c) for c in cmd]
     proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, start_new_session=True)
+                            text=True, start_new_session=new_session)
+
+    def kill():
+        try:
+            if new_session:
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except (ProcessLookupError, PermissionError):
+            pass
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        proc.communicate()
-        raise SystemExit(f"{step}: timed out after {timeout}s (process group killed)")
+        kill()
+        try:  # bounded: a setsid'd grandchild may still hold the pipes open
+            proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            for fh in (proc.stdout, proc.stderr):
+                if fh:
+                    fh.close()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        raise SystemExit(f"{step}: timed out after {timeout}s (process killed)")
     except BaseException:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        kill()
         raise
-    try:  # reap any grandchildren left behind by a normal exit
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
+    if new_session:
+        kill()  # reap any grandchildren left behind by a normal exit
     if check and proc.returncode != 0:
         raise SystemExit(f"{step}: exit {proc.returncode}\n{err[-1500:]}")
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
@@ -226,7 +243,8 @@ def worker(src, out_path, work_dir):
     gain_tokens = saved_bytes // 4  # ctx's own ~4 B/tok heuristic
 
     def run(cmd, cwd, env, check=False):
-        return run_group(cmd, cwd, env, SUB_TIMEOUT_S, f"worker step {' '.join(map(str, cmd[:4]))}", check=check)
+        return run_group(cmd, cwd, env, SUB_TIMEOUT_S, f"worker step {' '.join(map(str, cmd[:4]))}",
+                         check=check, new_session=False)
 
     def surf_gain(model):
         ws = tmp / f"ws-{model}"
@@ -363,6 +381,9 @@ def run_arm(arm, src, out_dir):
             data = json.load(fh)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    for model, g in data["gain"].items():
+        if "error" in g:
+            raise SystemExit(f"{arm}: ctx gain failed for {model}:\n{g['error']}")
     # the worker already verified (absolute paths, in memory) that ctx and every gain
     # subprocess imported from this arm's src; the raw file holds src-relative paths.
     for label, f in [("ctx_file", data["ctx_file"])] + [("gain ctx_file", g.get("ctx_file", "")) for g in data["gain"].values()]:

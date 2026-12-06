@@ -28,8 +28,8 @@ Real code driven per tree
     The tree's own CLI (``python -m ctx run/job``), its detached supervisor,
     and ``ctx.jobs.job_status`` / ``ctx.jobs.finalize_job`` via ctx.store and
     ctx.workspace.  PYTHONPATH is the arm's --src; each arm's ctx.__file__ is
-    checked (``python -P -c 'import ctx'`` in round 0 and in every worker) to
-    lie under that --src.  The parent process is stdlib-only, never imports
+    checked (``python -P -c 'import ctx'`` once per arm before the rounds,
+    and in every worker and sample) to lie under that --src.  The parent process is stdlib-only, never imports
     ctx, and runs one arm at a time (no parallelism), alternating the order
     every round (base,head / head,base) with discarded warm-up rounds.
 
@@ -56,8 +56,8 @@ How to run
     launches the runner is the one that runs ctx.  Linux only (it reads /proc
     for the load average and for the leftover-process sweep).
     Defaults: 40 timed rounds, 3 warm-up rounds, 20 worker reps, 4 cells x 2
-    arms.  Each 100 MiB sample writes up to ~130 MiB of temp spool, so run it
-    on an otherwise idle machine.  Output: <out-dir>/timing_jobs/raw.json and
+    arms.  The 100 MiB cell writes at least that much temp spool per sample,
+    so run it on an otherwise idle machine with the disk space to spare.  Output: <out-dir>/timing_jobs/raw.json and
     summary.json.  Measured on a 4-core VM: a smoke run (--samples 4
     --warmup 1, all four cells) took 106 s; the default full run has not
     been timed on this edit.
@@ -423,7 +423,8 @@ def one_sample(arm: str, src: str, cell: str, root: Path, wreps: int) -> dict:
         rec["has_checkpointed_spool"] = w["has_checkpointed_spool"]
         rec["job_status_ns_median"] = statistics.median(w["job_status_ns"])
         rec["finalize_cached_ns_median"] = statistics.median(w["finalize_cached_ns"])
-        # count-only check (no signal): a finished job must have no live process
+        # recorded, not gated: the supervisor may still be exiting just after
+        # wait returns. kill_leftovers below removes whatever is left either way.
         rec["leftover_before_kill"] = find_leftovers(token, str(sdir))
     finally:
         rec["leftover_killed"] = kill_leftovers(token, str(sdir))
@@ -518,6 +519,8 @@ def print_table(rows: list[dict]) -> None:
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "--worker":
         return worker_main(sys.argv[2:])
+    if sys.platform != "linux" or not os.path.isdir("/proc"):
+        raise SystemExit("timing_jobs.py needs Linux: it reads /proc to find and kill leftover job processes")
     ap = argparse.ArgumentParser(description="Release-delta timing eval: background-job capture, base vs head tree.")
     ap.add_argument("--base-src", required=True, help="BASE tree's src directory (contains ctx/)")
     ap.add_argument("--head-src", required=True, help="HEAD tree's src directory (contains ctx/)")
@@ -649,12 +652,13 @@ def main() -> int:
         "inputs": inputs,
         "checks": checks,
     }
+    # raw.json may hold machine paths; write it first so a leak below keeps the samples
+    (out_dir / "raw.json").write_text(json.dumps(
+        {"environment": environment, "loadlog": loadlog, "samples": samples}, indent=1))
     text = json.dumps(summary, indent=1)
     for leak in (srcs["base"], srcs["head"], str(root)):
         if leak in text:
             raise RuntimeError(f"summary.json would contain a machine path ({leak})")
-    (out_dir / "raw.json").write_text(json.dumps(
-        {"environment": environment, "loadlog": loadlog, "samples": samples}, indent=1))
     (out_dir / "summary.json").write_text(text)
     print_table(rows)
     print(f"\nctx_files: {ctx_files}  versions: {ctx_versions}")

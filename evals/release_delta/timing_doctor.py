@@ -24,8 +24,10 @@ How to run (from the repo root)
     python evals/release_delta/timing_doctor.py \\
         --base-src ../sj-v1.2.2/src --head-src ../sj-v1.3.0/src \\
         --out-dir <dir> [--samples 40]
-    Launch it with a Python 3.11+ that has ctx's dependencies installed: the
-    arms reuse sys.executable. Linux-only where it relies on /proc (leftover
+    Launch it with a Python 3.11+ that has ctx's dependencies installed in its
+    own site-packages (a virtualenv): the arms reuse sys.executable, but drop
+    PYTHON* variables and get a fresh HOME, so packages reachable only through
+    PYTHONPATH or a pip --user install are not visible to them. Linux-only where it relies on /proc (leftover
     process cleanup by environment token, load average). Run it alone on an
     idle machine: it waits (at most 3 minutes) for the 1-minute load average
     to drop to 1.5, then runs everything sequentially.
@@ -425,7 +427,21 @@ def main() -> int:
                 {"src_arm": arm, "ctx_file": ctx_files[arm], "ctx_version": ctx_versions[arm],
                  "samples_ms": {c: samples[(arm, c)] for c in cells}}, indent=1))
         (out_dir / "order.json").write_text(json.dumps(order))
-        (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+        # doctor detail strings can name machine paths (e.g. the 'ctx on PATH' row);
+        # replace the known ones with placeholders, longest first, then refuse any left.
+        subs = {str(root): "<tmp>", os.path.realpath(str(root)): "<tmp>",
+                srcs["base"]: "<base-src>", srcs["head"]: "<head-src>",
+                os.path.realpath(srcs["base"]): "<base-src>", os.path.realpath(srcs["head"]): "<head-src>",
+                os.path.dirname(os.path.abspath(sys.executable)): "<python-bin>",
+                sys.prefix: "<python-prefix>", os.path.expanduser("~"): "<home>"}
+        text = json.dumps(summary, indent=2)
+        for path in sorted((k for k in subs if k and k != "/"), key=len, reverse=True):
+            text = text.replace(path, subs[path])
+        leftovers = [k for k in ("/tmp/", "/home/", "/root/", "/Users/", "/private/") if k in text]
+        if leftovers:
+            raise RuntimeError(f"summary.json would still contain machine paths ({leftovers}); "
+                               f"raw files are in {out_dir}")
+        (out_dir / "summary.json").write_text(text)
 
         hdr = ["name", "base_med", "base_p90", "head_med", "head_p90", "delta_ms", "delta_pct", "floor", "paired", "slower_frac", "verdict", "n"]
         table = [hdr] + [[r["name"], r["base_median"], r["base_p90"], r["head_median"], r["head_p90"],
