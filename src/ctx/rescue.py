@@ -59,6 +59,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ctx._atomic import atomic_write as _atomic_write_shared, fsync_dir as _fsync_dir_shared
 from ctx.sessiondir import LEDGER_DIR_NAME
 from ctx.textutil import (
     PRIVATE_KEY_LINE,
@@ -1333,18 +1334,7 @@ def _tighten_elided_dir(elided_dir: Path, stats: dict[str, int] | None) -> None:
 def _fsync_dir(directory: Path) -> None:
     """Best-effort fsync of a directory so a just-renamed entry survives power
     loss. POSIX only; failures are ignored (the data fsync already happened)."""
-    if os.name != "posix":
-        return
-    try:
-        fd = os.open(directory, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
+    _fsync_dir_shared(directory)
 
 
 _BLOB_TMP_RE = re.compile(r"\.[0-9a-f]{64}\.\d+\.\d+(?:\.\d+)?\.tmp")
@@ -1958,18 +1948,7 @@ class RescueState:
 
     def _write_atomic(self, path: Path, data: bytes) -> None:
         tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-        try:
-            with open(tmp, "wb") as fh:
-                fh.write(data)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
+        _atomic_write_shared(path, data, temp_path=tmp, fsync_directory=False)
 
     def _save(self) -> None:
         if self.observe_only:

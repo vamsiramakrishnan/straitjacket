@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from ctx._atomic import atomic_write
 from ctx.post_edit_diagnostics import (
     Diagnostic,
     DiagnosticBaseline,
@@ -181,16 +182,7 @@ def _snapshot_from_json(doc: Any) -> DiagnosticSnapshot | None:
 
 
 def _atomic_write_bytes(path: Path, data: bytes, *, prefix: str = ".edit-delta-") -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=prefix, dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        os.chmod(tmp_path, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-        os.replace(tmp_path, path)
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    atomic_write(path, data, prefix=prefix, mode=0o600)
 
 
 def _baseline_index_path(workspace_root: Path, session_id: str) -> Path:

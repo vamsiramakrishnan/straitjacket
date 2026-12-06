@@ -74,7 +74,7 @@ No behavioural signal may weaken anything here.
 |---|---|
 | `execution.py` | Birth-time capture runner; output spools to disk and is content-addressed before the model sees it (SPEC §6.2, §7). |
 | `sdk.py`, `toolresult.py`, `tooltelemetry.py` | Provider-independent async tool session, typed command results, serialized-size-aware delivery and operational observations. Shares execution, retrieval, resolver and capsule mechanisms. |
-| `store.py` | The content-addressed artifact store and quota enforcement (SPEC §12). |
+| `store.py`, `_atomic.py` | The content-addressed artifact store, quota enforcement (SPEC §12), and the shared stdlib-only leaf atomic-write helper (temp file, file fsync, `os.replace`, directory fsync). |
 | `intake.py` | `ctx intake`: store pasted text, a file, stdin or the clipboard once and return a bounded digest and a handle (`ctx.intake/v1`); binary goes to the store as a leased blob. |
 | `media.py` | `ctx view`: probe, overview, crop, frames, contact sheet, scene changes and subtitles for images and video, with Pillow and ffmpeg optional and ffmpeg pinned to an allow-list. |
 | `jobs.py` | Long-runner backgrounding: `ctx run --bg`, `ctx job(s)`. |
