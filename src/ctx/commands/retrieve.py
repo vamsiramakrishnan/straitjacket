@@ -101,7 +101,7 @@ def cmd_stats(ws, ns) -> int:
         from ctx.scorecard import compute_scorecard, render_scorecard
         from ctx.sessiondir import session_reads_path
 
-        sc = compute_scorecard(session_reads_path(ws.root, PROXY_SUBDIR))
+        sc = compute_scorecard(session_reads_path(ws.root, PROXY_SUBDIR), ws.root)
         if sc is not None:
             print(render_scorecard(sc))
             return 0

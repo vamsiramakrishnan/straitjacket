@@ -365,7 +365,7 @@ def _emit_scorecard(workspace_root: Path) -> None:
             summary_line,
         )
 
-        sc = compute_scorecard(session_reads_path(workspace_root, PROXY_SUBDIR))
+        sc = compute_scorecard(session_reads_path(workspace_root, PROXY_SUBDIR), workspace_root)
         if sc is None:
             return
         attach_deliverable(sc, workspace_root)

@@ -30,13 +30,17 @@ Two rules keep it honest and host-neutral:
 Long-context rate cards (a higher rate above some prompt size, e.g. Haiku 5.5
 above 100K tokens) are data too: a row may carry a ``long_context`` object. The
 card is chosen by the prompt size of ONE request (input + cache creation +
-cache read tokens), so it is applied only where per-request usage exists:
+cache read tokens), so it is exact only where per-request usage exists:
 :func:`cost_usd_request` / :meth:`Price.cost_usd_request`, used by the
-scorecard on the proxy's ``wire.jsonl`` rows. Aggregate usage (session totals,
-host result envelopes, status-line payloads) carries no per-request prompt
-size, so :func:`cost_usd` always uses the base rates there and never guesses;
-those sites surface :meth:`Price.long_context_caveat` as a named
-``pricing_caveats`` entry instead.
+scorecard (``ctx stats --session``) on the proxy's ``wire.jsonl`` rows.
+Aggregate usage (session totals, host result envelopes, status-line payloads)
+carries no per-request prompt size. With a request count,
+:meth:`Price.cost_usd_aggregate` estimates the long-card share by assuming the
+prompts grew evenly from about zero to twice the mean, and its caveat bounds
+the error; without one, it and :func:`cost_usd` use the base rates, and
+:meth:`Price.long_context_caveat` says the figure may be low and by how much
+at most. Either way the caveat is surfaced as a named ``pricing_caveats``
+entry.
 
 Overridable per repo: a ``.ctx-prices.json`` at the workspace root, on the
 same schema, replaces or extends rows — published prices go stale, and a
@@ -163,39 +167,61 @@ class Price:
         """``(cost, caveat)`` for AGGREGATE usage over ``requests`` requests.
 
         Without a ``long_context`` card this is :meth:`cost_usd` and no caveat.
-        With one, per-request prompt sizes are unknown, so the card is chosen
-        by the MEAN prompt per request (input + cache write + cache read,
-        divided by ``requests``): above the threshold the long card prices the
-        whole aggregate, otherwise the base card does. That is an estimate
-        either way, and the caveat says so. With ``requests`` unknown (0) the
-        base card is used and the caveat says the figure may be low, and by
-        how much at most. Per-request usage (the scorecard) is exact."""
+        With one, per-request prompt sizes are unknown, so the long-card share
+        is estimated by assuming the prompts grew evenly (linearly) from about
+        zero to twice the mean prompt per request, the way a session's prompt
+        grows with its transcript. The caveat says so and bounds the error:
+        each token costs between its base and long rate either way, so the
+        exact figure is within the rate ratio of the estimate, in either
+        direction. With ``requests`` unknown (0) the base card is used and the
+        caveat says the figure may be low, and by how much at most.
+        Per-request usage (the scorecard, ``ctx stats --session``) is exact."""
         kw = dict(
             input_tokens=input_tokens, cache_read_tokens=cache_read_tokens,
             cache_write_tokens=cache_write_tokens, output_tokens=output_tokens,
         )
         lc = self.long_context
-        if lc is None:
+        if lc is None or requests <= 0:
             return self.cost_usd(**kw), self.long_context_caveat()
-        if requests <= 0:
-            ratio = self.long_context_ratio()
-            return self.cost_usd(**kw), (
-                f"{self.match}: long-context rate card not applied to aggregate usage "
-                f"(request count unknown): may be up to {ratio:g}x low"
-            )
-        mean_prompt = (input_tokens + cache_read_tokens + cache_write_tokens) / requests
-        caveat = (
-            f"{self.match}: long-context rate card chosen for aggregate usage by the "
-            f"mean prompt per request (an estimate; ctx scorecard is exact)"
+        # Prompts p spread evenly over [0, 2 * mean]. With T the threshold and
+        # b = T / (2 * mean) clipped to [0, 1], the share of REQUESTS above T is
+        # 1 - b, and the share of prompt TOKENS above T (the integral of p
+        # from T to 2 * mean over the integral from 0) is 1 - b**2. Prompt
+        # tokens take the token share; output tokens are billed on the card of
+        # the request that produced them, so they take the request share. A
+        # continuous estimate: one request more or less cannot move the whole
+        # aggregate between cards, which a choice by the mean alone did (up to
+        # the rate ratio high or low).
+        prompt = input_tokens + cache_read_tokens + cache_write_tokens
+        top = 2 * prompt / requests
+        # Clipped at 0 too: a repo card with a negative threshold must not
+        # push a share outside [0, 1].
+        below = min(1.0, max(0.0, lc.above_prompt_tokens / top)) if top > 0 else 1.0
+        token_share = 1 - below * below
+        request_share = 1 - below
+        prompt_base = (
+            input_tokens * self.input
+            + cache_read_tokens * self.cache_read
+            + cache_write_tokens * self.cache_write
         )
-        if mean_prompt <= lc.above_prompt_tokens:
-            return self.cost_usd(**kw), caveat
-        return (
+        prompt_long = (
             input_tokens * lc.input
             + cache_read_tokens * lc.cache_read
             + cache_write_tokens * lc.cache_write
-            + output_tokens * lc.output
-        ) / 1_000_000, caveat
+        )
+        cost = (
+            (1 - token_share) * prompt_base
+            + token_share * prompt_long
+            + output_tokens * ((1 - request_share) * self.output + request_share * lc.output)
+        ) / 1_000_000
+        # No request count in the text: one caveat per model, however many
+        # attempts a usage summary folds together.
+        return cost, (
+            f"{self.match}: long-context rate card estimated for aggregate usage, "
+            f"assuming prompts grew evenly across requests: the exact figure can be "
+            f"up to {self.long_context_ratio():g}x higher or lower "
+            f"(per-request figures, ctx stats --session, are exact)"
+        )
 
     def long_context_ratio(self) -> float:
         """The largest long-card / base-card rate ratio (1.0 without a card)."""
@@ -210,12 +236,20 @@ class Price:
 
     def long_context_caveat(self) -> str:
         """Named caveat for a site that prices AGGREGATE usage at this row's
-        base rates although the row has a long-context card; "" otherwise."""
+        base rates although the row has a long-context card (no request count
+        to estimate the long-card share from); "" otherwise. Each token costs
+        at least its base rate, so the figure can only be low, by at most the
+        rate ratio. The one wording for :meth:`cost_usd_aggregate` without a
+        request count and for ``ctx gain``."""
         if self.long_context_malformed:
             return f"{self.match}: malformed long_context card ignored, base rates used"
         if self.long_context is None:
             return ""
-        return f"{self.match}: long-context rate card not applied to aggregate usage"
+        return (
+            f"{self.match}: long-context rate card not applied (request count unknown), "
+            f"aggregate usage rated at base rates: may be up to "
+            f"{self.long_context_ratio():g}x low"
+        )
 
 
 def _long_context_from_row(row: dict[str, Any]) -> LongContext | None:
@@ -266,6 +300,13 @@ def _read_json(path: Path) -> dict[str, Any] | None:
         return None
 
 
+class _RepoRow(dict):
+    """A row from the repo's ``.ctx-prices.json``. The type is the marker, not
+    a key, so dumping the table as JSON shows exactly the rows the user wrote.
+    :func:`price_match` trusts these rows as written: a repo that prices a
+    family (``claude``, ``deepseek``) has priced every version of it."""
+
+
 def load_table(workspace_root: Path | str | None = None) -> dict[str, Any]:
     """Shipped table, then repo override merged on top. The override's rows
     are tried *before* the shipped rows (repo wins), and an override
@@ -277,7 +318,11 @@ def load_table(workspace_root: Path | str | None = None) -> dict[str, Any]:
     if workspace_root is not None:
         override = _read_json(Path(workspace_root) / _REPO_OVERRIDE)
         if override:
-            models = list(override.get("models") or []) + models
+            # A row that is not an object cannot be priced; dropping it here
+            # keeps price_match from failing on it.
+            raw = override.get("models")
+            rows = raw if isinstance(raw, list) else []
+            models = [_RepoRow(r) for r in rows if isinstance(r, dict)] + models
             if isinstance(override.get("fallback"), dict):
                 fallback = dict(override["fallback"])
 
@@ -328,15 +373,18 @@ def price_match(
 
     - the model fell through to the vendor-neutral fallback; or
     - a versioned id (one with a digit, such as a future ``claude-opus-6``)
-      matched only a generic, unversioned family row (``opus``, ``gpt``). That
-      row's price is returned, but it is an old list price for some other
-      version, not this one's."""
+      matched only a generic, unversioned SHIPPED family row (``opus``,
+      ``gpt``). That row's price is returned, but it is an old list price for
+      some other version, not this one's. A family row from the repo's
+      ``.ctx-prices.json`` is the user's own price for that family, so it
+      counts as matched."""
     tbl = table if table is not None else load_table(workspace_root)
     if (model or "").strip():
         for row in tbl.get("models") or []:
             match = str(row.get("match", ""))
             if _token_matches(match, model):
-                return _price_from_row(row), not _is_generic_guess(match, model)
+                guess = not isinstance(row, _RepoRow) and _is_generic_guess(match, model)
+                return _price_from_row(row), not guess
     return _price_from_row(tbl.get("fallback") or _EMBEDDED_FALLBACK), False
 
 
@@ -380,7 +428,10 @@ def cost_usd_request(
 ) -> float:
     """Dollar cost of ONE request's usage for ``model``, applying the row's
     long-context card when the request's prompt is above its threshold. Use
-    only with per-request usage; aggregates go through :func:`cost_usd`."""
+    only with per-request usage. Aggregates go through
+    :meth:`Price.cost_usd_aggregate` (an even-growth estimate of the long-card
+    share given a request count, base rates without one) or :func:`cost_usd`
+    (base rates)."""
     p = price_for(model, table=table, workspace_root=workspace_root)
     return p.cost_usd_request(
         input_tokens=int(usage.get("input", 0) or 0),

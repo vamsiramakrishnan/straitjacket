@@ -320,7 +320,10 @@ def test_aggregate_cost_never_applies_the_long_card():
         (5_000_000 * 0.10 + 100_000 * 0.50) / 1e6
     )
     caveat = pricing.price_for("claude-haiku-5-5").long_context_caveat()
-    assert caveat == "claude-haiku-5-5: long-context rate card not applied to aggregate usage"
+    assert caveat == (
+        "claude-haiku-5-5: long-context rate card not applied (request count unknown), "
+        "aggregate usage rated at base rates: may be up to 5x low"
+    )
     assert pricing.price_for("claude-sonnet-5-5").long_context_caveat() == ""
 
 

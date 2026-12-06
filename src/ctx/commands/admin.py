@@ -365,11 +365,15 @@ def _summarize_gain_events(
 
 def _gain_pricing_notes(model: str | None, workspace_root) -> tuple[list[str], list[str]]:
     """(unpriced_models, pricing_caveats) for the model ``ctx gain`` rates its
-    savings at. A model that fell through to the fallback row is named, not
-    silently priced at a guess; a model whose row has a long-context card is
-    named too, because savings are rated on aggregate bytes with no
-    per-request prompt size. No recorded model -> nothing to name (the text
-    output already says the rate is an assumption)."""
+    savings at. A model priced at a guess is named, not silently priced: one
+    that fell through to the fallback row, or a versioned id that matched only
+    a generic shipped family row (``opus`` for ``claude-opus-6``). A model
+    whose row has a long-context card gets a caveat too: savings are rated on
+    aggregate bytes with no request count, so they use base rates, and the
+    caveat says how low that can read (:meth:`Price.long_context_caveat`, the
+    wording aggregate usage without a request count shares). No recorded
+    model -> nothing to name (the text output already says the rate is an
+    assumption)."""
     if not model:
         return [], []
     from ctx import pricing

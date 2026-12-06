@@ -43,8 +43,8 @@ class ActualUsage:
     # to say about its price row. False means the figure is a guess: the model
     # fell through to the vendor-neutral fallback row, or a versioned id only
     # matched a generic family row. ``pricing_caveat`` names how a long-context
-    # rate card was handled on these aggregate counts (estimated from the mean
-    # prompt per turn, or not applied when the turn count is unknown).
+    # rate card was handled on these aggregate counts (estimated from the API
+    # request count, or not applied when that count is unknown).
     model: str = ""
     price_matched: bool | None = None
     pricing_caveat: str = ""
@@ -101,7 +101,12 @@ def _priced(
     output_tokens: int = 0,
     reported_cost: float | None = None,
     turns: int = 0,
+    requests: int = 0,
 ) -> ActualUsage | None:
+    """``requests`` is the number of API requests the totals span, when the
+    host reports it (0 = unknown). It is not ``turns``: a Codex turn is one
+    user turn and spans many requests, so a count of turns would overstate the
+    mean prompt per request."""
     tokens = {
         "input": max(0, input_tokens),
         "cache_read": max(0, cache_read_tokens),
@@ -122,9 +127,9 @@ def _priced(
             turns=max(0, int(turns)),
         )
     # These are session totals, not per-request usage, so a model's long-context
-    # rate card can only be estimated, from the mean prompt per turn; the
-    # caveat on the record says so (and says how far off it can be when the
-    # turn count is unknown).
+    # rate card can only be estimated, from the API request count, assuming
+    # the prompts grew evenly; the caveat on the record says so and bounds the
+    # error (base rates, and how low they can be, when the count is unknown).
     table = pricing.load_table(workspace_root)
     price, matched = pricing.price_match(model, table=table)
     cost, caveat = price.cost_usd_aggregate(
@@ -132,7 +137,7 @@ def _priced(
         cache_read_tokens=tokens["cache_read"],
         cache_write_tokens=tokens["cache_write"],
         output_tokens=tokens["output"],
-        requests=max(0, int(turns)),
+        requests=max(0, int(requests)),
     )
     return ActualUsage(
         input_tokens=tokens["input"],
@@ -197,6 +202,9 @@ def parse_claude_json(
         output_tokens=_number(usage.get("output_tokens")),
         reported_cost=_money(doc.get("total_cost_usd")),
         turns=_number(doc.get("num_turns")),
+        # Claude Code's num_turns counts the agent loop's model turns, about
+        # one API request each, so it stands in for the request count.
+        requests=_number(doc.get("num_turns")),
     )
     result = doc.get("result")
     if not isinstance(result, str):
@@ -263,6 +271,8 @@ def parse_codex_jsonl(
             cache_write_tokens=totals["cache_write"],
             output_tokens=totals["output"],
             turns=turns,
+            # No request count: each turn.completed closes a user turn of
+            # many API requests, and Codex reports no per-request count.
         )
     return (messages[-1] if messages else stdout), measured
 
