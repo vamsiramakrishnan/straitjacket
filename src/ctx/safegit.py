@@ -141,13 +141,22 @@ _MAX_INCLUDE_DEPTH = 10
 #: A hook value holding any of these is run by git through the shell
 #: (run-command.c), so it is never passed on.
 _SHELL_META = frozenset("|&;<>()$`\\\"' \t\n*?[#~=%")
-_SECTION = re.compile(r'^\[\s*([A-Za-z0-9.-]+)\s*("(?:[^"\\]|\\.)*"\s*)?\]\s*(.*)$')
+#: One section header and the blanks after it, matched at a position: a line
+#: holding several headers is walked once, not rescanned after each one.
+_SECTION = re.compile(r'\[\s*([A-Za-z0-9.-]+)\s*("(?:[^"\\]|\\.)*"\s*)?\]\s*')
+#: git reads any number of headers on one line; a real config has one or two.
+#: Past this many the file is a hostile one and the setting is unknown.
+_MAX_LINE_HEADERS = 100
+#: The start of a value up to its first escape, quote or comment character.
+_PLAIN_VALUE = re.compile(r'[^\\"#;]*')
 _GIT_TRUE = frozenset({"true", "yes", "on"})
 _GIT_FALSE = frozenset({"false", "no", "off", ""})
 _GIT_INT = re.compile(r"([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)([kKmMgG]?)")
 _INT_UNITS = {"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
 _ESCAPES = {"n": "\n", "t": "\t", "b": "\b", "\\": "\\", '"': '"'}
 _WANTED = frozenset({"core.fsmonitor", "extensions.worktreeconfig"})
+#: Sections whose keys are read; ``include`` for ``include.path``.
+_READ_SECTIONS = frozenset(k.partition(".")[0] for k in _WANTED) | {"include"}
 
 
 class _Unsure(Exception):
@@ -325,21 +334,38 @@ def _config_entries(
                 take(key, "".join(buf))
             continue
         line = raw.strip(" \t\r")
-        while line.startswith("["):  # git allows several headers on one line
-            m = _SECTION.match(line)
+        pos = headers = 0
+        while line.startswith("[", pos):  # git allows several headers on one line
+            headers += 1
+            if headers > _MAX_LINE_HEADERS:
+                raise _Unsure("too many section headers on one line")
+            m = _SECTION.match(line, pos)
             if m is None:
                 raise _Unsure("config section header not understood")
             head, sub = m.group(1).lower(), m.group(2)
             if head.split(".")[0] in ("include", "includeif") and not (trusted and head == "include" and sub is None):
                 raise _Unsure("conditional or repository config include")
             section = "" if sub is not None else head
-            line = m.group(3).strip(" \t\r")
+            pos = m.end()
+        line = line[pos:]
         if not line or line[0] in "#;":
+            continue
+        if section not in _READ_SECTIONS and "\\" not in line and '"' not in line:
+            # Most lines of a large config ([branch], [remote]) end here: the
+            # key is not read, and with no escape or quote its value can
+            # neither continue on the next line nor make git refuse the file.
             continue
         name, sep, rest = line.partition("=")
         key = section + "." + name.strip(" \t").lower()
         if not sep:
             take(key, None)
+            continue
+        plain = _PLAIN_VALUE.match(rest).end()
+        if plain == len(rest) or rest[plain] in "#;":
+            # No escape or quote before the end or a comment: git's value is
+            # that text with its blanks stripped, and it does not continue.
+            # Nearly every value is like this; the character scan is slow.
+            take(key, rest[:plain].strip(" \t\r"))
             continue
         buf = []
         quoted, more = _scan_value(rest, buf, False)
@@ -453,7 +479,8 @@ def fsmonitor_setting(root: str | os.PathLike[str] | None, exe: str | None = Non
     git dir or common dir another user owns, any ``[includeIf]`` in a file
     read, any include in the repository's config, a file that is not a
     regular file of at most 1 MiB (an absent file and ``os.devnull`` read as
-    empty), and any error. Never raises."""
+    empty), a line with more than ``_MAX_LINE_HEADERS`` section headers, and
+    any error. Never raises."""
     if root is None:
         return "false"
     try:

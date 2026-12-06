@@ -519,18 +519,25 @@ def test_hardening_check_still_fails_for_real_problems(tmp_path, monkeypatch):
 
 
 # ----------------------------------------------- (c) fsmonitor kept when safe
+_REAL_GIT_VERSION = safegit._git_version
+
+
 @pytest.fixture
 def git_config_isolated(tmp_path, monkeypatch) -> Path:
     """Every fsmonitor test reads only the config files it writes; otherwise
     the machine's own system, global or XDG file would decide the result.
     System and global are os.devnull until a test points them at a file,
-    XDG_CONFIG_HOME is unset and HOME is an empty directory (returned)."""
+    XDG_CONFIG_HOME is unset and HOME is an empty directory (returned).
+    The git version is pinned to 2.43, so a boolean true gives ``true`` on
+    any installed git: these tests are about reading the config, and the
+    version gate has its own test with shims of each version."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(safegit, "_git_version", lambda exe: (2, 43))
     return home
 
 
@@ -581,6 +588,8 @@ def _git_bool_value(root: Path) -> str:
 ])
 def test_fsmonitor_setting_keeps_only_what_cannot_run_a_repo_program(tmp_path, monkeypatch, git_config_isolated,
                                                                      local, global_value, want):
+    if sys.platform == "win32" and want not in ("true", "false"):
+        pytest.skip("POSIX program path")  # on Windows no program is kept: false, the safe side
     root = _repo_with(tmp_path, local, global_value, monkeypatch)
     values = [v for v in (global_value, local) if v is not None]
     if values and all(safegit._git_bool(v) is not None for v in values):  # git's --type=bool needs all to parse
@@ -634,6 +643,7 @@ def test_empty_fsmonitor_value_turns_a_repo_hook_off_on_the_installed_git(tmp_pa
 def test_builtin_daemon_only_for_git_that_has_it(tmp_path, monkeypatch, git_config_isolated, version, want):
     if sys.platform == "win32":
         pytest.skip("shell shim")
+    monkeypatch.setattr(safegit, "_git_version", _REAL_GIT_VERSION)  # the real gate, asking the shim
     shim = str(_shim(tmp_path, f"echo '{version}'\n"))
     root = _repo_with(tmp_path, None, "true", monkeypatch)
     assert safegit.fsmonitor_setting(root, exe=shim) == want
@@ -800,6 +810,8 @@ def test_trusted_relative_program_cannot_run_the_repositorys_file(tmp_path, monk
 
 def test_trusted_program_must_be_absolute_shell_free_and_outside_the_repo(tmp_path, monkeypatch,
                                                                          git_config_isolated):
+    if sys.platform == "win32":
+        pytest.skip("POSIX program paths")
     home = git_config_isolated
     root = _repo_with(tmp_path, None, None, monkeypatch)
     gcfg = tmp_path / "global.gitconfig"
@@ -823,6 +835,8 @@ def test_trusted_program_must_be_absolute_shell_free_and_outside_the_repo(tmp_pa
 
 
 def test_trusted_config_file_inside_the_repository_is_ignored(tmp_path, monkeypatch, git_config_isolated):
+    if sys.platform == "win32":
+        pytest.skip("POSIX program path and HOME")
     home = git_config_isolated
     root = _repo_with(tmp_path, None, None, monkeypatch)
     monkeypatch.delenv("GIT_CONFIG_GLOBAL")
@@ -907,6 +921,8 @@ def test_utf8_bom_is_skipped_in_trusted_and_repository_config(tmp_path, monkeypa
 
 
 def test_config_value_syntax_is_read_as_git_reads_it(tmp_path, monkeypatch, git_config_isolated):
+    if sys.platform == "win32":
+        pytest.skip("POSIX program paths")  # test_config_values_read_as_git_reads_them has none
     root = _repo_with(tmp_path, None, None, monkeypatch)
     gcfg = tmp_path / "global.gitconfig"
     for text, git_value, want in [
@@ -921,3 +937,66 @@ def test_config_value_syntax_is_read_as_git_reads_it(tmp_path, monkeypatch, git_
         gcfg.write_text(text, encoding="utf-8")
         assert _plain(root, "config", "core.fsmonitor").stdout.decode().strip() == git_value, text  # git agrees
         assert safegit.fsmonitor_setting(root) == want, text
+
+
+@pytest.mark.parametrize("text,want", [
+    # no escape or quote before the end or a comment: cut there and stripped, without the character scan
+    ("[core]\n\tfsmonitor = plain\n", ["plain"]),
+    ("[core]\n\tfsmonitor =   inner  blanks  kept \t\n", ["inner  blanks  kept"]),
+    ("[core]\n\tfsmonitor = \fform feeds kept\f\v \n", ["\fform feeds kept\f\v"]),  # git strips only " \t\r"
+    ("[core]\n\tfsmonitor = cut # comment\n\tfsmonitor = cut;comment\n", ["cut", "cut"]),
+    ('[core]\n\tfsmonitor = cut # a comment holding " and \\\n', ["cut"]),  # no quote, no continuation
+    # a quote or an escape first: the character scan
+    ('[core]\n\tfsmonitor = "q # not a comment"\n', ["q # not a comment"]),
+    ('[core]\n\tfsmonitor = "q ; nor this" ; this is\n', ["q ; nor this"]),
+    ('[core]\n\tfsmonitor = a "#" b\n', ["a # b"]),
+    ('[core]\n\tfsmonitor = a \\"escaped\\" b\n', ['a "escaped" b']),
+    ('[core]\n\tfsmonitor = \\"#x\n', ['"']),
+    ("[core]\n\tfsmonitor = back\\\\slash\\tTab\n", ["back\\slash\tTab"]),
+    # a trailing backslash continues the value, inside quotes too
+    ("[core]\n\tfsmonitor = one \\\n  two\n", ["one   two"]),
+    ('[core]\n\tfsmonitor = "open \\\n # still quoted"\n', ["open  # still quoted"]),
+    ("[core]\n\tfsmonitor = x\\\n[core] not a header\n", ["x[core] not a header"]),
+    # keys of other sections are skipped only when no escape or quote can continue the value or make git
+    # refuse the file
+    ('[alias]\n\tx = "a \\\n[core] fsmonitor = true"\n', []),
+    ('[alias]\n\tx = a # " in a comment\n[core]\n\tfsmonitor = yes\n', ["yes"]),
+    ('[branch "b"] merge = refs/heads/b\n[core] fsmonitor = on\n', ["on"]),
+    ('[alias]\n\tx = "unterminated\n[core]\n\tfsmonitor = true\n', None),
+    ("[alias]\n\tx = bad \\q escape\n[core]\n\tfsmonitor = true\n", None),
+])
+def test_config_values_read_as_git_reads_them(tmp_path, monkeypatch, git_config_isolated, text, want):
+    root = _repo_with(tmp_path, None, None, monkeypatch)
+    gcfg = _write(tmp_path / "global.gitconfig", text)
+    git = _plain(root, "config", "--get-all", "core.fsmonitor")
+
+    def ours() -> list[str]:
+        return [v for k, v in safegit._config_entries(gcfg, trusted=True, repo_dirs=()) if k == "core.fsmonitor"]
+
+    if want is None:  # git refuses the whole file
+        assert git.returncode not in (0, 1), git
+        with pytest.raises(safegit._Unsure):
+            ours()
+    else:
+        assert git.stdout.decode().split("\n")[:-1] == want  # git's own reading of the fixture
+        assert ours() == want
+
+
+def test_many_headers_on_one_line_are_read_in_linear_time(tmp_path, monkeypatch, git_config_isolated):
+    # git reads any number of section headers on one line. Matching each one
+    # against the rest of the line made 1 MiB of "[a]" take about a minute,
+    # all before run's timeout starts.
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    cfg = root / ".git" / "config"
+    base = cfg.read_text(encoding="utf-8")
+    cap = safegit._MAX_LINE_HEADERS
+    for count, want in [(cap, "true"), (cap + 1, "false")]:  # past the cap the setting is unknown
+        cfg.write_text(base + "[a] " * count + "\n", encoding="utf-8")
+        assert safegit.fsmonitor_setting(root) == want, count
+    count = (safegit._READ_CAP - len(base.encode()) - 1) // 3
+    cfg.write_text(base + "[a]" * count + "\n", encoding="utf-8")
+    assert safegit._READ_CAP - 3 < cfg.stat().st_size <= safegit._READ_CAP  # read, not refused for its size
+    assert _git_bool_value(root) == "true"  # git reads the file and keeps the global true
+    assert _returns_promptly(lambda: safegit.fsmonitor_setting(root), limit=5.0) == ["false"]
+    monkeypatch.setattr(safegit, "_MAX_LINE_HEADERS", count)  # every header read: still prompt
+    assert _returns_promptly(lambda: safegit.fsmonitor_setting(root), limit=5.0) == ["true"]
