@@ -1,99 +1,164 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Straitjacket — Addressable Evidence for Coding Agents</title>
-  <meta name="description" content="Visualize how Straitjacket (ctx-harness v0.5.0) separates complete evidence from bounded context, verifies edits with content anchors, and orchestrates seven coding harnesses over ACP." />
+  <title>Straitjacket (ctx-harness v1.3.0) — Complete Evidence. Bounded Context.</title>
+  <meta
+    name="description"
+    content="Straitjacket (ctx-harness v1.3.0) keeps complete command evidence verbatim on disk while coding agents receive a bounded 531-token digest, hash-anchored source ranges, and cross-harness ACP routing."
+  />
   <link rel="icon" type="image/svg+xml" href="./icons/favicon.svg" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <!-- Fixed full-viewport Three.js WebGL stage -->
-  <canvas id="stage" aria-label="Interactive 3D visualization of Straitjacket containment chamber, anchor caliper, and ACP harness router"></canvas>
-  <div id="webgl-fallback" class="webgl-fallback" hidden></div>
+  <a href="#hero-title" class="skip-link visually-hidden">Skip to main content</a>
+  <div id="sr-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
 
-  <!-- Top architectural instrument HUD -->
+  <!-- Fixed full-viewport pure procedural Three.js architectural stage -->
+  <canvas
+    id="stage"
+    class="stage-canvas"
+    aria-label="Interactive procedural Three.js visualization of Dieter Rams-inspired Straitjacket instruments: Braun SK 4 Containment Deck, Atelier Vernier Anchor Caliper, and Vitsœ 606 ACP Wall Bus"
+  ></canvas>
+
+  <div id="webgl-fallback" class="webgl-fallback" hidden>
+    <div class="fallback-plate">
+      <span class="fallback-tag">STATIC ELEVATION · WEBGL UNAVAILABLE</span>
+      <p>Straitjacket keeps complete evidence on disk and emits a deterministic 531-token digest with exact retrieval coordinates.</p>
+    </div>
+  </div>
+
+  <!-- Top architectural instrument bar (Ulm / Braun masthead) -->
   <header class="hud-header" role="banner">
     <a href="#hero" class="brand" data-jump="#hero">
-      <img src="./icons/icon.svg" alt="" width="24" height="24" class="brand-icon" />
+      <span class="brand-icon-frame" aria-hidden="true">
+        <img src="./icons/icon.svg" alt="" width="18" height="18" class="brand-icon" />
+      </span>
       <span class="brand-word">STRAITJACKET</span>
-      <span class="brand-ver">ctx-harness v0.5.0</span>
+      <span class="brand-sep" aria-hidden="true">&middot;</span>
+      <span class="brand-ver">ctx-harness v1.3.0</span>
     </a>
 
     <nav class="hud-nav" aria-label="Evidence path chapters">
-      <a href="#fates" data-jump="#fates" data-chapter="1">01 Fates</a>
-      <a href="#gates" data-jump="#gates" data-chapter="2">02 Gates</a>
-      <a href="#anchors" data-jump="#anchors" data-chapter="3">03 Anchors</a>
-      <a href="#routing" data-jump="#routing" data-chapter="4">04 ACP</a>
-      <a href="#receipts" data-jump="#receipts" data-chapter="5">05 Receipts</a>
+      <a href="#fates" class="nav-chapter" data-jump="#fates" data-chapter="1">
+        <span class="nav-num">01</span><span class="nav-label">Fates</span>
+      </a>
+      <a href="#gates" class="nav-chapter" data-jump="#gates" data-chapter="2">
+        <span class="nav-num">02</span><span class="nav-label">Gates</span>
+      </a>
+      <a href="#anchors" class="nav-chapter" data-jump="#anchors" data-chapter="3">
+        <span class="nav-num">03</span><span class="nav-label">Anchors</span>
+      </a>
+      <a href="#routing" class="nav-chapter" data-jump="#routing" data-chapter="4">
+        <span class="nav-num">04</span><span class="nav-label">ACP</span>
+      </a>
+      <a href="#receipts" class="nav-chapter" data-jump="#receipts" data-chapter="5">
+        <span class="nav-num">05</span><span class="nav-label">Receipts</span>
+      </a>
+      <a href="./docs/" class="nav-doc-link">Documentation <span aria-hidden="true">&rarr;</span></a>
     </nav>
 
     <div class="hud-telemetry">
-      <div class="telemetry-cell">
-        <span class="tel-label">CONTEXT</span>
-        <span class="tel-value" id="hud-tokens">531 tok</span>
+      <div class="telemetry-cell" aria-label="Measured token compression ratio: 531 of 302,628 tokens">
+        <span class="tel-label">DIGEST / RAW</span>
+        <span class="tel-value" id="hud-tokens">531 / 302,628 TOK</span>
       </div>
-      <div class="telemetry-cell telemetry-models">
-        <span class="tel-dot" id="hud-model-dot"></span>
-        <span class="tel-value" id="hud-models">LOADING 3D</span>
-      </div>
-      <a href="#quickstart" data-jump="#quickstart" class="hud-cta">Try ctx</a>
+      <span class="hud-status" id="hud-status">
+        <span class="status-square" aria-hidden="true"></span>
+        <span class="status-text">ORTHO 3D</span>
+      </span>
+      <button id="motion-toggle" type="button" class="ctrl-btn">Pause 3D</button>
+      <button id="theme-toggle" type="button" class="ctrl-btn" aria-pressed="false">Atelier Dark</button>
     </div>
   </header>
 
-  <!-- Right-edge scroll depth rail -->
+  <!-- Right-edge scroll progress rail -->
   <aside class="scroll-rail" aria-label="Scroll progress">
-    <div class="rail-track">
+    <div class="rail-track" aria-hidden="true">
       <div class="rail-fill" id="rail-fill"></div>
     </div>
     <ol class="rail-stops">
       <li><button type="button" data-jump="#hero" data-chapter="0" class="rail-btn is-active" aria-label="Overview">00</button></li>
-      <li><button type="button" data-jump="#fates" data-chapter="1" class="rail-btn" aria-label="Evidence Fates">01</button></li>
-      <li><button type="button" data-jump="#gates" data-chapter="2" class="rail-btn" aria-label="Four Gates">02</button></li>
-      <li><button type="button" data-jump="#anchors" data-chapter="3" class="rail-btn" aria-label="Content Anchors">03</button></li>
-      <li><button type="button" data-jump="#routing" data-chapter="4" class="rail-btn" aria-label="ACP Routing">04</button></li>
-      <li><button type="button" data-jump="#receipts" data-chapter="5" class="rail-btn" aria-label="Receipts and Quickstart">05</button></li>
+      <li><button type="button" data-jump="#fates" data-chapter="1" class="rail-btn" aria-label="01 Evidence Fates">01</button></li>
+      <li><button type="button" data-jump="#gates" data-chapter="2" class="rail-btn" aria-label="02 Four Gates">02</button></li>
+      <li><button type="button" data-jump="#anchors" data-chapter="3" class="rail-btn" aria-label="03 Content Anchors">03</button></li>
+      <li><button type="button" data-jump="#routing" data-chapter="4" class="rail-btn" aria-label="04 ACP Routing">04</button></li>
+      <li><button type="button" data-jump="#receipts" data-chapter="5" class="rail-btn" aria-label="05 Receipts and Quickstart">05</button></li>
     </ol>
   </aside>
 
   <!-- Scroll-driven editorial narrative -->
   <main id="scroll-root">
-    <!-- CHAPTER 0: HERO -->
+    <!-- CHAPTER 0: HERO (Left 42% editorial pocket; Vitsœ 606 Elevation in right 58%) -->
     <section id="hero" class="chapter chapter-hero" data-chapter="0">
-      <div class="panel panel-left hero-panel">
+      <div class="hero-pocket">
         <div class="eyebrow">
-          <span class="dot dot-blue"></span>
-          <span>ADDRESSABLE EVIDENCE · PYTHON 3.11+ · APACHE-2.0</span>
+          <span class="reg-square" aria-hidden="true"></span>
+          <span>PLATE 01 &middot; VITS&OElig; 606 CONTAINMENT ELEVATION &middot; 32&deg; / 26&deg;</span>
         </div>
-        <h1 class="display-title">
+
+        <h1 id="hero-title" class="display-title" tabindex="-1">
           COMPLETE EVIDENCE.<br />
-          <span class="accent-blue">BOUNDED CONTEXT.</span>
+          BOUNDED CONTEXT.
         </h1>
+
         <p class="lead">
-          Straitjacket helps coding agents find the code they need and hand work to each other without flooding prompts or forwarding conversations. Raw output stays durable on disk; the model receives a deterministic digest and an exact address.
+          Straitjacket keeps raw command output and repository slices verbatim on disk while your coding agent receives a deterministic 531-token digest. Every omitted line stays bound to an exact, hash-verified retrieval address.
         </p>
 
-        <div class="equation-bar" aria-label="Core invariant">
-          <code>complete evidence ≠ active context</code>
-          <span class="eq-sep">→</span>
-          <code class="accent-blue">active context + addresses = complete evidence on demand</code>
-        </div>
+        <dl class="spec-table" aria-label="Measured verification ledger">
+          <div class="spec-row">
+            <dt class="spec-key">
+              <span class="spec-index">01</span>
+              <span class="spec-name">Field-Needle</span>
+            </dt>
+            <dd class="spec-val">
+              <span class="spec-accent-dot dot-orange" aria-hidden="true"></span>
+              <span>531 tok (&minus;99.82%)</span>
+            </dd>
+          </div>
+          <div class="spec-row">
+            <dt class="spec-key">
+              <span class="spec-index">02</span>
+              <span class="spec-name">Anchor Drift</span>
+            </dt>
+            <dd class="spec-val">
+              <span class="spec-accent-dot dot-olive" aria-hidden="true"></span>
+              <span>0 / 1,920 wrong</span>
+            </dd>
+          </div>
+          <div class="spec-row">
+            <dt class="spec-key">
+              <span class="spec-index">03</span>
+              <span class="spec-name">Pure Three.js</span>
+            </dt>
+            <dd class="spec-val">
+              <span class="spec-accent-dot dot-cobalt" aria-hidden="true"></span>
+              <span>0 B .glb &middot; Procedural</span>
+            </dd>
+          </div>
+        </dl>
 
         <div class="hero-actions">
-          <button type="button" class="btn-primary" data-jump="#fates">Trace the evidence path ↓</button>
-          <button type="button" class="cmd-pill" data-copy="python -m pip install 'ctx-harness==0.5.0'">
-            <span class="cmd-prompt">$</span>
-            <span>pip install 'ctx-harness==0.5.0'</span>
+          <button type="button" class="btn-primary" data-jump="#fates">
+            Trace the evidence path <span aria-hidden="true">&darr;</span>
+          </button>
+          <button
+            type="button"
+            class="cmd-pill"
+            data-copy="python -m pip install 'ctx-harness==1.3.0'"
+            aria-label="Copy pip install command for ctx-harness 1.3.0"
+          >
+            <span class="cmd-prompt" aria-hidden="true">$</span>
+            <span>pip install 'ctx-harness==1.3.0'</span>
             <span class="copy-tag">COPY</span>
           </button>
+          <a href="./docs/" class="hero-doc-link">Documentation <span aria-hidden="true">&rarr;</span></a>
         </div>
 
         <div class="harness-strip" aria-label="Seven supported coding harnesses">
-          <span class="strip-label">WORKS ALONGSIDE 7 HARNESSES</span>
+          <span class="strip-label">ADDRESSABLE EVIDENCE &middot; PYTHON 3.11+ &middot; APACHE-2.0 &middot; 7 HARNESSES</span>
           <div class="harness-icons" id="hero-harness-icons"></div>
         </div>
       </div>
@@ -104,16 +169,16 @@
       </div>
     </section>
 
-    <!-- CHAPTER 1: EVIDENCE FATES (302,628 -> 531 TOKENS) -->
+    <!-- CHAPTER 1: EVIDENCE FATES (Right 44% panel; Vitsœ Bays 01-03 / Deck on left 52%) -->
     <section id="fates" class="chapter chapter-split" data-chapter="1">
       <div class="panel panel-right">
         <div class="eyebrow">
-          <span class="dot dot-red"></span>
-          <span>01 · EVIDENCE FATES · FIELD-NEEDLE FIXTURE</span>
+          <span class="reg-square reg-crimson" aria-hidden="true"></span>
+          <span>01 &middot; EVIDENCE FATES &middot; FIELD-NEEDLE FIXTURE</span>
         </div>
         <h2 class="chapter-title">CONTAIN THE FLOOD.<br />KEEP THE NEEDLE.</h2>
         <p class="chapter-copy">
-          Watch the 3D intake chamber process the same measured <strong>20,001-line log</strong> (979.1 KiB, quiet failure at line <code>14,238</code>) under three treatments. Toggle live to drive the particle stream:
+          Inspect the same measured <strong>20,001-line log</strong> (979.1 KiB, quiet failure at line <code>14,238</code>) under three treatments. Toggle an evidence fate to drive the 3D metering bay:
         </p>
 
         <div class="segmented" id="fates-switcher" role="tablist" aria-label="Evidence treatment mode"></div>
@@ -126,8 +191,8 @@
               <span class="stat-unit">o200k_base tokens</span>
             </div>
             <div class="stat-right">
-              <span class="badge" id="fate-badge">CONTAINED · ADDRESSABLE</span>
-              <div class="stat-delta" id="fate-reduction">−99.82%</div>
+              <span class="badge" id="fate-badge">CONTAINED &middot; ADDRESSABLE</span>
+              <div class="stat-delta" id="fate-reduction">&minus;99.82%</div>
             </div>
           </div>
 
@@ -156,12 +221,12 @@
           <div class="res-bars">
             <div class="res-row">
               <span class="res-lbl">Native raw</span>
-              <div class="res-bar-wrap"><div class="res-bar res-bar-red" style="width:100%"></div></div>
+              <div class="res-bar-wrap" aria-hidden="true"><div class="res-bar res-bar-red" style="width:100%"></div></div>
               <span class="res-val">1.82M tok resident</span>
             </div>
             <div class="res-row">
               <span class="res-lbl">Straitjacket</span>
-              <div class="res-bar-wrap"><div class="res-bar res-bar-blue" style="width:2.5%"></div></div>
+              <div class="res-bar-wrap" aria-hidden="true"><div class="res-bar res-bar-blue" style="width:2.5%"></div></div>
               <span class="res-val">531 + 21 lines on demand</span>
             </div>
           </div>
@@ -169,16 +234,16 @@
       </div>
     </section>
 
-    <!-- CHAPTER 2: THE FOUR GATES & DIGEST ANATOMY -->
+    <!-- CHAPTER 2: THE FOUR GATES & DIGEST ANATOMY (Left 44% panel) -->
     <section id="gates" class="chapter chapter-split" data-chapter="2">
       <div class="panel panel-left">
         <div class="eyebrow">
-          <span class="dot dot-blue"></span>
-          <span>02 · THE FOUR GATES &amp; DIGEST ANATOMY</span>
+          <span class="reg-square reg-cobalt" aria-hidden="true"></span>
+          <span>02 &middot; THE FOUR GATES &amp; DIGEST ANATOMY</span>
         </div>
         <h2 class="chapter-title">FOUR GATES.<br />ONE ARTIFACT STORE.</h2>
         <p class="chapter-copy">
-          Every byte passes four verifiable checkpoints inside the containment chamber. Select a gate to illuminate its optical ring on the 3D manifold:
+          Every byte passes four verifiable checkpoints across the cantilevered containment bays. Select a gate to focus its stage on the 3D elevation:
         </p>
 
         <div class="gate-grid" id="gate-selector" role="tablist" aria-label="Four containment gates"></div>
@@ -187,46 +252,39 @@
           <div class="gate-q" id="gate-question"></div>
           <p class="gate-desc" id="gate-desc"></p>
           <button type="button" class="cmd-inline" id="gate-cmd-btn" data-copy="">
-            <span class="cmd-prompt">$</span>
+            <span class="cmd-prompt" aria-hidden="true">$</span>
             <code id="gate-cmd"></code>
             <span class="copy-tag">COPY</span>
           </button>
         </div>
 
-        <div class="specimen-card" aria-label="Annotated digest specimen">
+        <div class="specimen-card" aria-label="Verified digest specimen">
           <div class="specimen-head">
-            <span>DIGEST SPECIMEN</span>
-            <span class="mono-amber">deterministic · 531 tokens</span>
+            <span>DIGEST SPECIMEN &middot; FIELD_NEEDLE_MAIN_DIGEST.TXT</span>
+            <span class="specimen-meta">deterministic &middot; 531 tokens</span>
           </div>
-          <pre class="specimen-code"><code><span class="tok-amber">[ctx run:8956c843e556 profile=logtemplate/v1]</span>
-<span class="tok-dim">command: cat corpus.log · exit: 0</span>
-<span class="tok-blue">stdout: 20,001 lines · 979.1 KiB · est 250,648 tokens</span>
-<span class="tok-dim">templates: 11 cover 20,001/20,001 lines</span>
-  2,608× L6:  INFO worker-&lt;*&gt; enqueued · span 0f44195122
-<span class="tok-amber">      1× L14238: WARN quiet-needle · span 7b91e04c2a</span>
-<span class="tok-green">coverage: identities 11/11 · unrepresented required: 0</span>
-<span class="tok-blue">next: ctx get run:8956c843e556#stdout --lines 14228:14248</span></code></pre>
+          <pre class="specimen-code"><code id="digest-specimen"></code></pre>
         </div>
       </div>
     </section>
 
-    <!-- CHAPTER 3: CONTENT ANCHORS -->
+    <!-- CHAPTER 3: CONTENT ANCHORS (Left 44% panel; Atelier Vernier Caliper on right 54%) -->
     <section id="anchors" class="chapter chapter-split" data-chapter="3">
       <div class="panel panel-left">
         <div class="eyebrow">
-          <span class="dot dot-green"></span>
-          <span>03 · CONTENT ANCHORS · THE ADDRESS THAT SURVIVES AN EDIT</span>
+          <span class="reg-square reg-olive" aria-hidden="true"></span>
+          <span>03 &middot; CONTENT ANCHORS &middot; THE ADDRESS THAT SURVIVES AN EDIT</span>
         </div>
-        <h2 class="chapter-title">LINE NUMBERS DRIFT.<br /><span class="accent-green">CONTENT ANCHORS LOCK.</span></h2>
+        <h2 class="chapter-title">LINE NUMBERS DRIFT.<br /><span class="accent-olive">CONTENT ANCHORS LOCK.</span></h2>
         <p class="chapter-copy">
-          A line number is a position, not an identity. Straitjacket embeds a short content digest inside every <code>repo:</code> selector (<code>--lines 40:52@07407f1c</code>). Simulate an edit to drive the 3D Vernier Anchor Caliper:
+          A line number is a position, not an identity. Straitjacket embeds a short content digest inside every <code>repo:</code> selector (<code>--lines 49:51@07407f1c</code>). Simulate an edit to drive the Atelier Vernier Caliper:
         </p>
 
         <div class="segmented segmented-4" id="anchor-switcher" role="tablist" aria-label="Edit drift scenario"></div>
 
         <div class="instrument-box anchor-box">
           <div class="anchor-head">
-            <code>ctx get repo:src/ctx/refs.py --lines 40:42@07407f1c</code>
+            <code>ctx get repo:src/ctx/refs.py --lines 49:51@07407f1c</code>
             <span class="badge" id="anchor-status">RELOCATED</span>
           </div>
           <div class="code-diff" id="anchor-diff"></div>
@@ -234,51 +292,52 @@
 
           <div class="anchor-metrics">
             <div class="metric-mini">
-              <span class="mm-val accent-green" id="am-anchored-wrong">0</span>
+              <span class="mm-val accent-olive" id="am-anchored-wrong">0</span>
               <span class="mm-lbl">Anchored wrong</span>
             </div>
             <div class="metric-mini">
-              <span class="mm-val accent-blue" id="am-relocated">478</span>
+              <span class="mm-val accent-cobalt" id="am-relocated">478</span>
               <span class="mm-lbl">Relocated</span>
             </div>
             <div class="metric-mini">
-              <span class="mm-val accent-amber" id="am-refused">0</span>
+              <span class="mm-val accent-orange" id="am-refused">0</span>
               <span class="mm-lbl">Refused safely</span>
             </div>
             <div class="metric-mini">
-              <span class="mm-val accent-red" id="am-unanchored">478</span>
+              <span class="mm-val accent-crimson" id="am-unanchored">478</span>
               <span class="mm-lbl">Bare lines wrong</span>
             </div>
           </div>
         </div>
 
         <div class="receipt-footnote">
-          Receipt: <code>evals/anchor-drift-2026-08-20.json</code> — across <strong>1,920</strong> replayed lookups over 40 repo files: <strong>1,452</strong> relocated, <strong>2</strong> verified in place, <strong>466</strong> refused, <strong>0</strong> wrong content (vs <strong>1,918</strong> silently wrong without anchors).
+          Receipt: <code>evals/anchor-drift-2026-08-20.json</code> &mdash; across <strong>1,920</strong> replayed lookups over 40 repo files: <strong>1,452</strong> relocated, <strong>2</strong> verified in place, <strong>466</strong> refused, <strong>0</strong> wrong content (vs <strong>1,918</strong> silently wrong without anchors).
         </div>
       </div>
     </section>
 
-    <!-- CHAPTER 4: CROSS-HARNESS ACP ROUTING & TASK LEDGER -->
+    <!-- CHAPTER 4: CROSS-HARNESS ACP ROUTING (Right 44% panel; Vitsœ 606 ACP Wall Bus on left 52%) -->
     <section id="routing" class="chapter chapter-split" data-chapter="4">
       <div class="panel panel-right">
         <div class="eyebrow">
-          <span class="dot dot-blue"></span>
-          <span>04 · ACP ORCHESTRATION · TASK LEDGER · RELAY</span>
+          <span class="reg-square reg-cobalt" aria-hidden="true"></span>
+          <span>04 &middot; ACP ORCHESTRATION &middot; TASK LEDGER &middot; RELAY</span>
         </div>
         <h2 class="chapter-title">ROUTE ACROSS HARNESSES.<br />SHARE CHECKPOINTS, NOT TRANSCRIPTS.</h2>
         <p class="chapter-copy">
-          <code>ctx orchestrate</code> assigns each graph node to the best installed harness and model tier over Agent Client Protocol (ACP). Workers communicate through the append-only <strong>Task Ledger</strong> and live <strong>Relay</strong>—each attempt opens fresh with bounded MCP tools.
+          <code>ctx orchestrate</code> assigns each graph node to an installed harness and model tier over Agent Client Protocol (ACP). Workers coordinate through the append-only <strong>Task Ledger</strong> and live <strong>Relay</strong>&mdash;each attempt opens fresh with bounded MCP tools.
         </p>
 
         <div class="segmented segmented-2x2" id="route-switcher" role="tablist" aria-label="ACP route preview"></div>
 
         <div class="instrument-box route-box">
+          <div class="route-caption">Illustrative dry-run plan &middot; handles shown are example shapes</div>
           <div class="route-cmd-row">
             <code id="route-cmd"></code>
           </div>
           <ol class="route-steps" id="route-steps"></ol>
           <div class="route-footer">
-            <span>Deterministic steward recovery · Resumable on kill · Zero forwarded transcripts</span>
+            <span>Deterministic steward recovery &middot; Resumable on kill &middot; Zero forwarded transcripts</span>
           </div>
         </div>
 
@@ -286,48 +345,45 @@
       </div>
     </section>
 
-    <!-- CHAPTER 5: PREFIX CACHE, MEASURED RECEIPTS & QUICKSTART -->
+    <!-- CHAPTER 5: PREFIX CACHE, MEASURED RECEIPTS & QUICKSTART (Full-width calm container) -->
     <section id="receipts" class="chapter chapter-wide" data-chapter="5">
       <div class="wide-container">
         <div class="wide-header">
           <div class="eyebrow">
-            <span class="dot dot-amber"></span>
-            <span>05 · PREFIX STABILITY &amp; MEASURED RECEIPTS</span>
+            <span class="reg-square" aria-hidden="true"></span>
+            <span>05 &middot; PREFIX STABILITY &amp; MEASURED RECEIPTS</span>
           </div>
           <h2 class="chapter-title">RECEIPTS BEFORE SPECTACLE.</h2>
           <p class="chapter-copy wide-copy">
-            Keep repeated reference bytes immutable at the front of the prompt (<code>cache_wrap.prefix</code>) and append only changing questions and selected evidence at the tail (<code>cache_wrap.suffix</code>). Every claim below comes directly from a checked-in evaluation receipt—including the runs where cost rose or tasks remained unsolved.
+            Keep repeated reference bytes immutable at the front of the prompt (<code>cache_wrap.prefix</code>) and append only changing questions and selected evidence at the tail (<code>cache_wrap.suffix</code>). Every claim below comes directly from a checked-in evaluation receipt&mdash;including the runs where cost rose or tasks remained unsolved.
           </p>
         </div>
 
-        <!-- Prompt Prefix Architecture Strip -->
         <div class="prefix-diagram" aria-label="Prompt cache prefix architecture">
           <div class="prefix-block prefix-frozen">
-            <span class="pb-tag">CACHE_WRAP.PREFIX · STABLE BYTES</span>
+            <span class="pb-tag">CACHE_WRAP.PREFIX &middot; STABLE BYTES</span>
             <span class="pb-desc">System instructions + tool schemas + fixed reference material (reused across turns)</span>
           </div>
-          <div class="prefix-plus">+</div>
+          <div class="prefix-plus" aria-hidden="true">+</div>
           <div class="prefix-block prefix-dynamic">
-            <span class="pb-tag">CACHE_WRAP.SUFFIX · CHANGING TAIL</span>
-            <span class="pb-desc">Current question + 531-token digest + retrieved spans (`ctx get`)</span>
+            <span class="pb-tag">CACHE_WRAP.SUFFIX &middot; CHANGING TAIL</span>
+            <span class="pb-desc">Current question + 531-token digest + retrieved spans (<code>ctx get</code>)</span>
           </div>
         </div>
 
-        <!-- Honest Receipts Grid -->
         <div class="receipts-grid" id="receipts-grid"></div>
 
-        <!-- Quickstart & 3D Provenance Footer Grid -->
         <div id="quickstart" class="quickstart-grid">
           <div class="instrument-box qs-card">
             <div class="eyebrow">
-              <span class="dot dot-green"></span>
+              <span class="reg-square reg-olive" aria-hidden="true"></span>
               <span>TRY IT ON A FAILING TEST</span>
             </div>
             <h3 class="qs-title">Three commands to contain your next test run.</h3>
             <div class="terminal-stack">
-              <button type="button" class="cmd-line" data-copy="python -m pip install 'ctx-harness==0.5.0'">
+              <button type="button" class="cmd-line" data-copy="python -m pip install 'ctx-harness==1.3.0'">
                 <span class="cmd-step">1</span>
-                <code>python -m pip install 'ctx-harness==0.5.0'</code>
+                <code>python -m pip install 'ctx-harness==1.3.0'</code>
                 <span class="copy-tag">COPY</span>
               </button>
               <button type="button" class="cmd-line" data-copy="ctx run -- pytest -q">
@@ -345,39 +401,41 @@
 
           <div class="instrument-box provenance-card">
             <div class="eyebrow">
-              <span class="dot dot-blue"></span>
-              <span>3D PIPELINE PROVENANCE</span>
+              <span class="reg-square reg-cobalt" aria-hidden="true"></span>
+              <span>PROCEDURAL THREE.JS PROVENANCE &middot; LESS, BUT BETTER</span>
             </div>
-            <h3 class="qs-title">Built with antigravity-3d · Blender · Godot · Three.js</h3>
+            <h3 class="qs-title">0 B .glb &middot; Pure Procedural Three.js</h3>
             <ul class="prov-list">
               <li>
-                <strong>containment_gate.glb</strong>
-                <span>74 parts · 7,738 tris · USD + Blender QA + Three.js (23/23 checks, IoU 0.9997)</span>
+                <strong>Vits&oelig; 606 Modular Wall &amp; SK 4 Deck</strong>
+                <span>Extruded satin E-tracks, 120-lamella stack, slotted comb, <code>531 tok</code> etched card, 7 ACP cartridges, and 4 mechanical gate switches</span>
               </li>
               <li>
-                <strong>anchor_caliper.glb</strong>
-                <span>48 parts · 2,556 tris · USD + Blender QA + Three.js (25/25 checks, IoU 0.9997)</span>
+                <strong>Atelier Vernier Anchor Caliper</strong>
+                <span>E-track mounted metrology beam, 24 instanced line-plates, sliding magnifier carriage, and physical stop-latch</span>
               </li>
               <li>
-                <strong>harness_router.glb</strong>
-                <span>29 parts · 3,536 tris · USD + Blender QA + Godot 4.7.2 headless import pass</span>
+                <strong>21.9 MB &rarr; 0 B external assets</strong>
+                <span>Replaced the legacy 3-file Blender <code>.glb</code> texture pipeline (<code>containment_gate.glb</code>, <code>anchor_caliper.glb</code>, <code>harness_router.glb</code>) with procedural PBR &amp; CanvasTextures</span>
               </li>
             </ul>
             <p class="prov-note">
-              Real-time shaders: volumetric atmospheric dome, datum floor grid, 4,200-particle GPU evidence stream, 4 optical gate irises, anchor scan beam, and 7 ACP relay arcs.
+              Zero neon, zero bloom, zero external fonts: orthographic architectural lighting, 2&times; silkscreened dial scales, and self-hosted JetBrains Mono.
             </p>
           </div>
         </div>
 
         <footer class="site-footer">
           <div class="footer-brand">
-            <img src="./icons/icon.svg" alt="" width="20" height="20" />
-            <span>straitjacket · ctx-harness v0.5.0 · Apache-2.0</span>
+            <span class="brand-icon-frame brand-icon-sm" aria-hidden="true">
+              <img src="./icons/icon.svg" alt="" width="14" height="14" />
+            </span>
+            <span>straitjacket &middot; ctx-harness v1.3.0 &middot; Apache-2.0</span>
           </div>
           <div class="footer-links">
             <a href="https://github.com/vamsiramakrishnan/straitjacket" target="_blank" rel="noreferrer">GitHub Repository</a>
-            <a href="./docs/" target="_blank" rel="noreferrer">Documentation</a>
-            <button type="button" class="back-top" data-jump="#hero">Back to top ↑</button>
+            <a href="./docs/">Documentation</a>
+            <button type="button" class="back-top" data-jump="#hero">Back to top &uarr;</button>
           </div>
         </footer>
       </div>
