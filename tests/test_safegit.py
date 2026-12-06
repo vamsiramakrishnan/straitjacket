@@ -1347,6 +1347,10 @@ def _partial_clone(tmp_path: Path) -> tuple[Path, Path]:
     origin = tmp_path / "origin"
     origin.mkdir()
     _plain(origin, "init", "-q")
+    # git 2.56's commit starts a detached auto-maintenance that holds
+    # objects/maintenance.lock, which the copy below could catch half-gone
+    _plain(origin, "config", "maintenance.auto", "false")
+    _plain(origin, "config", "gc.auto", "0")
     (origin / "a.txt").write_text("secret\n", encoding="utf-8")
     (origin / "b.txt").write_text("other\n", encoding="utf-8")
     _commit_all(origin)
@@ -2014,7 +2018,7 @@ def test_hookless_subcommands_fire_no_hook_defined_in_config(tmp_path):
         "rev-parse": ("HEAD",), "status": ("--porcelain",), "log": ("-1",), "show": ("HEAD",),
         "blame": ("a.txt",), "annotate": ("a.txt",), "ls-files": (), "ls-tree": ("HEAD",),
         "cat-file": ("-p", "HEAD"), "config": ("--list",), "version": (), "rev-list": ("HEAD",),
-        "for-each-ref": (), "show-ref": (), "merge-base": ("HEAD", "HEAD"), "var": ("GIT_EDITOR",),
+        "for-each-ref": (), "show-ref": (), "merge-base": ("HEAD", "HEAD"), "var": ("GIT_PAGER",),  # GIT_EDITOR fails with no terminal
     }
     assert set(cases) == safegit._HOOKLESS
     for sub, rest in cases.items():
