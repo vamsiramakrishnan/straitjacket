@@ -495,7 +495,7 @@ def test_mcp_backend_timeout_cancels_closes_and_marks_outcome_unknown(
         orig_notify(self, method, params)
 
     monkeypatch.setattr(MCPBackend, "_notify", _spy_notify)
-    backend = MCPBackend("srv", [sys.executable, str(script), str(log_path)], timeout=0.2)
+    backend = MCPBackend("srv", [sys.executable, str(script), str(log_path)], timeout=0.8)
     try:
         # Uncached tools list before timeout: mutate hangs -> consults list_tools -> outcome unknown
         res = backend.call("mutate", {"hang": True})

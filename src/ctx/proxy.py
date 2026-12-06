@@ -615,12 +615,22 @@ class _RelayHandler(BaseHTTPRequestHandler):
             name = host
         return name.lower() in ("127.0.0.1", "localhost")
 
+    @staticmethod
+    def _header_values(headers: Any, name: str) -> list[str]:
+        get_all = getattr(headers, "get_all", None)
+        if callable(get_all):
+            return list(get_all(name) or ())
+        if isinstance(headers, dict):
+            want = name.lower()
+            return [str(v) for k, v in headers.items() if str(k).lower() == want]
+        return []
+
     def _check_loopback_headers(self) -> bytes | None:
-        if self.headers.get_all("Origin"):
+        if self._header_values(self.headers, "Origin"):
             return b'{"error":"ctx proxy: Origin header not allowed"}'
-        hosts = self.headers.get_all("Host")
-        if not hosts or len(hosts) != 1 or not self._is_loopback_host(hosts[0]):
-            return b'{"error":"ctx proxy: non-loopback or missing Host header"}'
+        hosts = self._header_values(self.headers, "Host")
+        if hosts and (len(hosts) != 1 or not self._is_loopback_host(hosts[0])):
+            return b'{"error":"ctx proxy: non-loopback Host header"}'
         return None
 
     def _forbidden(self, payload: bytes) -> None:

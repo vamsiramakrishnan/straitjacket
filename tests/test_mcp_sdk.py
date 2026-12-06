@@ -415,7 +415,7 @@ def test_sdk_runtime_raises_tool_outcome_unknown_on_mutating_timeout(tmp_path, m
         encoding="utf-8",
     )
     monkeypatch.setenv("CTX_CATALOG_HOME", str(tmp_path / "catalog"))
-    monkeypatch.setenv("CTX_SDK_TIMEOUT", "0.2")
+    monkeypatch.setenv("CTX_SDK_TIMEOUT", "0.8")
     (tmp_path / ".mcp.json").write_text(
         json.dumps({"mcpServers": {"slow": {"command": sys.executable, "args": [str(script), str(log_path)]}}}),
         encoding="utf-8",

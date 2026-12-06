@@ -739,10 +739,28 @@ def test_proxy_allows_loopback_hosts_without_origin(tmp_path, host_fmt: str) -> 
         up_t.join(timeout=2)
 
 
+def test_proxy_allows_missing_host_http10_and_binds_loopback(tmp_path) -> None:
+    up_srv, up_t, p_srv, p_t, hits, _ = _start_counting_proxy(tmp_path)
+    try:
+        bind_host, port = p_srv.server_address
+        assert bind_host == "127.0.0.1"
+        raw = b"GET /v1/models HTTP/1.0\r\nConnection: close\r\n\r\n"
+        status_line, _, body = _send_raw_http(port, raw)
+        assert status_line.endswith(b"200 OK"), status_line
+        assert json.loads(body) == {"ok": True}
+        assert len(hits) == 1
+    finally:
+        p_srv.shutdown()
+        p_srv.server_close()
+        p_t.join(timeout=2)
+        up_srv.shutdown()
+        up_srv.server_close()
+        up_t.join(timeout=2)
+
+
 @pytest.mark.parametrize(
     "header_block",
     [
-        "",
         "Host: \r\n",
         "Host: evil.example\r\n",
         "Host: evil.example:8080\r\n",
@@ -761,7 +779,7 @@ def test_proxy_allows_loopback_hosts_without_origin(tmp_path, host_fmt: str) -> 
         "Host: 127.0.0.1\r\nHost: evil.example\r\n",
     ],
 )
-def test_proxy_rejects_missing_duplicate_or_non_loopback_host(
+def test_proxy_rejects_duplicate_or_non_loopback_host(
     tmp_path, header_block: str
 ) -> None:
     up_srv, up_t, p_srv, p_t, hits, state_dir = _start_counting_proxy(tmp_path)
@@ -772,10 +790,12 @@ def test_proxy_rejects_missing_duplicate_or_non_loopback_host(
         assert b"403 Forbidden" in status_line, status_line
         assert headers.get("connection", "").lower() == "close"
         parsed = json.loads(body)
-        assert parsed == {"error": "ctx proxy: non-loopback or missing Host header"}
+        assert parsed == {"error": "ctx proxy: non-loopback Host header"}
         assert "evil" not in body.decode("utf-8")
         assert hits == []
         assert not (state_dir / "wire.jsonl").exists()
+        assert not (state_dir / "window.json").exists()
+        assert not (state_dir / "rescue.json").exists()
     finally:
         p_srv.shutdown()
         p_srv.server_close()
@@ -813,6 +833,8 @@ def test_proxy_rejects_any_origin_header(tmp_path, origin_header: str) -> None:
         assert "evil" not in body.decode("utf-8")
         assert hits == []
         assert not (state_dir / "wire.jsonl").exists()
+        assert not (state_dir / "window.json").exists()
+        assert not (state_dir / "rescue.json").exists()
         # Deterministic identical rejection on replay.
         status2, _, body2 = _send_raw_http(port, raw)
         assert status2 == status_line
