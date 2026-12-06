@@ -5,16 +5,21 @@ plain read commands: ``core.fsmonitor`` on ``git status``; hooks, from
 ``core.hooksPath`` or defined in config (``hook.<name>.command``, git 2.54+),
 on ``worktree add``, ``reset`` and any command that writes the index (``git
 diff`` refreshes it); ``diff.external`` and ``diff.<driver>.textconv`` on
-``diff``/``log``/``show``/``blame``; ``gpg.program`` with
-``log.showSignature`` on ``log``/``show`` of a signed commit; and, in a
-partial clone, the transport of its promisor remote (an ``uploadpack``
-program, an ssh command, ``ext::``) on any read of an object it lacks. The
-environment can redirect git too (``GIT_DIR``, ``GIT_EXTERNAL_DIFF``,
+``diff``/``log``/``show``/``blame``; ``gpg.program`` (or the ssh or x509
+one) on ``log``/``show`` of a signed commit, with ``log.showSignature`` or a
+``%G`` format the repository names; the same programs in a submodule's
+config, through the ``git diff`` that ``diff.submodule=diff`` starts there;
+and, in a partial clone, the transport of its promisor remote (an
+``uploadpack`` program, an ssh command, ``ext::``, a remote helper) on any
+read of an object it lacks. A relative ``PATH`` entry finds the
+repository's own files, since git runs in the repository. The environment
+can redirect git too (``GIT_DIR``, ``GIT_EXTERNAL_DIFF``,
 ``GIT_SSH_COMMAND``...). Every sidecar git therefore goes through this one
 leaf module: a fixed argv prelude and an allowlist environment that switch
-those programs off and drop the repo-steering ``GIT_*`` variables. (Borrowed
-from fx's safe_git: turn off what config can name, scrub the env, refuse
-rather than fall back to an unhardened run.)
+those programs off and drop the repo-steering ``GIT_*`` variables
+(:func:`run`, or :func:`command` for a caller that starts git itself).
+(Borrowed from fx's safe_git: turn off what config can name, scrub the env,
+refuse rather than fall back to an unhardened run.)
 
 Threat model, in plain words: the hostile party is the REPOSITORY (its
 ``.git/config``, hooks and attributes) and any repo-steering variable inherited
@@ -70,9 +75,16 @@ from pathlib import Path
 #: is set to the empty value, not ``false``: git 2.36+ parses it as a boolean
 #: (empty is false), but git 2.16-2.35 runs ANY non-empty value as a hook
 #: command, ``false`` and ``true`` included, and treats only empty as off.
-#: ``log.showSignature`` off: with it on, ``log`` and ``show`` verify a signed
-#: commit with ``gpg.program`` (or the ssh or x509 one), which the repository
-#: can name.
+#: Signature checks: ``log.showSignature`` makes ``log`` and ``show`` verify a
+#: signed commit, and so does a ``%G`` placeholder in a format the repository
+#: names (``format.pretty``), with ``gpg.program`` (or the ssh or x509 one),
+#: which the repository can also name. Each program is set to the null device,
+#: which git cannot run: a check that does start fails and reads as
+#: unverified. Submodules: ``diff.submodule=diff`` (``log -p`` too) runs a
+#: second ``git diff`` inside each submodule without ``--no-ext-diff``, so the
+#: submodule's ``diff.external`` ran; ``submodule.recurse`` and
+#: ``status.submoduleSummary`` start other git processes there. A child git
+#: inherits these ``-c`` values, not a subcommand's switches.
 PRELUDE: tuple[str, ...] = (
     "--no-pager",
     "--no-optional-locks",
@@ -80,6 +92,12 @@ PRELUDE: tuple[str, ...] = (
     "-c", f"core.hooksPath={os.devnull}",
     "-c", "core.pager=cat",
     "-c", "log.showSignature=false",
+    "-c", f"gpg.program={os.devnull}",
+    "-c", f"gpg.ssh.program={os.devnull}",
+    "-c", f"gpg.x509.program={os.devnull}",
+    "-c", "diff.submodule=short",
+    "-c", "submodule.recurse=false",
+    "-c", "status.submoduleSummary=false",
 )
 
 _DIFF_FLAGS = ("--no-ext-diff", "--no-textconv")
@@ -121,9 +139,13 @@ class Refusal:
 #: added hooks defined in config (``hook.<name>.command``, run for each
 #: ``hook.<name>.event``), which ``core.hooksPath`` does not turn off. git
 #: 2.55 added ``hook.<event>.enabled``, which turns off every hook defined in
-#: config for that event, and it dies on a hook named after a known event, so
-#: the repository cannot make that switch a per-hook one. :func:`env` sets it
-#: false for each event; to older git it is an unknown key.
+#: config for that event; :func:`env` sets it false for each event (to older
+#: git an unknown key). That switch alone is not enough: git reads
+#: ``hook.<x>.enabled`` as the switch of the HOOK named x once the config
+#: gives x a ``.command`` or ``.parallel``, so a repository that sets
+#: ``hook.post-index-change.command`` makes the event switch a per-hook one.
+#: :func:`command` therefore also turns each hook defined in config off by its
+#: own name, on every git from 2.54 (_HOOKS_IN_CONFIG).
 _HOOK_EVENTS = (
     "applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit",
     "prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase", "post-checkout", "post-merge",
@@ -132,9 +154,8 @@ _HOOK_EVENTS = (
     "fsmonitor-watchman", "p4-changelist", "p4-prepare-changelist", "p4-post-changelist",
     "p4-pre-submit", "post-index-change",
 )
-#: git 2.54 has hooks defined in config but no per-event switch: each hook is
-#: turned off by its own name, which :func:`run` asks git for first.
-_HOOKS_BY_NAME_ONLY = ((2, 54), (2, 55))
+#: The first git that runs hooks defined in config.
+_HOOKS_IN_CONFIG = (2, 54)
 #: Subcommands that fire no hook under the prelude: they update no ref and,
 #: with optional locks off, write no index (``status`` refreshes it only when
 #: it may take the lock; ``diff`` refreshes it regardless, so is not here).
@@ -167,23 +188,45 @@ def git_exe() -> str | None:
     return _which(os.environ.get("PATH"))
 
 
+#: ``GIT_ALLOW_PROTOCOL`` names the transports git may use, and this one is
+#: none that a URL can select: ``/`` is not a URL scheme character, so no
+#: ``<helper>::`` or ``<helper>://`` URL names it, and a URL with ``/`` before
+#: its first ``:`` is a local path (the ``file`` transport). An empty value
+#: is not enough: a URL that starts with ``::`` names the remote helper ``""``
+#: (``git-remote-`` on PATH), which an empty list allows.
+_NO_TRANSPORT = "ctx/none"
+
+
+def _absolute_path_dirs(path: str | None) -> str | None:
+    """``PATH`` without its relative entries (``.``, ``bin``, an empty one):
+    every git runs in the repository, where a relative entry finds the
+    repository's own files (a pager, a helper, ``gpg``)."""
+    if path is None:
+        return None
+    return os.pathsep.join(d for d in path.split(os.pathsep) if d and os.path.isabs(d))
+
+
 def env(hooks_off: tuple[str, ...] = ()) -> dict[str, str]:
     """Allowlist environment, deterministic for a given parent environment.
 
-    Beyond the kept variables it sets: no transport at all
-    (``GIT_ALLOW_PROTOCOL`` empty overrides every ``protocol.*.allow``
-    setting the repository makes, and ``GIT_NO_LAZY_FETCH``, git 2.44+, stops
-    a partial clone's fetch of a missing object before it starts), and
+    Beyond the kept variables (``PATH`` without relative entries,
+    _absolute_path_dirs) it sets: no transport at all (``GIT_ALLOW_PROTOCOL``
+    names none a URL can select, _NO_TRANSPORT, which overrides every
+    ``protocol.*.allow`` setting the repository makes; ``GIT_NO_LAZY_FETCH``,
+    in git 2.45 and the 2.39.4 to 2.44.1 maintenance releases, stops a
+    partial clone's fetch of a missing object before it starts), and
     ``hook.<event>.enabled=false`` for every hook event (_HOOK_EVENTS), plus
     ``hook.<name>.enabled=false`` for each name in ``hooks_off``, through
     ``GIT_CONFIG_COUNT``, which takes a key as written (a ``-c`` splits it at
     its first ``=``)."""
     out = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}
+    if "PATH" in out:
+        out["PATH"] = _absolute_path_dirs(out["PATH"])
     out.update({
         "LANG": "C", "LC_ALL": "C",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_OPTIONAL_LOCKS": "0",
-        "GIT_ALLOW_PROTOCOL": "",
+        "GIT_ALLOW_PROTOCOL": _NO_TRANSPORT,
         "GIT_NO_LAZY_FETCH": "1",
     })
     keys = [f"hook.{name}.enabled" for name in (*_HOOK_EVENTS, *hooks_off)]
@@ -236,12 +279,14 @@ _GIT_INT = re.compile(r"([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)([kKmMgG]?
 _INT_UNITS = {"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
 
 #: fsmonitor_setting's memo, so a process that runs git many times does not
-#: re-read and re-parse every config file on each call (about 0.15 to 0.3 ms
-#: a call, a tenth of a ``git rev-parse``). Keyed by the resolved root, the
+#: re-read and re-parse every config file on each call (about 100 to 130 µs
+#: a call on a small repository, against about 30 µs to re-check the marks).
+#: Keyed by the resolved root, the
 #: effective uid and every environment value that moves a trusted file. An
 #: entry holds the answer, a mark for every path the answer read, looked at or
 #: found absent (_mark), the git version it used (asked again of the git that
-#: runs on each use: _git_version caches it by the binary's identity), and
+#: runs on each use: _git_version caches it by the binary's identity and the
+#: directory), and
 #: the wall-clock time the computation started. It is used only while every
 #: mark is the same and every file's timestamps are older than that start by
 #: more than the filesystem's timestamp granularity: a same-size rewrite
@@ -266,7 +311,9 @@ _SETTLE_FINE_NS = 50_000_000
 #: mark that now reads as this one is a miss.
 _UNKNOWN = ("?",)
 _ESCAPES = {"n": "\n", "t": "\t", "b": "\b", "\\": "\\", '"': '"'}
-_WANTED = frozenset({"core.fsmonitor", "extensions.worktreeconfig"})
+_WANTED = frozenset({
+    "core.fsmonitor", "extensions.worktreeconfig", "core.repositoryformatversion", "core.bare",
+})
 #: Sections whose keys are read; ``include`` for ``include.path``.
 _READ_SECTIONS = frozenset(k.partition(".")[0] for k in _WANTED) | {"include"}
 
@@ -320,12 +367,16 @@ def _mark_of(st: os.stat_result) -> tuple:
 
 def _mark(path: str) -> tuple | None:
     """The mark of ``path`` now (following symlinks, as every read here
-    does, except for a _NoFollow path), None when it is not there, _UNKNOWN
-    when that cannot be told."""
+    does, except for a _NoFollow path, whose mark as a symlink adds its
+    target: a new link can reuse the old one's inode), None when it is not
+    there, _UNKNOWN when that cannot be told."""
     if path == os.devnull:
         return ("null",)
     try:
-        return _mark_of(os.lstat(path) if isinstance(path, _NoFollow) else os.stat(path))
+        if isinstance(path, _NoFollow):
+            st = os.lstat(path)
+            return (*_mark_of(st), os.readlink(path)) if stat.S_ISLNK(st.st_mode) else _mark_of(st)
+        return _mark_of(os.stat(path))
     except (FileNotFoundError, NotADirectoryError):
         return None
     except (OSError, ValueError):
@@ -631,11 +682,12 @@ def _valid_head(path: Path, seen: list | None) -> bool:
         _see(seen, head, _mark_of(st))
         return False
     if stat.S_ISLNK(st.st_mode):
-        _see(seen, head, _mark_of(st))
         try:
-            return os.readlink(head).startswith("refs/")
+            target = os.readlink(head)
         except OSError as exc:
             raise _Unsure(f"cannot read the link {head}: {exc}") from None
+        _see(seen, head, (*_mark_of(st), target))
+        return target.startswith("refs/")
     data = _read_bytes(head, seen, cap=_HEAD_READ, truncate=True)
     if data is None:
         raise _Unsure(f"{head} went away")
@@ -704,23 +756,38 @@ def _git_dirs(root: Path, seen: list | None = None) -> tuple[Path, Path, Path] |
     (_git_directory), or a file naming one (_gitfile_target; naming anything
     else raises _Unsure, as git refuses it); if neither, is the directory
     itself a git dir. That last case is a bare repository, or a git dir the
-    walk started in, and raises _Unsure: its config is not followed here. On
-    POSIX a ``.git``, git dir or common dir not owned by this user raises
-    _Unsure, as git refuses such a repository ("dubious ownership") by
-    default. ``seen`` collects the memo's marks: every path looked at on the
-    way up, then the directories and files read.
+    walk started in, and raises _Unsure: its config is not followed here.
+    The walk stops, finding nothing, at a directory on another filesystem
+    than ``root``'s, as git does without ``GIT_DISCOVERY_ACROSS_FILESYSTEM``
+    (which the safegit environment drops). On POSIX a repository raises
+    _Unsure when another user owns its worktree directory, its ``.git`` (file
+    or directory) or its git dir, all of which git checks ("dubious
+    ownership"), or its common dir, which git does not check. Stricter than
+    git in both ways: ``safe.directory`` is not consulted, so a repository
+    git accepts through it is off here too. ``seen`` collects the memo's marks: every directory and ``.git`` looked
+    at on the way up, then the directories and files read.
 
-    Each ``.git`` is stat'ed once, and both the decision (directory, gitdir
-    file, or not there) and its mark come from that stat, as do each
-    directory's ownership check and its mark: a ``.git`` created, removed or
-    re-owned after its decision gives another mark on the next call. A
-    ``.git`` whose stat fails for another reason than "not there" (a symlink
-    loop, no search permission), or that is neither a directory nor a
-    regular file, raises _Unsure: git 2.56 refuses such a repository, where
-    git 2.43 passed over it to the directory above, so no answer fits both
-    but off."""
+    Each directory and ``.git`` is stat'ed once, and both the decision
+    (another filesystem; a directory, a gitdir file, or not there) and the
+    mark come from that stat, as do the ownership checks: a ``.git`` created,
+    removed or re-owned, or a mount made, after its decision gives another
+    mark on the next call. A ``.git`` whose stat fails for another reason
+    than "not there" (a symlink loop, no search permission), or that is
+    neither a directory nor a regular file, raises _Unsure: git 2.56 refuses
+    such a repository, where git 2.43 passed over it to the directory above,
+    so no answer fits both but off."""
     uid = os.geteuid() if hasattr(os, "geteuid") else None
+    start_dev = None
     for here in (root, *root.parents):
+        try:
+            here_st = os.stat(here)
+        except (OSError, ValueError) as exc:
+            raise _Unsure(f"cannot stat {here}: {exc}") from None
+        _see(seen, os.fspath(here), _mark_of(here_st))
+        if start_dev is None:
+            start_dev = here_st.st_dev
+        elif here_st.st_dev != start_dev:
+            return None  # git stops at a filesystem boundary
         dot = here / ".git"
         try:
             dot_st = os.stat(dot)
@@ -740,7 +807,7 @@ def _git_dirs(root: Path, seen: list | None = None) -> tuple[Path, Path, Path] |
             else:
                 raise _Unsure(f"neither a directory nor a file: {dot}")
             if common is not None:
-                stats = [dot_st]
+                stats = [here_st, dot_st]
                 for other in dict.fromkeys(p for p in (git_dir, common) if p != dot):
                     stats.append(os.stat(other))
                     _see(seen, os.fspath(other), _mark_of(stats[-1]))
@@ -764,7 +831,8 @@ def _absolute(path: str) -> str:
 def _trusted_config_files() -> list[str]:
     """System then global config, lowest precedence first, found as git
     finds them. System: ``GIT_CONFIG_SYSTEM`` when set (empty: no file),
-    with ``.`` and ``..`` folded as git folds them, else ``/etc/gitconfig``.
+    in normal form (a ``.``, ``..``, repeated or trailing separator raises
+    _Unsure: git folds them its own way), else ``/etc/gitconfig``.
     Global: ``GIT_CONFIG_GLOBAL`` alone when set (empty: no file), else
     ``$XDG_CONFIG_HOME/git/config`` (``$HOME/.config/git/config`` when
     XDG_CONFIG_HOME is unset or empty) and ``$HOME/.gitconfig``, neither
@@ -777,7 +845,11 @@ def _trusted_config_files() -> list[str]:
     if system is None:
         files.append("/etc/gitconfig")
     elif system:
-        files.append(_absolute(system if system == os.devnull else os.path.normpath(system)))
+        if system != os.devnull and os.path.normpath(system) != system:
+            # git folds ".", ".." and repeated separators its own way (a
+            # trailing "/" kept, ".." above the root an error), not Python's
+            raise _Unsure(f"a GIT_CONFIG_SYSTEM that is not in normal form: {system}")
+        files.append(_absolute(system))
     configured = os.environ.get("GIT_CONFIG_GLOBAL")
     if configured is not None:
         if configured:
@@ -794,33 +866,46 @@ def _trusted_config_files() -> list[str]:
     return files
 
 
-def _git_version(exe: str | None) -> tuple[int, int]:
-    """``(major, minor)`` of the git at ``exe``, asked once per binary: the
-    cache is keyed by the path and the file's identity (device, inode, size,
-    mtime, ctime), so a git replaced at the same path is asked again.
-    ``(0, 0)``, read as old, when it cannot be told."""
+#: _git_version's answers, keyed by the binary's path and identity and the
+#: directory it was asked in. A failure is not kept.
+_VERSIONS: dict[tuple, tuple[int, int]] = {}
+_VERSIONS_MAX = 64
+
+
+def _git_version(exe: str | None, cwd: str | os.PathLike[str] | None = None) -> tuple[int, int] | None:
+    """``(major, minor)`` of the git at ``exe``, asked once per binary and
+    directory: the cache is keyed by the path, the file's identity (device,
+    inode, size, mtime, ctime) and ``cwd``, so a git replaced at the same
+    path is asked again, and a version manager's shim, which picks a git by
+    the directory it runs in, is asked in the directory git will run in.
+    None when it cannot be told (no binary, a failed or timed-out run, no
+    version in the output); that is not cached. Asked with the safegit
+    environment and a short timeout."""
     if exe is None:
-        return (0, 0)
+        return None
     try:
         st = os.stat(exe)
     except (OSError, ValueError):
-        return (0, 0)
-    return _version_of(exe, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
-
-
-@functools.lru_cache(maxsize=8)
-def _version_of(exe: str, _identity: tuple) -> tuple[int, int]:
-    """_git_version's work: ``git --version`` with the safegit environment
-    and a short timeout."""
+        return None
+    where = None if cwd is None else os.fspath(cwd)
+    key = (exe, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, where)
+    hit = _VERSIONS.get(key)
+    if hit is not None:
+        return hit
     try:
-        out = subprocess.run(
+        proc = subprocess.run(
             [exe, "--version"], capture_output=True, env=env(), stdin=subprocess.DEVNULL,
-            timeout=_VERSION_TIMEOUT,
-        ).stdout.decode("utf-8", "replace")
+            cwd=where, timeout=_VERSION_TIMEOUT, check=False,
+        )
     except (OSError, ValueError, subprocess.SubprocessError):
-        return (0, 0)
-    m = re.search(r"git version (\d+)\.(\d+)", out)
-    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+        return None
+    m = re.search(r"git version (\d+)\.(\d+)", proc.stdout.decode("utf-8", "replace"))
+    if proc.returncode != 0 or m is None:
+        return None
+    if len(_VERSIONS) >= _VERSIONS_MAX:
+        _VERSIONS.clear()
+    _VERSIONS[key] = version = (int(m.group(1)), int(m.group(2)))
+    return version
 
 
 def fsmonitor_setting(root: str | os.PathLike[str] | None, exe: str | None = None) -> str:
@@ -867,7 +952,7 @@ def fsmonitor_setting(root: str | os.PathLike[str] | None, exe: str | None = Non
         if hit is not None:
             answer, marks, version, started = hit
             if (all(_mark(path) == mark and _settled(mark, started) for path, mark in marks)
-                    and (version is None or _git_version(exe) == version)):
+                    and (version is None or _git_version(exe, resolved) == version)):
                 return answer
         started = time.time_ns()
         seen: list = []
@@ -893,13 +978,23 @@ def _fsmonitor_answer(
     _worktree, git_dir, common = found
     budget = _Budget.fresh()
     local = _config_entries(common / "config", trusted=False, seen=seen, budget=budget)
+    formats = [v for k, v in local if k == "core.repositoryformatversion"]
+    if formats and formats[-1].strip(" \t") not in ("0", "1"):
+        raise _Unsure("a repository format version git dies on or reads as unset")
     worktree_config = [v for k, v in local if k == "extensions.worktreeconfig"]
     if worktree_config:
         on = _git_bool(worktree_config[-1])
         if on is None:  # git dies on it, or reads it by its libc (0b1)
             raise _Unsure("extensions.worktreeConfig is not a boolean")
-        if on:
+        if on and formats:  # with no format version git reads no extension
             local += _config_entries(git_dir / "config.worktree", trusted=False, seen=seen, budget=budget)
+    bare = [v for k, v in local if k == "core.bare"]
+    if bare:
+        is_bare = _git_bool(bare[-1])
+        if is_bare is None:
+            raise _Unsure("core.bare is not a boolean")
+        if is_bare:  # git takes the repository as bare: no worktree to watch
+            return "false", None
     values = [v for k, v in local if k == "core.fsmonitor"]
     if not values:
         values = [
@@ -908,7 +1003,9 @@ def _fsmonitor_answer(
         ]
     if not values or not _git_bool(values[-1]):
         return "false", None  # unset, a boolean false, or a hook program: never passed on
-    version = _git_version(exe)
+    version = _git_version(exe, root)
+    if version is None:
+        raise _Unsure("the version of the git that runs cannot be told")
     return ("true" if version >= _FSMONITOR_BUILTIN else "false"), version
 
 
@@ -948,25 +1045,35 @@ def argv(
     return [exe, *prelude, *tail]
 
 
-def _hooks_by_name(
+def _hooks_in_config(
     root: str | os.PathLike[str], exe: str, args: tuple[str, ...],
 ) -> tuple[str, ...] | Refusal:
-    """On git 2.54 (hooks defined in config, but no per-event switch), the
-    name of every hook defined in config for some event, which :func:`run`
-    turns off one by one (:func:`env`). Asked of git itself, with the same
-    prelude, environment and directory as the command, so every include is
-    read as the command reads it. ``()`` on any other git, and for a
-    subcommand that fires no hook (_HOOKLESS). A Refusal when git cannot
-    say (``hooks_unknown``), or times out."""
-    first, after = _HOOKS_BY_NAME_ONLY
-    if not first <= _git_version(exe) < after:
-        return ()
+    """The name of every hook defined in config that git could run for
+    ``args`` in ``root``, for :func:`env` to turn off one by one: each name
+    with an ``.event``, ``.command`` or ``.parallel`` key, in any config
+    (a plain ``[hook]`` section is the name ``""`` to git 2.54, as is
+    ``[hook ""]``). Asked of git itself, with the same prelude, environment
+    and directory as the command, so every include is read as the command
+    reads it. ``()`` before git 2.54 (_HOOKS_IN_CONFIG) and for a subcommand
+    that fires no hook (_HOOKLESS).
+
+    A Refusal when git's version cannot be told or git cannot list its config
+    (``hooks_unknown``), when it times out, and for ``worktree`` when the
+    repository's own config (local or worktree scope) has a conditional
+    include: the new worktree's git reads that config under another git dir
+    and branch, where such an include can define a hook this listing never
+    shows."""
     at = _subcommand_index(args)
     if at is None or args[at] in _HOOKLESS:
         return ()
+    version = _git_version(exe, root)
+    if version is None:
+        return Refusal("hooks_unknown")
+    if version < _HOOKS_IN_CONFIG:
+        return ()
     try:
         proc = subprocess.run(
-            [exe, *PRELUDE, "config", "--null", "--get-regexp", r"^hook\..+\.event$"],
+            [exe, *PRELUDE, "config", "--null", "--show-scope", "--get-regexp", r"^(hook|includeif)\."],
             cwd=os.fspath(root), env=env(), stdin=subprocess.DEVNULL, capture_output=True,
             timeout=_VERSION_TIMEOUT, check=False,
         )
@@ -978,12 +1085,33 @@ def _hooks_by_name(
         return ()
     if proc.returncode != 0:
         return Refusal("hooks_unknown")
+    fields = proc.stdout.split(b"\0")  # --show-scope --null: "scope\0key\nvalue\0" per entry
     names = []
-    for item in proc.stdout.split(b"\0"):
-        key = item.split(b"\n", 1)[0]  # --null: "key\nvalue"; a subsection holds no newline
-        if key.startswith(b"hook.") and key.endswith(b".event") and len(key) > len(b"hook..event"):
-            names.append(os.fsdecode(key[len(b"hook."):-len(b".event")]))
+    for scope, item in zip(fields[0::2], fields[1::2]):
+        key = item.split(b"\n", 1)[0]  # a key holds no newline
+        if key.startswith(b"includeif."):
+            if args[at] == "worktree" and scope in (b"local", b"worktree"):
+                return Refusal("hooks_unknown")
+            continue
+        name, _dot, sub = key[len(b"hook."):].rpartition(b".")
+        if sub in (b"event", b"command", b"parallel"):
+            names.append(os.fsdecode(name))
     return tuple(dict.fromkeys(names))
+
+
+def command(
+    root: str | os.PathLike[str], *args: str, diff: bool = False,
+) -> tuple[list[str], dict[str, str]] | Refusal:
+    """``(argv, env)`` of the hardened git :func:`run` starts in ``root``, or
+    the Refusal it would return before starting it, for a caller that starts
+    git itself (with ``root`` as its working directory)."""
+    exe = git_exe()
+    if exe is None:
+        return Refusal("git_missing")
+    hooks_off = _hooks_in_config(root, exe, args)
+    if isinstance(hooks_off, Refusal):
+        return hooks_off
+    return argv(*args, diff=diff, exe=exe, root=root), env(hooks_off)
 
 
 def run(
@@ -995,15 +1123,13 @@ def run(
 ) -> subprocess.CompletedProcess | Refusal:
     """Run hardened git in ``root``. Returns the CompletedProcess whatever its
     exit code (the caller owns that policy) or a Refusal."""
-    exe = git_exe()
-    if exe is None:
-        return Refusal("git_missing")
-    hooks_off = _hooks_by_name(root, exe, args)
-    if isinstance(hooks_off, Refusal):
-        return hooks_off
+    prepared = command(root, *args)
+    if isinstance(prepared, Refusal):
+        return prepared
+    cmd, git_env = prepared
     try:
         proc = subprocess.run(
-            argv(*args, exe=exe, root=root), cwd=os.fspath(root), env=env(hooks_off),
+            cmd, cwd=os.fspath(root), env=git_env,
             input=input_bytes, capture_output=True, timeout=timeout, text=text,
         )
     except subprocess.TimeoutExpired:
