@@ -1861,6 +1861,16 @@ def run_route(
         # sibling launched in parallel sees it. Recorded as a steward decision
         # with no attempt, which is exactly what happened.
         first_attempt = attempt + 1
+        if first_attempt > max_attempts:
+            _record(_ledger.steward_row(
+                tid, a.node.id, attempt=attempt, on_reason="failed",
+                failure_kind="none", action="stop_blocked", target=None,
+                budget_remaining_usd=_remaining_budget(),
+            ))
+            cls = _steward.Classification("failed", "none")
+            last_action = "stop_blocked"
+            code, err = None, f"not started: max_attempts ({max_attempts}) exhausted"
+            return _NodeExecution(outcome=_outcome(), stdout="", stderr=err, patch=None)
         if not _claim_or_refuse(a, first_attempt, expected_turns):
             cls = _steward.Classification("over_budget", "none")
             last_action = "stop_budget"

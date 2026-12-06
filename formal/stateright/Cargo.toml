@@ -1,0 +1,10 @@
+[package]
+name = "straitjacket-stateright"
+version = "0.1.0"
+edition = "2021"
+description = "Stateright formal models and trace generator for straitjacket ctx.route/v1 orchestration"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+stateright = "0.31"

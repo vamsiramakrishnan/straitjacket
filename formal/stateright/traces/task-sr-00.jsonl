@@ -1,0 +1,9 @@
+{"budget_usd":0.35,"goal_ref":"blob:000000000001","nodes":[{"deps":[],"id":"A","min_tier":"frontier","targets":["f1"]},{"deps":["A"],"id":"B","min_tier":"economy","targets":["f2"]},{"deps":[],"id":"C","min_tier":"economy","targets":["f1"]}],"schema":"ctx.task/v1","source":"initial","task_id":"task-sr-00","task_kind":"code_edit"}
+{"attempt":1,"expected_cost_usd":0.1,"expected_turns":4,"host":"claude","model":"claude-haiku","node_id":"C","schema":"ctx.claim/v1","task_id":"task-sr-00","tier":"economy"}
+{"attempt":1,"expected_cost_usd":0.1,"expected_turns":4,"host":"claude","model":"claude-opus","node_id":"A","schema":"ctx.claim/v1","task_id":"task-sr-00","tier":"frontier"}
+{"attempt":2,"expected_cost_usd":0.1,"expected_turns":4,"host":"claude","model":"claude-haiku","node_id":"C","schema":"ctx.claim/v1","task_id":"task-sr-00","tier":"economy"}
+{"attempt":2,"checkpoint":null,"cost_usd":0.1,"exit_code":0,"failure_kind":"none","host":"claude","model":"claude-haiku","node_id":"C","reason":"done","schema":"ctx.handback/v1","task_id":"task-sr-00","tokens":100,"turns":1}
+{"attempt":2,"expected_cost_usd":0.1,"expected_turns":4,"host":"claude","model":"claude-opus","node_id":"A","schema":"ctx.claim/v1","task_id":"task-sr-00","tier":"frontier"}
+{"attempt":2,"checkpoint":null,"cost_usd":0.1,"exit_code":0,"failure_kind":"none","host":"claude","model":"claude-haiku","node_id":"A","reason":"done","schema":"ctx.handback/v1","task_id":"task-sr-00","tokens":100,"turns":1}
+{"attempt":1,"expected_cost_usd":0.1,"expected_turns":4,"host":"claude","model":"claude-haiku","node_id":"B","schema":"ctx.claim/v1","task_id":"task-sr-00","tier":"economy"}
+{"attempt":1,"checkpoint":null,"cost_usd":0.1,"exit_code":0,"failure_kind":"none","host":"claude","model":"claude-haiku","node_id":"B","reason":"done","schema":"ctx.handback/v1","task_id":"task-sr-00","tokens":100,"turns":1}

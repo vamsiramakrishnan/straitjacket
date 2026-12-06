@@ -1,0 +1,334 @@
+[
+  {
+    "name": "can_clean_multifile_commit",
+    "initial_files": {
+      "a.txt": [
+        "a0",
+        "b0"
+      ],
+      "b.txt": [
+        "a0"
+      ]
+    },
+    "steps": [
+      {
+        "actor": "tx0",
+        "action": "prepare",
+        "detail": "all"
+      },
+      {
+        "actor": "tx0",
+        "action": "stage",
+        "detail": "all"
+      },
+      {
+        "actor": "tx0",
+        "action": "preflight",
+        "detail": "all"
+      },
+      {
+        "actor": "tx0",
+        "action": "os_replace",
+        "detail": "next"
+      },
+      {
+        "actor": "tx1",
+        "action": "prepare",
+        "detail": "all"
+      },
+      {
+        "actor": "tx1",
+        "action": "stage",
+        "detail": "all"
+      },
+      {
+        "actor": "tx1",
+        "action": "preflight",
+        "detail": "all"
+      },
+      {
+        "actor": "tx1",
+        "action": "os_replace",
+        "detail": "next"
+      },
+      {
+        "actor": "tx0",
+        "action": "os_replace",
+        "detail": "next"
+      },
+      {
+        "actor": "ext",
+        "action": "overwrite",
+        "detail": "a.txt"
+      },
+      {
+        "actor": "tx0",
+        "action": "rollback",
+        "detail": "next"
+      },
+      {
+        "actor": "tx0",
+        "action": "rollback",
+        "detail": "next"
+      }
+    ],
+    "expected_files": {
+      "a.txt": [
+        "ext",
+        "tx0"
+      ],
+      "b.txt": [
+        "tx1"
+      ]
+    },
+    "expected_tx0_outcome": "rollback_failed:a.txt",
+    "expected_tx1_outcome": "applied"
+  },
+  {
+    "name": "can_clean_rollback_after_mid_commit_conflict",
+    "initial_files": {
+      "a.txt": [
+        "a0",
+        "b0"
+      ],
+      "b.txt": [
+        "a0"
+      ]
+    },
+    "steps": [
+      {
+        "actor": "tx1",
+        "action": "prepare",
+        "detail": "all"
+      },
+      {
+        "actor": "tx1",
+        "action": "stage",
+        "detail": "all"
+      },
+      {
+        "actor": "tx1",
+        "action": "preflight",
+        "detail": "all"
+      },
+      {
+        "actor": "ext",
+        "action": "prepend_header",
+        "detail": "a.txt"
+      },
+      {
+        "actor": "tx0",
+        "action": "prepare",
+        "detail": "all"
+      },
+      {
+        "actor": "tx0",
+        "action": "stage",
+        "detail": "all"
+      },
+      {
+        "actor": "tx0",
+        "action": "preflight",
+        "detail": "all"
+      },
+      {
+        "actor": "tx0",
+        "action": "os_replace",
+        "detail": "next"
+      },
+      {
+        "actor": "tx0",
+        "action": "os_replace",
+        "detail": "next"
+      },
+      {
+        "actor": "tx1",
+        "action": "os_replace",
+        "detail": "next"
+      },
+      {
+        "actor": "tx1",
+        "action": "rollback",
+        "detail": "next"
+      }
+    ],
+    "expected_files": {
+      "a.txt": [
+        "hdr",
+        "tx0",
+        "tx0"
+      ],
+      "b.txt": [
+        "tx0"
+      ]
+    },
+    "expected_tx0_outcome": "applied",
+    "expected_tx1_outcome": "refused"
+  },
+  {
+    "name": "can_preserve_external_write_on_rollback_failed",
+    "initial_files": {
+      "a.txt": [
+        "a0",
+        "b0"
+      ],
+      "b.txt": [
+        "a0"
+      ]
+    },
+    "steps": [
+      {
+        "actor": "tx0",
+        "action": "prepare",
+        "detail": "all"
+      },
+      {
+        "actor": "tx0",
+        "action": "stage",
+        "detail": "all"
+      },
+      {
+        "actor": "tx0",
+        "action": "preflight",
+        "detail": "all"
+      },
+      {
+        "actor": "tx0",
+        "action": "os_replace",
+        "detail": "next"
+      },
+      {
+        "actor": "tx1",
+        "action": "prepare",
+        "detail": "all"
+      },
+      {
+        "actor": "tx1",
+        "action": "stage",
+        "detail": "all"
+      },
+      {
+        "actor": "tx1",
+        "action": "preflight",
+        "detail": "all"
+      },
+      {
+        "actor": "tx1",
+        "action": "os_replace",
+        "detail": "next"
+      },
+      {
+        "actor": "tx0",
+        "action": "os_replace",
+        "detail": "next"
+      },
+      {
+        "actor": "ext",
+        "action": "overwrite",
+        "detail": "a.txt"
+      },
+      {
+        "actor": "tx0",
+        "action": "rollback",
+        "detail": "next"
+      },
+      {
+        "actor": "tx0",
+        "action": "rollback",
+        "detail": "next"
+      }
+    ],
+    "expected_files": {
+      "a.txt": [
+        "ext",
+        "tx0"
+      ],
+      "b.txt": [
+        "tx1"
+      ]
+    },
+    "expected_tx0_outcome": "rollback_failed:a.txt",
+    "expected_tx1_outcome": "applied"
+  },
+  {
+    "name": "can_relocate_with_consistent_shift",
+    "initial_files": {
+      "a.txt": [
+        "a0",
+        "b0"
+      ],
+      "b.txt": [
+        "a0"
+      ]
+    },
+    "steps": [
+      {
+        "actor": "tx1",
+        "action": "prepare",
+        "detail": "all"
+      },
+      {
+        "actor": "tx1",
+        "action": "stage",
+        "detail": "all"
+      },
+      {
+        "actor": "tx1",
+        "action": "preflight",
+        "detail": "all"
+      },
+      {
+        "actor": "ext",
+        "action": "prepend_header",
+        "detail": "a.txt"
+      },
+      {
+        "actor": "tx0",
+        "action": "prepare",
+        "detail": "all"
+      },
+      {
+        "actor": "tx0",
+        "action": "stage",
+        "detail": "all"
+      },
+      {
+        "actor": "tx0",
+        "action": "preflight",
+        "detail": "all"
+      },
+      {
+        "actor": "tx0",
+        "action": "os_replace",
+        "detail": "next"
+      },
+      {
+        "actor": "tx0",
+        "action": "os_replace",
+        "detail": "next"
+      },
+      {
+        "actor": "tx1",
+        "action": "os_replace",
+        "detail": "next"
+      },
+      {
+        "actor": "tx1",
+        "action": "rollback",
+        "detail": "next"
+      }
+    ],
+    "expected_files": {
+      "a.txt": [
+        "hdr",
+        "tx0",
+        "tx0"
+      ],
+      "b.txt": [
+        "tx0"
+      ]
+    },
+    "expected_tx0_outcome": "applied",
+    "expected_tx1_outcome": "refused"
+  }
+]

@@ -1,0 +1,11 @@
+{"actor":"tx1","action":"prepare","detail":"all"}
+{"actor":"tx1","action":"stage","detail":"all"}
+{"actor":"tx1","action":"preflight","detail":"all"}
+{"actor":"ext","action":"prepend_header","detail":"a.txt"}
+{"actor":"tx0","action":"prepare","detail":"all"}
+{"actor":"tx0","action":"stage","detail":"all"}
+{"actor":"tx0","action":"preflight","detail":"all"}
+{"actor":"tx0","action":"os_replace","detail":"next"}
+{"actor":"tx0","action":"os_replace","detail":"next"}
+{"actor":"tx1","action":"os_replace","detail":"next"}
+{"actor":"tx1","action":"rollback","detail":"next"}
