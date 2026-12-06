@@ -754,21 +754,27 @@ def test_a_trusted_file_that_becomes_a_symlink_loop_gives_false(tmp_path, monkey
         safegit._UNKNOWN not in (m for _p, m in entry[1]) for entry in safegit._FSMONITOR_MEMO.values())
 
 
-def test_a_dot_git_whose_stat_fails_is_passed_over_and_not_kept(tmp_path, monkeypatch, git_config_isolated):
-    # git passes over a .git it cannot stat and finds the repository above;
-    # so does the walk, but such an answer cannot be shown unchanged later.
+@pytest.mark.parametrize("kind", ["loop", "fifo"])
+def test_a_dot_git_that_is_unreadable_or_not_a_file_turns_it_off(tmp_path, monkeypatch, git_config_isolated, kind):
+    # git 2.56 refuses a repository whose .git it cannot stat for another
+    # reason than "not there", or that is neither a directory nor a file;
+    # git 2.43 passed over it to the repository above. Off fits both.
     if sys.platform == "win32":
-        pytest.skip("symlinks need a privilege on Windows")
+        pytest.skip("symlinks and FIFOs as on POSIX")
     _settle_at_once(monkeypatch)
     root = _repo_with(tmp_path, None, "true", monkeypatch)
-    loop = root / "sub" / ".git"
-    os.symlink(".git", loop)
-    assert _plain(root / "sub", "rev-parse", "--show-toplevel").stdout.decode().strip() == str(root.resolve())
-    assert safegit.fsmonitor_setting(root / "sub") == "true"
+    dot = root / "sub" / ".git"
+    if kind == "loop":
+        os.symlink(".git", dot)  # stat fails with ELOOP
+    else:
+        os.mkfifo(dot)
+    git = _plain(root / "sub", "rev-parse", "--show-toplevel")
+    assert git.returncode != 0 or git.stdout.decode().strip() == str(root.resolve())  # refused, or passed over
+    assert _returns_promptly(lambda: safegit.fsmonitor_setting(root / "sub")) == ["false"]
     assert safegit._FSMONITOR_MEMO == {}
-    loop.unlink()
+    dot.unlink()
     assert safegit.fsmonitor_setting(root / "sub") == "true"
-    assert len(safegit._FSMONITOR_MEMO) == 1  # the same walk with nothing unknown is kept
+    assert len(safegit._FSMONITOR_MEMO) == 1
 
 
 def test_a_dot_git_created_while_the_walk_decides_is_seen_next_call(tmp_path, monkeypatch, git_config_isolated):

@@ -172,19 +172,20 @@ _INT_UNITS = {"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
 #: timestamp tick keeps every field (git's racy-clean rule; the margins are
 #: rescue's: 2 s on whole-second timestamps, else 50 ms). Each mark comes from
 #: the same stat as the decision it supports. An answer that failed (any
-#: _Unsure or error), found no repository, or holds an _UNKNOWN mark (a stat
-#: that failed for another reason than "not there", a ``~name`` include,
-#: which reads the user database) is not kept. A write that moves no stat
-#: field (a store through a shared writable mapping) is not seen; that is
-#: accepted because every answer, stale or not, is off or git's own daemon:
-#: none runs a program.
+#: _Unsure or error, which includes every path whose stat failed for another
+#: reason than "not there"), found no repository, or holds an _UNKNOWN mark
+#: (a ``~name`` include, which reads the user database) is not kept. A write
+#: that moves no stat field (a store through a shared writable mapping) is
+#: not seen; that is accepted because every answer, stale or not, is off or
+#: git's own daemon: none runs a program.
 _FSMONITOR_MEMO: dict[tuple, tuple[str, tuple, tuple[int, int] | None, int]] = {}
 _FSMONITOR_MEMO_MAX = 64
 _SETTLE_COARSE_NS = 2_000_000_000
 _SETTLE_FINE_NS = 50_000_000
-#: The mark of a path whose state cannot be shown unchanged (its stat failed
-#: for a reason other than "not there"). An answer holding one is not kept,
-#: and a kept mark that now reads as this one is a miss.
+#: The mark of an input whose state cannot be shown unchanged: a path whose
+#: stat now fails for a reason other than "not there" (_mark), or a ``~name``
+#: include (_include_target). An answer holding one is not kept, and a kept
+#: mark that now reads as this one is a miss.
 _UNKNOWN = ("?",)
 _ESCAPES = {"n": "\n", "t": "\t", "b": "\b", "\\": "\\", '"': '"'}
 _WANTED = frozenset({"core.fsmonitor", "extensions.worktreeconfig"})
@@ -474,27 +475,29 @@ def _git_dirs(root: Path, seen: list | None = None) -> tuple[Path, Path, Path] |
     passed on the way up, then the three directories and the files read.
 
     Each ``.git`` is stat'ed once, and both the decision (directory, gitdir
-    file, or passed over) and its mark come from that stat, as do each
+    file, or not there) and its mark come from that stat, as do each
     directory's ownership check and its mark: a ``.git`` created, removed or
-    re-owned after its decision gives another mark on the next call. As in
-    git, a ``.git`` that is neither a directory nor a regular file, or whose
-    stat fails, is passed over; a failure other than "not there" marks it
-    _UNKNOWN, so the answer is not kept."""
+    re-owned after its decision gives another mark on the next call. A
+    ``.git`` whose stat fails for another reason than "not there" (a symlink
+    loop, no search permission), or that is neither a directory nor a
+    regular file, raises _Unsure: git 2.56 refuses such a repository, where
+    git 2.43 passed over it to the directory above, so no answer fits both
+    but off."""
     uid = os.geteuid() if hasattr(os, "geteuid") else None
     for here in (root, *root.parents):
         dot = here / ".git"
         try:
             dot_st = os.stat(dot)
         except (FileNotFoundError, NotADirectoryError):
-            dot_st, dot_mark = None, None
-        except (OSError, ValueError):
-            dot_st, dot_mark = None, _UNKNOWN
-        else:
-            dot_mark = _mark_of(dot_st)
-        if seen is not None:
-            seen.append((os.fspath(dot), dot_mark))
-        if dot_st is None or not (stat.S_ISDIR(dot_st.st_mode) or stat.S_ISREG(dot_st.st_mode)):
+            if seen is not None:
+                seen.append((os.fspath(dot), None))
             continue
+        except (OSError, ValueError) as exc:
+            raise _Unsure(f"cannot stat {dot}: {exc}") from None
+        if seen is not None:
+            seen.append((os.fspath(dot), _mark_of(dot_st)))
+        if not (stat.S_ISDIR(dot_st.st_mode) or stat.S_ISREG(dot_st.st_mode)):
+            raise _Unsure(f"neither a directory nor a file: {dot}")
         stats = [dot_st]
         if stat.S_ISDIR(dot_st.st_mode):
             git_dir = dot
