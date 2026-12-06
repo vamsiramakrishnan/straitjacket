@@ -97,7 +97,7 @@ def working_budget_tokens(context_limit) -> int:
     except (TypeError, ValueError, OverflowError):
         limit = 0
     if limit <= 0:
-        return cap or DEFAULT_WORKING_BUDGET_TOKENS
+        return DEFAULT_WORKING_BUDGET_TOKENS if cap is None else cap
     return limit if cap is None else min(limit, cap)
 
 
