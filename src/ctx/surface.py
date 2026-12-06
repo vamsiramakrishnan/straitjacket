@@ -394,11 +394,12 @@ class ServerSpec:
     #: Claude project (.mcp.json) servers only: has the user approved it?
     #: None = not a project server / not determinable.
     approved: bool | None = None
+    env_mode: str = "inherit"
 
     def __repr__(self) -> str:  # never print env values or argument values
         return (f"ServerSpec(name={self.name!r}, scope={self.scope!r}, "
                 f"transport={self.transport!r}, command={safe_argv_text(self.argv)!r}, "
-                f"env_keys={sorted(self.env)!r})")
+                f"env_keys={sorted(self.env)!r}, env_mode={self.env_mode!r})")
 
     @property
     def argv(self) -> list[str]:
@@ -425,6 +426,16 @@ def _transport_of(cfg: dict[str, Any]) -> str:
     return "unknown"
 
 
+def _parse_env_mode(cfg: dict[str, Any]) -> str:
+    raw = cfg.get("env_mode") if "env_mode" in cfg else cfg.get("envMode")
+    if raw is None or raw == "":
+        return "inherit"
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        return norm if norm else "inherit"
+    return str(raw)
+
+
 def _spec(name: str, cfg: Any, *, host: str, scope: str, source: str) -> ServerSpec | None:
     if not isinstance(cfg, dict) or cfg.get("disabled") is True or cfg.get("enabled") is False:
         return None
@@ -439,6 +450,7 @@ def _spec(name: str, cfg: Any, *, host: str, scope: str, source: str) -> ServerS
         cwd=str(cfg.get("cwd") or ""),
         url=str(cfg.get("url") or cfg.get("serverUrl") or ""),
         always_load=cfg.get("alwaysLoad") is True,
+        env_mode=_parse_env_mode(cfg),
         raw=dict(cfg),
     )
 
@@ -713,11 +725,13 @@ def _add_mcp_server(records: list[Capability], spec: ServerSpec) -> None:
         tokens = 0
     family = family_of(Capability(id=cid, kind="mcp_server", provider=spec.name,
                                   source="", tokens=0, detail=private))
+    tag = f" [env_mode={spec.env_mode}]" if spec.transport == "stdio" else ""
+    detail_text = f"{prefix}{tag}: {detail}"
     records.append(Capability(
         id=cid, kind="mcp_server", provider=spec.name,
         source=spec.source, tokens=tokens,
         authority=infer_authority(spec.name, private), activation=activation, invocations=-1,
-        detail=clip_redacting(f"{prefix}: {detail}", 200),
+        detail=clip_redacting(detail_text, 200),
         scope=spec.scope, transport=spec.transport, pricing=pricing,
         upfront_deferred=upfront, family=family,
     ))
@@ -1491,14 +1505,26 @@ def audit(ws_root: Path | str, *, probe_mcp: bool = False, timeout: float = 8.0,
 
 
 # ---------------------------------------------------------------- rendering
+_DETAIL_ENV_MODE_RE = re.compile(r"\[env_mode=([^\]]+)\]")
+
+
+def _detail_env_mode(cap: Capability) -> str:
+    if cap.kind != "mcp_server":
+        return ""
+    m = _DETAIL_ENV_MODE_RE.search(cap.detail or "")
+    return m.group(1) if m else ""
+
+
 def render_inventory(records: list[Capability]) -> str:
     lines = [f"[ctx surface inventory · {len(records)} capabilities]"]
     for c in records:
         used = "—" if c.invocations < 0 else str(c.invocations)
         flags = ",".join(c.leakage) if c.leakage else ""
+        env_mode = _detail_env_mode(c)
+        tail = " ".join(p for p in (f"env={env_mode}" if env_mode else "", flags) if p)
         lines.append(
             f"  {c.tokens:>6,} tok  {c.kind:<17} {c.id:<28} "
-            f"auth={c.authority:<12} used={used:<4} {flags}".rstrip()
+            f"auth={c.authority:<12} used={used:<4} {tail}".rstrip()
         )
     return "\n".join(lines)
 
@@ -1551,6 +1577,9 @@ def render_explain(cap: Capability) -> str:
         f"  authority     : {cap.authority}",
         f"  usage         : {used}",
     ]
+    env_mode = _detail_env_mode(cap)
+    if env_mode:
+        lines.append(f"  env_mode      : {env_mode}")
     if cap.overlaps:
         lines.append(f"  overlaps      : {', '.join(cap.overlaps)}")
     if cap.leakage:
@@ -1663,15 +1692,81 @@ def expand_vars(value: str, environ: dict[str, str]) -> str:
     return _VAR_RE.sub(lambda m: environ.get(m.group(1), m.group(2) or ""), value)
 
 
-def spawn_params(spec: ServerSpec, base_env: dict[str, str] | None = None
-                 ) -> tuple[list[str], dict[str, str], str | None]:
-    """(argv, env, cwd) to launch a stdio server the way its host would: the
-    configured ``env`` layered over the inherited environment, variables
-    expanded, the configured ``cwd`` honoured. Values stay in memory."""
-    import os
+_ALLOWLIST_BASE_VARS: frozenset[str] = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM",
+    "TMPDIR", "TEMP", "TMP",
+    "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TZ",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR", "XDG_STATE_HOME",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY",
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy", "ftp_proxy",
+    "SYSTEMROOT", "SystemRoot", "COMSPEC", "ComSpec", "PATHEXT",
+    "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH",
+})
 
+_SECRET_SUBSTRINGS = (
+    "API_KEY", "APIKEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD",
+    "CREDENTIAL", "PRIVATE_KEY", "ACCESS_KEY", "PASSPHRASE",
+    "AUTH_HEADER", "BEARER", "SSH_AUTH_SOCK", "DATABASE_URL",
+    "CONNECTION_STRING",
+)
+_NON_SECRET_VARS = frozenset({
+    "PWD", "OLDPWD", "KEYMAP", "KEYBOARD", "PUBLIC_KEY", "SSH_PUBLIC_KEY",
+})
+
+
+def _is_secret_like_var(name: str) -> bool:
+    upper = name.upper()
+    if upper in _NON_SECRET_VARS or upper.endswith("_PUBLIC_KEY"):
+        return False
+    if any(sub in upper for sub in _SECRET_SUBSTRINGS):
+        return True
+    return upper.endswith(("_KEY", "_AUTH", "_PAT", "_DSN"))
+
+
+def secret_like_env_names(
+    env: dict[str, str], *, exclude: set[str] | frozenset[str] = frozenset(),
+) -> list[str]:
+    """Return sorted names of non-empty secret-like ambient env vars not in *exclude*."""
+    return sorted(
+        k for k, v in env.items()
+        if v and k not in exclude and k not in _ALLOWLIST_BASE_VARS and _is_secret_like_var(k)
+    )
+
+
+def spawn_params(spec: ServerSpec, base_env: dict[str, str] | None = None,
+                 *, warn: bool = True
+                 ) -> tuple[list[str], dict[str, str], str | None]:
+    """(argv, env, cwd) to launch a stdio server: under ``inherit`` (default)
+    the full ambient environment is forwarded with a deterministic warning if
+    secret-like variables are present; under ``allowlist`` only safe base,
+    proxy, and explicitly declared ``spec.env`` variables are forwarded."""
+    import os
+    import sys
+
+    mode = spec.env_mode
+    if mode not in ("inherit", "allowlist"):
+        raise ValueError(
+            f"ServerSpec {spec.name!r}: invalid env_mode {mode!r} "
+            "(expected 'inherit' or 'allowlist')"
+        )
     base = dict(os.environ if base_env is None else base_env)
-    env = {**base, **{k: expand_vars(v, base) for k, v in spec.env.items()}}
+    declared = {k: expand_vars(v, base) for k, v in spec.env.items()}
+    if mode == "allowlist":
+        filtered_base = {k: v for k, v in base.items() if k in _ALLOWLIST_BASE_VARS}
+        env = {**filtered_base, **declared}
+    else:
+        if warn:
+            leaked = secret_like_env_names(base, exclude=set(spec.env))
+            if leaked:
+                sys.stderr.write(
+                    f"ctx: warning: MCP server {spec.name!r} spawns with "
+                    f"env_mode='inherit' exposes ambient env vars ({', '.join(leaked)}); "
+                    "set env_mode='allowlist' to restrict inherited environment\n"
+                )
+        env = {**base, **declared}
     argv = [expand_vars(a, env) for a in spec.argv]
     cwd = expand_vars(spec.cwd, env) if spec.cwd else None
     return argv, env, cwd

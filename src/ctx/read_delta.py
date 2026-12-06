@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Literal, Sequence
 
 from ctx import anchors
+from ctx._atomic import atomic_write
 from ctx.secretpaths import CREDENTIAL_PATTERN, is_credential_file
 from ctx.sessiondir import LEDGER_DIR_NAME, ensure_ledger_gitignore, session_reads_dir
 from ctx.textutil import sanitize_for_model, short_id
@@ -392,22 +393,13 @@ def _render_range_unified_diff(
 
 
 def _atomic_write_json(path: Path, doc: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = (
         json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
             "utf-8"
         )
         + b"\n"
     )
-    fd, tmp_name = tempfile.mkstemp(prefix=".read-ledger-", dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        os.chmod(tmp_path, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-        os.replace(tmp_path, path)
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    atomic_write(path, payload, prefix=".read-ledger-", mode=0o600)
 
 
 class SessionReadLedger:

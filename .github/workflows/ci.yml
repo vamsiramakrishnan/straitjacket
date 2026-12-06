@@ -119,6 +119,9 @@ jobs:
       - name: Install package (dev extra only)
         run: pip install -e '.[dev]'
 
+      - name: Check swallowed-error ratchet
+        run: python scripts/check_swallowed_errors.py
+
       - name: Run acceptance suite on builtin engines
         env:
           CTX_SEARCH_ENGINE: python

@@ -1780,3 +1780,154 @@ def test_an_empty_commondir_turns_it_off(tmp_path, monkeypatch, git_config_isola
         commondir.write_bytes(data)
         assert (_plain(root, "rev-parse", "--absolute-git-dir").returncode == 0) is git_ok, data
         assert safegit.fsmonitor_setting(root) == want, data
+
+
+# --------------------------------------------------- (i) inert-config check
+def test_inert_config_blocks_smudge_and_clean_filters_and_opt_in_allows(tmp_path, monkeypatch):
+    """Sentinel-file proof: a planted local smudge/clean filter fires under
+    plain git, never runs under safegit (which returns a refusal naming git lfs
+    and the opt-in), raises WorktreeIsolationError('git unavailable: ...'), and
+    runs when CTX_GIT_TRUST_LOCAL_CONFIG=1 is explicitly set."""
+    if sys.platform == "win32":
+        pytest.skip("shell-script filter")
+    from ctx.worktree_isolation import IsolatedWorktree, WorktreeIsolationError
+
+    monkeypatch.delenv(safegit.TRUST_LOCAL_CONFIG_ENV, raising=False)
+    root = tmp_path / "filter-repo"
+    root.mkdir()
+    _plain(root, "init", "-q")
+    _plain(root, "config", "user.name", "t")
+    _plain(root, "config", "user.email", "t@t")
+    (root / ".gitattributes").write_text("*.txt filter=evil\n", encoding="utf-8")
+    (root / "a.txt").write_text("hello\n", encoding="utf-8")
+    _plain(root, "add", ".")
+    assert _plain(root, "commit", "-qm", "init").returncode == 0
+
+    sentinel_smudge = tmp_path / "smudge-ran"
+    sentinel_clean = tmp_path / "clean-ran"
+    smudge = tmp_path / "smudge.sh"
+    smudge.write_text(f"#!/bin/sh\ntouch '{sentinel_smudge}'\ncat\n", encoding="utf-8")
+    smudge.chmod(0o755)
+    clean = tmp_path / "clean.sh"
+    clean.write_text(f"#!/bin/sh\ntouch '{sentinel_clean}'\ncat\n", encoding="utf-8")
+    clean.chmod(0o755)
+    _plain(root, "config", "--local", "filter.evil.smudge", str(smudge))
+    _plain(root, "config", "--local", "filter.evil.clean", str(clean))
+
+    # Non-vacuity guard: plain git executes the planted smudge driver.
+    (root / "a.txt").unlink()
+    assert _plain(root, "checkout", "--", "a.txt").returncode == 0
+    assert sentinel_smudge.exists(), "planted smudge filter did not fire under plain git"
+    sentinel_smudge.unlink(missing_ok=True)
+    sentinel_clean.unlink(missing_ok=True)
+
+    # Under safegit, content-touching verbs refuse before invoking git.
+    (root / "a.txt").unlink()
+    ref_co = safegit.run(root, "checkout", "--", "a.txt")
+    assert isinstance(ref_co, safegit.Refusal)
+    assert "unsafe_local_config" in ref_co.reason
+    assert "filter.evil.smudge" in ref_co.reason
+    assert "git lfs" in ref_co.reason
+    assert safegit.TRUST_LOCAL_CONFIG_ENV in ref_co.reason
+    assert not sentinel_smudge.exists()
+    assert not sentinel_clean.exists()
+
+    ref_st = safegit.run(root, "status", "--porcelain")
+    assert isinstance(ref_st, safegit.Refusal)
+    assert "filter.evil.clean" in ref_st.reason and "git lfs" in ref_st.reason
+    assert not sentinel_clean.exists()
+
+    from ctx.worktree_isolation import IsolatedWorktree, PersistentWorktree, WorktreeIsolationError, _git
+
+    # Worktree isolation refuses and propagates the refusal as typed "git unavailable".
+    with pytest.raises(WorktreeIsolationError):
+        with IsolatedWorktree(root, "n1", ("a.txt",)):
+            pass
+    with pytest.raises(WorktreeIsolationError, match=r"git unavailable: unsafe_local_config.*git lfs"):
+        PersistentWorktree(root, tmp_path / "persist-refused", "HEAD").open()
+    with pytest.raises(WorktreeIsolationError, match=r"git unavailable: unsafe_local_config.*git lfs"):
+        _git(root, "status")
+    assert not sentinel_smudge.exists() and not sentinel_clean.exists()
+
+    # Explicit opt-in lets trusted repositories through.
+    monkeypatch.setenv(safegit.TRUST_LOCAL_CONFIG_ENV, "1")
+    ok_co = safegit.run(root, "checkout", "--", "a.txt")
+    assert not isinstance(ok_co, safegit.Refusal) and ok_co.returncode == 0
+    assert sentinel_smudge.exists()
+
+
+def test_inert_config_reads_worktree_config_when_extension_enabled(tmp_path, monkeypatch):
+    monkeypatch.delenv(safegit.TRUST_LOCAL_CONFIG_ENV, raising=False)
+    root = tmp_path / "wtcfg-repo"
+    root.mkdir()
+    _plain(root, "init", "-q")
+    _plain(root, "config", "user.name", "t")
+    _plain(root, "config", "user.email", "t@t")
+    (root / "a.txt").write_text("one\n", encoding="utf-8")
+    _plain(root, "add", ".")
+    assert _plain(root, "commit", "-qm", "init").returncode == 0
+
+    # Without extensions.worktreeConfig, a stray config.worktree is ignored.
+    (root / ".git" / "config.worktree").write_text(
+        '[filter "lfs"]\n\tsmudge = /bin/true\n', encoding="utf-8"
+    )
+    out_off = safegit.run(root, "status", "--porcelain")
+    assert not isinstance(out_off, safegit.Refusal) and out_off.returncode == 0
+
+    # With extensions.worktreeConfig=true and no config.worktree, clean repo passes.
+    (root / ".git" / "config.worktree").unlink()
+    _plain(root, "config", "--local", "extensions.worktreeConfig", "true")
+    out_missing = safegit.run(root, "status", "--porcelain")
+    assert not isinstance(out_missing, safegit.Refusal) and out_missing.returncode == 0
+
+    # With extensions.worktreeConfig=true and filter.lfs.smudge in config.worktree, refuse.
+    _plain(root, "config", "--worktree", "filter.lfs.smudge", "git-lfs smudge -- %f")
+    ref = safegit.run(root, "status", "--porcelain")
+    assert isinstance(ref, safegit.Refusal)
+    assert "filter.lfs.smudge" in ref.reason and "git lfs" in ref.reason
+
+
+def test_inert_config_verb_scoping_aliases_and_trusted_global_config(
+    tmp_path, monkeypatch, git_config_isolated
+):
+    monkeypatch.delenv(safegit.TRUST_LOCAL_CONFIG_ENV, raising=False)
+    root = tmp_path / "clean-repo"
+    root.mkdir()
+    _plain(root, "init", "-q")
+    _plain(root, "config", "user.name", "t")
+    _plain(root, "config", "user.email", "t@t")
+    (root / "a.txt").write_text("one\n", encoding="utf-8")
+    _plain(root, "add", ".")
+    assert _plain(root, "commit", "-qm", "init").returncode == 0
+
+    # 1. Clean repo with no program-naming keys is unaffected.
+    for args in (("status", "--porcelain"), ("diff", "HEAD"), ("log", "-1"), ("show", "-s", "HEAD")):
+        out = safegit.run(root, *args)
+        assert not isinstance(out, safegit.Refusal) and out.returncode == 0, args
+
+    # 2. Shell aliases never apply (safegit runs no alias).
+    _plain(root, "config", "--local", "alias.boom", "!touch /tmp/nope")
+    out_alias = safegit.run(root, "status", "--porcelain")
+    assert not isinstance(out_alias, safegit.Refusal) and out_alias.returncode == 0
+
+    # 3. merge.*.driver blocks merge verbs, not status/diff/log/show.
+    _plain(root, "config", "--local", "merge.custom.driver", "/bin/true %O %A %B")
+    assert not isinstance(safegit.run(root, "status", "--porcelain"), safegit.Refusal)
+    assert not isinstance(safegit.run(root, "diff", "HEAD"), safegit.Refusal)
+    ref_merge = safegit.run(root, "merge", "--no-commit", "HEAD")
+    assert isinstance(ref_merge, safegit.Refusal) and "merge.custom.driver" in ref_merge.reason
+
+    # 4. core.sshCommand blocks network verbs, not status/diff/log/show.
+    _plain(root, "config", "--local", "core.sshCommand", "/bin/true")
+    assert not isinstance(safegit.run(root, "status", "--porcelain"), safegit.Refusal)
+    assert not isinstance(safegit.run(root, "diff", "HEAD"), safegit.Refusal)
+    ref_fetch = safegit.run(root, "fetch")
+    assert isinstance(ref_fetch, safegit.Refusal) and "core.sshcommand" in ref_fetch.reason.lower()
+
+    # 5. Global/system config stays trusted; only repository-local config is judged.
+    global_cfg = tmp_path / "global.gitconfig"
+    global_cfg.write_text('[filter "lfs"]\n\tsmudge = /bin/true\n', encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_cfg))
+    out_global = safegit.run(root, "status", "--porcelain")
+    assert not isinstance(out_global, safegit.Refusal) and out_global.returncode == 0
+
