@@ -38,7 +38,7 @@ def test_usage_summary_all_known_models_is_empty_list(tmp_path):
 
 def test_usage_summary_unpriced_models_are_sorted_and_deduplicated(tmp_path):
     rows = [
-        _parse(m, tmp_path, input_tokens=1)
+        _parse(m, tmp_path, input_tokens=1, output_tokens=0)
         for m in ("zzz-model", "aaa-model", "zzz-model", "claude-opus-5-5")
     ]
     assert summarize_usage(rows)["unpriced_models"] == ["aaa-model", "zzz-model"]
@@ -46,7 +46,7 @@ def test_usage_summary_unpriced_models_are_sorted_and_deduplicated(tmp_path):
 
 
 def test_empty_model_is_named_unknown_when_priced_at_fallback(tmp_path):
-    row = _parse("", tmp_path, input_tokens=5)
+    row = _parse("", tmp_path, input_tokens=5, output_tokens=0)
     assert summarize_usage([row])["unpriced_models"] == ["unknown"]
 
 
@@ -62,7 +62,7 @@ def test_host_reported_cost_has_no_price_row_to_describe():
 
 
 def test_as_dict_adds_pricing_fields_only_when_ctx_priced(tmp_path):
-    d = _parse("totally-unknown-xyz", tmp_path, input_tokens=5).as_dict()
+    d = _parse("totally-unknown-xyz", tmp_path, input_tokens=5, output_tokens=0).as_dict()
     assert d["model"] == "totally-unknown-xyz" and d["price_matched"] is False
 
 
@@ -78,7 +78,7 @@ def test_aggregate_usage_on_haiku_5_5_names_the_long_context_caveat(tmp_path):
         "aggregate usage rated at base rates: may be up to 5x low"
     ]
     assert summary["unpriced_models"] == []
-    other = _parse("claude-sonnet-5-5", tmp_path, input_tokens=1)
+    other = _parse("claude-sonnet-5-5", tmp_path, input_tokens=1, output_tokens=0)
     assert summarize_usage([other])["pricing_caveats"] == []
 
 
@@ -279,8 +279,8 @@ def test_aggregate_cache_writes_past_twice_the_mean_assume_growth_from_zero(tmp_
     # mean. The largest prompt cannot pass twice the mean (400K) with the mean
     # held, so prompts run from 0 to 400K: b = 100K / 400K = 0.25, 1 - b**2 =
     # 93.75% of the prompt tokens and 1 - b = 75% of the requests are above.
-    row = _parse_turns("claude-haiku-5-5", tmp_path, 10, cache_creation_input_tokens=2_000_000,
-                       output_tokens=10_000)
+    row = _parse_turns("claude-haiku-5-5", tmp_path, 10, input_tokens=0,
+                       cache_creation_input_tokens=2_000_000, output_tokens=10_000)
     assert row.cost_usd == pytest.approx(
         _haiku_cost(0, 0, 2_000_000, 10_000, token_share=0.9375, request_share=0.75)
     )
