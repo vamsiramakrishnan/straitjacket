@@ -10,7 +10,9 @@ runner drives each tree's own code in its own process, records the arm's
 from the price table, not from billing.
 
 The nine runners were run once each, one at a time, on an otherwise idle
-4-core Linux VM (Python 3.13.18, git 2.43.0), from runner commit `c2fda13`:
+4-core Linux VM (Python 3.13.18, git 2.43.0), from runner commit `c2fda13`.
+The hook runner was then run a second time on its own, after the full run
+had finished (see [Hooks](#wall-clock-time)).
 
 ```bash
 git fetch --tags origin
@@ -27,34 +29,59 @@ The rescue, pressure-signal and cost runners gave the same rows, row for
 row, as a verification run made earlier the same night. So did the digest
 runner's needle rows. Its corpus totals moved by a few hundred bytes, because
 part of that corpus comes from live commands, but the differences between the
-trees did not change. The record holds every runner's `summary.json`.
+trees did not change. The record holds every runner's `summary.json` and the
+second hook run.
 
 ## Summary
 
 | Area | v1.2.2 | v1.3.0 |
 |---|---|---|
-| Context window read for Opus 5.5, Sonnet 5.5, Haiku 5.5 | 200,000 | 1,000,000 |
-| Context-pressure signals firing while the real window is under 70% | 9 of 12 cells | 0 of 12 |
-| Rescue epochs (prompt-cache breaks) in a 360-turn session, `--rescue-pct 70` | 32 | 1 |
-| Scorecard cost error, Opus / Sonnet / Haiku 5.5 | 4.63× / 1.85× / 10.00× too high | exact |
-| Planted needles meeting the digest contract | 18 of 27 | 27 of 27 |
-| Hook, CLI, doctor and background-job wall time | | no change this machine can resolve |
-| Git call sites | | 0.1 to 0.6 ms faster per call |
-| Rescue epoch open / steady rescued request | | 3 to 33 ms / up to 1.3 ms slower |
+| Context window read for Opus 5.5, Sonnet 5.5, Haiku 5.5 (no 1M beta header, no `[1m]` id) | 200,000 | 1,000,000 |
+| Pressure signals firing while the real window is under 70% | 9 of 12 cells | 0 of 12 |
+| Output shaping at a real 70% or more | 6 of 6 cells, budgets cut to a quarter | 3 of 6 (950K only), budgets cut to half |
+| Prompt tokens for one 12 KB Bash result at 250K | 266 (digest) | 3,000 (whole result) |
+| Opt-in rescue at `--rescue-pct 70`, 360-turn session on a 1M model: epochs (prompt-cache breaks) | 32 | 1 |
+| … cache read + write cost of that session, Sonnet 5.5 | $7.51 | $13.69 (1.8×) |
+| Scorecard cost error, Opus / Sonnet / Haiku 5.5, typical (long-context) profile | 4.63× / 1.85× / 10.00× (5.33× / 2.13× / 2.47×) too high | exact |
+| Planted needles meeting v1.3.0's digest contract | 18 of 27 | 27 of 27 |
+| Hook, CLI, doctor and background-job wall time | | no consistent change |
+| Git call sites | | 5 of 7 faster by 0.12–0.60 ms per call; 2 within noise |
+| Rescue: opening an epoch / a steady request with 50 elided blocks | | 3–33 ms / about 1.2 ms slower |
 
-One trade-off runs the other way. At `--rescue-pct 70` on a 1M model, v1.3.0
-keeps far more context verbatim, so the same session costs more in cache
-reads, about 1.8× on Opus and Sonnet 5.5. Details are under
-[Lossless rescue](#lossless-rescue).
+**What got better.** v1.3.0 reads the real window of the 1M-context models,
+so the warnings, guard budgets, digests and opt-in rescue that v1.2.2 set off
+at 18–40% of the real window no longer fire. Scorecard dollars and `ctx gain`
+are now exact against the price table. Tracebacks keep their final exception
+line.
+
+**What costs more.**
+
+- Below 70% of a 1M window, large tool results now reach the model whole
+  instead of as digests, so they cost more prompt tokens: 3,000 instead of 266
+  for a 12 KB Bash result at 250K. v1.2.2 shrank them because it misread the
+  window, but no runner prices the extra tokens over a session. On Haiku 5.5,
+  larger prompts also cross sooner the 100K point above which every token is
+  billed at 5×.
+- With opt-in rescue at `--rescue-pct 70`, the session's cache read + write
+  cost is 1.8× on Opus and Sonnet 5.5 and 2.6× on Haiku 5.5, because v1.3.0
+  keeps far more context verbatim (see [Lossless rescue](#lossless-rescue)).
+- At a real 70% or more, v1.3.0 shapes output later and less hard than v1.2.2
+  did.
+- Rescue's crash-safety work makes opening an epoch 3–33 ms slower on this
+  VM's disk, and more on a slower one.
+- Where only aggregate usage exists, a long-prompt Haiku 5.5 session is now
+  priced too low instead of too high (see [Dollar figures](#dollar-figures-cost_accuracypy)).
 
 ## Results
 
 ### Window size and pressure signals (`pressure_signals.py`)
 
-v1.2.2's proxy assumed a 200K window for nearly every model. v1.3.0 reads the
-window from the model catalog, so Opus 4.6+, Sonnet 4.6+, Haiku 5.5 and
-Fable/Mythos read as 1M. A Sonnet 5 session that sent the 1M beta header, or
-used a `[1m]` model id, reads 1M in both versions.
+v1.2.2's proxy assumed a 200K window for nearly every model; its only route
+to 1M was a Sonnet 5 session that sent the 1M beta header or used a `[1m]` id.
+v1.3.0 reads the window from the model catalog, so Opus 4.6+, Sonnet 4.6+,
+Haiku 5.5 and Fable/Mythos read as 1M with or without the header. No shipped
+catalog row sets a separate 1M window, so in v1.3.0 the header and `[1m]` no
+longer change any model's window.
 
 The runner drives each tree's proxy observer, statusline, doctor, guard and
 hook for `claude-opus-5-5`, `claude-sonnet-5-5` and `claude-haiku-5-5` at
@@ -73,11 +100,16 @@ prompts of 100K, 180K, 250K, 400K, 700K and 950K tokens. "Under 70%" is the
 | `head -n 300 big.txt` at 250K | denied | allowed |
 | `ctx get` result budget at 250K | 1,200 tokens | 2,800 tokens |
 | Opt-in rescue (`--rescue-pct 70`) firing while under 70% | 9 of 12 | 0 of 12 |
-| Signals at a real 70% or more (6 cells at 700K and 950K) | all fire | all fire |
+| Warnings at a real 70% or more (statusline mark, doctor, guard flag, ladder rung, rescue; 6 cells at 700K and 950K) | 6 of 6 | 6 of 6 |
+| Output shaping at a real 70% or more (Read rewrite, `head` deny, Bash digest) | 6 of 6 | 3 of 6 (950K only) |
+| Guard budgets at 950K: inline bytes / head-tail lines | 4,096 / 100 | 8,192 / 200 |
 
-v1.2.2 fired early; it never missed a signal, and v1.3.0 misses none either.
-The 200K control (`claude-sonnet-4-5`) and the beta-header arm give the same
-fields in both trees.
+v1.2.2 fired early. v1.3.0 still raises every warning at a real 70% or more,
+but it shapes output only above 70%, and less hard: the guard's tightening
+ramps from nothing at exactly 70% to half of the normal budgets at 95%, where
+v1.2.2 was already at its quarter floor. The 200K control (`claude-sonnet-4-5`
+at 100K and 180K) and the beta-header arm (250K and 700K) give the same values
+in both trees, apart from v1.3.0's new `window_known` field.
 
 ### Lossless rescue (`rescue_1m.py`)
 
@@ -87,7 +119,8 @@ with the `window_pct` the real proxy observer computes, and prompt-cache
 breaks are counted with [`prefix_break.py`](prefix_break.py) in both arms.
 The rescue state directory uses the real `ctx wrap` layout, so stubs carry a
 short workspace-relative path. `--rescue-pct` has no default: rescue is off
-unless set. 70 is the value the tests use.
+unless set. 70 is the value most of the repository's rescue tests use; it is
+not a recommended setting.
 
 | `--rescue-pct 70`, 1M models | v1.2.2 | v1.3.0 |
 |---|---:|---:|
@@ -106,26 +139,36 @@ Neither version declares a break it does not make or makes one it does not
 declare (0 undeclared breaks in both). The 200K control (`claude-sonnet-4-5`)
 and Sonnet 5.5 with the 1M beta header are identical in both trees.
 
-The last two rows go the other way. v1.3.0 keeps far more verbatim context
-for most of the session, so cache reads nearly triple. The net cost depends on
-the threshold:
+The last five rows go the other way. v1.3.0 keeps far more context verbatim,
+so cache reads nearly triple; fewer forced writes pull the total back to
+1.8×. Haiku 5.5 rises most because its long-context rate applies above 100K
+prompt tokens. The ratio also depends on how long the session runs. On Sonnet
+5.5 it is 1.16× after 100 requests, 2.2× just before v1.3.0's one epoch
+(request 284), and 1.8× at the end. A session that never reaches 70% of 1M is
+never rescued by v1.3.0 and pays the full no-rescue cost.
+
+The epoch logic is the same in both trees; what changed is the window the
+proxy reads. The threshold changes the result:
 
 | Sonnet 5.5, cache read + write | pct 25 | pct 50 | pct 70 | pct 85 |
 |---|---:|---:|---:|---:|
+| First epoch at request, v1.2.2 → v1.3.0 | 23 → 112 | 51 → 205 | 69 → 285 | 82 → 339 |
 | Epochs, v1.2.2 → v1.3.0 | 262 → 5 | 142 → 1 | 32 → 1 | 11 → 1 |
 | Dollars, v1.2.2 → v1.3.0 | $12.51 → $8.33 | $9.87 → $11.68 | $7.51 → $13.69 | $7.33 → $16.60 |
 
-With no rescue at all, the same session costs $17.90 on Sonnet 5.5 ($35.79 on
-Opus 5.5). Rescue is now a late safety valve near the real window instead of
-an early, repeated compactor. An operator who wants v1.2.2's lower
-steady-state cost on a 1M model can set a lower `--rescue-pct`.
+With no rescue at all, the same session's cache read + write costs $17.90 on
+Sonnet 5.5 ($35.79 on Opus 5.5). v1.2.2's `--rescue-pct 70` on a 1M model
+actually fired at about 14% of the real window (142,516 tokens). In v1.3.0
+the lowest threshold run, 25, costs $8.33 on Sonnet 5.5, still 11% more than
+v1.2.2 at 70. Thresholds below 25 were not measured; matching v1.2.2's cost
+would bring back its repeated epochs and cache breaks.
 
 ### Dollar figures (`cost_accuracy.py`)
 
 Two 60-request usage profiles (seeds 20261205 and 20261206; the second has 44
-requests above 100K prompt tokens) are priced by each tree's scorecard, usage
-summary and `ctx gain`. The runner compares them with a per-request hand
-computation from v1.3.0's price table.
+requests above 100K prompt tokens) are priced by each tree's scorecard and
+usage summary. The runner compares them with a per-request hand computation
+from v1.3.0's price table.
 
 | Model | v1.2.2 scorecard, typical (long-context) | v1.3.0 |
 |---|---:|---:|
@@ -135,35 +178,56 @@ computation from v1.3.0's price table.
 | `claude-opus-4-5` | 3.00× (3.00×) | exact |
 | `claude-sonnet-4-5`, `claude-haiku-4-5` | exact | exact |
 
-`ctx gain`'s "spend avoided" figure falls by 73% for Opus 5.5, 33% for Sonnet
-5.5, 90% for Haiku 5.5 and 67% for Opus 4.5, because v1.2.2 overstated it. An
-unknown model id is now listed in `unpriced_models` instead of being priced
-silently at a fallback rate. Where only aggregate usage exists, a long-prompt
-Haiku 5.5 session is priced at the base card (4.04× too low in the usage
-summary); v1.3.0 names this in `pricing_caveats`. The scorecard, which has
-per-request usage, is exact. The check uses v1.3.0's own price table, so it
-shows that the code applies the table correctly, not that the table matches
-the provider. The table was checked against the live pricing page on
-2026-12-05 (see the [CHANGELOG](../CHANGELOG.md)), not by this eval.
+`ctx gain` is run on 40 seeded telemetry events (1,873,656 estimated tokens
+saved) and compared with those tokens times the table's input rate. Its
+"spend avoided" figure falls by 73% for Opus 5.5, 33% for Sonnet 5.5, 90% for
+Haiku 5.5 and 67% for Opus 4.5, because v1.2.2 overstated it.
+
+An unknown model id is still priced at the fallback rate ($3 / $15 per MTok),
+but v1.3.0 names it in `unpriced_models`. The runner checked the names on the
+scorecard, and that the field is present on the usage summary and `ctx gain`.
+
+Where only aggregate usage exists, Haiku 5.5's long-context rate cannot be
+applied. On the long-prompt profile the usage summary goes from 2.47× too high
+in v1.2.2 to 4.04× too low in v1.3.0 (at most 5× on any session). v1.3.0 adds
+a fixed `pricing_caveats` entry to every Haiku 5.5 aggregate, but the entry
+gives neither the direction nor the size. Because v1.3.0 lets Haiku 5.5
+prompts grow far past 100K, use the scorecard, which has per-request usage
+and is exact, for Haiku spend.
+
+The check uses v1.3.0's own price table, so it shows that the code applies
+the table correctly, not that the table matches the provider. Every
+versioned Claude row of the table was checked against the live pricing page
+on 2026-12-05 (see the [CHANGELOG](../CHANGELOG.md)), not by this eval.
 
 ### Digests (`digest_quality.py`)
 
+The needle contract is v1.3.0's own
+[`digest-needle`](../tests/test_digest_needles.py) test, applied to both
+trees.
+
 | | v1.2.2 | v1.3.0 |
 |---|---:|---:|
-| Planted needles at 2×/10×/100× cap meeting the [`digest-needle`](../tests/test_digest_needles.py) contract | 18 of 27 | 27 of 27 |
-| Traceback needles with the `ValueError:` line shown | 0 of 9 | 9 of 9 |
+| Planted needles at 2×/10×/100× cap meeting the contract | 18 of 27 | 27 of 27 |
+| Planted traceback needles with the `ValueError:` line shown | 0 of 9 | 9 of 9 |
 | Needles whose decisive line is neither shown nor addressed | 9 of 27 | 0 of 27 |
+| Real tracebacks in the corpus with the exception line visible (crude substring check), `ctx run` / hook | 11 / 19 of 20 | 11 / 19 of 20 |
 | Digest bytes, 27 needle cells | 18,173 | 19,753 (+8.7%) |
-| Digest bytes, 38 realistic outputs (1,012,818 raw bytes), `ctx run` | 56,773 | 57,999 (+2.2%) |
+| Digest bytes, 38 corpus outputs incl. 3 synthetic stress logs (1,012,818 raw bytes), `ctx run` | 56,773 | 57,999 (+2.2%) |
 | Same corpus through the PostToolUse hook | 133,864 | 135,090 (+0.9%) |
 
-35 of the 38 corpus digests are byte-identical. Two Python tracebacks change
-with no change in size. The third is an adversarial log of 300 distinct
-`E   ValueError:` lines, whose digest grows from 975 to 2,113 bytes. The
-needle cells that grow are the trace cells, which now keep the exception
-line. Part of the corpus comes from live commands (`ps aux`, `pip list`, real
-pytest runs), so its absolute byte totals depend on the machine; the
-differences between trees do not.
+The traceback gain shows on the planted needles; on the corpus's 20 real
+tracebacks, the exception line is found equally often in both trees.
+
+With the run id masked, 35 of the 38 corpus digests are byte-identical. Two
+Python tracebacks change with no change in size. The third is an adversarial
+log of 300 distinct `E   ValueError:` lines, whose digest grows from 1,007 to
+2,233 bytes (1,006 to 2,232 through the hook). That one input accounts for
+the whole +1,226 bytes on both paths; without the stress logs, both totals
+are unchanged. The needle cells that grow are the trace cells, which now keep
+the exception line. Part of the corpus comes from live commands (`ps aux`,
+`pip list`, real pytest runs), so its absolute byte totals depend on the
+machine; the differences between trees do not.
 
 ### Wall-clock time
 
@@ -178,32 +242,42 @@ difference is more than twice the floor.
 `import ctx.hook`, each measured in two regimes: with no `.pyc` files (every
 call compiles ctx, about 100–120 ms per small hook call) and with warm `.pyc`
 files (about 32–37 ms). 17 of 18 rows read within noise, with median deltas
-from −1.7% to +3.5%. The one exception is PostToolUse on a
-174 KB Bash result in the no-`.pyc` regime, which read `slower`: +34 ms on the
-medians, but +5.9 ms paired by round, and −2.2 ms in the warm regime. Its 20
-samples per arm fall into two clusters, around 360 ms and 420 ms, and the two
-arms' medians landed in different clusters. A second run of the hook runner,
-made alone straight afterwards, read that row within noise (+9.0 ms on the
-medians, +0.02 ms paired). Instead, a different row read `slower`: the
-no-`.pyc` PreToolUse Read of a 102 KB file, +2.1 ms (+1.4%), which had
-read −0.1 ms in the first run. No row read slower in both runs, so neither
-is counted as a regression. The record keeps both runs.
+from −1.7% to +3.5%. The one exception is PostToolUse on a 164 KB Bash result
+(10× the cap; a 174 KB hook payload) in the no-`.pyc` regime, which read
+`slower`: +34 ms on the medians, but +5.9 ms paired by round, and −2.2 ms in
+the warm regime. Its 20 samples per arm fall into two clusters, about 355–395
+ms and 410–455 ms. 13 of v1.3.0's samples fell in the slower cluster against
+8 of v1.2.2's, so the medians landed in different clusters; v1.3.0 was slower
+in 14 of 20 rounds.
+
+A second run of the hook runner, made alone after the full run had finished,
+read that row within noise (+9.0 ms on the medians, +0.02 ms paired). Instead,
+a different row read `slower`: the no-`.pyc` PreToolUse Read of a 102 KB
+file, +2.1 ms (+1.4%), which had read −0.1 ms in the first run. No row read
+slower in both runs, so neither is counted as a regression.
 
 **Git** (`timing_safegit.py`). In v1.3.0 every sidecar git call goes through
 `ctx.safegit`. Five of seven call sites read `faster`, by 0.12 to 0.60 ms per
-call (3% to 8%); the other two lean the same way, within noise. The
-diagnostic rows show why: when v1.2.2's code is given the absolute path to
-git instead of looking `git` up on `PATH`, all seven sites are within noise of
-v1.3.0. The gain comes from calling git by absolute path, so its size depends
-on how long `PATH` is. In the same process, `safegit.run` costs the same as a
-bare absolute-path call, within noise, on all three cases measured.
+call (3% to 8%); the other two lean the same way, within noise. Part of the
+gain has a measured cause. v1.3.0 runs git by absolute path, and in the same
+process, looking `git` up on `PATH` costs about 0.12 ms per spawn here. That
+matches the `_git_toplevel` gap, but it is only a third to two-fifths of the
+gaps at the search call sites, and this run does not say where the rest comes
+from.
+`safegit.run` itself costs the same as a bare absolute-path call, within
+noise, in all three cases measured. These timings come from a 300-file repo
+with no fsmonitor. v1.3.0 turns `core.fsmonitor` off on every git call, so on
+a large repo that relies on fsmonitor, status-based calls may be slower; that
+was not measured.
 
 **Rescue state** (`timing_rescue_save.py`). This is the one area that is
-measurably slower, and it is the cost of the crash-safety work: v1.3.0 fsyncs
-and atomically renames each blob and each `rescue.json`, keeps a last-good
-copy, holds a writer lock, and checks every archived blob (size, then
-SHA-256) before it re-sends that blob's stub. v1.2.2 did none of these; it
-only checked that the blob file existed.
+measurably slower, and it is the cost of the crash-safety work. v1.2.2
+already wrote blobs and `rescue.json` atomically (temporary file, then
+`os.replace`) under an in-process lock. v1.3.0 also fsyncs each blob and each
+`rescue.json`, and fsyncs the directory after each rename. It keeps a
+last-good copy of `rescue.json` and holds a cross-process writer lock. Before
+it re-sends a blob's stub, it checks the archived blob (size, then SHA-256),
+where v1.2.2 only checked that the file existed.
 
 | Operation | v1.2.2 | v1.3.0 |
 |---|---:|---:|
@@ -215,21 +289,32 @@ only checked that the blob file existed.
 | Write one new 16 KB blob | 0.47 ms | 1.24 ms |
 | Construct `RescueState` (empty / 50 ordinals) | 0.05 / 0.18 ms | 0.37 / 0.30 ms |
 
-These are per-call costs inside the proxy, against model calls that take
-seconds. In the 360-turn session above at `--rescue-pct 70`, v1.3.0 opens 1
-epoch where v1.2.2 opened 32. fsync cost depends on the disk; this VM's is
-fast.
+Opening an epoch costs two fsyncs per newly archived blob (file and
+directory) plus a few for the save, so the 50-block rows include about 100
+fsyncs. This VM's virtual disk makes fsync cheap, about 0.25 ms each judging
+by these rows. On a physical or network disk the epoch and save rows can be
+many times larger. The steady rows do no fsync and transfer better. In the
+360-turn session above at `--rescue-pct 70`, v1.3.0 opens 1 epoch where
+v1.2.2 opened 32. That one epoch elides 278 blocks (2.4 MB) at once, more
+than any epoch timed here, so its cost was not measured, and every later
+request re-checks all 278 blobs.
 
 **CLI and doctor** (`timing_doctor.py`). `ctx --version` (47 ms), `ctx doctor`
 text and JSON (364–384 ms), `ctx get --lines` (147–150 ms) and `ctx q` (315
-ms): all five within noise. v1.3.0's doctor has one more row, `git hardening`.
+ms): all five within noise. These were measured with no `.pyc` files, so every
+call compiles ctx, and an installed package is faster. `ctx doctor` was timed
+on its failing path (no agent wrapped; exit 1 in both trees). v1.3.0's doctor
+has one more row, `git hardening`.
 
 **Background jobs** (`timing_jobs.py`). Launch, wait, status, end-to-end
-throughput and in-process `job_status` / `finalize_job`, for 1 MB, 20 MB and
-100 MB outputs and a 20 MB output with a 4 MiB cap: all 40 rows within noise.
-Only v1.3.0 writes the checkpointed tail spool, and the captured output is
-identical between the trees. No job process was left running after any
-sample.
+throughput and in-process `job_status` / `finalize_job`, for 1, 20 and 100 MiB
+outputs and a 20 MiB output with a 4 MiB cap: all 40 rows within noise. One
+row leans clearly toward v1.3.0: in-process `job_status` with the 4 MiB cap,
+2.92 → 2.41 ms, faster in 39 of 40 rounds. Only v1.3.0 has the checkpointed
+tail spool, and it runs only in the 100 MiB and 4 MiB-cap cells; the other two
+stay inside the head half of the default 64 MiB cap. The job summary each tree
+prints (line count, bytes captured) is identical between the trees; the stored
+bytes were not compared. No job process was left running after any sample.
 
 ## Limits
 
@@ -238,8 +323,14 @@ sample.
 - Token counts are `bytes // 4` except the tiktoken rows in the digest
   runner, which use `cl100k_base` as a proxy; it is not Claude's tokenizer.
 - The rescue and cost runners model prompt caching and usage from the
-  request bodies. They do not read provider billing, and no live session was
-  run.
-- Timing comes from one run on one VM. `within noise` means a difference
-  smaller than this machine and sample count can resolve, not proof that
-  there is none, and a row near the 2× line can flip between runs.
+  request bodies. The rescue cost model assumes the cache never expires and
+  never partially hits, and counts only cache read and write dollars (no
+  output, no uncached input). A cache lapse would cost about 3× more in
+  v1.3.0, whose prompts are larger. They do not read provider billing, and no
+  live session was run.
+- No model was called, so the effect of sending larger prompts and whole tool
+  results on task quality and latency is not measured.
+- Timing comes from one run per runner on one VM (two runs for the hook
+  runner), with a fast virtual disk. `within noise` means a difference smaller
+  than this machine and sample count can resolve, not proof that there is
+  none, and a row near the 2× line can flip between runs.
