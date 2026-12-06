@@ -20,7 +20,7 @@ CTX_STATE_HOME, HOME and git workspace, PYTHONPATH=<that tree's src>)
     hook.classify, the real CLI `python -m ctx hook claude-code pre-tool-use` and
     `post-tool-use`, engagement.note_call / suggestion_cap / filter_digest,
     resolver.resolve_delivery, toolresult._inline_thresholds,
-    _retrieval.get._effective_result_tokens, ladders._bucket_pressure,
+    _retrieval.get._effective_result_tokens, ladders.measure (the 'pressure' ladder),
     `python -m ctx run`, and rescue.RescueState(state_dir, threshold_pct=70).maybe_rescue on
     a deterministic synthetic transcript. The parent process is stdlib-only
     and never imports ctx. Each child checks that ctx.__file__ lies under its
@@ -771,10 +771,14 @@ def child(a) -> None:
     except Exception as e:  # noqa: BLE001
         cell["retrieval_result_tokens"] = {"error": repr(e)}
     try:
+        # Through the tree's own measurement path, which reads window.json and
+        # picks the field it buckets (window_pct before the working budget,
+        # budget_pct after), exactly as `ctx ladders` does.
         from ctx import ladders
-        lad = [l for l in ladders.LADDERS if l.key == "pressure"][0] if hasattr(ladders, "LADDERS") else None
-        rungs = lad.rungs if lad else ("calm", "70%", "84%", "floor 1/4")
-        cell["ladder_rung"] = ladders._bucket_pressure(pct, rungs)
+        meas = ladders.measure(root, ladders.BY_KEY["pressure"])
+        hit = [r for r, n in (meas.get("rungs") or {}).items() if n]
+        cell["ladder_rung"] = hit[0] if len(hit) == 1 else {
+            "error": f"measure() saw {meas.get('records')} record(s), rungs {meas.get('rungs')}"}
     except Exception as e:  # noqa: BLE001
         cell["ladder_rung"] = {"error": repr(e)}
 
