@@ -6,6 +6,15 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-05
+
+- **Stateright formal verification & differential conformance (`formal/stateright/`, `tests/test_stateright_conformance.py`)**:
+  - Added three exhaustive Stateright models (`RouteOrchestratorModel`, `EditTxModel` with `LinearizabilityTester` over cooperative multi-file transactions, and `RelayModel`) plus JSON/JSONL trace emitters and a Python differential conformance test suite.
+- **Model-checked bug fixes (`src/ctx/orchestrator.py`, `src/ctx/relay.py`)**:
+  - `run_route`: refuse launching `attempt > max_attempts` when resuming after a crash while attempt `max_attempts` was open, recording a `stop_blocked` steward decision instead.
+  - `_compact_locked`: keep unexpired broadcast signals (`to == "*"`) and their delivery receipts until TTL expiry rather than dropping them on first delivery.
+  - `_compact_locked`: check the latest watch expiry per `watch_id` before dropping expired `unwatch` tombstones so unwatched subscriptions are not resurrected.
+
 ## [1.3.0] - 2026-12-05
 
 - **Lessons from Microsoft FreeHand and Vercel fx.** Ideas were borrowed, not code. Design review: `docs/LEARNING-FROM-FREEHAND-AND-FX.md`.

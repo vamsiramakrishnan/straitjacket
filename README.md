@@ -22,7 +22,7 @@ transcript lean so sessions stay sharp longer.
   <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="assets/agents/dsh.svg" width="36" height="36" alt="DeepSeek Harness" title="DeepSeek Harness"></a>
 </p>
 
-Python 3.11+ · `ctx-harness` v1.3.0 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
+Python 3.11+ · `ctx-harness` v1.3.1 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
 
 **Why without lossy compression matters:** on a [20,001-line log replay](evals/cache-ab-2026-11-23.md),
 head-and-tail truncation cuts the output to 1,219 tokens and silently drops a
