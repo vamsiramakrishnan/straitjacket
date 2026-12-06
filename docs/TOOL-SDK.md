@@ -262,3 +262,7 @@ The 0.40.0 release candidate contains these APIs; the historical published
 pins the wheel contents, provider SDK, model, corpus and task commits before
 live work. [Model-free receipts](../evals/workflow-2026-10-18.md) establish local
 delivery and evidence behavior; live cost/quality/turn reductions remain unmeasured.
+
+## Timeouts and `ToolOutcomeUnknown`
+
+If a non-read-only tool call is written to the backend MCP server and times out or loses stdout before replying (`CTX_SDK_TIMEOUT` / `CALL_TIMEOUT_S`), `sdk_runtime.call` raises `ToolOutcomeUnknown` (a subclass of `ToolError`) with `"outcome unknown: the call may still be running; check its effects before retrying"` instead of a generic error. The backend connection is closed after sending a best-effort `notifications/cancelled` so subsequent calls respawn cleanly. Read-only tools (`readOnlyHint: true`) continue raising plain `ToolError`.

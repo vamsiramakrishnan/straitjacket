@@ -58,6 +58,10 @@ class ToolError(SDKError):
     """The server answered the call with ``isError``."""
 
 
+class ToolOutcomeUnknown(ToolError):
+    """A non-read-only call was transmitted but received no reply before timeout/EOF."""
+
+
 _BACKENDS: dict[str, Any] = {}
 _LOCK = threading.Lock()
 _REBUILD = "run ctx skill sdk-build"
@@ -136,7 +140,8 @@ def call(server: str, tool: str, arguments: dict[str, Any] | None = None, *,
     ``confirm_required``) without ``confirm=True`` raises
     :class:`ConfirmationRequired` before anything is spawned. Returns the
     result's ``structuredContent`` when present, else its joined text blocks;
-    an ``isError`` result raises :class:`ToolError`."""
+    an ``isError`` result raises :class:`ToolOutcomeUnknown` when a
+    non-read-only call was sent without response, else :class:`ToolError`."""
     if mutation and confirm is not True:
         raise ConfirmationRequired(f"{server}.{tool} may mutate state; pass confirm=True")
     rec = _record(server)
@@ -156,6 +161,9 @@ def call(server: str, tool: str, arguments: dict[str, Any] | None = None, *,
     if not isinstance(result, dict):
         raise ServerUnavailable(f"{server}.{tool}: malformed result")
     if result.get("isError"):
+        meta = result.get("_meta")
+        if (isinstance(meta, dict) and meta.get("outcomeUnknown")) or result.get("outcomeUnknown"):
+            raise ToolOutcomeUnknown(_text(result) or f"{server}.{tool}: outcome unknown")
         raise ToolError(_text(result) or f"{server}.{tool} failed")
     if "structuredContent" in result:
         return result["structuredContent"]

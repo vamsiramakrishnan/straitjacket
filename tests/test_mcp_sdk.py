@@ -375,3 +375,86 @@ def test_catalog_home_fallback_rules(monkeypatch, tmp_path):
     monkeypatch.delenv("XDG_DATA_HOME")
     monkeypatch.setenv("HOME", str(tmp_path / "h"))
     assert mcp_sdk.catalog_home() == tmp_path / "h" / ".local" / "share" / "ctx" / "catalog"
+
+
+def test_sdk_runtime_raises_tool_outcome_unknown_on_mutating_timeout(tmp_path, monkeypatch) -> None:
+    import json
+    import sys
+    from ctx import mcp_sdk, sdk_runtime
+
+    log_path = tmp_path / "sdk_rpc.jsonl"
+    script = tmp_path / "sdk_timeout_mcp.py"
+    script.write_text(
+        "import json, os, sys\n"
+        "log_file = sys.argv[1]\n"
+        "for raw in sys.stdin:\n"
+        "    raw = raw.strip()\n"
+        "    if not raw:\n"
+        "        continue\n"
+        "    msg = json.loads(raw)\n"
+        "    with open(log_file, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps({'pid': os.getpid(), 'msg': msg}) + '\\n')\n"
+        "    m = msg.get('method', '')\n"
+        "    mid = msg.get('id')\n"
+        "    if m == 'initialize':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'t','version':'1'}}}\n"
+        "    elif m == 'tools/list':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'tools':[\n"
+        "            {'name':'write_thing','description':'w','inputSchema':{'type':'object','properties':{'hang':{'type':'boolean'}}}},\n"
+        "            {'name':'read_thing','description':'r','annotations':{'readOnlyHint':True},'inputSchema':{'type':'object','properties':{'hang':{'type':'boolean'}}}}\n"
+        "        ]}}\n"
+        "    elif m == 'tools/call':\n"
+        "        args = (msg.get('params') or {}).get('arguments') or {}\n"
+        "        if args.get('hang'):\n"
+        "            continue\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':f'ok:{os.getpid()}'}],'isError':False}}\n"
+        "    else:\n"
+        "        continue\n"
+        "    sys.stdout.write(json.dumps(out) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CTX_CATALOG_HOME", str(tmp_path / "catalog"))
+    monkeypatch.setenv("CTX_SDK_TIMEOUT", "0.2")
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"slow": {"command": sys.executable, "args": [str(script), str(log_path)]}}}),
+        encoding="utf-8",
+    )
+    (tmp_path / ".claude").mkdir(exist_ok=True)
+    (tmp_path / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enabledMcpjsonServers": ["slow"]}),
+        encoding="utf-8",
+    )
+    rows = mcp_sdk.build_all(tmp_path)
+    assert rows and rows[0]["status"] == "built", rows
+
+    from ctx.surface_gateway import MCPBackend
+
+    sent_notifs: list[tuple[str, str, dict | None]] = []
+    orig_notify = MCPBackend._notify
+
+    def _spy_notify(self, method: str, params: dict | None = None) -> None:
+        sent_notifs.append((self.name, method, params))
+        orig_notify(self, method, params)
+
+    monkeypatch.setattr(MCPBackend, "_notify", _spy_notify)
+    assert issubclass(sdk_runtime.ToolOutcomeUnknown, sdk_runtime.ToolError)
+    try:
+        with pytest.raises(
+            sdk_runtime.ToolOutcomeUnknown,
+            match="outcome unknown: the call may still be running; check its effects before retrying",
+        ):
+            sdk_runtime.call("slow", "write_thing", {"hang": True}, confirm=True, mutation=True)
+
+        with pytest.raises(sdk_runtime.ToolError) as exc_info:
+            sdk_runtime.call("slow", "read_thing", {"hang": True}, confirm=False, mutation=False)
+        assert not isinstance(exc_info.value, sdk_runtime.ToolOutcomeUnknown)
+
+        res = sdk_runtime.call("slow", "write_thing", {"hang": False}, confirm=True, mutation=True)
+        assert res.startswith("ok:")
+    finally:
+        sdk_runtime._close_all()
+
+    cancels = [p for _, m, p in sent_notifs if m == "notifications/cancelled"]
+    assert len(cancels) >= 2
+    assert all(isinstance(c, dict) and "requestId" in c for c in cancels)

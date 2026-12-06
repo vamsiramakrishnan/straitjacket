@@ -232,3 +232,12 @@ Configured stdio MCP servers accept an optional `env_mode` setting (`"inherit"` 
 - **`"allowlist"`:** expands `${VAR}` references declared in the server's `env` map, then filters the ambient base down to minimal OS/locale/XDG/TLS base variables and standard proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY`, upper and lower case) plus declared `env` entries. Unrecognized `env_mode` values fail closed at spawn time with `ValueError`.
 
 Gateway snapshots (`.ctx-surface/backends.json`) carry `env_mode`, live `"allowlist"` settings cannot be weakened by a snapshot, and `ctx surface inventory`, `ctx surface explain`, and gateway `surface_index` display each server's `env_mode`. A future release plans to flip the default from `"inherit"` to `"allowlist"` after this warn-first rollout; configure `"env_mode": "allowlist"` explicitly for servers that do not require ambient host credentials.
+
+## Timed-out MCP calls (`outcome unknown`)
+
+When `MCPBackend` transmits a `tools/call` request over stdio (`sent_no_response`: deadline expires, stdout hits EOF, or read fails before a matching response arrives), `ctx` sends a best-effort `notifications/cancelled` notification, closes the backend connection so subsequent calls spawn a fresh process rather than consuming stale replies, and checks the tool's `readOnlyHint` (querying `tools/list` if not yet cached):
+
+- Tools marked `readOnlyHint: true` return a plain `isError: true` response (`no response`).
+- Non-read-only or unannotated tools return `isError: true` with `"outcome unknown: the call may still be running; check its effects before retrying"` and `_meta.outcomeUnknown = true` rather than treating the timeout as a clean failure.
+
+Failures before the request is flushed (`not_sent`) close the connection and return a plain `request not sent` error.
