@@ -37,7 +37,8 @@ Aggregate usage (session totals, host result envelopes, status-line payloads)
 carries no per-request prompt size. With a request count,
 :meth:`Price.cost_usd_aggregate` estimates the long-card share by assuming the
 prompts grew evenly up to about the cached prompt size (the cache-write
-total, since a cached session writes each prompt token about once), and its
+total, since a cached session writes each prompt token about once), or from
+about zero to twice the mean when the usage has no cache tokens, and its
 caveat bounds the error; without one, it and :func:`cost_usd` use the base
 rates, and :meth:`Price.long_context_caveat` says the figure may be low and by
 how much at most. Two sites show these caveats by name: the usage summary's
@@ -180,8 +181,14 @@ class Price:
         about once), kept between the mean and twice the mean prompt per
         request; the prompts are assumed to have grown evenly (linearly) up to
         it, the way a session's prompt grows with its transcript from its
-        system prompt. A session with no cache writes reads as flat, every
-        prompt at the mean. The caveat says so and bounds the error: each
+        system prompt. A session that read from the cache but wrote none reads
+        as flat, every prompt at the mean. Usage with no cache tokens at all
+        (caching off, or a host that does not report it) says nothing about
+        the largest prompt, so its prompts are assumed to have grown from
+        about zero to twice the mean. A cache rewritten whole after an expiry
+        inflates the cache-write total, and the estimate then reads high: by
+        up to about 4x on a session that never passed the threshold. The
+        caveat says so and bounds the error: each
         token costs between its base and long rate either way, so the exact
         figure is within the rate ratio of the estimate, in either direction.
         With ``requests`` unknown (0) the base card is used and the caveat
@@ -198,13 +205,19 @@ class Price:
         # the last request's uncached tail. Clamped, because a straight line
         # that starts at zero or more peaks between the mean and twice the
         # mean: cache-expiry rewrites can push the writes past twice the mean
-        # (growth from about zero is then assumed), and no caching leaves the
-        # mean (a flat session). Assuming growth from zero for every session
-        # priced one that started at its system prompt and never passed the
-        # threshold up to 4x high.
+        # (growth from about zero is then assumed), and cache reads with no
+        # writes leave the mean (a flat session). Assuming growth from zero
+        # for every session priced one that started at its system prompt and
+        # never passed the threshold up to 4x high. With no cache tokens at
+        # all there is no anchor, and an agent session still grows, so growth
+        # from zero is assumed: a flat guess priced a session that grew from
+        # 0 to 200K uncached at a quarter of its cost.
         prompt = input_tokens + cache_read_tokens + cache_write_tokens
         mean = prompt / requests
-        top = min(2 * mean, max(mean, cache_write_tokens + input_tokens / requests))
+        if cache_write_tokens > 0 or cache_read_tokens > 0:
+            top = min(2 * mean, max(mean, cache_write_tokens + input_tokens / requests))
+        else:
+            top = 2 * mean
         start = 2 * mean - top  # the smallest prompt, so the mean stays put
         # Prompts p spread evenly over [start, top]. With T the threshold, the
         # share of REQUESTS above T is (top - T) / (top - start), and the share
@@ -216,14 +229,21 @@ class Price:
         # less cannot move the whole aggregate between cards. A flat one
         # (top == start) is all on one card, which is exact for it.
         t = lc.above_prompt_tokens
-        if t >= top:
+        if not (math.isfinite(top) and math.isfinite(start)):
+            # A corrupt total (JSON Infinity): the figure is not finite either
+            # way, and inf - inf must not turn it into nan.
+            token_share = request_share = 1.0
+        elif t >= top:
             token_share = request_share = 0.0
         elif t <= start:
             # Also a repo card with a negative threshold: every prompt is above.
             token_share = request_share = 1.0
-        else:  # start < t < top, so top > start: no division by zero
-            token_share = (top * top - t * t) / (top * top - start * start)
-            request_share = (top - t) / (top - start)
+        else:
+            # start < t < top, so 0 <= s < u < 1: no division by zero. Scaled
+            # by top so a total past 1e154 cannot overflow top * top to inf.
+            u, s = t / top, start / top
+            token_share = (1 - u * u) / (1 - s * s)
+            request_share = (1 - u) / (1 - s)
         prompt_base = (
             input_tokens * self.input
             + cache_read_tokens * self.cache_read
@@ -235,16 +255,16 @@ class Price:
             + cache_write_tokens * lc.cache_write
         )
         cost = (
-            (1 - token_share) * prompt_base
-            + token_share * prompt_long
-            + output_tokens * ((1 - request_share) * self.output + request_share * lc.output)
+            _mix(prompt_base, prompt_long, token_share)
+            + _mix(output_tokens * self.output, output_tokens * lc.output, request_share)
         ) / 1_000_000
         # No request count in the text: one caveat per model, however many
         # attempts a usage summary folds together.
         return cost, (
             f"{self.match}: long-context rate card estimated for aggregate usage, "
-            f"assuming prompts grew evenly up to about the cached prompt size: the "
-            f"exact figure can be up to {self.long_context_ratio():g}x higher or lower "
+            f"assuming prompts grew evenly up to about the cached prompt size (to "
+            f"twice the mean without cache tokens): the exact figure can be up to "
+            f"{self.long_context_ratio():g}x higher or lower "
             f"(per-request figures, ctx stats --session, are exact)"
         )
 
@@ -275,6 +295,17 @@ class Price:
             f"aggregate usage rated at base rates: may be up to "
             f"{self.long_context_ratio():g}x low"
         )
+
+
+def _mix(base: float, long: float, share: float) -> float:
+    """``base`` and ``long`` weighted by ``share``, the long card's part.
+    A share of exactly 0 or 1 takes one figure alone, so an infinite total
+    on the other side cannot turn the figure into ``0 * inf = nan``."""
+    if share <= 0:
+        return base
+    if share >= 1:
+        return long
+    return (1 - share) * base + share * long
 
 
 def _usable_rates(*rates: float) -> bool:

@@ -589,7 +589,7 @@ def _git_bool_value(root: Path) -> str:
 def test_fsmonitor_setting_keeps_only_what_cannot_run_a_repo_program(tmp_path, monkeypatch, git_config_isolated,
                                                                      local, global_value, want):
     if sys.platform == "win32" and want not in ("true", "false"):
-        pytest.skip("POSIX program path")  # on Windows no program is kept: false, the safe side
+        pytest.skip("POSIX program path")  # Windows path semantics differ
     root = _repo_with(tmp_path, local, global_value, monkeypatch)
     values = [v for v in (global_value, local) if v is not None]
     if values and all(safegit._git_bool(v) is not None for v in values):  # git's --type=bool needs all to parse
@@ -944,6 +944,7 @@ def test_config_value_syntax_is_read_as_git_reads_it(tmp_path, monkeypatch, git_
     ("[core]\n\tfsmonitor = plain\n", ["plain"]),
     ("[core]\n\tfsmonitor =   inner  blanks  kept \t\n", ["inner  blanks  kept"]),
     ("[core]\n\tfsmonitor = \fform feeds kept\f\v \n", ["\fform feeds kept\f\v"]),  # git strips only " \t\r"
+    ("[core]\n\tfsmonitor = inner\ttab\rcr \n", ["inner tab cr"]),  # an inner blank reads as a space
     ("[core]\n\tfsmonitor = cut # comment\n\tfsmonitor = cut;comment\n", ["cut", "cut"]),
     ('[core]\n\tfsmonitor = cut # a comment holding " and \\\n', ["cut"]),  # no quote, no continuation
     # a quote or an escape first: the character scan
@@ -953,6 +954,7 @@ def test_config_value_syntax_is_read_as_git_reads_it(tmp_path, monkeypatch, git_
     ('[core]\n\tfsmonitor = a \\"escaped\\" b\n', ['a "escaped" b']),
     ('[core]\n\tfsmonitor = \\"#x\n', ['"']),
     ("[core]\n\tfsmonitor = back\\\\slash\\tTab\n", ["back\\slash\tTab"]),
+    ('[core]\n\tfsmonitor = "q"\tinner\rblank "\tq"\n', ["q inner blank \tq"]),  # quoted blanks stay
     # a trailing backslash continues the value, inside quotes too
     ("[core]\n\tfsmonitor = one \\\n  two\n", ["one   two"]),
     ('[core]\n\tfsmonitor = "open \\\n # still quoted"\n', ["open  # still quoted"]),
@@ -991,10 +993,10 @@ def test_many_headers_on_one_line_are_read_in_linear_time(tmp_path, monkeypatch,
     base = cfg.read_text(encoding="utf-8")
     cap = safegit._MAX_LINE_HEADERS
     for count, want in [(cap, "true"), (cap + 1, "false")]:  # past the cap the setting is unknown
-        cfg.write_text(base + "[a] " * count + "\n", encoding="utf-8")
+        cfg.write_bytes((base + "[a] " * count + "\n").encode())  # bytes: no CRLF on Windows
         assert safegit.fsmonitor_setting(root) == want, count
     count = (safegit._READ_CAP - len(base.encode()) - 1) // 3
-    cfg.write_text(base + "[a]" * count + "\n", encoding="utf-8")
+    cfg.write_bytes((base + "[a]" * count + "\n").encode())  # exactly this size on every platform
     assert safegit._READ_CAP - 3 < cfg.stat().st_size <= safegit._READ_CAP  # read, not refused for its size
     assert _git_bool_value(root) == "true"  # git reads the file and keeps the global true
     assert _returns_promptly(lambda: safegit.fsmonitor_setting(root), limit=5.0) == ["false"]

@@ -8,6 +8,7 @@ normalises them to the categories used by :mod:`ctx.pricing`.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -78,16 +79,35 @@ class ActualUsage:
         return out
 
 
+#: No real usage count comes near this. A corrupt envelope's count is held
+#: to it, so every figure priced from it stays finite and still trips a budget.
+_TOKEN_CEILING = 10**15
+
+
 def _number(value: Any) -> int:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return max(0, int(value))
-    return 0
+    """A token or turn count from a host envelope. Never raises: ``json``
+    accepts ``Infinity``, ``NaN`` and integers too large for a float, and
+    ``int(inf)`` or a 400-digit count used to fail the node launch."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if isinstance(value, float):
+        if math.isnan(value):
+            return 0
+        if math.isinf(value):
+            return _TOKEN_CEILING if value > 0 else 0
+    return max(0, min(int(value), _TOKEN_CEILING))
 
 
 def _money(value: Any) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return max(0.0, float(value))
-    return None
+    """A host-reported dollar figure, or None when it is not a usable one
+    (not a number, NaN, infinite, or too large for a float)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        money = float(value)
+    except OverflowError:
+        return None
+    return max(0.0, money) if math.isfinite(money) else None
 
 
 def _priced(

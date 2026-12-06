@@ -113,7 +113,7 @@ def test_scorecard_unpriced_models_lists_only_the_unknown_one(tmp_path):
     ])
     sc = compute_scorecard(d)
     assert sc["unpriced_models"] == ["mystery-model-9"]
-    assert "no price row (estimated rates): mystery-model-9" in render_scorecard(sc)
+    assert "price row missing, generic or unusable (estimated rates): mystery-model-9" in render_scorecard(sc)
 
 
 def test_scorecard_unpriced_models_empty_when_all_known(tmp_path):
@@ -125,7 +125,7 @@ def test_scorecard_unpriced_models_empty_when_all_known(tmp_path):
     ])
     sc = compute_scorecard(d)
     assert sc["unpriced_models"] == []
-    assert "no price row" not in render_scorecard(sc)
+    assert "price row missing" not in render_scorecard(sc)
 
 
 def test_scorecard_unpriced_models_sorted_and_names_a_missing_model(tmp_path):
@@ -245,9 +245,9 @@ def _parse_turns(model, tmp_path, turns, **usage):
 
 _EVEN_GROWTH_CAVEAT = (
     "claude-haiku-5-5: long-context rate card estimated for aggregate usage, "
-    "assuming prompts grew evenly up to about the cached prompt size: the exact "
-    "figure can be up to 5x higher or lower (per-request figures, ctx stats "
-    "--session, are exact)"
+    "assuming prompts grew evenly up to about the cached prompt size (to twice "
+    "the mean without cache tokens): the exact figure can be up to 5x higher or "
+    "lower (per-request figures, ctx stats --session, are exact)"
 )
 
 
@@ -287,16 +287,33 @@ def test_aggregate_cache_writes_past_twice_the_mean_assume_growth_from_zero(tmp_
 
 
 @pytest.mark.parametrize("prompt,share", [(90_000, 0.0), (110_000, 1.0)])
-def test_aggregate_without_cache_writes_reads_as_a_flat_session(tmp_path, prompt, share):
-    # No cache writes: nothing says how large the largest prompt was, so every
-    # prompt is taken to be the mean, and all of it sits on one card. Exact for
-    # a flat session on either side of the line (and no division by zero).
-    row = _parse_turns("claude-haiku-5-5", tmp_path, 40, input_tokens=40 * prompt,
+def test_aggregate_with_cache_reads_and_no_writes_reads_as_a_flat_session(tmp_path, prompt, share):
+    # Every request read the same cached prefix and wrote nothing (a resumed,
+    # already-cached session): the largest prompt was about the mean, so all
+    # of it sits on one card. Exact for a flat session on either side of the
+    # line (and no division by zero).
+    read = prompt - 1_000
+    row = _parse_turns("claude-haiku-5-5", tmp_path, 40, input_tokens=40 * 1_000,
+                       cache_read_input_tokens=40 * read, output_tokens=40_000)
+    assert row.cost_usd == pytest.approx(
+        _haiku_cost(40 * 1_000, 40 * read, 0, 40_000, token_share=share, request_share=share)
+    )
+    one = {"input": 1_000, "cache_read": read, "cache_write": 0, "output": 1_000}
+    assert row.cost_usd == pytest.approx(_haiku_exact([one] * 40))
+
+
+def test_aggregate_without_cache_tokens_assumes_growth_from_zero(tmp_path):
+    # Caching off, or a host that does not report it: no cache tokens say how
+    # large the largest prompt was. An agent session still grows, so prompts
+    # are taken to run from about 0 to twice the mean (200K here): b = 0.5,
+    # 1 - b**2 = 75% of the prompt tokens and half the requests are above.
+    # Reading it as flat put a session that grew from 0 to 200K at 0.25x.
+    row = _parse_turns("claude-haiku-5-5", tmp_path, 40, input_tokens=4_000_000,
                        output_tokens=40_000)
     assert row.cost_usd == pytest.approx(
-        _haiku_cost(40 * prompt, 0, 0, 40_000, token_share=share, request_share=share)
+        _haiku_cost(4_000_000, 0, 0, 40_000, token_share=0.75, request_share=0.5)
     )
-    assert row.cost_usd == pytest.approx(_haiku_exact(_haiku_rows([prompt] * 40, 1_000, cached=False)))
+    assert row.pricing_caveat == _EVEN_GROWTH_CAVEAT
 
 
 def test_aggregate_haiku_5_5_keeps_base_rates_when_twice_the_mean_prompt_is_at_most_100k(tmp_path):
@@ -433,12 +450,49 @@ def test_even_growth_estimate_tracks_the_exact_sum_on_a_growing_session(prompts,
     # category, while the per-request cache writes are spread like requests,
     # so it reads a little high). 1.3.0's fix read 0.25x to 1.3x on all-input
     # versions of the first three, depending on which side of 100K the mean
-    # fell. These rows were all input, with a 10% bound, before the estimate
-    # read the largest prompt from the cache writes: with no cache writes a
-    # session now reads as flat (see the no-cache-writes test), so all-input
-    # rows no longer describe a growing session.
+    # fell. All-input rows (no cache tokens) assume growth from zero, which
+    # these sessions nearly are.
     rows = _haiku_rows(prompts, out_each)
     assert _haiku_estimate(rows) == pytest.approx(_haiku_exact(rows), rel=0.15)
+    rows = _haiku_rows(prompts, out_each, cached=False)
+    assert _haiku_estimate(rows) == pytest.approx(_haiku_exact(rows), rel=0.15)
+
+
+@pytest.mark.parametrize("prompts,expiry_at", [
+    (_ramp(30_000, 95_000, 60), 30),
+    (_ramp(60_000, 95_000, 60), 30),
+    ([90_000] * 50, 30),
+], ids=["30K-95K", "60K-95K", "flat-50x90K"])
+def test_one_cache_expiry_reads_high_within_the_caveat_bound(prompts, expiry_at):
+    # A known limit, kept in the docstring and the caveat: a cache that
+    # expires is rewritten whole, the cache-write total then overstates the
+    # largest prompt, and the estimate falls back to growth from zero, which
+    # reads high on a session that never passed 100K (about 2x to 3.4x
+    # here). It stays inside the caveat's 5x bound.
+    rows = _haiku_rows(prompts)
+    r = rows[expiry_at]
+    rows[expiry_at] = {**r, "cache_read": 0, "cache_write": r["cache_write"] + r["cache_read"]}
+    ratio = _haiku_estimate(rows) / _haiku_exact(rows)
+    assert 1.5 < ratio <= 5
+
+
+@pytest.mark.parametrize("tokens", [int(2e160), 10 ** 400, float("inf")])
+def test_aggregate_estimate_never_returns_nan_on_corrupt_totals(tmp_path, tokens):
+    # A corrupt envelope (a 160-digit count, or JSON Infinity, which json
+    # accepts): top * top used to overflow to inf and inf / inf gave nan, and
+    # nan fails every budget comparison. The figure is large or infinite,
+    # never nan.
+    import math
+
+    from ctx import pricing
+
+    p = pricing.price_for("claude-haiku-5-5")
+    try:
+        cost = p.cost_usd_aggregate(cache_write_tokens=tokens, requests=2)[0]
+    except OverflowError:
+        return  # an int too large for a float is refused before any share is taken
+    assert not math.isnan(cost) and cost > 0
+
 
 
 @pytest.mark.parametrize("prompts", [
@@ -596,7 +650,7 @@ def test_stats_session_survives_a_repo_row_with_a_bad_rate(tmp_path, capsys, bad
     assert main(["--workspace", str(ws), "stats", "--session"]) == 0
     out = capsys.readouterr().out
     assert "est cost $4.000" in out  # the shipped row, $4/M
-    assert "no price row (estimated rates): claude-opus-5-5" in out
+    assert "price row missing, generic or unusable (estimated rates): claude-opus-5-5" in out
 
 
 @pytest.mark.parametrize("bad", _BAD_RATES[:3], ids=_BAD_IDS[:3])
@@ -609,3 +663,20 @@ def test_session_end_scorecard_survives_a_repo_row_with_a_bad_rate(tmp_path, bad
     last = json.loads(history.splitlines()[-1])
     assert last["est_cost_usd"] == pytest.approx(4.0)
     assert last["unpriced_models"] == ["claude-opus-5-5"]
+
+
+@pytest.mark.parametrize("raw", ["Infinity", "NaN", "1" + "0" * 400, "-Infinity", "1e999"])
+def test_a_corrupt_usage_count_never_fails_the_parse(tmp_path, raw):
+    # json accepts Infinity, NaN and integers too large for a float; int(inf)
+    # or a 400-digit count used to raise out of parse_claude_json and fail
+    # the node launch. A count is held to a ceiling (or read as 0 for NaN and
+    # negatives), and a host dollar figure that is not finite is ignored, so
+    # every figure stays finite.
+    import math
+
+    doc = (f'{{"type": "result", "result": "ok", "num_turns": 2, "total_cost_usd": {raw}, '
+           f'"usage": {{"input_tokens": {raw}, "cache_creation_input_tokens": {raw}, "output_tokens": 1}}}}')
+    row = parse_claude_json(doc, model="claude-haiku-5-5", workspace_root=tmp_path)[1]
+    assert row is not None
+    assert math.isfinite(row.cost_usd) and row.cost_usd >= 0
+    summarize_usage([row])

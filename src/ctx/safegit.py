@@ -149,6 +149,8 @@ _SECTION = re.compile(r'\[\s*([A-Za-z0-9.-]+)\s*("(?:[^"\\]|\\.)*"\s*)?\]\s*')
 _MAX_LINE_HEADERS = 100
 #: The start of a value up to its first escape, quote or comment character.
 _PLAIN_VALUE = re.compile(r'[^\\"#;]*')
+#: git reads a tab or carriage return inside an unquoted value as a space.
+_BLANK_AS_SPACE = str.maketrans("\t\r", "  ")
 _GIT_TRUE = frozenset({"true", "yes", "on"})
 _GIT_FALSE = frozenset({"false", "no", "off", ""})
 _GIT_INT = re.compile(r"([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)([kKmMgG]?)")
@@ -237,14 +239,16 @@ def _scan_value(raw: str, buf: list[str], quoted: bool) -> tuple[bool, bool]:
     """git's value syntax for one line of a value, appended to ``buf``:
     returns ``(still quoted, continues on the next line)``. Quotes are
     dropped, ``#``/``;`` outside quotes starts a comment, ``\\`` escapes are
-    decoded, leading and trailing blanks are dropped. An escape git rejects,
+    decoded, leading and trailing blanks are dropped, and each blank between
+    (a space, tab or carriage return outside quotes) is read as a space, as
+    git's parse_value does. An escape git rejects,
     or a quote left open at the end of the line, raises _Unsure (git refuses
     the whole file)."""
     blanks = ""
     chars = iter(raw)
     for ch in chars:
         if ch in " \t\r" and not quoted:
-            blanks += ch if buf else ""
+            blanks += " " if buf else ""  # git writes each unquoted blank as a space
             continue
         if ch in "#;" and not quoted:
             return quoted, False
@@ -363,9 +367,10 @@ def _config_entries(
         plain = _PLAIN_VALUE.match(rest).end()
         if plain == len(rest) or rest[plain] in "#;":
             # No escape or quote before the end or a comment: git's value is
-            # that text with its blanks stripped, and it does not continue.
-            # Nearly every value is like this; the character scan is slow.
-            take(key, rest[:plain].strip(" \t\r"))
+            # that text with its outer blanks stripped and each inner blank
+            # read as a space, and it does not continue. Nearly every value
+            # is like this; the character scan is slow.
+            take(key, rest[:plain].strip(" \t\r").translate(_BLANK_AS_SPACE))
             continue
         buf = []
         quoted, more = _scan_value(rest, buf, False)
