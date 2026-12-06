@@ -37,7 +37,8 @@ leftover-process cleanup reads /proc/<pid>/environ and warns, without cleaning, 
 The HEAD tree must contain evals/coverage_corpus.py (v1.3.0 does); otherwise pass --corpus.
 Add --corpus <earlier out-dir>/digest_quality/corpus.json to replay a frozen corpus and
 get byte-identical inputs across runs and machines.
-Runtime measured on a 4-core VM: see the end of this docstring (RUNTIME_PLACEHOLDER).
+Runtime: about 92 s for a full run (fresh corpus build, BASE, HEAD and the BASE repeat) as measured
+on a 4-core Linux VM; other machines will differ.
 Arm environment: os.environ minus every CTX_*, PYTHON*, XDG_* and GIT_* key, then PATH (with
 dirname(sys.executable) prepended), PYTHONPATH=<arm src>, PYTHONDONTWRITEBYTECODE=1,
 CTX_SEARCH_ENGINE=python, CTX_MAP_ENGINE=builtin, CTX_CODE_ENGINE=ast, and a fresh HOME,

@@ -17,23 +17,42 @@ Real code driven per tree
     small deterministic 5-file git repo, and one stored ``ctx run`` of a fixed
     400-line output. The parent process is stdlib-only and never imports ctx.
 
-How to run
+How to run (from the repo root)
+    git fetch --tags origin
     git worktree add ../sj-v1.2.2 v1.2.2
     git worktree add ../sj-v1.3.0 v1.3.0
     python evals/release_delta/timing_doctor.py \\
         --base-src ../sj-v1.2.2/src --head-src ../sj-v1.3.0/src \\
-        --out-dir out [--samples 40]
-    Run it alone on an idle machine: it waits (at most 3 minutes) for the
-    1-minute load average to drop to 1.5, then runs everything sequentially.
-    Output: <out-dir>/timing_doctor/summary.json plus raw per-arm samples.
+        --out-dir <dir> [--samples 40]
+    Launch it with a Python 3.11+ that has ctx's dependencies installed: the
+    arms reuse sys.executable. Linux-only where it relies on /proc (leftover
+    process cleanup by environment token, load average). Run it alone on an
+    idle machine: it waits (at most 3 minutes) for the 1-minute load average
+    to drop to 1.5, then runs everything sequentially.
+    Output: <out-dir>/timing_doctor/summary.json plus raw per-arm samples and
+    the A/B order. summary.json holds no absolute machine paths: ctx is
+    recorded as a path relative to each arm's src plus its ctx.__version__.
+
+Arm environment
+    Starts from os.environ, drops every key starting with CTX_, PYTHON, XDG_
+    or GIT_, then sets PATH (dirname(sys.executable) prepended), PYTHONPATH
+    (the arm's src), PYTHONDONTWRITEBYTECODE=1, CTX_SEARCH_ENGINE=python,
+    CTX_MAP_ENGINE=builtin, CTX_CODE_ENGINE=ast, and a fresh CTX_STATE_HOME,
+    HOME and XDG_{CONFIG,CACHE,DATA,STATE}_HOME under a temp dir. Deliberate
+    additions: LANG=C.UTF-8 and SJ_EVAL_TOKEN (a per-run unique marker used
+    only to find and kill leftover processes). Every child runs in its own
+    session and its process group is killed on timeout or failure.
 
 Method
     3 discarded warm-ups per cell per arm, then --samples (default 40) timed
     runs per cell per arm, interleaved: cell order rotates each iteration and
     the base/head order flips on alternate iterations. One rule for every row:
-    noise_floor = max over the two arms of |median(first half of that arm's
-    samples) - median(second half)|; verdict is 'slower' or 'faster' only if
-    |median(head) - median(base)| > 2 * noise_floor, else 'within noise'.
+    noise_floor = the maximum over both arms of BOTH |median(first half) -
+    median(second half)| AND |median(even-index samples) - median(odd-index
+    samples)|; verdict is 'slower' or 'faster' only if |median(head) -
+    median(base)| > 2 * noise_floor, else 'within noise'. Samples are paired
+    by round, so each row also reports paired_median_delta (ms) and the
+    fraction of rounds where head was slower than base.
 
 Limits
     Doctor runs its failing-state path in both arms (no agent wrapped, as
@@ -51,6 +70,7 @@ import json
 import os
 import platform
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -91,8 +111,30 @@ def wait_for_quiet(log: list) -> None:
         log.append(f"waited {waited}s load1={loadavg1():.2f}")
 
 
-def sh(argv, env, cwd, timeout=60):
-    return subprocess.run(argv, env=env, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+def _killpg(proc) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def sh(argv, env, cwd, timeout=60, step="subprocess"):
+    """Run argv in its own session; kill the whole process group on timeout/failure."""
+    proc = subprocess.Popen(argv, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _killpg(proc)
+        try:
+            proc.communicate(timeout=10)
+        except Exception:
+            pass
+        raise SystemExit(f"timeout after {timeout}s in step: {step}")
+    except BaseException:
+        _killpg(proc)
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
 def make_repo(repo: Path, git: str) -> None:
@@ -100,21 +142,35 @@ def make_repo(repo: Path, git: str) -> None:
     genv = {
         "PATH": os.path.dirname(git) + os.pathsep + "/usr/bin:/bin",
         "HOME": str(repo.parent),
-        "GIT_AUTHOR_NAME": "probe", "GIT_AUTHOR_EMAIL": "probe@example.invalid",
-        "GIT_COMMITTER_NAME": "probe", "GIT_COMMITTER_EMAIL": "probe@example.invalid",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "probe", "GIT_AUTHOR_EMAIL": "probe",
+        "GIT_COMMITTER_NAME": "probe", "GIT_COMMITTER_EMAIL": "probe",
         "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
     }
-    sh([git, "init", "-q", "."], genv, repo)
+    r = sh([git, "init", "-q", "."], genv, repo, step="git init")
+    if r.returncode != 0:
+        raise RuntimeError(f"git init failed: {r.stderr[:300]}")
     for i in range(1, 6):
         (repo / f"m{i}.py").write_text(f"def f{i}():\n    return {i}\n")
-    sh([git, "add", "."], genv, repo)
-    r = sh([git, "commit", "-qm", "init"], genv, repo)
-    assert r.returncode == 0, r.stderr
+    r = sh([git, "add", "."], genv, repo, step="git add")
+    if r.returncode != 0:
+        raise RuntimeError(f"git add failed: {r.stderr[:300]}")
+    r = sh([git, "commit", "-qm", "init"], genv, repo, step="git commit")
+    if r.returncode != 0:
+        raise RuntimeError(f"git commit failed: {r.stderr[:300]}")
+
+
+DROP_PREFIXES = ("CTX_", "PYTHON", "XDG_", "GIT_")
 
 
 def arm_env(src: str, state: Path, home: Path, token: str) -> dict:
-    return {
-        "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
+    env = {k: v for k, v in os.environ.items() if not k.startswith(DROP_PREFIXES)}
+    path = env.get("PATH") or "/usr/bin:/bin"
+    exe_dir = os.path.dirname(sys.executable)
+    if exe_dir:
+        path = exe_dir + os.pathsep + path
+    env.update({
+        "PATH": path,
         "PYTHONPATH": src,
         "PYTHONDONTWRITEBYTECODE": "1",
         "CTX_SEARCH_ENGINE": "python",
@@ -122,9 +178,14 @@ def arm_env(src: str, state: Path, home: Path, token: str) -> dict:
         "CTX_CODE_ENGINE": "ast",
         "CTX_STATE_HOME": str(state),
         "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
         "LANG": "C.UTF-8",
         "SJ_EVAL_TOKEN": token,
-    }
+    })
+    return env
 
 
 def kill_leftovers(token: str) -> None:
@@ -147,10 +208,12 @@ def p90(xs):
     return s[min(len(s) - 1, int(round(0.9 * (len(s) - 1))))]
 
 
-def half_noise(xs):
-    """|median(first half) - median(second half)| of one arm's series."""
+def arm_noise(xs):
+    """Max of |median(first half) - median(second half)| and |median(even idx) - median(odd idx)|."""
     h = len(xs) // 2
-    return abs(statistics.median(xs[:h]) - statistics.median(xs[-h:]))
+    halves = abs(statistics.median(xs[:h]) - statistics.median(xs[-h:]))
+    parity = abs(statistics.median(xs[0::2]) - statistics.median(xs[1::2]))
+    return max(halves, parity)
 
 
 def fs_type(path: Path) -> str:
@@ -158,9 +221,9 @@ def fs_type(path: Path) -> str:
     if not st:
         return "unknown"
     try:
-        r = subprocess.run([st, "-f", "-c", "%T", str(path)], capture_output=True, text=True, timeout=10)
+        r = sh([st, "-f", "-c", "%T", str(path)], os.environ.copy(), None, timeout=10, step="stat fs type")
         return r.stdout.strip() or "unknown"
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, SystemExit):
         return "unknown"
 
 
@@ -173,7 +236,14 @@ def main() -> int:
     ns = ap.parse_args()
     if ns.samples < 4:
         ap.error("--samples must be at least 4")
+    if sys.version_info < (3, 11):
+        sys.exit("needs Python 3.11+ (launch with an interpreter that has ctx's dependencies)")
     srcs = {"base": os.path.abspath(ns.base_src), "head": os.path.abspath(ns.head_src)}
+    if os.path.realpath(srcs["base"]) == os.path.realpath(srcs["head"]):
+        sys.exit("--base-src and --head-src resolve to the same directory; nothing to compare")
+    for arm_name, src_dir in srcs.items():
+        if not os.path.isdir(os.path.join(src_dir, "ctx")):
+            sys.exit(f"--{arm_name}-src has no ctx/ package: {ns.base_src if arm_name == 'base' else ns.head_src}")
     out_dir = Path(ns.out_dir).resolve() / NAME
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -181,7 +251,7 @@ def main() -> int:
     git = shutil.which("git")
     if not git:
         sys.exit("git not found on PATH")
-    git = os.path.realpath(git) if not os.path.isabs(git) else git
+    git = os.path.realpath(git)
     token = uuid.uuid4().hex
 
     loadlog: list = []
@@ -192,6 +262,7 @@ def main() -> int:
     try:
         arms: dict = {}
         ctx_files: dict = {}
+        ctx_versions: dict = {}
         for name, src in srcs.items():
             d = root / name
             repo, state, home = d / "repo", d / "state", d / "home"
@@ -199,19 +270,31 @@ def main() -> int:
             home.mkdir(parents=True)
             make_repo(repo, git)
             env = arm_env(src, state, home, token)
-            r = sh([py, "-c", "import ctx;print(ctx.__file__)"], env, repo)
-            f = r.stdout.strip()
-            assert r.returncode == 0 and os.path.realpath(f).startswith(os.path.realpath(src) + os.sep), (name, f, r.stderr)
-            ctx_files[name] = f
-            r = sh([py, "-m", "ctx", "run", "--", py, "-c", RUN_SNIPPET], env, repo)
-            assert r.returncode == 0, r.stderr
+            r = sh([py, "-c", "import json,ctx;print(json.dumps([ctx.__file__, ctx.__version__]))"], env, repo,
+                   step=f"{name}: import ctx")
+            if r.returncode != 0:
+                raise RuntimeError(f"{name}: import ctx failed: {r.stderr[:300]}")
+            f, ver = json.loads(r.stdout.strip().splitlines()[-1])
+            real_f, real_src = Path(os.path.realpath(f)), Path(os.path.realpath(src))
+            if not real_f.is_relative_to(real_src):
+                raise RuntimeError(f"{name}: ctx imported from outside its src: {f} not under {src}")
+            ctx_files[name] = real_f.relative_to(real_src).as_posix()
+            ctx_versions[name] = ver
+            r = sh([py, "-m", "ctx", "run", "--", py, "-c", RUN_SNIPPET], env, repo, step=f"{name}: ctx run")
+            if r.returncode != 0:
+                raise RuntimeError(f"{name}: ctx run failed: {r.stderr[:300]}")
             handle = None
             for tok in r.stdout.replace("]", " ").split():
                 if tok.startswith("run:") and "#" not in tok:
                     handle = tok
                     break
-            assert handle, r.stdout[:400]
+            if not handle:
+                raise RuntimeError(f"{name}: no run handle in ctx run output: {r.stdout[:400]}")
             arms[name] = {"env": env, "repo": repo, "handle": handle}
+
+        if ctx_versions["base"] == ctx_versions["head"]:
+            print(f"WARNING: both arms report ctx.__version__ {ctx_versions['base']}; the trees may be the same release",
+                  file=sys.stderr)
 
         cells = {
             "version": lambda a: [py, "-m", "ctx", "--version"],
@@ -225,14 +308,18 @@ def main() -> int:
             a = arms[arm]
             argv = cells[cell](a)
             t0 = time.perf_counter_ns()
-            r = subprocess.run(argv, env=a["env"], cwd=a["repo"], capture_output=True, text=True, timeout=CMD_TIMEOUT_S)
+            r = sh(argv, a["env"], a["repo"], timeout=CMD_TIMEOUT_S, step=f"{arm}:{cell}")
             return (time.perf_counter_ns() - t0) / 1e6, r
 
         # --- structural facts: doctor rows per arm (not timed) --------------------
         det: dict = {}
         for arm in arms:
             _, r = once(arm, "doctor_json")
-            doc = json.loads(r.stdout)
+            try:
+                doc = json.loads(r.stdout)
+            except ValueError as exc:
+                raise RuntimeError(f"{arm}: doctor --json output not JSON (rc {r.returncode}): "
+                                   f"{exc}; stderr: {r.stderr[:300]}") from exc
             det[arm] = {c["name"]: (c["detail"], c["ok"]) for c in doc["checks"]}
         b, h = det["base"], det["head"]
         doctor_rows = {
@@ -251,8 +338,12 @@ def main() -> int:
         got = {}
         for arm in arms:
             _, r = once(arm, "get_run")
+            if r.returncode != 0:
+                raise RuntimeError(f"{arm}: ctx get failed (rc {r.returncode}): {r.stderr[:300]}")
             got[arm] = hashlib.sha256(r.stdout.replace(arms[arm]["handle"], "<HANDLE>").encode()).hexdigest()
         get_output_equal = got["base"] == got["head"]
+        if not get_output_equal:
+            print("WARNING: 'ctx get' output differs between arms after handle substitution", file=sys.stderr)
 
         # --- warm-ups (discarded) and expected return codes -----------------------
         expected_rc: dict = {}
@@ -262,7 +353,9 @@ def main() -> int:
                     _, r = once(arm, cell)
                     expected_rc[(arm, cell)] = r.returncode
         for cell in cells:
-            assert expected_rc[("base", cell)] == expected_rc[("head", cell)], (cell, expected_rc)
+            if expected_rc[("base", cell)] != expected_rc[("head", cell)]:
+                raise RuntimeError(f"return codes differ between arms for {cell}: "
+                                   f"base {expected_rc[('base', cell)]} head {expected_rc[('head', cell)]}")
 
         # --- timed, interleaved ---------------------------------------------------
         samples = {(arm, cell): [] for arm in arms for cell in cells}
@@ -275,8 +368,11 @@ def main() -> int:
             for cell in rot:
                 for arm in pair:
                     ms, r = once(arm, cell)
-                    assert r.returncode == expected_rc[(arm, cell)], (arm, cell, r.returncode, r.stderr[:300])
-                    assert r.stdout, (arm, cell)
+                    if r.returncode != expected_rc[(arm, cell)]:
+                        raise RuntimeError(f"{arm}:{cell}: return code {r.returncode}, expected "
+                                           f"{expected_rc[(arm, cell)]}: {r.stderr[:300]}")
+                    if not r.stdout:
+                        raise RuntimeError(f"{arm}:{cell}: empty stdout")
                     samples[(arm, cell)].append(ms)
                     order.append([it, cell, arm])
 
@@ -284,7 +380,8 @@ def main() -> int:
         for rname, cell in ROWS:
             bs, hs = samples[("base", cell)], samples[("head", cell)]
             bm, hm = statistics.median(bs), statistics.median(hs)
-            floor = max(half_noise(bs), half_noise(hs))
+            floor = max(arm_noise(bs), arm_noise(hs))
+            pair_d = [h_ - b_ for b_, h_ in zip(bs, hs)]
             delta = hm - bm
             if abs(delta) > 2 * floor:
                 verdict = "slower" if delta > 0 else "faster"
@@ -296,16 +393,18 @@ def main() -> int:
                 "head_median": round(hm, 2), "head_p90": round(p90(hs), 2),
                 "delta_ms": round(delta, 2), "delta_pct": round(delta / bm * 100, 2),
                 "noise_floor": round(floor, 2), "verdict": verdict, "samples": len(bs),
-                "paired_delta_median_ms": round(statistics.median(h_ - b_ for b_, h_ in zip(bs, hs)), 2),
+                "paired_median_delta": round(statistics.median(pair_d), 2),
+                "paired_head_slower_fraction": round(sum(1 for d in pair_d if d > 0) / len(pair_d), 3),
                 "base_min": round(min(bs), 2), "head_min": round(min(hs), 2),
             })
 
         load_after = loadavg1()
-        git_ver = subprocess.run([git, "--version"], capture_output=True, text=True, timeout=10).stdout.strip()
+        git_ver = sh([git, "--version"], os.environ.copy(), None, timeout=10, step="git --version").stdout.strip()
         summary = {
             "probe": NAME,
             "rows": rows,
             "ctx_files": ctx_files,
+            "ctx_versions": ctx_versions,
             "environment": {
                 "python": sys.version.split()[0], "git": git_ver, "cpu_count": os.cpu_count(),
                 "platform": platform.platform(), "tempdir_fs_type": fs_type(root),
@@ -323,14 +422,15 @@ def main() -> int:
         }
         for arm in arms:
             (out_dir / f"raw_{arm}.json").write_text(json.dumps(
-                {"src_arm": arm, "ctx_file": ctx_files[arm],
+                {"src_arm": arm, "ctx_file": ctx_files[arm], "ctx_version": ctx_versions[arm],
                  "samples_ms": {c: samples[(arm, c)] for c in cells}}, indent=1))
         (out_dir / "order.json").write_text(json.dumps(order))
         (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
 
-        hdr = ["name", "base_med", "base_p90", "head_med", "head_p90", "delta_ms", "delta_pct", "floor", "verdict", "n"]
+        hdr = ["name", "base_med", "base_p90", "head_med", "head_p90", "delta_ms", "delta_pct", "floor", "paired", "slower_frac", "verdict", "n"]
         table = [hdr] + [[r["name"], r["base_median"], r["base_p90"], r["head_median"], r["head_p90"],
-                          r["delta_ms"], r["delta_pct"], r["noise_floor"], r["verdict"], r["samples"]] for r in rows]
+                          r["delta_ms"], r["delta_pct"], r["noise_floor"], r["paired_median_delta"],
+                          r["paired_head_slower_fraction"], r["verdict"], r["samples"]] for r in rows]
         w = [max(len(str(x[i])) for x in table) for i in range(len(hdr))]
         for line in table:
             print("  ".join(str(c).ljust(w[i]) for i, c in enumerate(line)))

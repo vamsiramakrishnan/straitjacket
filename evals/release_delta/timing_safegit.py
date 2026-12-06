@@ -29,36 +29,57 @@ Real code driven per tree
     ctx.workspace.resolve_workspace / _git_toplevel / Workspace.git_dirty /
     Workspace.list_files, ctx.searchq.parse / history / last_change, and (HEAD
     only) ctx.safegit.run / env / argv / git_exe, in a worker process with
-    PYTHONPATH=<that tree's src>, PATH=<dir of sys.executable>:$PATH,
-    PYTHONDONTWRITEBYTECODE=1, CTX_SEARCH_ENGINE=python, CTX_MAP_ENGINE=builtin,
-    CTX_CODE_ENGINE=ast, a fresh temp CTX_STATE_HOME and HOME per arm, GIT_*
-    variables stripped (GIT_CONFIG_GLOBAL=/dev/null kept). Each arm gets a copy of
-    one deterministic repo built at run time (random.Random(20240611); 200
-    commits, 300 tracked files in 20 dirs, fixed identities and dates, then left
-    dirty with 5 modified tracked and 5 untracked files; index refreshed after a
-    2.1 s pause). The worker asserts that ctx.__file__ lies under its --src; the
-    parent re-checks and records it. The parent process is stdlib-only and never
-    imports ctx.
+    the arm environment described below. Each arm gets a copy of one
+    deterministic repo built at run time (random.Random(20240611); 200 commits,
+    300 tracked files in 20 dirs, fixed identities and dates, then left dirty
+    with 5 modified tracked and 5 untracked files; index refreshed after a 2.1 s
+    pause). The worker checks that ctx.__file__ lies under its --src; the parent
+    re-checks and records it (relative to the arm's src, e.g. ctx/__init__.py).
+    The parent process is stdlib-only and never imports ctx.
 
-How to run
-    git worktree add /path/to/base v1.2.2
-    git worktree add /path/to/head v1.3.0
+Arm environment
+    Start from os.environ, drop every key starting with CTX_, PYTHON, XDG_ or
+    GIT_, then set: PATH (dirname(sys.executable) prepended when non-empty),
+    PYTHONPATH=<that tree's src>, PYTHONDONTWRITEBYTECODE=1,
+    CTX_SEARCH_ENGINE=python, CTX_MAP_ENGINE=builtin, CTX_CODE_ENGINE=ast, a
+    fresh temp CTX_STATE_HOME and HOME per arm, XDG_CONFIG_HOME / XDG_DATA_HOME /
+    XDG_CACHE_HOME / XDG_STATE_HOME under that temp dir. Deliberate additions:
+    GIT_CONFIG_GLOBAL=/dev/null and LANG=LC_ALL=C (so git output and config do
+    not depend on the operator's machine).
+
+How to run (from the repo root)
+    git fetch --tags origin
+    git worktree add ../sj-v1.2.2 v1.2.2
+    git worktree add ../sj-v1.3.0 v1.3.0
     python evals/release_delta/timing_safegit.py \\
-        --base-src /path/to/base/src --head-src /path/to/head/src \\
-        --out-dir /path/to/out [--samples N] [--iso-samples N] [--warmups N]
-    Writes <out-dir>/timing_safegit/{base,head}.json (raw per-sample ns),
-    <out-dir>/timing_safegit/summary.json, and prints the rows. Defaults: 120
-    samples per op per arm (A/B and diagnostics), 150 per isolation variant, 15
-    discarded warm-ups. Op order is shuffled per round (fixed seed) and the arm
-    that goes first alternates every round. Run it alone on a quiet machine: it
-    waits (at most 3 minutes, 10 s steps) for the 1-minute load average to fall
-    to 1.5 first; the full run takes under a minute.
+        --base-src ../sj-v1.2.2/src --head-src ../sj-v1.3.0/src \\
+        --out-dir <dir> [--samples N] [--iso-samples N] [--warmups N]
+    Launch it with a Python 3.11+ that has ctx's dependencies installed: the
+    worker processes reuse sys.executable. It needs a POSIX system (select on
+    pipes, process groups, os.getloadavg); it does not read /proc. Writes
+    <out-dir>/timing_safegit/{base,head}.json (raw per-sample ns, including every
+    diagnostic variant: base.json holds the "base" and "base_abs_git" variants,
+    head.json the "head" variant), <out-dir>/timing_safegit/summary.json, and
+    prints the rows. The scratch repo lives in a work-* directory under
+    <out-dir>/timing_safegit and is removed at the end. Defaults: 120 samples per
+    op per arm (A/B and diagnostics), 150 per isolation variant, 15 discarded
+    warm-ups. Op order is shuffled per round (fixed seed) and the arm that goes
+    first alternates every round. Run it alone on a quiet machine: it waits (at
+    most 3 minutes, 10 s steps) for the 1-minute load average to fall to 1.5
+    first and records in summary load_log whether it gave up waiting. Every
+    subprocess has a timeout and workers run in their own process group, which
+    is killed on failure. A digest mismatch between arms, a safegit Refusal or a
+    failed git call fails the run (summary.json is still written, valid=false).
 
-    Verdict rule (one rule for every row): noise_floor = max over the two arms
-    of |median(first half of that arm's samples) - median(second half)|;
-    'slower' or 'faster' only if |median(head) - median(base)| > 2 * noise_floor,
-    else 'within noise'. For the isolation rows "base" is the bare absolute-path
-    git call and "head" is safegit.run, both in the HEAD worker.
+    Verdict rule (one rule for every row): noise_floor = max over the two arms of
+    BOTH |median(first half) - median(second half)| AND |median(even-index
+    samples) - median(odd-index samples)|; 'slower' or 'faster' only if
+    |median(head) - median(base)| > 2 * noise_floor, else 'within noise'. Every
+    row is paired by round, so it also reports paired_median_delta (median of
+    head - base per round) and frac_pairs_head_slower. For the isolation rows
+    "base" is the bare absolute-path git call and "head" is safegit.run, both in
+    the HEAD worker. Earlier versions of this runner used the half-split
+    floor alone, so verdicts computed with that rule are not directly comparable.
 
 Limits
     The A/B rows compare whole trees, not just safegit: BASE and HEAD also differ
@@ -85,7 +106,7 @@ import subprocess
 import sys
 import tempfile
 import time
-import uuid
+from pathlib import Path
 
 NAME = "timing_safegit"
 SEED = 20240611
@@ -125,11 +146,20 @@ PY_ONLY = ("py-only safegit.git_exe()", "py-only safegit.env()", "py-only safegi
 # --------------------------------------------------------------------------- worker
 
 
+def under(path, root) -> bool:
+    return Path(os.path.realpath(path)).is_relative_to(Path(os.path.realpath(root)))
+
+
 def worker_main(a) -> None:
-    from pathlib import Path
+    # Protocol channel: a private dup of the pipe on fd 1; fd 1 and sys.stdout then point at
+    # stderr so anything ctx (or a child) prints cannot corrupt the JSON lines.
+    proto = os.fdopen(os.dup(1), "w")
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
     import ctx
     src = os.path.realpath(a.src)
-    assert os.path.realpath(ctx.__file__).startswith(src + os.sep), (ctx.__file__, src)
+    if not under(ctx.__file__, src):
+        raise RuntimeError(f"ctx imported from {ctx.__file__}, not under --src {src}")
     from ctx import workspace, searchq
     GIT = a.git
     repo = a.repo
@@ -141,7 +171,11 @@ def worker_main(a) -> None:
     q_diff = searchq.parse(["type:diff", "needle_17"])
 
     def dg(x) -> str:
-        return hashlib.sha256(repr(x).encode()).hexdigest()[:12]
+        if isinstance(x, str):
+            x = x.encode()
+        if not isinstance(x, bytes):
+            x = repr(x).encode()
+        return hashlib.sha256(x).hexdigest()[:12]
 
     def op_toplevel():
         return str(workspace._git_toplevel(Path(repo))).replace(repo, "<REPO>")
@@ -230,8 +264,8 @@ def worker_main(a) -> None:
         return real_run(argv, *args, **kw)
 
     def respond(obj):
-        sys.stdout.write(json.dumps(obj) + "\n")
-        sys.stdout.flush()
+        proto.write(json.dumps(obj) + "\n")
+        proto.flush()
 
     import shutil as _sh
     respond({"ready": True, "ctx_file": ctx.__file__, "ops": list(ops), "pid": os.getpid(),
@@ -248,17 +282,48 @@ def worker_main(a) -> None:
             t0 = time.perf_counter_ns()
             res = fn()
             t1 = time.perf_counter_ns()
+        except Exception as exc:   # report, do not time: the parent turns this into a failed run
+            respond({"ns": 0, "digest": "", "ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            continue
         finally:
             subprocess.run = real_run
-        if hasattr(res, "returncode"):
+        if isinstance(res, subprocess.CompletedProcess):
             ok = res.returncode == 0
             d = dg(res.stdout)
+            err = None if ok else f"returncode {res.returncode}"
+        elif sg is not None and isinstance(res, sg.Refusal):
+            ok, d, err = False, "", f"safegit Refusal: {res.reason}"
         else:
-            ok, d = True, dg(res)
-        respond({"ns": t1 - t0, "digest": d, "ok": ok})
+            ok, d, err = True, dg(res), None
+        respond({"ns": t1 - t0, "digest": d, "ok": ok, "error": err})
 
 
 # --------------------------------------------------------------------------- repo
+
+
+def kill_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def run_group(step: str, argv: list, *, cwd=None, env=None, timeout: float = 60, check: bool = True):
+    """subprocess.run with a timeout, in its own session; the whole process group is killed on
+    timeout. A timeout (or, with check, a non-zero exit) becomes a SystemExit naming the step."""
+    p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_group(p.pid)
+        p.communicate()
+        raise SystemExit(f"step '{step}' timed out after {timeout}s")
+    finally:
+        kill_group(p.pid)   # stray grandchildren, if any
+    if check and p.returncode != 0:
+        raise SystemExit(f"step '{step}' failed (exit {p.returncode}): {err.decode('utf-8', 'replace')[:300]}")
+    return p.returncode, out, err
 
 
 def git_env(path: str, git_dir: str) -> dict:
@@ -280,9 +345,7 @@ def build_repo(git: str, path: str) -> dict:
         e = dict(env)
         if date:
             e["GIT_AUTHOR_DATE"] = e["GIT_COMMITTER_DATE"] = date
-        r = subprocess.run([git, *args], cwd=path, env=e, capture_output=True, timeout=60)
-        assert r.returncode == 0, (args, r.stderr)
-        return r.stdout
+        return run_group(f"build repo: git {args[0]}", [git, *args], cwd=path, env=e)[1]
 
     g("init", "-q", "-b", "main")
     files = [f"d{i % N_DIRS:02d}/f{i:04d}.py" for i in range(N_FILES)]
@@ -324,9 +387,9 @@ def build_repo(git: str, path: str) -> dict:
 def refresh_index(git: str, path: str) -> None:
     time.sleep(2.1)  # clear git's racy-timestamp window, then refresh the index with plain git
     env = git_env(path, os.path.dirname(git))
-    subprocess.run([git, "status", "--porcelain"], cwd=path, env=env, capture_output=True, timeout=60, check=True)
-    subprocess.run([git, "update-index", "--refresh", "--really-refresh"], cwd=path, env=env,
-                   capture_output=True, timeout=60)
+    run_group("refresh index: git status", [git, "status", "--porcelain"], cwd=path, env=env)
+    run_group("refresh index: git update-index", [git, "update-index", "--refresh", "--really-refresh"],
+              cwd=path, env=env, check=False)
 
 
 # --------------------------------------------------------------------------- stats
@@ -349,11 +412,23 @@ def half_floor(xs) -> float:
     return abs(med(xs[:k]) - med(xs[k:2 * k]))
 
 
+def parity_floor(xs) -> float:
+    return abs(med(xs[0::2]) - med(xs[1::2]))
+
+
+def sample_floor(xs) -> float:
+    """Noise of one arm's time-ordered samples: first/second half and even/odd splits, worst of both."""
+    return max(half_floor(xs), parity_floor(xs))
+
+
 def timing_row(name: str, base_ns: list, head_ns: list, label: str = "interleaved") -> dict:
-    """One rule for every row (see module docstring); samples are in time order."""
+    """One rule for every row (see module docstring); samples are in time order and paired by round."""
+    if len(base_ns) != len(head_ns):
+        raise RuntimeError(f"row {name!r}: unpaired sample counts {len(base_ns)} vs {len(head_ns)}")
     mb, mh = med(base_ns), med(head_ns)
-    floor = max(half_floor(base_ns), half_floor(head_ns))
+    floor = max(sample_floor(base_ns), sample_floor(head_ns))
     delta = mh - mb
+    diffs = [h - b for b, h in zip(base_ns, head_ns)]
     if abs(delta) > 2 * floor:
         verdict = "slower" if delta > 0 else "faster"
     else:
@@ -366,79 +441,122 @@ def timing_row(name: str, base_ns: list, head_ns: list, label: str = "interleave
         "delta_ms": round(delta / ms, 3),
         "delta_pct": round(100.0 * delta / mb, 2) if mb else None,
         "noise_floor": round(floor / ms, 3),
+        "paired_median_delta": round(med(diffs) / ms, 3),
+        "frac_pairs_head_slower": round(sum(1 for d in diffs if d > 0) / len(diffs), 3),
         "verdict": verdict,
         "samples": f"{len(base_ns)} per arm, {label}",
     }
 
 
 def print_table(rows: list) -> None:
-    hdr = ("row", "base med", "base p90", "head med", "head p90", "delta ms", "delta %", "floor", "verdict", "n")
+    hdr = ("row", "base med", "base p90", "head med", "head p90", "delta ms", "delta %", "floor",
+           "pair delta", "head slower", "verdict", "n")
     body = [(r["name"], f"{r['base_median']:.3f}", f"{r['base_p90']:.3f}", f"{r['head_median']:.3f}",
              f"{r['head_p90']:.3f}", f"{r['delta_ms']:+.3f}", f"{r['delta_pct']:+.1f}", f"{r['noise_floor']:.3f}",
+             f"{r['paired_median_delta']:+.3f}", f"{r['frac_pairs_head_slower']:.2f}",
              r["verdict"], r["samples"].split(" ")[0]) for r in rows]
     w = [max(len(h), *(len(b[i]) for b in body)) for i, h in enumerate(hdr)]
     for ln in [hdr, *body]:
-        print("  ".join(c.ljust(w[i]) if i in (0, 8) else c.rjust(w[i]) for i, c in enumerate(ln)))
+        print("  ".join(c.ljust(w[i]) if i in (0, 10) else c.rjust(w[i]) for i, c in enumerate(ln)))
 
 
 # --------------------------------------------------------------------------- arms
 
 
-def loadavg() -> list:
+def loadavg() -> list | None:
     try:
         return [round(x, 2) for x in os.getloadavg()]
     except OSError:
-        return [0.0, 0.0, 0.0]
+        return None
 
 
-def wait_for_quiet(log: list) -> None:
+def wait_for_quiet(log: list) -> bool:
+    """Wait (bounded) for the 1-minute load average to fall to LOAD_LIMIT. Returns True if it did
+    (or the load is unknown, which is logged as such); False if the wait gave up while still loaded."""
     la = loadavg()
     log.append({"t": round(time.time(), 1), "loadavg": la, "waited": False})
     waited = 0
-    while la[0] > LOAD_LIMIT and waited < LOAD_WAIT_MAX_S:
+    while la is not None and la[0] > LOAD_LIMIT and waited < LOAD_WAIT_MAX_S:
         time.sleep(LOAD_STEP_S)
         waited += LOAD_STEP_S
         la = loadavg()
         log.append({"t": round(time.time(), 1), "loadavg": la, "waited": True})
+    if la is None:
+        log.append({"unknown_load": True})
+        print("WARNING: load average unavailable; cannot tell whether the machine is quiet", file=sys.stderr)
+        return True
+    timed_out = la[0] > LOAD_LIMIT
+    log.append({"timed_out": timed_out, "waited_s": waited, "final_load1": la[0]})
+    if timed_out:
+        print(f"WARNING: load average still {la[0]} (> {LOAD_LIMIT}) after waiting {waited}s; "
+              "timings were taken on a busy machine", file=sys.stderr)
+    return not timed_out
+
+
+# Prefixes dropped from the inherited environment before the documented arm env is applied.
+ENV_DROP_PREFIXES = ("CTX_", "PYTHON", "XDG_", "GIT_")
+
+
+def arm_env(src: str, state: str) -> dict:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(ENV_DROP_PREFIXES)}
+    path = env.get("PATH", os.defpath)
+    exe_dir = os.path.dirname(sys.executable)
+    env["PATH"] = exe_dir + os.pathsep + path if exe_dir else path
+    env.update({
+        "PYTHONPATH": src, "PYTHONDONTWRITEBYTECODE": "1",
+        "CTX_SEARCH_ENGINE": "python", "CTX_MAP_ENGINE": "builtin", "CTX_CODE_ENGINE": "ast",
+        "CTX_STATE_HOME": state, "HOME": state,
+        "XDG_CONFIG_HOME": os.path.join(state, "xdg", "config"),
+        "XDG_DATA_HOME": os.path.join(state, "xdg", "data"),
+        "XDG_CACHE_HOME": os.path.join(state, "xdg", "cache"),
+        "XDG_STATE_HOME": os.path.join(state, "xdg", "state"),
+        # deliberate additions (see module docstring)
+        "GIT_CONFIG_GLOBAL": os.devnull, "LANG": "C", "LC_ALL": "C",
+    })
+    return env
 
 
 class Arm:
-    def __init__(self, name, src, repo, state, git, token):
+    def __init__(self, name, src, repo, state, git, registry: list):
         self.name, self.src, self.repo = name, src, repo
-        env = dict(os.environ)
-        env.update({
-            "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", os.defpath),
-            "PYTHONPATH": src, "PYTHONDONTWRITEBYTECODE": "1",
-            "CTX_SEARCH_ENGINE": "python", "CTX_MAP_ENGINE": "builtin", "CTX_CODE_ENGINE": "ast",
-            "CTX_STATE_HOME": state, "HOME": state, "XDG_CONFIG_HOME": os.path.join(state, "xdg"),
-            "GIT_CONFIG_GLOBAL": os.devnull, "LANG": "C", "LC_ALL": "C",
-        })
-        for k in list(env):
-            if k.startswith("GIT_") and k != "GIT_CONFIG_GLOBAL":
-                del env[k]
-        self.env = env
+        self.env = arm_env(src, state)
         self.p = subprocess.Popen(
             [sys.executable, os.path.abspath(__file__), "--worker", "--arm", name, "--src", src,
-             "--repo", repo, "--git", git, "--token", token],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env, cwd=state)
-        self.ready = json.loads(self._readline())
-        f = os.path.realpath(self.ready["ctx_file"])
-        assert f.startswith(os.path.realpath(src) + os.sep), (self.ready, src)
+             "--repo", repo, "--git", git],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=self.env, cwd=state,
+            start_new_session=True)
+        registry.append(self)   # registered before anything can fail, so cleanup always sees it
+        self.ready = json.loads(self._readline("startup"))
+        if not under(self.ready["ctx_file"], src):
+            raise RuntimeError(f"worker {name}: ctx imported from {self.ready['ctx_file']}, not under {src}")
 
-    def _readline(self) -> str:
+    def _readline(self, what: str) -> str:
         r, _, _ = select.select([self.p.stdout], [], [], CALL_TIMEOUT_S)
         if not r:
-            self.p.kill()
-            raise RuntimeError(f"worker {self.name} gave no answer within {CALL_TIMEOUT_S}s")
+            self.kill()
+            raise SystemExit(f"step '{what}': worker {self.name} gave no answer within {CALL_TIMEOUT_S}s")
         line = self.p.stdout.readline()
         if not line:
-            raise RuntimeError(f"worker {self.name} exited (code {self.p.poll()})")
+            code = self.p.poll()
+            self.kill()
+            raise SystemExit(f"step '{what}': worker {self.name} exited (code {code})")
         return line
 
+    def kill(self):
+        kill_group(self.p.pid)
+        try:
+            self.p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+
     def call(self, op, abs_git=False):
-        self.p.stdin.write(json.dumps({"cmd": "run", "op": op, "abs_git": abs_git}) + "\n")
-        self.p.stdin.flush()
-        return json.loads(self._readline())
+        try:
+            self.p.stdin.write(json.dumps({"cmd": "run", "op": op, "abs_git": abs_git}) + "\n")
+            self.p.stdin.flush()
+        except OSError as e:
+            self.kill()
+            raise SystemExit(f"step 'call {op}': worker {self.name} pipe failed: {e}")
+        return json.loads(self._readline(f"call {op}"))
 
     def close(self):
         try:
@@ -446,29 +564,8 @@ class Arm:
             self.p.stdin.flush()
             self.p.wait(timeout=10)
         except Exception:
-            self.p.kill()
-            try:
-                self.p.wait(timeout=10)
-            except Exception:
-                pass
-
-
-def kill_by_token(token: str) -> None:
-    """Kill any process whose command line carries this run's unique token."""
-    me = os.getpid()
-    try:
-        pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
-    except OSError:
-        return
-    for pid in pids:
-        if pid == me:
-            continue
-        try:
-            with open(f"/proc/{pid}/cmdline", "rb") as fh:
-                if token.encode() in fh.read():
-                    os.kill(pid, signal.SIGKILL)
-        except (OSError, ValueError):
             pass
+        self.kill()   # whole process group, in every case
 
 
 def tool_path(name: str) -> str | None:
@@ -477,15 +574,15 @@ def tool_path(name: str) -> str | None:
 
 
 def environment(git: str, stat: str | None, probe_dir: str, load_before, load_after) -> dict:
-    def out(cmd):
+    def out(step, cmd):
         try:
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
+            return run_group(step, cmd, timeout=30, check=False)[1].decode("utf-8", "replace").strip()
+        except (OSError, SystemExit):
             return ""
     return {
-        "python": sys.version.split()[0], "git": out([git, "--version"]),
+        "python": sys.version.split()[0], "git": out("git --version", [git, "--version"]),
         "cpu_count": os.cpu_count(), "platform": platform.platform(),
-        "temp_dir_fs_type": out([stat, "-f", "-c", "%T", probe_dir]) if stat else None,
+        "work_dir_fs_type": out("stat -f", [stat, "-f", "-c", "%T", probe_dir]) if stat else None,
         "loadavg_before": load_before, "loadavg_after": load_after,
     }
 
@@ -507,7 +604,6 @@ def main() -> int:
     ap.add_argument("--src", help=argparse.SUPPRESS)
     ap.add_argument("--repo", help=argparse.SUPPRESS)
     ap.add_argument("--git", help=argparse.SUPPRESS)
-    ap.add_argument("--token", help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.worker:
         worker_main(a)
@@ -522,15 +618,17 @@ def main() -> int:
         raise SystemExit("required tool not found on PATH: git")
     stat = tool_path("stat")
     srcs = {"base": os.path.realpath(a.base_src), "head": os.path.realpath(a.head_src)}
+    if srcs["base"] == srcs["head"]:
+        raise SystemExit(f"--base-src and --head-src resolve to the same directory: {srcs['base']}")
     for k, s in srcs.items():
         if not os.path.isfile(os.path.join(s, "ctx", "__init__.py")):
             ap.error(f"--{k}-src {s} has no ctx/__init__.py")
     out_dir = os.path.join(os.path.realpath(a.out_dir), NAME)
     os.makedirs(out_dir, exist_ok=True)
 
-    token = "ctxsafegit" + uuid.uuid4().hex
-    work = tempfile.mkdtemp(prefix="ctx-timing-safegit-")
+    work = tempfile.mkdtemp(prefix="work-", dir=out_dir)
     load_log: list = []
+    workers: list = []
     arms: dict = {}
     try:
         fs_dir = work
@@ -546,15 +644,22 @@ def main() -> int:
             st = os.path.join(work, f"{name}-state")
             os.makedirs(st)
             cfg[name] = (src, rp, st)
-        arms = {n: Arm(n, s, r, st, git, token) for n, (s, r, st) in cfg.items()}
-        ctx_files = {n: arms[n].ready["ctx_file"] for n in arms}
+        for n, (s_, r_, st_) in cfg.items():
+            arms[n] = Arm(n, s_, r_, st_, git, workers)
+        # ctx files recorded relative to the arm's src; the absolute check stays in memory
+        ctx_files = {}
         for n in arms:
-            assert os.path.realpath(ctx_files[n]).startswith(srcs[n] + os.sep), (n, ctx_files[n], srcs[n])
+            cf = os.path.realpath(arms[n].ready["ctx_file"])
+            if not under(cf, srcs[n]):
+                raise RuntimeError(f"{n}: ctx imported from {cf}, not under {srcs[n]}")
+            ctx_files[n] = os.path.relpath(cf, srcs[n])
 
         common_ops = list(arms["base"].ready["ops"])
         head_ops = arms["head"].ready["ops"]
-        assert common_ops == [o for o in head_ops if o in common_ops]
-        assert set(common_ops) == set(AB_NAMES), common_ops
+        if common_ops != [o for o in head_ops if o in common_ops]:
+            raise RuntimeError(f"op order differs between arms: {common_ops} vs {head_ops}")
+        if set(common_ops) != set(AB_NAMES):
+            raise RuntimeError(f"unexpected common op set: {common_ops}")
         iso_ops = [o for o in head_ops if o not in common_ops]
         order_rng = random.Random(SEED)
 
@@ -573,26 +678,34 @@ def main() -> int:
                 pair = ["base", "head"] if i % 2 == 0 else ["head", "base"]   # alternate who goes first
                 for n in pair:
                     r = arms[n].call(o)
-                    assert r["ok"], (o, n, r)
+                    if not r["ok"]:
+                        raise SystemExit(f"A/B op {o!r} failed in the {n} arm: {r.get('error')}")
                     samples[(o, n)].append(r["ns"])
                     digests.setdefault((o, n), set()).add(r["digest"])
 
         # ---- HEAD-only wrapper isolation (interleaved variants in the one HEAD worker)
         iso = {o: [] for o in iso_ops}
+        iso_digests: dict = {o: set() for o in iso_ops}
         for o in iso_ops:
             for _ in range(a.warmups):
-                arms["head"].call(o)
+                r = arms["head"].call(o)
+                if not r["ok"]:
+                    raise SystemExit(f"isolation variant {o!r} failed in warm-up: {r.get('error')}")
         print(f"isolation: {a.iso_samples} samples x {len(iso_ops)} variants (HEAD worker)", flush=True)
         for i in range(a.iso_samples):
             ops_i = iso_ops[:]
             order_rng.shuffle(ops_i)
             for o in ops_i:
                 r = arms["head"].call(o)
+                if not r["ok"]:
+                    raise SystemExit(f"isolation variant {o!r} failed: {r.get('error')}")
                 iso[o].append(r["ns"])
+                iso_digests[o].add(r["digest"])
 
         # ---- diagnostic: BASE by-name git vs BASE absolute git vs HEAD, three-way interleave
         variants = ("base", "base_abs_git", "head")
         diag = {(o, v): [] for o in common_ops for v in variants}
+        diag_digests: dict = {}
         for o in common_ops:
             for _ in range(a.warmups):
                 arms["base"].call(o, abs_git=True)
@@ -609,16 +722,18 @@ def main() -> int:
                 for v in perms[i % len(perms)]:
                     arm = arms["head" if v == "head" else "base"]
                     r = arm.call(o, abs_git=(v == "base_abs_git"))
-                    assert r["ok"], (o, v, r)
+                    if not r["ok"]:
+                        raise SystemExit(f"diagnostic op {o!r} variant {v} failed: {r.get('error')}")
                     diag[(o, v)].append(r["ns"])
+                    diag_digests.setdefault((o, v), set()).add(r["digest"])
         load_after = loadavg()
-        git_by_name = {n: arms[n].ready["git_by_name"] for n in arms}
+        gbn = {n: arms[n].ready["git_by_name"] for n in arms}
+        git_by_name_is_same_binary = {n: (os.path.realpath(w) == git if w else None) for n, w in gbn.items()}
         versions = {n: arms[n].ready["version"] for n in arms}
         env_info = environment(git, stat, fs_dir, load_before, load_after)
     finally:
-        for ar in arms.values():
+        for ar in workers:
             ar.close()
-        kill_by_token(token)
         shutil.rmtree(work, ignore_errors=True)
 
     # ------------------------------------------------------------------ rows
@@ -632,7 +747,7 @@ def main() -> int:
     for o in iso_ops:
         x = iso[o]
         e = {"n": len(x), "median_ms": round(med(x) / 1e6, 4), "p90_ms": round(pct(x, 90) / 1e6, 4),
-             "min_ms": round(min(x) / 1e6, 4), "half_floor_ms": round(half_floor(x) / 1e6, 4)}
+             "min_ms": round(min(x) / 1e6, 4), "noise_floor_ms": round(sample_floor(x) / 1e6, 4)}
         if o in PY_ONLY:
             e["median_us"] = round(med(x) / 1e3, 2)
         else:
@@ -657,24 +772,39 @@ def main() -> int:
     for o in common_ops:
         db, dh = digests[(o, "base")], digests[(o, "head")]
         digest_check[AB_NAMES[o]] = db == dh and len(db) == 1
-    if not all(digest_check.values()):
-        print("WARNING: return-value digests differ between arms:",
-              [k for k, v in digest_check.items() if not v], file=sys.stderr)
+    iso_digest_check = {}
+    for key, (bare_op, sg_op, label) in ISO_REF.items():
+        db, dh = iso_digests[bare_op], iso_digests[sg_op]
+        iso_digest_check[label] = db == dh and len(db) == 1
+    diag_digest_check = {}
+    for o in common_ops:
+        ds = [diag_digests[(o, v)] for v in variants]
+        diag_digest_check[AB_NAMES[o]] = all(d == ds[0] for d in ds) and len(ds[0]) == 1
+    bad = [k for chk in (digest_check, iso_digest_check, diag_digest_check) for k, v in chk.items() if not v]
+    valid = not bad
+
+    v_base, v_head = versions["base"], versions["head"]
+    if v_base == v_head:
+        print(f"WARNING: both trees report ctx.__version__ == {v_base!r}; are --base-src and --head-src "
+              "really two different releases?", file=sys.stderr)
 
     # ------------------------------------------------------------------ raw + summary
     for k in ("base", "head"):
-        raw = {"arm": k, "src": srcs[k], "ctx_file": ctx_files[k], "ctx_version": versions[k],
+        arm_variants = ("base", "base_abs_git") if k == "base" else ("head",)
+        raw = {"arm": k, "ctx_file": ctx_files[k], "ctx_version": versions[k],
                "samples_ns": {o: samples[(o, k)] for o in common_ops},
                "digests": {o: sorted(digests[(o, k)]) for o in common_ops},
-               "diagnostic_samples_ns": {o: diag[(o, "base_abs_git" if k == "base" else "head")] for o in common_ops}}
+               "diagnostic_samples_ns": {v: {o: diag[(o, v)] for o in common_ops} for v in arm_variants}}
         if k == "head":
             raw["isolation_samples_ns"] = iso
         with open(os.path.join(out_dir, f"{k}.json"), "w") as f:
             json.dump(raw, f, indent=1)
 
     summary = {
-        "probe": NAME, "rows": rows,
+        "probe": NAME, "valid": valid, "rows": rows,
         "ctx_files": ctx_files,
+        "ctx_versions": versions,
+        "versions_equal": v_base == v_head,
         "environment": env_info,
         "inputs": {
             "seed": SEED, "commits": info["commits"], "tracked_files": info["tracked_files"], "dirs": N_DIRS,
@@ -683,13 +813,17 @@ def main() -> int:
             "rel_file": REL_FILE, "samples_per_op_per_arm": a.samples, "iso_samples_per_variant": a.iso_samples,
             "warmups_discarded": a.warmups,
             "pair_order": "op order shuffled per round (fixed seed); arm that goes first alternates every round",
-            "verdict_rule": "noise_floor = max over arms of |median(first half) - median(second half)|; "
-                            "slower/faster only if |median(head)-median(base)| > 2*noise_floor",
+            "verdict_rule": "noise_floor = max over both arms of max(|median(first half) - median(second half)|, "
+                            "|median(even-index) - median(odd-index)|); slower/faster only if "
+                            "|median(head)-median(base)| > 2*noise_floor; rows are paired by round "
+                            "(paired_median_delta, frac_pairs_head_slower)",
             "isolation_rows": "base = bare absolute-path subprocess.run git, head = safegit.run (both in the HEAD worker)",
-            "git_by_name_in_worker": git_by_name, "git_absolute": git,
-            "versions_reported_by_ctx": versions,
+            "git_by_name_in_worker_is_the_absolute_git": git_by_name_is_same_binary,
+            "arm_env": "inherited env minus CTX_*/PYTHON*/XDG_*/GIT_* keys, plus the set documented in the module docstring",
         },
         "digest_equal": digest_check,
+        "isolation_digest_equal": iso_digest_check,
+        "diagnostic_digest_equal": diag_digest_check,
         "isolation_variants": iso_variants,
         "python_only_us": python_only_us,
         "diagnostics": diagnostics,
@@ -697,6 +831,9 @@ def main() -> int:
     }
     with open(os.path.join(out_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
+    if not valid:
+        raise SystemExit(f"INVALID RUN: return-value digests differ between arms/variants for: {bad} "
+                         f"(summary written to {os.path.join(out_dir, 'summary.json')} with valid=false)")
 
     print()
     print_table(rows)
