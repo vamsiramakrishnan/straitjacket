@@ -944,7 +944,6 @@ def test_config_value_syntax_is_read_as_git_reads_it(tmp_path, monkeypatch, git_
     ("[core]\n\tfsmonitor = plain\n", ["plain"]),
     ("[core]\n\tfsmonitor =   inner  blanks  kept \t\n", ["inner  blanks  kept"]),
     ("[core]\n\tfsmonitor = \fform feeds kept\f\v \n", ["\fform feeds kept\f\v"]),  # git strips only " \t\r"
-    ("[core]\n\tfsmonitor = inner\ttab\rcr \n", ["inner tab cr"]),  # an inner blank reads as a space
     ("[core]\n\tfsmonitor = cut # comment\n\tfsmonitor = cut;comment\n", ["cut", "cut"]),
     ('[core]\n\tfsmonitor = cut # a comment holding " and \\\n', ["cut"]),  # no quote, no continuation
     # a quote or an escape first: the character scan
@@ -954,7 +953,6 @@ def test_config_value_syntax_is_read_as_git_reads_it(tmp_path, monkeypatch, git_
     ('[core]\n\tfsmonitor = a \\"escaped\\" b\n', ['a "escaped" b']),
     ('[core]\n\tfsmonitor = \\"#x\n', ['"']),
     ("[core]\n\tfsmonitor = back\\\\slash\\tTab\n", ["back\\slash\tTab"]),
-    ('[core]\n\tfsmonitor = "q"\tinner\rblank "\tq"\n', ["q inner blank \tq"]),  # quoted blanks stay
     # a trailing backslash continues the value, inside quotes too
     ("[core]\n\tfsmonitor = one \\\n  two\n", ["one   two"]),
     ('[core]\n\tfsmonitor = "open \\\n # still quoted"\n', ["open  # still quoted"]),
@@ -982,6 +980,37 @@ def test_config_values_read_as_git_reads_them(tmp_path, monkeypatch, git_config_
     else:
         assert git.stdout.decode().split("\n")[:-1] == want  # git's own reading of the fixture
         assert ours() == want
+
+
+@pytest.mark.parametrize("value", [
+    "/opt/hooks/inner\ttab", "/opt/hooks/inner\rcr", '"/opt/hooks/quoted\rcr"', "/opt/hooks/\x01ctl",
+])
+def test_a_program_with_a_tab_or_control_character_is_off_on_every_git(tmp_path, monkeypatch,
+                                                                       git_config_isolated, value):
+    # git 2.43 reads a tab or carriage return between words of an unquoted
+    # value as a space, git 2.56 as written: the program git would run then
+    # depends on its version, so it is never passed on. The same program
+    # without the character is kept, so the check is not off for every value.
+    root = _repo_with(tmp_path, None, None, monkeypatch)
+    gcfg = tmp_path / "global.gitconfig"
+    gcfg.write_bytes(f"[core]\n\tfsmonitor = {value}\n".encode())
+    assert safegit.fsmonitor_setting(root) == "false"
+    gcfg.write_bytes(b"[core]\n\tfsmonitor = /opt/hooks/plain\n")
+    if sys.platform != "win32":
+        assert safegit.fsmonitor_setting(root) == "/opt/hooks/plain"
+
+
+@pytest.mark.parametrize("sep", ["\t", "\r"])
+def test_an_include_path_with_a_tab_or_carriage_return_is_off_on_every_git(tmp_path, monkeypatch,
+                                                                          git_config_isolated, sep):
+    # Which file git includes would depend on its version (see above), so
+    # the setting is unknown: off.
+    root = _repo_with(tmp_path, None, None, monkeypatch)
+    gcfg = tmp_path / "global.gitconfig"
+    gcfg.write_bytes(f"[include]\n\tpath = on{sep}x.gitconfig\n[core]\n\tfsmonitor = true\n".encode())
+    assert safegit.fsmonitor_setting(root) == "false"
+    gcfg.write_bytes(b"[core]\n\tfsmonitor = true\n")
+    assert safegit.fsmonitor_setting(root) == "true"
 
 
 def test_many_headers_on_one_line_are_read_in_linear_time(tmp_path, monkeypatch, git_config_isolated):

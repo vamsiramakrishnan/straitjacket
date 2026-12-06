@@ -149,8 +149,9 @@ _SECTION = re.compile(r'\[\s*([A-Za-z0-9.-]+)\s*("(?:[^"\\]|\\.)*"\s*)?\]\s*')
 _MAX_LINE_HEADERS = 100
 #: The start of a value up to its first escape, quote or comment character.
 _PLAIN_VALUE = re.compile(r'[^\\"#;]*')
-#: git reads a tab or carriage return inside an unquoted value as a space.
-_BLANK_AS_SPACE = str.maketrans("\t\r", "  ")
+#: Characters git versions read differently inside an unquoted value (2.43:
+#: as a space; 2.56: as written) or that no program or include path needs.
+_CONTROL = frozenset(chr(c) for c in range(0x20)) | {"\x7f"}
 _GIT_TRUE = frozenset({"true", "yes", "on"})
 _GIT_FALSE = frozenset({"false", "no", "off", ""})
 _GIT_INT = re.compile(r"([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)([kKmMgG]?)")
@@ -239,16 +240,18 @@ def _scan_value(raw: str, buf: list[str], quoted: bool) -> tuple[bool, bool]:
     """git's value syntax for one line of a value, appended to ``buf``:
     returns ``(still quoted, continues on the next line)``. Quotes are
     dropped, ``#``/``;`` outside quotes starts a comment, ``\\`` escapes are
-    decoded, leading and trailing blanks are dropped, and each blank between
-    (a space, tab or carriage return outside quotes) is read as a space, as
-    git's parse_value does. An escape git rejects,
+    decoded, leading and trailing blanks are dropped. A tab or carriage
+    return between words outside quotes is kept, as git 2.56 keeps it; git
+    2.43 reads it as a space. No result depends on which: a program or
+    include path holding either is refused (:func:`_trusted_program`,
+    :func:`_include_target`), and neither can make a boolean. An escape git rejects,
     or a quote left open at the end of the line, raises _Unsure (git refuses
     the whole file)."""
     blanks = ""
     chars = iter(raw)
     for ch in chars:
         if ch in " \t\r" and not quoted:
-            blanks += " " if buf else ""  # git writes each unquoted blank as a space
+            blanks += ch if buf else ""
             continue
         if ch in "#;" and not quoted:
             return quoted, False
@@ -286,6 +289,8 @@ def _include_target(including: str | os.PathLike[str], value: str) -> str:
     expanded, relative to the directory of the including file as named."""
     if value.startswith("%(prefix)/"):
         raise _Unsure("include relative to git's install prefix")
+    if _CONTROL.intersection(value):
+        raise _Unsure("include path with a tab or control character")  # git versions disagree
     target = os.path.expanduser(value)
     if target.startswith("~"):
         raise _Unsure("include path names an unknown user")
@@ -367,10 +372,10 @@ def _config_entries(
         plain = _PLAIN_VALUE.match(rest).end()
         if plain == len(rest) or rest[plain] in "#;":
             # No escape or quote before the end or a comment: git's value is
-            # that text with its outer blanks stripped and each inner blank
-            # read as a space, and it does not continue. Nearly every value
-            # is like this; the character scan is slow.
-            take(key, rest[:plain].strip(" \t\r").translate(_BLANK_AS_SPACE))
+            # that text with its outer blanks stripped (inner ones as in
+            # _scan_value), and it does not continue. Nearly every value is
+            # like this; the character scan is slow.
+            take(key, rest[:plain].strip(" \t\r"))
             continue
         buf = []
         quoted, more = _scan_value(rest, buf, False)
@@ -457,9 +462,12 @@ def _trusted_program(value: str, repo_dirs: tuple[str, ...]) -> str:
     ``.git/hooks/query-watchman``) or a bare name with a relative PATH entry
     runs the repository's file. Only an absolute path, after ``~``
     expansion, with no shell character and whose real path is outside the
-    repository is kept, expanded."""
+    repository is kept, expanded. A control character (a tab or carriage
+    return between words reads as a space in git 2.43 and as itself in 2.56)
+    is refused too, so the program never depends on the git version."""
     prog = os.path.expanduser(value)
-    if not os.path.isabs(prog) or _SHELL_META.intersection(prog) or _inside(prog, repo_dirs):
+    if (not os.path.isabs(prog) or _SHELL_META.intersection(prog) or _CONTROL.intersection(prog)
+            or _inside(prog, repo_dirs)):
         return "false"
     return prog
 
