@@ -21,21 +21,41 @@ CTX_STATE_HOME, HOME and git workspace, PYTHONPATH=<that tree's src>)
     `post-tool-use`, engagement.note_call / suggestion_cap / filter_digest,
     resolver.resolve_delivery, toolresult._inline_thresholds,
     _retrieval.get._effective_result_tokens, ladders._bucket_pressure,
-    `python -m ctx run`, and rescue.RescueState(rescue_pct=70).maybe_rescue on
+    `python -m ctx run`, and rescue.RescueState(state_dir, threshold_pct=70).maybe_rescue on
     a deterministic synthetic transcript. The parent process is stdlib-only
-    and never imports ctx. Each child asserts ctx.__file__ lies under its
-    --src and the parent re-checks it.
+    and never imports ctx. Each child checks that ctx.__file__ lies under its
+    --src and the parent re-checks it (the absolute paths stay in memory;
+    summary.json records ctx files relative to each src plus ctx.__version__).
 
 How to run
-    git worktree add /path/to/base v1.2.2
-    git worktree add /path/to/head v1.3.0
-    python evals/release_delta/pressure_signals.py \\
-        --base-src /path/to/base/src --head-src /path/to/head/src \\
-        --out-dir /path/to/out
+    From the repo root:
+        git fetch --tags origin
+        git worktree add ../sj-v1.2.2 v1.2.2
+        git worktree add ../sj-v1.3.0 v1.3.0
+        python evals/release_delta/pressure_signals.py \\
+            --base-src ../sj-v1.2.2/src --head-src ../sj-v1.3.0/src \\
+            --out-dir <dir>
+    (remove the worktrees afterwards with git worktree remove ../sj-v1.2.2 etc.)
+    Launch it with a Python 3.11+ that has ctx's dependencies installed: every
+    child process reuses sys.executable. Linux-only in practice: the host
+    tooling it records (stat -f) and the ctx paths it drives assume Linux.
     Writes <out-dir>/pressure_signals/{base,head}.json (raw cells) and
     <out-dir>/pressure_signals/summary.json, and prints the rows. Deterministic:
     there is no --samples. Token figures are ctx's own bytes // 4 heuristic,
-    so they are exact and repeatable (no tokenizer is involved).
+    so they are exact and repeatable (no tokenizer is involved). It refuses to
+    run if the two --src dirs resolve to the same directory and warns if both
+    trees report the same ctx.__version__. Measured runtime: see
+    environment.runtime_s in summary.json (about 100 s on a 4-core VM).
+
+Arm environment
+    Each cell's process starts from os.environ with every key starting with
+    CTX_, PYTHON, XDG_ or GIT_ removed, then sets PATH (the interpreter's bin
+    dir prepended), PYTHONPATH=<arm src>, PYTHONDONTWRITEBYTECODE=1,
+    CTX_SEARCH_ENGINE=python, CTX_MAP_ENGINE=builtin, CTX_CODE_ENGINE=ast and a
+    fresh CTX_STATE_HOME, HOME and XDG_{STATE,CONFIG,DATA,CACHE}_HOME under the
+    cell's temp dir. Nothing else is added deliberately. Every subprocess has a
+    timeout and runs in its own session; on timeout or failure its process
+    group is killed.
 
 Limits
     The 1M "real window" of the three 5.5 models is an input taken from the
