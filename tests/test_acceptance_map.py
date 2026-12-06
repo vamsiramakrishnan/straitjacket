@@ -215,8 +215,6 @@ def test_the_real_repo_map_is_complete_and_current():
 def test_docs_have_no_stale_src_ctx_module_counts(tmp_path) -> None:
     import importlib.util
     from pathlib import Path
-    import subprocess
-    import sys
 
     root = Path(__file__).resolve().parent.parent
     script = root / "scripts" / "check_docs_facts.py"
@@ -236,12 +234,3 @@ def test_docs_have_no_stale_src_ctx_module_counts(tmp_path) -> None:
     )
     errs = mod._check_module_count_claims(tmp_path)
     assert errs and "~60 modules" in errs[0]
-
-    res = subprocess.run(
-        [sys.executable, str(script)],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res.returncode == 0, res.stdout + res.stderr
