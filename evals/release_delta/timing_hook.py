@@ -6,7 +6,7 @@ What it measures
     (for example v1.2.2 against v1.3.0). Each timed sample is one fresh process,
     `python -m ctx hook claude-code pre-tool-use|post-tool-use`, with the JSON
     payload on stdin, exactly the way Claude Code runs it. The clock is
-    time.perf_counter_ns around subprocess.run, so it includes interpreter
+    time.perf_counter_ns around the subprocess (spawn to pipes closed), so it includes interpreter
     start (a bare `python -c pass` is reported as a reference floor). Cells:
     PreToolUse Bash `ls -la`; Read of a small file; Read of a 102,000-byte file
     (the guard rewrites it to updatedInput limit=240); Bash `git log` under
@@ -25,41 +25,64 @@ What it measures
 Real code driven per tree
     The real CLI entry point `python -m ctx hook claude-code <stage>` (ctx.hook
     and everything it imports: ctx.workspace, ctx.toolresult, the output gate,
-    ctx.safegit where present) in a fresh process per sample with
-    PYTHONPATH=<that tree's src>, PATH=<dir of sys.executable>:$PATH,
-    PYTHONDONTWRITEBYTECODE=1, CTX_SEARCH_ENGINE=python, CTX_MAP_ENGINE=builtin,
-    CTX_CODE_ENGINE=ast, and a fresh temp CTX_STATE_HOME and HOME and a fresh
-    temp git workspace per arm. Each arm's ctx.__file__ and ctx.hook.__file__
-    are asserted to lie under that arm's --src (and the cap to be 16384 in
-    both). The parent process is stdlib-only and never imports ctx.
+    ctx.safegit where present) in a fresh process per sample. Arm environment:
+    start from os.environ, drop every key starting with CTX_, PYTHON, XDG_ or
+    GIT_, then set PATH=<dir of sys.executable>:/usr/bin:/bin (pinned, not
+    inherited; git is resolved once on that PATH to an absolute path; the run
+    fails if the interpreter dir is empty or /usr/bin or /bin is missing),
+    PYTHONPATH=<that tree's src>, PYTHONDONTWRITEBYTECODE=1,
+    CTX_SEARCH_ENGINE=python, CTX_MAP_ENGINE=builtin, CTX_CODE_ENGINE=ast, a
+    fresh temp CTX_STATE_HOME and HOME with XDG_CONFIG_HOME/XDG_CACHE_HOME/
+    XDG_DATA_HOME/XDG_STATE_HOME under it, and LANG=C.UTF-8. Deliberate
+    addition: PYTHONPYCACHEPREFIX=<per-arm dir> in the pyc_warm regime only.
+    Each arm gets a fresh temp git workspace per cell. Once per arm, before any
+    timing, a probe child checks that ctx.__file__ and ctx.hook.__file__ lie
+    under that arm's --src and that the cap is 16384 in both (RuntimeError, not
+    assert, so python -O keeps the checks). Every child runs in its own process
+    group with a timeout; on timeout or failure the group is killed and the run
+    stops with a message naming the step. The parent is stdlib-only and never
+    imports ctx.
 
 How to run
-    git worktree add /path/to/base v1.2.2
-    git worktree add /path/to/head v1.3.0
-    python evals/release_delta/timing_hook.py \\
-        --base-src /path/to/base/src --head-src /path/to/head/src \\
-        --out-dir /path/to/out [--samples N] [--warmups N] [--regimes ...]
-    Writes <out-dir>/timing_hook/{base,head}.json (raw per-sample ns and
-    outputs), <out-dir>/timing_hook/summary.json, and prints the rows. Default
-    samples are 40 for the pre cells, the 1 KB cell and the import cost, 30 for
-    2x, 20 for 10x, 12 for 100x; --samples N overrides all of them (N >= 4).
-    Run it alone on a quiet machine: it waits (at most 3 minutes) for the
-    1-minute load average to fall to 1.5 before each cell; takes 4-5 minutes.
+    From the repo root, with a Python 3.11+ that has ctx's dependencies
+    installed (the arms reuse sys.executable, so launch it with that
+    interpreter). Linux-only: the load-average wait uses os.getloadavg and the
+    arms are run under /usr/bin:/bin.
+        git fetch --tags origin
+        git worktree add ../sj-v1.2.2 v1.2.2
+        git worktree add ../sj-v1.3.0 v1.3.0
+        python evals/release_delta/timing_hook.py \\
+            --base-src ../sj-v1.2.2/src --head-src ../sj-v1.3.0/src \\
+            --out-dir <dir> [--samples N] [--warmups N] [--regimes ...]
+    Writes <dir>/timing_hook/{base,head}.json (raw per-sample ns and outputs)
+    and <dir>/timing_hook/summary.json (no absolute machine paths: ctx files
+    are recorded relative to each src, plus each arm's ctx.__version__), and
+    prints the rows. Default samples are 40 for the pre cells, the 1 KB cell
+    and the import cost, 30 for 2x, 20 for 10x, 12 for 100x; --samples N
+    overrides all of them (N >= 4). Run it alone on a quiet machine: it waits
+    (at most 3 minutes per check) for the 1-minute load average to fall to 1.5
+    before each cell, so the run time depends on machine load. The two src
+    trees must differ (SystemExit otherwise); equal ctx.__version__ values
+    print a warning.
 
-    Verdict rule (one rule for every row): noise_floor = max over the two arms
-    of |median(first half of that arm's samples) - median(second half)|;
-    'slower' or 'faster' only if |median(head) - median(base)| > 2 * noise_floor,
-    else 'within noise'. A pair order that alternates (base,head / head,base),
-    discarded warm-ups, and a fresh session id per sample keep the arms alike.
+    Verdict rule (one rule for every row): noise_floor = max over BOTH arms of
+    BOTH |median(first half) - median(second half)| and |median(even-index
+    samples) - median(odd-index samples)|; 'slower' or 'faster' only if
+    |median(head) - median(base)| > 2 * noise_floor, else 'within noise'.
+    Samples are paired by round (round i runs both arms back to back, order
+    alternating base,head / head,base); each row also reports
+    paired_median_delta_ms and the fraction of pairs in which head was slower.
+    Warm-ups are discarded. PostToolUse session ids are per cell
+    ('post-<cell>', as in the original probe), so session state accumulates
+    within a cell by design; PreToolUse ids are per sample.
 
 Limits
     'within noise' means "not resolvable at this sample count", not "no
     difference": a few percent on the 100 ms to 900 ms post cells is below what
     12 to 30 samples can resolve, and absolute medians drift between runs by
-    several percent. The nopyc regime depends on the trees holding no usable
-    .pyc (a fresh git worktree does; the count found is recorded in inputs).
-    Module counts come from single runs, and the first-half/second-half floor
-    only sees drift, not variance.
+    several percent. The nopyc regime needs trees without usable .pyc files (a
+    fresh git worktree has none); the run fails if either tree holds any, and
+    the count is recorded in inputs. Module counts come from single runs.
 """
 from __future__ import annotations
 
@@ -68,19 +91,22 @@ import json
 import os
 import platform
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 NAME = "timing_hook"
-CAP = 16384  # hook._MAX_TOOL_OUTPUT_BYTES_DEFAULT, asserted equal in both trees
+CAP = 16384  # hook._MAX_TOOL_OUTPUT_BYTES_DEFAULT, checked equal in both trees
 REGIMES = ("nopyc_prescribed", "pyc_warm")
 LOAD_LIMIT = 1.5
 LOAD_WAIT_MAX_S = 180
 LOAD_STEP_S = 10
 TIMEOUT_S = 120
+ENV_DROP_PREFIXES = ("CTX_", "PYTHON", "XDG_", "GIT_")
 
 TRACE = (
     "Traceback (most recent call last):",
@@ -146,15 +172,25 @@ def half_floor(xs) -> float:
     return abs(med(xs[:k]) - med(xs[k:2 * k]))
 
 
+def parity_floor(xs) -> float:
+    return abs(med(xs[0::2]) - med(xs[1::2]))
+
+
 def timing_row(name: str, base_ns: list, head_ns: list) -> dict:
-    """One rule for every row (see module docstring); samples are in time order."""
+    """One rule for every row (see module docstring); samples are in time order,
+    paired by round (index i of both lists came from the same round)."""
+    if len(base_ns) != len(head_ns) or len(base_ns) < 4:
+        raise RuntimeError(f"{name}: need equal sample counts >= 4, got {len(base_ns)}/{len(head_ns)}")
     mb, mh = med(base_ns), med(head_ns)
-    floor = max(half_floor(base_ns), half_floor(head_ns))
+    floor_half = max(half_floor(base_ns), half_floor(head_ns))
+    floor_par = max(parity_floor(base_ns), parity_floor(head_ns))
+    floor = max(floor_half, floor_par)
     delta = mh - mb
     if abs(delta) > 2 * floor:
         verdict = "slower" if delta > 0 else "faster"
     else:
         verdict = "within noise"
+    diffs = [h - b for b, h in zip(base_ns, head_ns)]
     ms = 1e6
     return {
         "name": name, "unit": "ms",
@@ -163,16 +199,58 @@ def timing_row(name: str, base_ns: list, head_ns: list) -> dict:
         "delta_ms": round(delta / ms, 3),
         "delta_pct": round(100.0 * delta / mb, 2) if mb else None,
         "noise_floor": round(floor / ms, 3),
+        "noise_floor_halves": round(floor_half / ms, 3),
+        "noise_floor_even_odd": round(floor_par / ms, 3),
+        "paired_median_delta_ms": round(med(diffs) / ms, 3),
+        "head_slower_pair_fraction": round(sum(1 for d in diffs if d > 0) / len(diffs), 3),
         "verdict": verdict,
         "samples": f"{len(base_ns)} per arm, interleaved",
     }
 
 
-def tool_path(name: str) -> str:
-    p = shutil.which(name)
+def pinned_path(py: str) -> str:
+    """PATH for every arm child: <dir of the interpreter>:/usr/bin:/bin (nothing inherited)."""
+    pydir = os.path.dirname(py)
+    if not pydir:
+        raise SystemExit("sys.executable has no directory component; cannot pin PATH")
+    for d in ("/usr/bin", "/bin"):
+        if not os.path.isdir(d):
+            raise SystemExit(f"{d} does not exist; this runner is Linux-only and pins PATH to it")
+    return os.pathsep.join([pydir, "/usr/bin", "/bin"])
+
+
+def tool_path(name: str, path: str) -> str:
+    p = shutil.which(name, path=path)
     if not p:
-        raise SystemExit(f"required tool not found on PATH: {name}")
+        raise SystemExit(f"required tool not found on the pinned PATH ({path}): {name}")
     return os.path.realpath(p)
+
+
+def run_proc(step: str, cmd, *, env, cwd, timeout, input=None, text=False):
+    """subprocess.run replacement: own process group, timeout, group killed on timeout or any failure.
+    Returns (elapsed_ns, CompletedProcess); elapsed is taken as soon as the child's pipes close."""
+    t0 = time.perf_counter_ns()
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         env=env, cwd=cwd, start_new_session=True, text=text)
+    try:
+        try:
+            out, err = p.communicate(input=input, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise SystemExit(f"step '{step}' timed out after {timeout}s") from None
+        dt = time.perf_counter_ns() - t0
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        p.wait()
+    return dt, subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
+def require_ok(step: str, r, tail: int = 500) -> None:
+    if r.returncode != 0:
+        err = r.stderr if isinstance(r.stderr, str) else r.stderr.decode("utf-8", "replace")
+        raise RuntimeError(f"step '{step}' failed (rc={r.returncode}): {err[-tail:]}")
 
 
 # --------------------------------------------------------------------------- payloads
@@ -192,7 +270,7 @@ def build_post_payload(ws: str, mult: float, seed: str, nbytes: int | None = Non
     return json.dumps({
         "hook_event_name": "PostToolUse", "tool_name": "Bash",
         "tool_input": {"command": "python svc.py"}, "cwd": ws,
-        "session_id": "post-" + seed,
+        "session_id": "post-" + seed.split("-")[0],  # per cell, as in the original probe
         "tool_response": {"stdout": text, "stderr": "", "interrupted": False},
     }).encode()
 
@@ -232,17 +310,22 @@ def parse_importtime(stderr: str):
 
 
 class Arm:
-    def __init__(self, name: str, src: str, root: str, py: str, git: str):
+    def __init__(self, name: str, src: str, root: str, py: str, git: str, path: str):
         self.name, self.src, self.root, self.py, self.git = name, src, root, py, git
         self.state = os.path.join(root, "state")
         self.pyc_prefix = os.path.join(root, "pyc")
         self.ws: dict[str, str] = {}
-        path = os.path.dirname(py) + os.pathsep + os.environ.get("PATH", os.defpath)
-        self.env = {
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(ENV_DROP_PREFIXES)}
+        self.env.update({
             "PATH": path, "PYTHONPATH": src, "PYTHONDONTWRITEBYTECODE": "1",
             "CTX_SEARCH_ENGINE": "python", "CTX_MAP_ENGINE": "builtin", "CTX_CODE_ENGINE": "ast",
             "CTX_STATE_HOME": self.state, "HOME": self.state, "LANG": "C.UTF-8",
-        }
+            "XDG_CONFIG_HOME": os.path.join(self.state, "xdg", "config"),
+            "XDG_CACHE_HOME": os.path.join(self.state, "xdg", "cache"),
+            "XDG_DATA_HOME": os.path.join(self.state, "xdg", "data"),
+            "XDG_STATE_HOME": os.path.join(self.state, "xdg", "state"),
+        })
         self.regime_env = {"nopyc_prescribed": dict(self.env),
                            "pyc_warm": dict(self.env, PYTHONPYCACHEPREFIX=self.pyc_prefix)}
         self.cur = self.regime_env["nopyc_prescribed"]
@@ -257,8 +340,9 @@ class Arm:
             os.makedirs(d)
             with open(os.path.join(d, "ctx.toml"), "w") as f:
                 f.write(toml)
-            subprocess.run([self.git, "init", "-q", "."], cwd=d, check=True, timeout=30,
-                           env=self.env, capture_output=True)
+            _dt, r = run_proc(f"{self.name}: git init", [self.git, "init", "-q", "."], cwd=d,
+                              timeout=30, env=self.env)
+            require_ok(f"{self.name}: git init", r)
             with open(os.path.join(d, "small.txt"), "w") as f:
                 f.write("hello\nworld\n" * 20)
             with open(os.path.join(d, "big.txt"), "w") as f:
@@ -266,15 +350,13 @@ class Arm:
             self.ws[cfg] = d
 
     def run(self, stage: str, payload: bytes, cfg: str):
-        t0 = time.perf_counter_ns()
-        r = subprocess.run([self.py, "-m", "ctx", "hook", "claude-code", stage],
-                           input=payload, capture_output=True, env=self.cur,
-                           cwd=self.ws[cfg], timeout=TIMEOUT_S)
-        return time.perf_counter_ns() - t0, r
+        return run_proc(f"{self.name}: hook {stage}", [self.py, "-m", "ctx", "hook", "claude-code", stage],
+                        input=payload, env=self.cur, cwd=self.ws[cfg], timeout=TIMEOUT_S)
 
-    def py_run(self, args, **kw):
-        return subprocess.run([self.py, *args], capture_output=True, env=self.cur,
-                              cwd=self.ws["auto"], timeout=kw.pop("timeout", 60), **kw)
+    def py_run(self, args, timeout=60, text=False):
+        step = f"{self.name}: python {' '.join(args)[:40]}"
+        return run_proc(step, [self.py, *args], env=self.cur, cwd=self.ws["auto"],
+                        timeout=timeout, text=text)
 
 
 # --------------------------------------------------------------------------- measurement
@@ -283,14 +365,20 @@ class Arm:
 def provenance(arm: Arm) -> dict:
     code = ("import ctx, ctx.hook;print(ctx.__file__);print(ctx.hook.__file__);"
             "print(getattr(ctx,'__version__',None));print(ctx.hook._MAX_TOOL_OUTPUT_BYTES_DEFAULT)")
-    r = arm.py_run(["-c", code], text=True)
-    assert r.returncode == 0, r.stderr[-500:]
+    _dt, r = arm.py_run(["-c", code], text=True)
+    require_ok(f"{arm.name}: provenance probe", r)
     f, hf, ver, cap = r.stdout.split("\n")[:4]
-    src = arm.src.rstrip(os.sep) + os.sep
-    assert os.path.realpath(f).startswith(src), (arm.name, f, arm.src)
-    assert os.path.realpath(hf).startswith(src), (arm.name, hf, arm.src)
-    assert int(cap) == CAP, cap
-    return {"ctx.__file__": f, "ctx.hook.__file__": hf, "ctx.__version__": ver, "cap_bytes": int(cap)}
+    src = Path(arm.src).resolve()
+    rels = {}
+    for label, p in (("ctx/__init__.py", f), ("ctx/hook.py", hf)):
+        rp = Path(os.path.realpath(p))
+        if not rp.is_relative_to(src):
+            raise RuntimeError(f"{arm.name}: {label} resolved outside --src: {p} (src {arm.src})")
+        rels[label] = rp.relative_to(src).as_posix()
+    if int(cap) != CAP:
+        raise RuntimeError(f"{arm.name}: output cap is {cap}, expected {CAP}")
+    return {"ctx.__file__": rels["ctx/__init__.py"], "ctx.hook.__file__": rels["ctx/hook.py"],
+            "ctx.__version__": ver, "cap_bytes": int(cap)}
 
 
 def count_pyc(src: str) -> int:
@@ -302,11 +390,13 @@ def count_pyc(src: str) -> int:
 
 def prime_pyc(arm: Arm) -> dict:
     penv = {k: v for k, v in arm.regime_env["pyc_warm"].items() if k != "PYTHONDONTWRITEBYTECODE"}
-    r = subprocess.run([arm.py, "-m", "compileall", "-q", "-j", "1", arm.src], capture_output=True,
-                       text=True, env=penv, cwd=arm.root, timeout=600)
+    _dt, r = run_proc(f"{arm.name}: compileall", [arm.py, "-m", "compileall", "-q", "-j", "1", arm.src],
+                      env=penv, cwd=arm.root, timeout=600, text=True)
     n = count_pyc(arm.pyc_prefix)
-    assert n > 0, f"pyc priming produced no files for {arm.name}: {r.stderr[-300:]}"
-    return {"rc": r.returncode, "pyc_files_in_prefix": n, "stderr_tail": r.stderr[-200:]}
+    if n == 0:
+        raise RuntimeError(f"pyc priming produced no files for {arm.name}: {r.stderr[-300:]}")
+    tail = r.stderr[-200:].replace(arm.src, "<src>").replace(arm.root, "<work>")
+    return {"rc": r.returncode, "pyc_files_in_prefix": n, "stderr_tail": tail}
 
 
 def measure_regime(regime: str, arms: dict, a, load_log: list, warm: int) -> dict:
@@ -336,7 +426,7 @@ def measure_regime(regime: str, arms: dict, a, load_log: list, warm: int) -> dic
         for w in range(warm):  # discarded warm-ups, sample ids never reused in the timed set
             for arm in arms.values():
                 _dt, r = arm.run(stage, pf(arm, 10_000 + w), cfg)
-                assert r.returncode == 0, (key, arm.name, r.stderr[-500:])
+                require_ok(f"[{regime}] {key} warm-up {arm.name}", r)
         samples = {"base": [], "head": []}
         outbytes = {"base": [], "head": []}
         first_out, order = {}, []
@@ -348,7 +438,7 @@ def measure_regime(regime: str, arms: dict, a, load_log: list, warm: int) -> dic
             for k in seq:
                 arm = arms[k]
                 dt, r = arm.run(stage, pf(arm, i), cfg)
-                assert r.returncode == 0, (key, k, r.stderr[-500:])
+                require_ok(f"[{regime}] {key} sample {i} {k}", r)
                 text = r.stdout.decode()
                 json.loads(text.strip().splitlines()[-1])  # valid JSON on the last line
                 samples[k].append(dt)
@@ -369,15 +459,14 @@ def measure_regime(regime: str, arms: dict, a, load_log: list, warm: int) -> dic
     bs = {"base": [], "head": []}
     for i in range(a.samples or 40):
         for k in (("base", "head") if i % 2 == 0 else ("head", "base")):
-            t0 = time.perf_counter_ns()
-            arms[k].py_run(["-c", "pass"], timeout=30)
-            bs[k].append(time.perf_counter_ns() - t0)
+            dt, _r = arms[k].py_run(["-c", "pass"], timeout=30)
+            bs[k].append(dt)
     out["floor_python_c_pass"] = {"samples_ns": bs}
 
     # import cost of ctx.hook: cumulative line of -X importtime
     def imp(arm):
-        r = arm.py_run(["-X", "importtime", "-c", "import ctx.hook"], text=True)
-        assert r.returncode == 0, r.stderr[-400:]
+        _dt, r = arm.py_run(["-X", "importtime", "-c", "import ctx.hook"], text=True)
+        require_ok(f"[{regime}] {arm.name}: importtime", r, 400)
         rows = parse_importtime(r.stderr)
         return [c for (_s, c, nm) in rows if nm == "ctx.hook"][-1], rows
 
@@ -398,8 +487,8 @@ def measure_regime(regime: str, arms: dict, a, load_log: list, warm: int) -> dic
     # module counts (context, not timed)
     mods = {}
     for k, arm in arms.items():
-        r = arm.py_run(["-c", "import sys,json,ctx.hook;print(json.dumps(sorted(sys.modules)))"], text=True)
-        assert r.returncode == 0, r.stderr[-300:]
+        _dt, r = arm.py_run(["-c", "import sys,json,ctx.hook;print(json.dumps(sorted(sys.modules)))"], text=True)
+        require_ok(f"[{regime}] {k}: module list", r, 300)
         mods[k] = set(json.loads(r.stdout))
     out["modules"]["after_import_ctx_hook"] = {
         "base_count": len(mods["base"]), "head_count": len(mods["head"]),
@@ -419,9 +508,10 @@ def measure_regime(regime: str, arms: dict, a, load_log: list, warm: int) -> dic
         per = {}
         for k, arm in arms.items():
             arm.reset()
-            r = subprocess.run([arm.py, "-X", "importtime", "-m", "ctx", "hook", "claude-code", stage],
-                               input=pf(arm), capture_output=True, env=arm.cur, cwd=arm.ws[cfg],
-                               timeout=TIMEOUT_S)
+            _dt, r = run_proc(f"[{regime}] {k}: entry-point importtime {pn}",
+                              [arm.py, "-X", "importtime", "-m", "ctx", "hook", "claude-code", stage],
+                              input=pf(arm), env=arm.cur, cwd=arm.ws[cfg], timeout=TIMEOUT_S)
+            require_ok(f"[{regime}] {k}: entry-point importtime {pn}", r)
             per[k] = {nm for (_s, _c, nm) in parse_importtime(r.stderr.decode())}
         entry[pn] = {"base_modules": len(per["base"]), "head_modules": len(per["head"]),
                      "only_in_base": sorted(per["base"] - per["head"]),
@@ -460,25 +550,30 @@ def build_rows(res: dict) -> list:
 
 
 def print_table(rows: list) -> None:
-    hdr = ("row", "base med", "base p90", "head med", "head p90", "delta ms", "delta %", "floor", "verdict", "n")
+    hdr = ("row", "base med", "base p90", "head med", "head p90", "delta ms", "delta %", "floor",
+           "paired med", "head slower", "verdict", "n")
+    pct = lambda r: "n/a" if r["delta_pct"] is None else f"{r['delta_pct']:+.1f}"
     body = [(r["name"], f"{r['base_median']:.2f}", f"{r['base_p90']:.2f}", f"{r['head_median']:.2f}",
-             f"{r['head_p90']:.2f}", f"{r['delta_ms']:+.2f}", f"{r['delta_pct']:+.1f}", f"{r['noise_floor']:.2f}",
+             f"{r['head_p90']:.2f}", f"{r['delta_ms']:+.2f}", pct(r), f"{r['noise_floor']:.2f}",
+             f"{r['paired_median_delta_ms']:+.2f}", f"{r['head_slower_pair_fraction']:.2f}",
              r["verdict"], r["samples"].split(" ")[0]) for r in rows]
     w = [max(len(h), *(len(b[i]) for b in body)) for i, h in enumerate(hdr)]
     for ln in [hdr, *body]:
-        print("  ".join(c.ljust(w[i]) if i in (0, 8) else c.rjust(w[i]) for i, c in enumerate(ln)))
+        print("  ".join(c.ljust(w[i]) if i in (0, 10) else c.rjust(w[i]) for i, c in enumerate(ln)))
 
 
-def environment(py: str, git: str, stat: str | None, probe_dir: str, load_before, load_after) -> dict:
-    def out(cmd):
+def environment(py: str, git: str, stat: str | None, probe_dir: str, env: dict, load_before, load_after) -> dict:
+    def out(step, cmd):
         try:
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
+            _dt, r = run_proc(step, cmd, env=env, cwd="/", timeout=30, text=True)
+            return r.stdout.strip()
+        except (OSError, SystemExit):
             return ""
     return {
-        "python": out([py, "-V"]) or sys.version.split()[0], "parent_python": sys.version.split()[0],
-        "git": out([git, "--version"]), "cpu_count": os.cpu_count(), "platform": platform.platform(),
-        "temp_dir_fs_type": out([stat, "-f", "-c", "%T", probe_dir]) if stat else None,
+        "python": out("python -V", [py, "-V"]) or sys.version.split()[0], "parent_python": sys.version.split()[0],
+        "git": out("git --version", [git, "--version"]), "cpu_count": os.cpu_count(),
+        "platform": platform.platform(),
+        "temp_dir_fs_type": out("stat -f", [stat, "-f", "-c", "%T", probe_dir]) if stat else None,
         "loadavg_before": load_before, "loadavg_after": load_after,
     }
 
@@ -495,38 +590,52 @@ def main() -> int:
     a = ap.parse_args()
     if a.samples is not None and a.samples < 4:
         ap.error("--samples must be >= 4")
+    if a.warmups < 0:
+        ap.error("--warmups must be >= 0")
 
     py = sys.executable
-    git, stat = tool_path("git"), shutil.which("stat")
+    path = pinned_path(py)
+    git = tool_path("git", path)
+    stat = shutil.which("stat", path=path)
     stat = os.path.realpath(stat) if stat else None
     srcs = {"base": os.path.realpath(a.base_src), "head": os.path.realpath(a.head_src)}
     for k, s in srcs.items():
         if not os.path.isfile(os.path.join(s, "ctx", "__init__.py")):
             ap.error(f"--{k}-src {s} has no ctx/__init__.py")
+    if srcs["base"] == srcs["head"] or os.path.samefile(srcs["base"], srcs["head"]):
+        raise SystemExit(f"--base-src and --head-src are the same directory: {srcs['base']}")
+    existing_pyc = {k: count_pyc(s) for k, s in srcs.items()}
+    if "nopyc_prescribed" in a.regimes and any(existing_pyc.values()):
+        raise SystemExit(f"nopyc_prescribed needs src trees without .pyc files, found {existing_pyc} "
+                         "(use fresh git worktrees)")
     out_dir = os.path.join(os.path.realpath(a.out_dir), NAME)
-    os.makedirs(out_dir, exist_ok=True)
 
     work = tempfile.mkdtemp(prefix="ctx-timing-hook-")
     load_log: list = []
     try:
-        arms = {k: Arm(k, srcs[k], os.path.join(work, k), py, git) for k in srcs}
+        arms = {k: Arm(k, srcs[k], os.path.join(work, k), py, git, path) for k in srcs}
         for arm in arms.values():
             os.makedirs(arm.root)
             arm.reset()
         wait_for_quiet(load_log)
         load_before = loadavg()
         prov = {k: provenance(arm) for k, arm in arms.items()}
+        versions = {k: prov[k]["ctx.__version__"] for k in prov}
+        if versions["base"] == versions["head"]:
+            print(f"WARNING: both trees report ctx.__version__ {versions['base']!r}; "
+                  "check that --base-src and --head-src are different releases", file=sys.stderr, flush=True)
         prime = {k: prime_pyc(arm) for k, arm in arms.items()} if "pyc_warm" in a.regimes else {}
-        existing_pyc = {k: count_pyc(s) for k, s in srcs.items()}
 
         results = {}
         for regime in a.regimes:
             print(f"=== regime {regime}", flush=True)
             results[regime] = measure_regime(regime, arms, a, load_log, a.warmups)
         load_after = loadavg()
+        env_info = environment(py, git, stat, tempfile.gettempdir(), arms["base"].env, load_before, load_after)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
+    os.makedirs(out_dir, exist_ok=True)
     rows = build_rows(results)
     reference = {}
     for regime, r in results.items():
@@ -535,7 +644,7 @@ def main() -> int:
     modules = {regime: r["modules"] for regime, r in results.items()}
 
     for k in ("base", "head"):
-        raw = {"arm": k, "src": srcs[k], "provenance": prov[k], "regimes": {
+        raw = {"arm": k, "provenance": prov[k], "regimes": {
             regime: {"cells": {c: {kk: vv for kk, vv in v.items() if kk != "samples_ns"} | {"samples_ns": v["samples_ns"][k]}
                                for c, v in r["cells"].items()},
                      "import_cumulative_ns": r["import"]["samples_ns"][k],
@@ -547,7 +656,9 @@ def main() -> int:
     summary = {
         "probe": NAME, "rows": rows,
         "ctx_files": {k: prov[k]["ctx.__file__"] for k in prov},
-        "environment": environment(py, git, stat, tempfile.gettempdir(), load_before, load_after),
+        "ctx_hook_files": {k: prov[k]["ctx.hook.__file__"] for k in prov},
+        "ctx_versions": versions,
+        "environment": env_info,
         "inputs": {
             "regimes": a.regimes, "samples_override": a.samples, "warmups_per_arm_per_cell": a.warmups,
             "default_samples": {**{c[0]: c[3] for c in PRE_CELLS}, **{c[0]: c[2] for c in POST_CELLS},
@@ -557,10 +668,12 @@ def main() -> int:
             "pre_deny_cfg": 'ctx.toml [guard] steering = "deny" (command: git log)',
             "pre_read_big_rewrite": "default steering; Read of a 102,000-byte file -> updatedInput limit=240",
             "pair_order": "alternates per iteration (base,head / head,base); no randomness anywhere",
-            "verdict_rule": "noise_floor = max over arms of |median(first half) - median(second half)|; "
-                            "slower/faster only if |median(head)-median(base)| > 2*noise_floor",
+            "verdict_rule": "noise_floor = max over both arms of max(|median(first half) - median(second half)|, "
+                            "|median(even-index) - median(odd-index)|); slower/faster only if "
+                            "|median(head)-median(base)| > 2*noise_floor",
+            "arm_path": "<dir of sys.executable>:/usr/bin:/bin",
+            "post_session_id": "per cell ('post-<cell>'), as in the original probe; pre ids per sample",
             "src_existing_pyc_files": existing_pyc, "pyc_prime": prime,
-            "versions_reported_by_ctx": {k: prov[k]["ctx.__version__"] for k in prov},
         },
         "reference": reference,
         "modules": modules,

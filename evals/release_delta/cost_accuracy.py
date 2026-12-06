@@ -20,12 +20,28 @@ and 4.5. The oracle is a hand computation with no ctx code from HEAD's
 <head-src>/ctx/data/model-prices.json (per request: long_context card when the prompt
 exceeds its threshold; aggregate: base rates on totals).
 
-How to run (worktrees of the two release tags, then this file from any directory):
-  git worktree add /path/to/base v1.2.2
-  git worktree add /path/to/head v1.3.0
+How to run (from the repo root, with worktrees of the two release tags):
+  git fetch --tags origin
+  git worktree add ../sj-v1.2.2 v1.2.2
+  git worktree add ../sj-v1.3.0 v1.3.0
   python evals/release_delta/cost_accuracy.py \
-      --base-src /path/to/base/src --head-src /path/to/head/src --out-dir /path/to/out
-Outputs: <out-dir>/cost_accuracy/{base,head}.json (raw per-arm data) and summary.json.
+      --base-src ../sj-v1.2.2/src --head-src ../sj-v1.3.0/src --out-dir <dir>
+Launch it with a Python 3.11+ that has ctx's dependencies installed: the per-arm worker
+and the `ctx gain` calls reuse sys.executable. It does not read /proc; the filesystem
+type in summary.json comes from GNU `stat -f` and is optional. Outputs:
+<out-dir>/cost_accuracy/{base,head}.json (raw per-arm data) and summary.json. The runner
+exits non-zero if the two src dirs are the same, if a tree's ctx does not import from
+that tree, or if the arms report other than ctx 1.2.2 (base) / 1.3.0 (head); pass
+--expect-base-version / --expect-head-version (empty string = skip) for other releases.
+Measured runtime on a 4-core VM: about 5 s for the full run (two arms, one run, load average ~3).
+
+Arm environment: os.environ minus every CTX_*, PYTHON*, XDG_* and GIT_* key, then PATH
+(the interpreter's directory prepended), PYTHONPATH=<arm src>, PYTHONDONTWRITEBYTECODE=1,
+CTX_SEARCH_ENGINE=python, CTX_MAP_ENGINE=builtin, CTX_CODE_ENGINE=ast, and a fresh
+CTX_STATE_HOME, HOME, TMPDIR and XDG_{CONFIG,CACHE,DATA,STATE}_HOME under a per-arm temp
+dir. Deliberate additions: TMPDIR, LANG passed through if set, and CTX_WINDOW_FILE for the
+`ctx gain` calls only. Children run in their own session and are killed as a group on
+timeout.
 
 Limits: the oracle reads HEAD's own price table, so HEAD matching it shows the code
 applies the table correctly, not that the table matches live list prices. Profiles and
@@ -36,6 +52,7 @@ tokenizer involved); scorecard est_cost_usd is rounded to 4 decimals by ctx, whi
 a few factors read 0.9999.
 """
 import argparse
+import signal
 import json
 import os
 import platform
@@ -48,6 +65,9 @@ import time
 from pathlib import Path
 
 NAME = "cost_accuracy"
+EXPECT_BASE_VERSION = "1.2.2"
+EXPECT_HEAD_VERSION = "1.3.0"
+LONG_CONTEXT_BOUNDARY = 100000  # the worker's boundary probe uses 100000/100001
 MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
           "claude-opus-4-5", "claude-sonnet-4-5", "claude-haiku-4-5"]
 SEED = 20261205
@@ -55,6 +75,45 @@ PROFILE_NAMES = ("typical60", "longctx60")
 UNKNOWN_MODELS = ("claude-nonesuch-9", "acme-model-1")
 ARM_TIMEOUT_S = 900
 SUB_TIMEOUT_S = 120
+
+
+def run_group(cmd, cwd, env, timeout, step, check=False):
+    """subprocess.run in its own session; on timeout kill the whole process group."""
+    if not cmd or cmd[0] is None:
+        raise SystemExit(f"{step}: executable not found")
+    cmd = [str(c) for c in cmd]
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.communicate()
+        raise SystemExit(f"{step}: timed out after {timeout}s (process group killed)")
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        raise
+    try:  # reap any grandchildren left behind by a normal exit
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    if check and proc.returncode != 0:
+        raise SystemExit(f"{step}: exit {proc.returncode}\n{err[-1500:]}")
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+def under(path, root):
+    return Path(path).resolve().is_relative_to(Path(root).resolve())
+
+
+def rel_to(path, root):
+    return Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
 
 
 def short(m):
@@ -94,13 +153,16 @@ def worker(src, out_path, work_dir):
     src = str(Path(src).resolve())
     sys.path.insert(0, src)
     import ctx  # noqa: E402
-    assert str(Path(ctx.__file__).resolve()).startswith(src), (ctx.__file__, src)
+    if not under(ctx.__file__, src):
+        raise RuntimeError(f"ctx imported from {ctx.__file__}, not under {src}")
     print("ctx.__file__ =", ctx.__file__)
     from ctx import pricing, scorecard, usage  # noqa: E402
 
     tmp = Path(work_dir)
     state = Path(os.environ["CTX_STATE_HOME"])
     git = shutil.which("git")
+    if not git:
+        raise SystemExit("git not found on PATH")
     profiles = {n: gen_profile(n) for n in PROFILE_NAMES}
 
     def wire_record(seq, model, r):
@@ -164,8 +226,7 @@ def worker(src, out_path, work_dir):
     gain_tokens = saved_bytes // 4  # ctx's own ~4 B/tok heuristic
 
     def run(cmd, cwd, env, check=False):
-        return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True,
-                              timeout=SUB_TIMEOUT_S, check=check)
+        return run_group(cmd, cwd, env, SUB_TIMEOUT_S, f"worker step {' '.join(map(str, cmd[:4]))}", check=check)
 
     def surf_gain(model):
         ws = tmp / f"ws-{model}"
@@ -176,7 +237,11 @@ def worker(src, out_path, work_dir):
         win.write_text(json.dumps({"model": model, "window_pct": 10.0}))
         env = dict(os.environ, CTX_WINDOW_FILE=str(win), PYTHONPATH=src, PYTHONDONTWRITEBYTECODE="1")
         # record which ctx the gain subprocesses resolve to (neutral cwd = the workspace)
-        cf = run([sys.executable, "-c", "import ctx; print(ctx.__file__)"], ws, env)
+        cf = run([sys.executable, "-c", "import ctx; print(ctx.__file__)"], ws, env, check=True)
+        gain_ctx = cf.stdout.strip()
+        if not under(gain_ctx, src):
+            raise RuntimeError(f"ctx gain subprocess imported ctx from {gain_ctx}, not under {src}")
+        gain_ctx = rel_to(gain_ctx, src)
         cmd = [sys.executable, "-m", "ctx", "gain", "--json"]
         run(cmd, ws, env)  # creates the store (exit 1: no telemetry yet)
         audits = list(state.glob("workspaces/*/audit"))
@@ -184,10 +249,10 @@ def worker(src, out_path, work_dir):
         (audit / "telemetry.jsonl").write_text("".join(json.dumps(e) + "\n" for e in gain_events))
         pr = run(cmd, ws, env)
         if pr.returncode != 0:
-            return {"error": pr.stderr[-400:], "ctx_file": cf.stdout.strip()}
+            return {"error": pr.stderr[-400:], "ctx_file": gain_ctx}
         doc = json.loads(pr.stdout)
         prt = run([sys.executable, "-m", "ctx", "gain"], ws, env)
-        return {"ctx_file": cf.stdout.strip(),
+        return {"ctx_file": gain_ctx,
                 "est_tokens_saved": doc["est_tokens_saved"],
                 "est_spend_avoided_usd": doc["est_spend_avoided_usd"],
                 "est_spend_avoided_cached_usd": doc["est_spend_avoided_cached_usd"],
@@ -216,11 +281,11 @@ def worker(src, out_path, work_dir):
 
     boundary = {}
     if hasattr(pricing, "cost_usd_request"):
-        for p in (100000, 100001):
+        for p in (LONG_CONTEXT_BOUNDARY, LONG_CONTEXT_BOUNDARY + 1):
             u = {"input": 0, "cache_read": p, "cache_write": 0, "output": 1000}
             boundary[str(p)] = pricing.cost_usd_request(u, "claude-haiku-5-5")
 
-    out = {"ctx_file": ctx.__file__, "ctx_version": getattr(ctx, "__version__", None), "seed": SEED,
+    out = {"ctx_file": rel_to(ctx.__file__, src), "ctx_version": getattr(ctx, "__version__", None), "seed": SEED,
            "profiles": profiles,
            "gain_inputs": {"events": len(gain_events), "saved_bytes": saved_bytes,
                            "est_tokens_saved": gain_tokens},
@@ -236,7 +301,8 @@ class Oracle:
     """Hand computation from the price table, read as plain JSON (no ctx code)."""
 
     def __init__(self, path):
-        self.rows = json.load(open(path))["models"]
+        with open(path) as fh:
+            self.rows = json.load(fh)["models"]
 
     def row(self, model):
         for r in self.rows:
@@ -263,37 +329,45 @@ def factor(x, o):
     return None if x is None or not o else round(x / o, 4)
 
 
+def arm_env(tmp):
+    drop = ("CTX_", "PYTHON", "XDG_", "GIT_")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(drop)}
+    exe_dir = os.path.dirname(sys.executable)
+    env["PATH"] = (exe_dir + os.pathsep + env["PATH"]) if exe_dir and env.get("PATH") else (exe_dir or env.get("PATH", ""))
+    xdg = tmp / "xdg"
+    env.update({
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "CTX_SEARCH_ENGINE": "python", "CTX_MAP_ENGINE": "builtin", "CTX_CODE_ENGINE": "ast",
+        "CTX_STATE_HOME": str(tmp / "state"), "HOME": str(tmp / "home"), "TMPDIR": str(tmp),
+        "XDG_CONFIG_HOME": str(xdg / "config"), "XDG_CACHE_HOME": str(xdg / "cache"),
+        "XDG_DATA_HOME": str(xdg / "data"), "XDG_STATE_HOME": str(xdg / "state"),
+    })
+    return env
+
+
 def run_arm(arm, src, out_dir):
     src = str(Path(src).resolve())
     tmp = Path(tempfile.mkdtemp(prefix=f"ca-{arm}-"))
     try:
-        (tmp / "state").mkdir()
-        (tmp / "home").mkdir()
-        (tmp / "work").mkdir()
-        env = {
-            "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", ""),
-            "PYTHONPATH": src,
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "CTX_SEARCH_ENGINE": "python", "CTX_MAP_ENGINE": "builtin", "CTX_CODE_ENGINE": "ast",
-            "CTX_STATE_HOME": str(tmp / "state"), "HOME": str(tmp / "home"),
-            "TMPDIR": str(tmp),
-        }
-        if os.environ.get("LANG"):
-            env["LANG"] = os.environ["LANG"]
+        for d in ("state", "home", "work", "xdg/config", "xdg/cache", "xdg/data", "xdg/state"):
+            (tmp / d).mkdir(parents=True)
+        env = arm_env(tmp)
+        env["PYTHONPATH"] = src
         raw = out_dir / f"{arm}.json"
-        p = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--worker",
-                            "--src", src, "--raw-out", str(raw), "--work-dir", str(tmp / "work")],
-                           cwd=str(tmp), env=env, capture_output=True, text=True, timeout=ARM_TIMEOUT_S)
+        p = run_group([sys.executable, str(Path(__file__).resolve()), "--worker",
+                       "--src", src, "--raw-out", str(raw), "--work-dir", str(tmp / "work")],
+                      str(tmp), env, ARM_TIMEOUT_S, f"{arm} worker")
         if p.returncode != 0:
             raise SystemExit(f"{arm} worker failed ({p.returncode}):\n{p.stdout[-1500:]}\n{p.stderr[-3000:]}")
-        data = json.load(open(raw))
+        with open(raw) as fh:
+            data = json.load(fh)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    files = {"ctx_file": data["ctx_file"]}
-    for g in data["gain"].values():
-        files.setdefault("gain_ctx_files", set()).add(g.get("ctx_file", ""))
-    for label, f in [("ctx.__file__", data["ctx_file"])] + [("gain ctx.__file__", x) for x in files["gain_ctx_files"]]:
-        assert str(Path(f).resolve()).startswith(src), (arm, label, f, src)
+    # the worker already verified (absolute paths, in memory) that ctx and every gain
+    # subprocess imported from this arm's src; the raw file holds src-relative paths.
+    for label, f in [("ctx_file", data["ctx_file"])] + [("gain ctx_file", g.get("ctx_file", "")) for g in data["gain"].values()]:
+        if f != "ctx/__init__.py":
+            raise SystemExit(f"{arm}: unexpected {label} {f!r} (expected ctx/__init__.py under {src})")
     return data
 
 
@@ -303,16 +377,27 @@ def environment(tmpbase, load_before, load_after):
            "tmp_fs_type": None, "load_avg_before": load_before, "load_avg_after": load_after}
     git = shutil.which("git")
     if git:
-        env["git"] = subprocess.run([git, "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
+        env["git"] = run_group([git, "--version"], None, None, 30, "git --version").stdout.strip()
     st = shutil.which("stat")
     if st:
-        r = subprocess.run([st, "-f", "-c", "%T", tmpbase], capture_output=True, text=True, timeout=30)
+        r = run_group([st, "-f", "-c", "%T", tmpbase], None, None, 30, "stat -f")
         env["tmp_fs_type"] = r.stdout.strip() or None
     return env
 
 
+def need_factor(x, o):
+    f = factor(x, o)
+    if f is None:
+        raise SystemExit(f"cannot compute error factor for value {x!r} vs oracle {o!r}")
+    return f
+
+
 def build_rows(base, head, oracle):
     rows = []
+    thr = oracle.row("claude-haiku-5-5")["long_context"]["above_prompt_tokens"]
+    if thr != LONG_CONTEXT_BOUNDARY:
+        raise SystemExit(f"price table long-context threshold is {thr}, but the boundary probe "
+                         f"is built for {LONG_CONTEXT_BOUNDARY}; update LONG_CONTEXT_BOUNDARY and the worker")
     profiles = base["profiles"]
     tot = {n: totals(r) for n, r in profiles.items()}
     o_req = {(n, m): sum(oracle.request(m, r) for r in rs) for n, rs in profiles.items() for m in MODELS}
@@ -324,7 +409,7 @@ def build_rows(base, head, oracle):
     def usd(v):
         return f"${v:.4f}"
 
-    def fac_str(v, o, base_arm):
+    def fac_str(v, o):
         f = v / o
         if abs(f - 1) < 0.005:
             return f"{usd(v)} ({f:.2f}x; raw {factor(v, o)})"
@@ -343,26 +428,26 @@ def build_rows(base, head, oracle):
         for m in models:
             o = o_req[(n, m)]
             b, h = sc(base, n, m), sc(head, n, m)
-            bs.append(fac_str(b, o, True)); hs.append(fac_str(h, o, False)); cs.append(change_sc(b, h, o))
+            bs.append(fac_str(b, o)); hs.append(fac_str(h, o)); cs.append(change_sc(b, h, o))
         name = f"Scorecard est_cost_usd, {label}, " + " / ".join(short(m) for m in models) if len(models) > 1 \
             else f"Scorecard est_cost_usd, {label}, {models[0]}"
         rows.append({"name": name, "unit": "USD / x vs per-request oracle",
                      "base": " / ".join(bs), "head": " / ".join(hs),
                      "change": " / ".join(cs) if len(set(cs)) > 1 else cs[0]})
 
-    over100 = {n: sum(1 for r in rs if r["input"] + r["cache_read"] + r["cache_write"] > 100000)
+    over100 = {n: sum(1 for r in rs if r["input"] + r["cache_read"] + r["cache_write"] > thr)
                for n, rs in profiles.items()}
     for m in ("claude-opus-5-5", "claude-opus-4-5", "claude-sonnet-5-5", "claude-haiku-5-5"):
         sc_row("typical60", "typical60", [m])
     sc_row("typical60", "typical60", ["claude-sonnet-4-5", "claude-haiku-4-5"])
-    sc_row(f"longctx60 ({over100['longctx60']}/60 requests over 100K)", "longctx60", ["claude-haiku-5-5"])
+    sc_row(f"longctx60 ({over100['longctx60']}/60 requests over {thr // 1000}K)", "longctx60", ["claude-haiku-5-5"])
     sc_row("longctx60", "longctx60", ["claude-opus-5-5", "claude-opus-4-5", "claude-sonnet-5-5"])
     sc_row("longctx60", "longctx60", ["claude-sonnet-4-5", "claude-haiku-4-5"])
 
     # aggregate pricing.cost_usd error factor per model (typical60 and longctx60)
     for n in PROFILE_NAMES:
-        bf = {m: factor(base["results"][f"{n}/{m}"]["pricing"]["cost_usd_aggregate"], o_agg[(n, m)]) for m in MODELS}
-        hf = {m: factor(head["results"][f"{n}/{m}"]["pricing"]["cost_usd_aggregate"], o_agg[(n, m)]) for m in MODELS}
+        bf = {m: need_factor(base["results"][f"{n}/{m}"]["pricing"]["cost_usd_aggregate"], o_agg[(n, m)]) for m in MODELS}
+        hf = {m: need_factor(head["results"][f"{n}/{m}"]["pricing"]["cost_usd_aggregate"], o_agg[(n, m)]) for m in MODELS}
         wrong = sum(1 for m in MODELS[:3] if abs(bf[m] - 1) > 0.005)
         rows.append({
             "name": f"Error factor per model, aggregate pricing.cost_usd vs aggregate oracle, {n}",
@@ -393,7 +478,8 @@ def build_rows(base, head, oracle):
 
     # ctx gain
     toks = base["gain_inputs"]["est_tokens_saved"]
-    assert toks == head["gain_inputs"]["est_tokens_saved"]
+    if toks != head["gain_inputs"]["est_tokens_saved"]:
+        raise RuntimeError("arms disagree on gain est_tokens_saved")
     go = {m: toks * oracle.row(m)["in"] / 1e6 for m in MODELS}
     gc = {m: toks * oracle.row(m)["cache_read"] / 1e6 for m in MODELS}
 
@@ -403,10 +489,13 @@ def build_rows(base, head, oracle):
     def pct(b, h):
         return f"{(h / b - 1) * 100:+.0f}%"
 
+    def word(r):
+        return "inflated" if r > 1.005 else "too low" if r < 0.995 else "exact"
+
     m = "claude-opus-5-5"
     rows.append({"name": f"ctx gain est_spend_avoided_usd ({toks:,} est tokens saved), {m}",
                  "unit": "USD saved / x vs oracle",
-                 "base": f"{usd(gv(base, m, 'est_spend_avoided_usd'))} ({gv(base, m, 'est_spend_avoided_usd') / go[m]:.2f}x inflated)",
+                 "base": f"{usd(gv(base, m, 'est_spend_avoided_usd'))} ({gv(base, m, 'est_spend_avoided_usd') / go[m]:.2f}x {word(gv(base, m, 'est_spend_avoided_usd') / go[m])})",
                  "head": f"{usd(gv(head, m, 'est_spend_avoided_usd'))} ({gv(head, m, 'est_spend_avoided_usd') / go[m]:.2f}x)",
                  "change": f"{pct(gv(base, m, 'est_spend_avoided_usd'), gv(head, m, 'est_spend_avoided_usd'))} reported savings"})
     others = [x for x in MODELS if x != m]
@@ -477,8 +566,13 @@ def build_rows(base, head, oracle):
                      "base": "n/a (no per-request API)" if not bb else str(bb),
                      "head": "; ".join(f"prompt {int(p):,} -> ${hb[p]:.8g} (oracle ${ob[p]:.8g})" for p in sorted(hb, key=int))
                              + ("; all match oracle" if ok else "; MISMATCH vs oracle"),
-                     "change": f"threshold is strict (> 100,000); 100,001 costs {hb['100001'] / hb['100000']:.1f}x 100,000"})
-    return rows
+                     "change": f"threshold is strict (> {thr:,}); {thr + 1:,} costs {hb[str(thr + 1)] / hb[str(thr)]:.1f}x {thr:,}"})
+    audit = {"rates_per_mtok": {m: {k: oracle.row(m)[k] for k in ("in", "out", "cache_read", "cache_write")} for m in MODELS},
+             "long_context_above_prompt_tokens": thr,
+             "per_request_usd": {f"{n}/{m}": o_req[(n, m)] for n in profiles for m in MODELS},
+             "aggregate_usd": {f"{n}/{m}": o_agg[(n, m)] for n in profiles for m in MODELS},
+             "gain_spend_avoided_usd": go, "gain_spend_avoided_cached_usd": gc}
+    return rows, audit
 
 
 def print_table(rows):
@@ -496,6 +590,10 @@ def main():
     ap.add_argument("--head-src", help="HEAD tree's src directory")
     ap.add_argument("--out-dir", help="directory to write <out-dir>/cost_accuracy/ into")
     ap.add_argument("--samples", type=int, default=None, help="ignored: this eval is deterministic")
+    ap.add_argument("--expect-base-version", default=EXPECT_BASE_VERSION,
+                    help="required BASE ctx.__version__ (default %(default)s; '' skips the check)")
+    ap.add_argument("--expect-head-version", default=EXPECT_HEAD_VERSION,
+                    help="required HEAD ctx.__version__ (default %(default)s; '' skips the check)")
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--src", help=argparse.SUPPRESS)
     ap.add_argument("--raw-out", help=argparse.SUPPRESS)
@@ -504,9 +602,15 @@ def main():
     if a.worker:
         worker(a.src, a.raw_out, a.work_dir)
         return
+    if sys.version_info < (3, 11):
+        raise SystemExit(f"Python 3.11+ required, running {sys.version.split()[0]}")
     if not (a.base_src and a.head_src and a.out_dir):
         ap.error("--base-src, --head-src and --out-dir are required")
     base_src, head_src = Path(a.base_src).resolve(), Path(a.head_src).resolve()
+    if base_src == head_src:
+        raise SystemExit(f"--base-src and --head-src resolve to the same directory: {base_src}")
+    if not shutil.which("git"):
+        raise SystemExit("git not found on PATH (needed for the ctx gain workspaces)")
     prices = head_src / "ctx" / "data" / "model-prices.json"
     if not prices.is_file():
         raise SystemExit(f"oracle price table not found: {prices}")
@@ -516,13 +620,24 @@ def main():
     base = run_arm("base", base_src, out)
     head = run_arm("head", head_src, out)
     load_after = list(os.getloadavg()) if hasattr(os, "getloadavg") else None
-    assert base["profiles"] == head["profiles"], "arms generated different profiles"
-    assert base["gain_inputs"] == head["gain_inputs"], "arms generated different gain inputs"
-    rows = build_rows(base, head, Oracle(prices))
+    if base["profiles"] != head["profiles"]:
+        raise RuntimeError("arms generated different profiles")
+    if base["gain_inputs"] != head["gain_inputs"]:
+        raise RuntimeError("arms generated different gain inputs")
+    for arm, got, want in (("base", base["ctx_version"], a.expect_base_version),
+                           ("head", head["ctx_version"], a.expect_head_version)):
+        if want and got != want:
+            raise SystemExit(f"{arm} tree reports ctx.__version__ {got!r}, expected {want!r}; "
+                             f"wrong worktree? (override with --expect-{arm}-version)")
+    if base["ctx_version"] == head["ctx_version"]:
+        print(f"WARNING: both trees report ctx.__version__ {base['ctx_version']!r}", file=sys.stderr)
+    rows, oracle_audit = build_rows(base, head, Oracle(prices))
     summary = {
         "probe": NAME, "rows": rows,
         "ctx_files": {"base": base["ctx_file"], "head": head["ctx_file"]},
+        "ctx_versions": {"base": base["ctx_version"], "head": head["ctx_version"]},
         "environment": environment(str(out), load_before, load_after),
+        "oracle": oracle_audit,
         "inputs": {"seed": SEED, "profile_seeds": {"typical60": SEED, "longctx60": SEED + 1},
                    "gain_event_seed": SEED + 7, "models": MODELS, "requests_per_profile": 60,
                    "profile_totals": {n: totals(r) for n, r in base["profiles"].items()},
@@ -534,7 +649,7 @@ def main():
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     print_table(rows)
-    print(f"\nctx_files: {summary['ctx_files']}\nsummary: {out / 'summary.json'}")
+    print(f"\nctx_files: {summary['ctx_files']} versions: {summary['ctx_versions']}\nsummary: {out / 'summary.json'}")
 
 
 if __name__ == "__main__":

@@ -37,8 +37,8 @@ How to run
             --out-dir <dir>
     (remove the worktrees afterwards with git worktree remove ../sj-v1.2.2 etc.)
     Launch it with a Python 3.11+ that has ctx's dependencies installed: every
-    child process reuses sys.executable. Linux-only in practice: the host
-    tooling it records (stat -f) and the ctx paths it drives assume Linux.
+    child process reuses sys.executable. Tested on Linux only: it uses
+    os.getloadavg, `stat -f` and POSIX process groups (it does not read /proc).
     Writes <out-dir>/pressure_signals/{base,head}.json (raw cells) and
     <out-dir>/pressure_signals/summary.json, and prints the rows. Deterministic:
     there is no --samples. Token figures are ctx's own bytes // 4 heuristic,
@@ -73,6 +73,7 @@ import platform
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -90,8 +91,20 @@ MODELS = [
 ]
 BETA_ARM = [("claude-sonnet-5-5", 1_000_000, 250_000), ("claude-sonnet-5-5", 1_000_000, 700_000)]
 RESCUE_PCT = 70.0  # opt-in --rescue-pct value used for the rescue consumer
+PRESSURE_PCT = 70      # true-window fraction below which statusline/doctor/guard/rescue are spurious
+CHECKPOINT_PCT = 80    # ... checkpoint advice
+EARLY_PCT = 35         # ... early engagement activation
+ENGAGEMENT_WINDOW_PRESSURE_PCT = 70  # window_pressure_pct passed to engagement.note_call
+SEEDS = {"workspace": 1234, "post_tool_output": 99, "ctx_run_small": 5,
+         "ctx_run_big": 6, "rescue_transcript": 2024}
 CELL_TIMEOUT_S = 600
-GIT = shutil.which("git") or "git"  # resolved once; children use absolute paths
+GIT_TIMEOUT_S = 60
+HOOK_TIMEOUT_S = 120
+RUN_TIMEOUT_S = 180
+GIT = shutil.which("git")  # resolved once; every use is by absolute path
+if GIT is None:
+    raise SystemExit("git not found on PATH")
+GIT = os.path.realpath(GIT)
 
 
 def est_tokens(text: str) -> int:
@@ -99,10 +112,40 @@ def est_tokens(text: str) -> int:
     return len(text.encode("utf-8")) // 4
 
 
+def run_group(cmd, step: str, timeout: float, *, input=None, cwd=None, env=None):
+    """subprocess.run replacement: own session, process group killed on timeout
+    or failure, TimeoutExpired converted into a SystemExit naming the step."""
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         cwd=cwd, env=env, start_new_session=True)
+
+    def kill():
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        out, err = p.communicate(input=input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill()
+        p.communicate()
+        raise SystemExit(f"timeout after {timeout}s in step: {step}") from None
+    except BaseException:
+        kill()
+        p.wait()
+        raise
+    if p.returncode != 0:
+        kill()  # reap any grandchildren a failed step left behind
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
 # --------------------------------------------------------------------- parent
 def child_env(src: str, tmp: str) -> dict:
-    env = dict(os.environ)
-    env["PATH"] = os.path.dirname(os.path.abspath(sys.executable)) + os.pathsep + env.get("PATH", "")
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("CTX_", "PYTHON", "XDG_", "GIT_"))}
+    pydir = os.path.dirname(os.path.abspath(sys.executable))
+    if pydir:
+        env["PATH"] = pydir + os.pathsep + env["PATH"] if env.get("PATH") else pydir
     env["PYTHONPATH"] = src
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["CTX_SEARCH_ENGINE"] = "python"
@@ -112,9 +155,9 @@ def child_env(src: str, tmp: str) -> dict:
     env["HOME"] = os.path.join(tmp, "home")
     env["XDG_STATE_HOME"] = os.path.join(tmp, "xdg")
     env["XDG_CONFIG_HOME"] = os.path.join(tmp, "xdgc")
-    for k in ("CTX_WINDOW_FILE", "CTX_PRIVATE_LEDGERS_ALL"):
-        env.pop(k, None)
-    for d in ("state", "home", "xdg", "xdgc"):
+    env["XDG_DATA_HOME"] = os.path.join(tmp, "xdgd")
+    env["XDG_CACHE_HOME"] = os.path.join(tmp, "xdgk")
+    for d in ("state", "home", "xdg", "xdgc", "xdgd", "xdgk"):
         os.makedirs(os.path.join(tmp, d), exist_ok=True)
     return env
 
@@ -136,6 +179,7 @@ def run_arm(label: str, src: str, out_path: Path) -> dict:
     src = os.path.realpath(src)
     cells = []
     ctx_file = None
+    ctx_version = None
     for model, real, size, beta in plan_cells():
         tmp = tempfile.mkdtemp(prefix="sjps-")
         try:
@@ -144,16 +188,20 @@ def run_arm(label: str, src: str, out_path: Path) -> dict:
             cmd = [sys.executable, os.path.abspath(__file__), "--child",
                    "--src", src, "--model", model, "--real-window", str(real),
                    "--size", str(size), "--beta", "1" if beta else "0", "--out", cell_out]
-            r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=CELL_TIMEOUT_S)
+            r = run_group(cmd, f"[{label}] cell {model} {size} beta={int(beta)}", CELL_TIMEOUT_S, env=env)
             if r.returncode != 0 or not os.path.exists(cell_out):
                 raise SystemExit(f"[{label}] cell failed {model} {size} beta={int(beta)}:\n"
                                  + (r.stderr or r.stdout)[-2000:])
             with open(cell_out) as fh:
                 cell = json.load(fh)
-            cf = os.path.realpath(cell["ctx_file"])
-            if not (cf == src or cf.startswith(src + os.sep)):
+            cf = Path(os.path.realpath(cell.pop("ctx_file_abs")))
+            if not cf.is_relative_to(src):
                 raise SystemExit(f"[{label}] ctx imported from {cf}, not under {src}")
-            ctx_file = ctx_file or cf
+            rel = cf.relative_to(src).as_posix()
+            if ctx_file not in (None, rel) or ctx_version not in (None, cell["ctx_version"]):
+                raise SystemExit(f"[{label}] ctx file/version changed between cells")
+            ctx_file, ctx_version = rel, cell["ctx_version"]
+            cell["ctx_file"] = rel
             cells.append(cell)
             print(f"[{label}] {model} {size:>7} beta={int(beta)} "
                   f"limit={cell['window']['context_limit']} pct={cell['window']['window_pct']}",
@@ -161,9 +209,9 @@ def run_arm(label: str, src: str, out_path: Path) -> dict:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     doc = {
-        "src": src,
         "ctx_file": ctx_file,
-        "inputs": {"sizes": SIZES, "models": MODELS, "rescue_pct": RESCUE_PCT,
+        "ctx_version": ctx_version,
+        "inputs": {"sizes": SIZES, "models": MODELS, "rescue_pct": RESCUE_PCT, "seeds": SEEDS,
                    "token_estimate": "utf8 bytes // 4 (ctx's own guard heuristic)"},
         "cells": cells,
     }
@@ -188,6 +236,7 @@ def _norm_cell(c: dict) -> dict:
     """Drop the fields that legitimately differ between trees (control comparison)."""
     d = json.loads(json.dumps(c))
     d.pop("ctx_file", None)
+    d.pop("ctx_version", None)
     for k in ("window_known", "window_known_present"):
         d["window"].pop(k, None)
     for k in ("read_12KB_file", "read_86KB_file", "bash_head_n300"):
@@ -204,11 +253,11 @@ def build_rows(B: dict, H: dict) -> list:
     hb = {_key(c): c for c in hc}
     bb = {_key(c): c for c in bc}
     one_m = [c for c in bc if c["real_window"] == 1_000_000 and not c["beta"]]
-    lt70 = [c for c in one_m if c["true_pct"] < 70]
-    lt80 = [c for c in one_m if c["true_pct"] < 80]
-    lt35 = [c for c in one_m if c["true_pct"] < 35]
-    ge70 = [c for c in one_m if c["true_pct"] >= 70]
-    ge80 = [c for c in one_m if c["true_pct"] >= 80]
+    lt70 = [c for c in one_m if c["true_pct"] < PRESSURE_PCT]
+    lt80 = [c for c in one_m if c["true_pct"] < CHECKPOINT_PCT]
+    lt35 = [c for c in one_m if c["true_pct"] < EARLY_PCT]
+    ge70 = [c for c in one_m if c["true_pct"] >= PRESSURE_PCT]
+    ge80 = [c for c in one_m if c["true_pct"] >= CHECKPOINT_PCT]
     OPUS = "claude-opus-5-5"
     models1m = [m for m, r in MODELS if r == 1_000_000]
     rows = []
@@ -270,7 +319,12 @@ def build_rows(B: dict, H: dict) -> list:
     count_row("Statusline ctx segment (fallback path, no host used_percentage), spurious warning mark",
               "cells with warn mark while true window < 70%", lt70,
               lambda c: c["statusline"]["fallback_warn_mark"])
-    sl = lambda t: cell_at(t, 250_000)["statusline"]["fallback_no_host_pct"].split("  ·  ")[1]
+    def sl(t):
+        txt = cell_at(t, 250_000)["statusline"]["fallback_no_host_pct"]
+        parts = txt.split("  ·  ")
+        if len(parts) < 2:
+            raise SystemExit(f"statusline text has no '  ·  ' separator, cannot extract the ctx segment: {txt!r}")
+        return parts[1]
     add("Statusline ctx segment text at 250K (claude-opus-5-5)", "text", sl(bb), sl(hb), "-")
     count_row("ctx doctor 'window telemetry' row says 'pressure active'",
               "cells reporting 'pressure active' while true window < 70%", lt70,
@@ -370,17 +424,21 @@ def build_rows(B: dict, H: dict) -> list:
     # 8. spurious model-visible text
     if sp:
         mean = lambda xs: round(sum(xs) / len(xs), 1)
+        read_t = lambda t: mean([t[_key(c)]["hook"]["read_12KB_file"]["model_visible_tokens_est"] for c in sp])
+        head_t = lambda t: mean([t[_key(c)]["hook"]["bash_head_n300"]["model_visible_tokens_est"] for c in sp])
+        next_t = lambda t: max([t[_key(c)]["engagement"]["next_tokens_per_digest_est"] for c in lt35 if
+                                t[_key(c)]["engagement"]["level_after_first_call"] == "active"] or [0])
         add("Spurious model-visible text injected by BASE (mean over BASE-spurious cells)",
             "tokens (est, bytes//4)",
             "Read note {} + head deny reason {} + next: lines {} (only below 35% true, per digest)".format(
-                _g(mean([c["hook"]["read_12KB_file"]["model_visible_tokens_est"] for c in sp])),
-                _g(mean([c["hook"]["bash_head_n300"]["model_visible_tokens_est"] for c in sp])),
-                _g(max([c["engagement"]["next_tokens_per_digest_est"] for c in lt35 if
-                        c["engagement"]["level_after_first_call"] == "active"] or [0]))),
-            "0", f"over {len(sp)} cells")
+                _g(read_t(bb)), _g(head_t(bb)), _g(next_t(bb))),
+            _g(read_t(hb) + head_t(hb) + next_t(hb)), f"over {len(sp)} cells")
 
     # 9. legitimate signals preserved
     cnt = lambda cells, p: f"{sum(1 for c in cells if p(c))}/{len(cells)}"
+    legit = (lambda x: x["guard_pressure"]["active"], lambda x: x["statusline"]["fallback_warn_mark"],
+             lambda x: x["rescue"]["fired"])
+    missed = sum(1 for c in ge70 for f in legit if f(c) and not f(hb[_key(c)]))
     add("Legitimate high-pressure signals (true window >= 70%, cells at 700K/950K)",
         f"signals firing in {len(ge70)} cells",
         "guard {}, statusline mark {}, rescue {}".format(
@@ -392,7 +450,8 @@ def build_rows(B: dict, H: dict) -> list:
             cnt([hb[_key(c)] for c in ge70], lambda c: c["statusline"]["fallback_warn_mark"]),
             cnt([hb[_key(c)] for c in ge70], lambda c: c["rescue"]["fired"]),
             cnt([hb[_key(c)] for c in ge80], lambda c: "checkpoint" in c["guard_pressure"]["note"])),
-        "no missed warnings in HEAD")
+        "no missed warnings in HEAD" if missed == 0 else
+        f"{missed} legitimate-signal cell(s) missed in HEAD (guard/statusline/rescue fire in BASE only)")
 
     # 10. controls: 200K model and beta-header arm
     ctrl = [c for c in bc if c["real_window"] == 200_000 or c["beta"]]
@@ -412,8 +471,8 @@ def build_rows(B: dict, H: dict) -> list:
 def _env_info(tmpdir: str) -> dict:
     def run(cmd):
         try:
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout.strip()
-        except Exception:  # noqa: BLE001
+            return run_group(cmd, "environment probe " + os.path.basename(cmd[0]), 30).stdout.strip()
+        except (Exception, SystemExit):  # noqa: BLE001
             return ""
     stat = shutil.which("stat")
     return {
@@ -443,6 +502,10 @@ def main() -> None:
         return
     if not (a.base_src and a.head_src and a.out_dir):
         ap.error("--base-src, --head-src and --out-dir are required")
+    if sys.version_info < (3, 11):
+        raise SystemExit("needs Python 3.11+ (children reuse sys.executable)")
+    if os.path.realpath(a.base_src) == os.path.realpath(a.head_src):
+        raise SystemExit("--base-src and --head-src resolve to the same directory; refusing to compare a tree with itself")
     out = Path(a.out_dir).resolve() / PROBE
     out.mkdir(parents=True, exist_ok=True)
     load_before = os.getloadavg()
@@ -454,16 +517,21 @@ def main() -> None:
     env["load_average_before"] = [round(x, 2) for x in load_before]
     env["load_average_after"] = [round(x, 2) for x in os.getloadavg()]
     env["runtime_s"] = round(time.time() - t0, 1)
+    if B["ctx_version"] == H["ctx_version"]:
+        print(f"WARNING: both trees report ctx.__version__ {B['ctx_version']}", file=sys.stderr, flush=True)
     summary = {
         "probe": PROBE,
         "rows": rows,
         "ctx_files": {"base": B["ctx_file"], "head": H["ctx_file"]},
+        "ctx_versions": {"base": B["ctx_version"], "head": H["ctx_version"]},
         "environment": env,
         "inputs": {"sizes": SIZES, "models": MODELS, "beta_arm": BETA_ARM,
                    "rescue_pct": RESCUE_PCT, "token_estimate": B["inputs"]["token_estimate"],
                    "cells_per_tree": len(plan_cells()),
-                   "seeds": {"workspace": 1234, "post_tool_output": 99, "ctx_run_small": 5,
-                             "ctx_run_big": 6, "rescue_transcript": 2024}},
+                   "seeds": SEEDS,
+                   "thresholds_pct": {"pressure": PRESSURE_PCT, "checkpoint": CHECKPOINT_PCT,
+                                      "early_engagement": EARLY_PCT,
+                                      "engagement_window_pressure": ENGAGEMENT_WINDOW_PRESSURE_PCT}},
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     print()
@@ -473,14 +541,16 @@ def main() -> None:
         print(f"    base  : {r['base']}")
         print(f"    head  : {r['head']}")
         print(f"    change: {r['change']}")
-    print(f"\nctx_files: {summary['ctx_files']}\nsummary: {out / 'summary.json'}")
+    print(f"\nctx_files: {summary['ctx_files']}  ctx_versions: {summary['ctx_versions']}\nsummary: {out / 'summary.json'}")
 
 
 # ---------------------------------------------------------------------- child
 def make_workspace(root: Path) -> dict:
     root.mkdir(parents=True, exist_ok=True)
-    subprocess.run([GIT, "init", "-q", str(root)], check=False, capture_output=True, timeout=60)
-    rnd = random.Random(1234)
+    r = run_group([GIT, "init", "-q", str(root)], "git init workspace", GIT_TIMEOUT_S)
+    if r.returncode != 0:
+        raise SystemExit("git init failed: " + (r.stderr or r.stdout)[-500:])
+    rnd = random.Random(SEEDS["workspace"])
     words = ["alpha", "beta", "gamma", "delta", "kernel", "buffer", "socket", "parse", "token", "cache"]
 
     def lines(n, width):
@@ -498,8 +568,8 @@ def make_workspace(root: Path) -> dict:
 def hook_cli(root: Path, event: str, payload: dict, session="s1") -> dict:
     p = dict(payload)
     p.update({"cwd": str(root), "session_id": session})
-    r = subprocess.run([sys.executable, "-m", "ctx", "hook", "claude-code", event],
-                       input=json.dumps(p), capture_output=True, text=True, cwd=str(root), timeout=120)
+    r = run_group([sys.executable, "-m", "ctx", "hook", "claude-code", event],
+                  f"hook cli {event}", HOOK_TIMEOUT_S, input=json.dumps(p), cwd=str(root))
     out = r.stdout.strip()
     try:
         return json.loads(out) if out else {}
@@ -549,7 +619,8 @@ def child(a) -> None:
     sys.path.insert(0, src)
     import ctx  # noqa: E402
     ctx_file = os.path.realpath(ctx.__file__)
-    assert ctx_file.startswith(src + os.sep), (ctx_file, src)
+    if not Path(ctx_file).is_relative_to(src):
+        raise RuntimeError(f"ctx imported from {ctx_file}, not under {src}")
     print("ctx.__file__ =", ctx_file, file=sys.stderr)
 
     model, size, real = a.model, a.size, a.real_window
@@ -558,7 +629,8 @@ def child(a) -> None:
     root = tmp / "ws"
     wsinfo = make_workspace(root)
     cell: dict = {"model": model, "size": size, "beta": beta, "real_window": real,
-                  "true_pct": round(100 * size / real, 1), "ctx_file": ctx_file,
+                  "true_pct": round(100 * size / real, 1), "ctx_file_abs": ctx_file,
+                  "ctx_version": ctx.__version__,
                   "workspace": wsinfo}
 
     # ---- 1. window.json via the real proxy observer ---------------------
@@ -580,7 +652,7 @@ def child(a) -> None:
     cell["window"]["window_known_present"] = "window_known" in win
     pct = win.get("window_pct")
     cell["window"]["inflation_x"] = round(pct / cell["true_pct"], 2) if pct and cell["true_pct"] else None
-    thr = 70
+    thr = ENGAGEMENT_WINDOW_PRESSURE_PCT
 
     # ---- 2. statusline -------------------------------------------------
     from ctx import statusline
@@ -633,26 +705,13 @@ def child(a) -> None:
     d_bigread = hook_cli(root, "pre-tool-use", {
         "hook_event_name": "PreToolUse", "tool_name": "Read",
         "tool_input": {"file_path": str(root / "big.txt")}})
-    rnd = random.Random(99)
+    rnd = random.Random(SEEDS["post_tool_output"])
     stdout12k = "".join(f"row {i:04d} " + "".join(rnd.choice("abcdefghij") for _ in range(30)) + "\n"
                         for i in range(300))
     d_post = hook_cli(root, "post-tool-use", {
         "hook_event_name": "PostToolUse", "tool_name": "Bash",
         "tool_input": {"command": "cat table.txt"},
         "tool_response": {"stdout": stdout12k, "stderr": ""}})
-    # Same Read decision as a host whose allow-reason / deny-reason reaches the
-    # model (no Claude Code updatedInput channel): the raw classify() verdict.
-    rd = hook.classify({"tool_name": "Read", "tool_input": {"file_path": str(root / "mid12k.txt")},
-                        "cwd": str(root), "session_id": "s-read"})
-    rd_reason = (rd.get("reason") or "") + ((rd.get("rewrite") or {}).get("reason") or "")
-    cell["classify_read_12KB_generic_host"] = {
-        "decision": rd.get("decision", "allow"),
-        "reason": rd.get("reason", ""),
-        "reason_tokens_est": est_tokens(rd.get("reason", "") or ""),
-        "has_window_note": "[window" in rd_reason,
-        "has_checkpoint_hint": "consider ctx checkpoint" in rd_reason,
-        "has_price_pct_of_window": "% of window" in rd_reason,
-    }
     cell["hook"] = {
         "bash_head_n300": model_visible_pre(d_head),
         "read_12KB_file": model_visible_pre(d_read),
@@ -712,14 +771,14 @@ def child(a) -> None:
 
     # ---- 8. ctx run: the digest the model reads -------------------------
     env = dict(os.environ)
-    prog_small = ("import random;r=random.Random(5)\n"
+    prog_small = (f"import random;r=random.Random({SEEDS['ctx_run_small']})\n"
                   "for i in range(160):print('record',i,''.join(r.choice('abcdefgh') for _ in range(40)))")
-    prog_big = ("import random;r=random.Random(6)\n"
+    prog_big = (f"import random;r=random.Random({SEEDS['ctx_run_big']})\n"
                 "for i in range(1500):print('entry',i,''.join(r.choice('abcdefgh') for _ in range(60)))")
     runs = {}
     for label, prog in (("run_10KB_output", prog_small), ("run_100KB_output", prog_big)):
-        r = subprocess.run([sys.executable, "-m", "ctx", "run", "--", sys.executable, "-c", prog],
-                           capture_output=True, text=True, cwd=str(root), env=env, timeout=180)
+        r = run_group([sys.executable, "-m", "ctx", "run", "--", sys.executable, "-c", prog],
+                      f"ctx run {label}", RUN_TIMEOUT_S, cwd=str(root), env=env)
         txt = r.stdout
         runs[label] = {"rc": r.returncode, "chars": len(txt), "tokens_est": est_tokens(txt),
                        "lines": txt.count("\n"), "has_next_block": "\nnext:" in txt,
@@ -733,7 +792,7 @@ def child(a) -> None:
     rs = RescueState(rdir, RESCUE_PCT, workspace_id="ws_probe")
     # ~4 bytes/token: a transcript whose size matches the prompt size
     n_pairs = max(8, (size * 4) // 16_000)
-    rr = random.Random(2024)
+    rr = random.Random(SEEDS["rescue_transcript"])
     msgs = [{"role": "user", "content": "task"}]
     for i in range(n_pairs):
         tid = f"toolu_{i:05d}"

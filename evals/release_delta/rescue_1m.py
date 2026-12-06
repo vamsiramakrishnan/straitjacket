@@ -21,22 +21,44 @@ Real code driven, per tree (each arm in its own subprocess, PYTHONPATH=<arm src>
     <head-src> ctx.pricing (price_match, cost_usd_request) prices BOTH arms, in a
     helper subprocess with PYTHONPATH=<head-src>.
     Everything else (session, usage, cache accounting) is synthetic and a pure
-    function of the fixed seed; the numbers are deterministic. Stubs embed the
-    state-dir path, so the worker pads that path to a fixed length (51 chars) to be
-    independent of the host temp dir; with a temp dir longer than ~18 chars the
-    padding is impossible, a warning is printed and numbers shift slightly.
+    function of the fixed seed; the numbers are deterministic. Each cell's rescue
+    state dir is in the real `ctx wrap` layout, <temp workspace>/<LEDGER_DIR_NAME>/proxy
+    (LEDGER_DIR_NAME imported from ctx.sessiondir inside the worker), so rescue's
+    _stub_prefix yields the constant workspace-relative prefix
+    '<LEDGER_DIR_NAME>/proxy' and the results do not depend on the temp path. The
+    worker fails if _stub_prefix returns anything else. workspace_id is "ws" (not
+    "ws_...": no workspace store), i.e. stubs are file-backed addresses.
     Token counts are bytes/4 (ctx.textutil.estimate_tokens convention); no tokenizer
     is involved, so there is no tokenizer wobble.
 
 How to run
-    git worktree add ../sj-v1.2.2 v1.2.2
-    git worktree add ../sj-v1.3.0 v1.3.0
-    python evals/release_delta/rescue_1m.py \
-        --base-src ../sj-v1.2.2/src --head-src ../sj-v1.3.0/src \
-        --out-dir ./release-delta-out
+    From the repo root:
+        git fetch --tags origin
+        git worktree add ../sj-v1.2.2 v1.2.2
+        git worktree add ../sj-v1.3.0 v1.3.0
+        python evals/release_delta/rescue_1m.py \
+            --base-src ../sj-v1.2.2/src --head-src ../sj-v1.3.0/src \
+            --out-dir <dir>
+    Launch it with a Python 3.11+ that has ctx's dependencies installed: the arm
+    workers and the price helper reuse sys.executable. The parent process is
+    stdlib-only and never imports ctx. This runner does not read /proc; the
+    environment record uses GNU `stat -f` and says "unavailable" where absent.
     Writes <out-dir>/rescue_1m/{base,head}/cells/*.json (raw per-request rows and
-    per-cell summaries) and <out-dir>/rescue_1m/summary.json. Takes a few minutes.
-    --samples is accepted for CLI uniformity and ignored (deterministic probe).
+    per-cell summaries) and <out-dir>/rescue_1m/summary.json (no absolute machine
+    paths: ctx files are recorded relative to each arm's src, plus each arm's
+    ctx.__version__). Measured runtime: 207 s on a 4-core VM with --workers 3
+    (3 parallel workers per arm, arms one after the other). --samples is accepted for CLI uniformity and
+    ignored (deterministic probe). --turns (default 360) exists for smoke tests only.
+
+Arm environment (BASE worker, HEAD worker, price helper)
+    Starts from os.environ, drops every CTX_*, PYTHON*, XDG_* and GIT_* variable, then
+    sets: PATH (dirname(sys.executable) prepended when non-empty; so children resolve
+    the interpreter's own bin first), PYTHONPATH=<arm src>, PYTHONDONTWRITEBYTECODE=1,
+    CTX_SEARCH_ENGINE=python, CTX_MAP_ENGINE=builtin, CTX_CODE_ENGINE=ast, and a fresh
+    per-cell dir as CTX_STATE_HOME, HOME, TMPDIR (deliberate: the worker's temp
+    workspace lives there) with XDG_*_HOME below it. Children run with `-P` (no
+    script-dir/cwd on sys.path) in a session of their own; on timeout or failure the
+    whole process group is killed.
 
 Limits
     Synthetic session (tool mix, sizes, 12% failed edits are assumptions), simulated
@@ -57,11 +79,13 @@ import os
 import platform
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 NAME = "rescue_1m"
@@ -71,13 +95,14 @@ TURNS = 360
 TARGET_FINAL_TOKENS = 900_000  # raw (un-rescued) prompt tokens at the last request
 SYSTEM_BYTES = 60_000          # constant system prompt = 15,000 tokens at 4 B/token
 BYTES_PER_TOKEN = 4            # ctx.textutil.estimate_tokens convention
-# A rescue stub embeds the absolute state-dir path (ctx.rescue._stub_prefix) when the
-# state dir is not under the standard session layout, so stub size, prompt tokens and
-# therefore epoch counts depend on that path's LENGTH. The earlier reported numbers were
-# measured with a 51-char path (<tmp>/rescue1m-home-XXXXXXXX/rescue1m-state-XXXXXXXX
-# under a 4-char tmp dir). The worker pads its state-dir name to this length so results
-# do not depend on where the host's temp dir lives.
-STATE_DIR_PATH_LEN = 51
+# Rescue stubs embed rescue._stub_prefix(state_dir): the workspace-relative prefix
+# '<LEDGER_DIR_NAME>/proxy' when the state dir is <workspace>/<LEDGER_DIR_NAME>/proxy (the
+# `ctx wrap` layout), else the ABSOLUTE state-dir path, which would make stub size,
+# prompt tokens and epoch counts depend on the host's temp path. The worker builds the
+# real layout and checks the prefix (LEDGER_DIR_NAME is imported from ctx.sessiondir,
+# never spelled here).
+STATE_SUBDIR = "proxy"
+WORKSPACE_ID = "ws"           # not "ws_...": no workspace store, stubs are file-backed
 
 # model id, extra beta flag (BASE honours the 1M beta header for sonnet-5* only)
 MODELS = [
@@ -269,32 +294,30 @@ def _load_prefix_break(path: str):
     return mod
 
 
-def _make_state_dir(base: str | None) -> Path:
-    """Fresh state dir whose absolute path is exactly STATE_DIR_PATH_LEN chars when the
-    base dir is short enough (otherwise the shortest possible; the length is recorded)."""
-    base = base or tempfile.gettempdir()
-    plen = STATE_DIR_PATH_LEN - len(base) - 1 - 8      # mkdtemp adds 8 random chars
-    if plen < 1:
-        return Path(tempfile.mkdtemp(prefix="r-", dir=base))
-    return Path(tempfile.mkdtemp(prefix=("rescue1m-state-" + "x" * plen)[:plen], dir=base))
-
-
-def worker(model: str, beta: bool, pct: float, out_path: str, prefix_break_path: str) -> None:
+def worker(model: str, beta: bool, pct: float, out_path: str, prefix_break_path: str, turns: int) -> None:
     """One (model, beta, pct) cell, run inside an arm subprocess (ctx from that arm)."""
     import ctx
     from ctx.proxy import _Observer
-    from ctx.rescue import RescueState
+    from ctx.rescue import RescueState, _stub_prefix
+    from ctx.sessiondir import LEDGER_DIR_NAME
 
     pb = _load_prefix_break(prefix_break_path)
-    structure = build_structure(SEED, TURNS)
+    structure = build_structure(SEED, turns)
     scale, msgs = calibrate(structure)
     system = _Text(SEED + 2).lines(SYSTEM_BYTES, numbered=False, tag="system")
     msg_bytes = [_msg_bytes(m) for m in msgs]
 
-    state_dir = _make_state_dir(os.environ.get("TMPDIR", None))
+    # The real `ctx wrap` layout: <workspace>/<LEDGER_DIR_NAME>/proxy, workspace in TMPDIR.
+    workspace = Path(tempfile.mkdtemp(prefix="rescue1m-ws-"))
     try:
-        obs = _Observer(state_dir, "ws")
-        rs = RescueState(state_dir, pct, workspace_id="ws")
+        state_dir = workspace / LEDGER_DIR_NAME / STATE_SUBDIR
+        state_dir.mkdir(parents=True)
+        stub_prefix = _stub_prefix(state_dir)
+        if stub_prefix != f"{LEDGER_DIR_NAME}/{STATE_SUBDIR}":
+            raise RuntimeError(f"rescue._stub_prefix returned {stub_prefix!r}, expected the "
+                               f"workspace-relative {LEDGER_DIR_NAME}/{STATE_SUBDIR}")
+        obs = _Observer(state_dir, WORKSPACE_ID)
+        rs = RescueState(state_dir, pct, workspace_id=WORKSPACE_ID)
 
         rows: list[dict] = []
         prev_canon: list[bytes] | None = None
@@ -304,7 +327,7 @@ def worker(model: str, beta: bool, pct: float, out_path: str, prefix_break_path:
         t0 = time.time()
         undeclared: list[dict] = []
         declared_listed = 0
-        for k in range(1, TURNS + 1):
+        for k in range(1, turns + 1):
             n_msgs = 1 + 2 * k
             sub = msgs[:n_msgs]
             raw_bytes_msgs = sum(msg_bytes[:n_msgs])
@@ -376,9 +399,9 @@ def worker(model: str, beta: bool, pct: float, out_path: str, prefix_break_path:
         elided_dir = state_dir / "elided"
         blobs = [p for p in elided_dir.glob("*") if p.is_file() and not p.name.startswith(".")] if elided_dir.exists() else []
         result = {
-            "ctx_file": ctx.__file__, "state_dir_path_len": len(str(state_dir)),
+            "ctx_file": ctx.__file__, "ctx_version": ctx.__version__, "stub_prefix": stub_prefix,
             "model": model, "beta_1m_header": beta, "rescue_pct": pct,
-            "scale": scale, "turns": TURNS,
+            "scale": scale, "turns": turns,
             "context_limit_in_window_json": (context_limit_seen or {}).get("context_limit"),
             "window_known": (context_limit_seen or {}).get("window_known", "n/a (field absent in this tree)"),
             "elided_blob_count": len(blobs),
@@ -393,7 +416,7 @@ def worker(model: str, beta: bool, pct: float, out_path: str, prefix_break_path:
         }
         Path(out_path).write_text(json.dumps(result))
     finally:
-        shutil.rmtree(state_dir, ignore_errors=True)
+        shutil.rmtree(workspace, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- aggregation
@@ -417,37 +440,99 @@ print(json.dumps({"matched": matched, "row": price.match, "cache_write_per_mtok"
                       "above_prompt_tokens": price.long_context.above_prompt_tokens,
                       "cache_write": price.long_context.cache_write,
                       "cache_read": price.long_context.cache_read},
-                  "ctx_file": ctx.__file__,
+                  "ctx_file": ctx.__file__, "ctx_version": ctx.__version__,
                   "total_cache_usd": tot, "forced_write_usd": forced, "forced_write_usd_base_rate": forced_base}))
 """
 
 
 def _under(path: str, root: str) -> bool:
-    p = os.path.realpath(path)
-    r = os.path.realpath(root)
-    return p == r or p.startswith(r.rstrip(os.sep) + os.sep)
+    return Path(os.path.realpath(path)).is_relative_to(os.path.realpath(root))
+
+
+def _rel_under(path: str, root: str, what: str) -> str:
+    """`path` relative to `root`, or RuntimeError if it is not under it."""
+    if not _under(path, root):
+        raise RuntimeError(f"{what}: ctx imported from {path!r}, not under {root!r}")
+    return os.path.relpath(os.path.realpath(path), os.path.realpath(root))
 
 
 def _arm_env(src: str, home: str) -> dict:
-    return {
-        "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", ""),
+    """Clean child environment: os.environ minus CTX_*/PYTHON*/XDG_*/GIT_*, plus the documented set."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("CTX_", "PYTHON", "XDG_", "GIT_"))}
+    exe_dir = os.path.dirname(sys.executable)
+    path = env.get("PATH", "")
+    env["PATH"] = (exe_dir + os.pathsep + path) if exe_dir and path else (exe_dir or path)
+    env.update({
         "PYTHONPATH": src, "PYTHONDONTWRITEBYTECODE": "1",
         "CTX_SEARCH_ENGINE": "python", "CTX_MAP_ENGINE": "builtin", "CTX_CODE_ENGINE": "ast",
-        "CTX_STATE_HOME": home, "HOME": home, "TMPDIR": home,
-        "XDG_STATE_HOME": home, "XDG_DATA_HOME": home, "XDG_CACHE_HOME": home,
-    }
+        "CTX_STATE_HOME": os.path.join(home, "ctx-state"), "HOME": home, "TMPDIR": home,
+        "XDG_STATE_HOME": os.path.join(home, "xdg-state"), "XDG_DATA_HOME": os.path.join(home, "xdg-data"),
+        "XDG_CACHE_HOME": os.path.join(home, "xdg-cache"), "XDG_CONFIG_HOME": os.path.join(home, "xdg-config"),
+    })
+    return env
+
+
+# ------------------------------------------------------------- subprocesses
+_LIVE: set = set()
+_LIVE_LOCK = threading.Lock()
+_ABORT = threading.Event()
+
+
+def _kill_group(p: subprocess.Popen) -> None:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _kill_all_live() -> None:
+    _ABORT.set()
+    with _LIVE_LOCK:
+        procs = list(_LIVE)
+    for p in procs:
+        _kill_group(p)
+
+
+def _run(step: str, cmd: list[str], env: dict, timeout: int, input_text: str | None = None,
+         cwd: str | None = None) -> str:
+    """Run a child in its own session with a timeout; kill the whole process group on
+    timeout, failure or interrupt. Returns stdout; failures are SystemExit naming `step`."""
+    if _ABORT.is_set():
+        raise SystemExit(f"{step}: not started, the run is being aborted")
+    p = subprocess.Popen(cmd, env=env, cwd=cwd, text=True, start_new_session=True,
+                         stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    with _LIVE_LOCK:
+        _LIVE.add(p)
+    try:
+        try:
+            out, err = p.communicate(input_text, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(p)
+            p.communicate()
+            raise SystemExit(f"{step}: timed out after {timeout}s") from None
+        if p.returncode != 0:
+            raise SystemExit(f"{step}: exited with status {p.returncode}: {(err or '')[-2000:]}")
+        return out
+    except BaseException:
+        _kill_group(p)
+        p.wait()
+        raise
+    finally:
+        _kill_group(p)      # stray grandchildren of a clean exit, too
+        with _LIVE_LOCK:
+            _LIVE.discard(p)
 
 
 def _price_helper(price_src: str, home: str, model: str, rows: list[dict]) -> dict:
     """Dollar conversion with HEAD's ctx.pricing (same table for both arms)."""
-    env = _arm_env(price_src, home)
     payload = {"model": model, "rows": [{"read": r["read_tokens"], "write": r["written_tokens"],
                                          "forced": r["forced_tokens"]} for r in rows]}
-    p = subprocess.run([sys.executable, "-c", _PRICE_CODE], input=json.dumps(payload),
-                       capture_output=True, text=True, env=env, check=True, timeout=PRICE_TIMEOUT_S)
-    out = json.loads(p.stdout)
-    if not _under(out["ctx_file"], price_src):
-        raise RuntimeError(f"price helper imported ctx from {out['ctx_file']!r}, not under {price_src!r}")
+    out = json.loads(_run(f"price helper ({model})", [sys.executable, "-P", "-c", _PRICE_CODE],
+                          _arm_env(price_src, home), PRICE_TIMEOUT_S,
+                          input_text=json.dumps(payload), cwd=home))
+    out["ctx_file"] = _rel_under(out["ctx_file"], price_src, "price helper")
     return out
 
 
@@ -472,10 +557,12 @@ def summarize(res: dict, price_src: str, home: str) -> dict:
     ref_price = _price_helper(price_src, home, res["model"], ref_rows)
     final = rows[-1]
     peak = max(r["prompt_tokens"] for r in rows)
-    real_window = 200_000 if res["model"] == "claude-sonnet-4-5" else 1_000_000
+    # ASSUMED (hard-coded) true window, not read from any catalog: it only feeds the
+    # requests_over_assumed_window counters below, which no summary row uses.
+    assumed_window = 200_000 if res["model"] == "claude-sonnet-4-5" else 1_000_000
     return {
         "model": res["model"], "beta_1m_header": res["beta_1m_header"], "rescue_pct": res["rescue_pct"],
-        "ctx_file": res["ctx_file"], "state_dir_path_len": res["state_dir_path_len"],
+        "ctx_file": res["ctx_file"], "ctx_version": res["ctx_version"], "stub_prefix": res["stub_prefix"],
         "context_limit_used_by_proxy": res["context_limit_in_window_json"],
         "window_known": res["window_known"],
         "first_epoch_request": None if first is None else first["k"],
@@ -504,9 +591,9 @@ def summarize(res: dict, price_src: str, home: str) -> dict:
         "peak_prompt_tokens": peak,
         "final_prompt_tokens": final["prompt_tokens"], "final_raw_prompt_tokens": final["raw_tokens"],
         "mean_prompt_tokens": sum(r["prompt_tokens"] for r in rows) // len(rows),
-        "requests_over_true_window": sum(1 for r in rows if r["prompt_tokens"] > real_window),
-        "requests_raw_over_true_window": sum(1 for r in rows if r["raw_tokens"] > real_window),
-        "true_window": real_window,
+        "requests_over_assumed_window": sum(1 for r in rows if r["prompt_tokens"] > assumed_window),
+        "requests_raw_over_assumed_window": sum(1 for r in rows if r["raw_tokens"] > assumed_window),
+        "assumed_window": assumed_window,
         "median_diverge_msg_at_breaks": (sorted(r["diverge_msg"] for r in breaks)[len(breaks) // 2] if breaks else None),
         "mean_forced_tokens_per_break": (forced // len(breaks)) if breaks else 0,
         "raw_roundtrip_break_first_rewritten": res["raw_roundtrip_break_first_rewritten"],
@@ -515,6 +602,7 @@ def summarize(res: dict, price_src: str, home: str) -> dict:
         "price_cache_write_per_mtok": price["cache_write_per_mtok"],
         "price_cache_read_per_mtok": price["cache_read_per_mtok"],
         "price_long_context": price["long_context"], "price_ctx_file": price["ctx_file"],
+        "price_ctx_version": price["ctx_version"],
         "worker_wall_s": res["wall_s"],
         "epoch_requests": [r["k"] for r in declared_epochs],
         "prompt_tokens_every_30": [[r["k"], r["prompt_tokens"], r["raw_tokens"]] for r in rows if r["k"] % 30 == 0],
@@ -522,35 +610,41 @@ def summarize(res: dict, price_src: str, home: str) -> dict:
 
 
 def run_arm(arm: str, src: str, price_src: str, prefix_break_path: str, arm_dir: Path,
-            workers: int, pcts: list[float]) -> list[dict]:
+            workers: int, pcts: list[float], turns: int) -> list[dict]:
     """All cells of one arm. Each cell = fresh worker subprocess, fresh state/HOME."""
     cells_dir = arm_dir / "cells"
     cells_dir.mkdir(parents=True, exist_ok=True)
     homes: list[str] = []
     cells = [(m, b, p) for (m, b) in MODELS for p in pcts]
-    try:
-        def one(cell):
-            m, b, p = cell
-            home = tempfile.mkdtemp(prefix="rescue1m-home-")   # fresh HOME/TMPDIR/CTX_STATE_HOME per cell
-            homes.append(home)
-            tag = f"{m}-{int(b)}-{p:g}"
-            raw_path = cells_dir / f"{tag}.raw.json"
-            cmd = [sys.executable, os.path.abspath(__file__), "--worker", "--model", m, "--pct", str(p),
-                   "--wout", str(raw_path), "--prefix-break", prefix_break_path] + (["--beta"] if b else [])
-            pr = subprocess.run(cmd, env=_arm_env(src, home), capture_output=True, text=True,
-                                timeout=CELL_TIMEOUT_S)
-            if pr.returncode != 0:
-                raise RuntimeError(f"{arm} worker {cell} failed: {pr.stderr[-2000:]}")
-            res = json.loads(raw_path.read_text())
-            if not _under(res["ctx_file"], src):
-                raise RuntimeError(f"{arm} worker imported ctx from {res['ctx_file']!r}, not under {src!r}")
-            s = summarize(res, price_src, home)
-            (cells_dir / f"{tag}.summary.json").write_text(json.dumps(s, indent=1))
-            return s
 
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            return list(ex.map(one, cells))
+    def one(cell):
+        m, b, p = cell
+        home = tempfile.mkdtemp(prefix="rescue1m-home-")   # fresh HOME/TMPDIR/CTX_STATE_HOME per cell
+        homes.append(home)
+        tag = f"{m}-{int(b)}-{p:g}"
+        raw_path = cells_dir / f"{tag}.raw.json"
+        cmd = [sys.executable, "-P", os.path.abspath(__file__), "--worker", "--model", m, "--pct", str(p),
+               "--turns", str(turns), "--wout", str(raw_path), "--prefix-break", prefix_break_path] \
+              + (["--beta"] if b else [])
+        _run(f"{arm} worker {tag}", cmd, _arm_env(src, home), CELL_TIMEOUT_S, cwd=home)
+        res = json.loads(raw_path.read_text())
+        res["ctx_file"] = _rel_under(res["ctx_file"], src, f"{arm} worker {tag}")   # raw file keeps the absolute path
+        s = summarize(res, price_src, home)
+        (cells_dir / f"{tag}.summary.json").write_text(json.dumps(s, indent=1))
+        return s
+
+    ex = ThreadPoolExecutor(max_workers=workers)
+    try:
+        futs = [ex.submit(one, c) for c in cells]
+        for f in as_completed(futs):
+            f.result()                      # first failure aborts the whole arm now
+        return [f.result() for f in futs]
+    except BaseException:
+        _kill_all_live()
+        ex.shutdown(wait=True, cancel_futures=True)
+        raise
     finally:
+        ex.shutdown(wait=True)
         for h in homes:
             shutil.rmtree(h, ignore_errors=True)
 
@@ -575,20 +669,20 @@ def _row(name: str, unit: str, b, h) -> dict:
     return {"name": name, "unit": unit, "base": b, "head": h, "change": _fmt_change(b, h)}
 
 
-def build_rows(base: list[dict], head: list[dict]) -> list[dict]:
+def build_rows(base: list[dict], head: list[dict], turns: int) -> list[dict]:
     def idx(cells):
         return {(c["model"], bool(c["beta_1m_header"]), float(c["rescue_pct"])): c for c in cells}
     B, H = idx(base), idx(head)
     pcts = sorted({k[2] for k in B})
     rows: list[dict] = []
 
-    def both(model, beta, pct, key):
-        return B[(model, beta, pct)][key], H[(model, beta, pct)][key]
-
     def add(name, unit, model, beta, pct, key, scale=None):
-        if (model, beta, pct) not in B:
+        cell = (model, beta, pct)
+        if cell not in B:
             return
-        b, h = both(model, beta, pct, key)
+        if cell not in H:
+            raise SystemExit(f"row {name!r}: cell {cell} exists in the base arm but not in the head arm")
+        b, h = B[cell][key], H[cell][key]
         if scale is not None and b is not None:
             b, h = round(b, scale), round(h, scale)
         rows.append(_row(name, unit, b, h))
@@ -610,7 +704,7 @@ def build_rows(base: list[dict], head: list[dict]) -> list[dict]:
             opus, False, P, "first_epoch_raw_prompt_tokens")
         add(f"Rewritten prompt size right after the first epoch {tag}", "tokens", opus, False, P,
             "first_epoch_rewritten_prompt_tokens")
-        add(f"Rescue epochs opened over {TURNS} turns {tag}", "count", opus, False, P, "epochs")
+        add(f"Rescue epochs opened over {turns} turns {tag}", "count", opus, False, P, "epochs")
         add(f"Tool blocks elided by end of session (tool_result + edit tool_use) {tag}", "blocks",
             opus, False, P, "blocks_elided")
         add(f"  of which tool_results {tag}", "blocks", opus, False, P, "tool_results_elided")
@@ -736,12 +830,27 @@ def _print_table(rows: list[dict]) -> None:
         if isinstance(v, int) and not isinstance(v, bool):
             return f"{v:,}"
         return str(v)
+    if not rows:
+        print("no rows (check --pcts)")
+        return
     wn = max(len(r["name"]) for r in rows)
     wb = max(len(s(r["base"])) for r in rows + [{"base": "base"}])
     wh = max(len(s(r["head"])) for r in rows + [{"head": "head"}])
     print(f"{'name':<{wn}}  {'unit':<14} {'base':>{wb}}  {'head':>{wh}}  change")
     for r in rows:
         print(f"{r['name']:<{wn}}  {r['unit']:<14} {s(r['base']):>{wb}}  {s(r['head']):>{wh}}  {r['change']}")
+
+
+def _no_abs_paths(obj, where: str = "summary") -> None:
+    """summary.json must carry no absolute machine paths."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            _no_abs_paths(v, f"{where}.{k}")
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            _no_abs_paths(v, f"{where}[{i}]")
+    elif isinstance(obj, str) and (obj.startswith("/") or (len(obj) > 2 and obj[1:3] == ":\\")):
+        raise RuntimeError(f"{where} holds an absolute path: {obj!r}")
 
 
 def main() -> None:
@@ -754,6 +863,8 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=3, help="parallel cells per arm (arms run one after the other)")
     ap.add_argument("--pcts", default=",".join(f"{p:g}" for p in RESCUE_PCTS),
                     help="comma-separated rescue percentages (default %(default)s; 70 is the primary)")
+    ap.add_argument("--turns", type=int, default=TURNS,
+                    help="session length in turns (default %(default)s); other values are for smoke tests only")
     # internal worker mode
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--model", help=argparse.SUPPRESS)
@@ -762,8 +873,12 @@ def main() -> None:
     ap.add_argument("--wout", help=argparse.SUPPRESS)
     ap.add_argument("--prefix-break", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if sys.version_info < (3, 11):
+        raise SystemExit("rescue_1m needs Python 3.11 or newer (use a 3.11+ interpreter that has ctx's dependencies)")
+    if a.turns < 1:
+        ap.error("--turns must be >= 1")
     if a.worker:
-        worker(a.model, a.beta, a.pct, a.wout, a.prefix_break)
+        worker(a.model, a.beta, a.pct, a.wout, a.prefix_break, a.turns)
         return
     if not (a.base_src and a.head_src and a.out_dir):
         ap.error("--base-src, --head-src and --out-dir are required")
@@ -771,6 +886,9 @@ def main() -> None:
     load_before = _load()
     base_src = os.path.abspath(a.base_src)
     head_src = os.path.abspath(a.head_src)
+    if os.path.realpath(base_src) == os.path.realpath(head_src):
+        raise SystemExit(f"--base-src and --head-src resolve to the same directory ({os.path.realpath(base_src)}); "
+                         "a release delta needs two different trees")
     for label, p in (("base", base_src), ("head", head_src)):
         if not os.path.isfile(os.path.join(p, "ctx", "__init__.py")):
             ap.error(f"--{label}-src {p!r} has no ctx/__init__.py")
@@ -788,40 +906,48 @@ def main() -> None:
     t0 = time.time()
     cells = {}
     for arm, src in (("base", base_src), ("head", head_src)):
-        cells[arm] = run_arm(arm, src, head_src, prefix_break, out / arm, workers, pcts)
+        cells[arm] = run_arm(arm, src, head_src, prefix_break, out / arm, workers, pcts, a.turns)
         print(f"[{arm}] {len(cells[arm])} cells done in {time.time() - t0:.0f}s", file=sys.stderr)
 
-    ctx_files = {}
-    for arm, src in (("base", base_src), ("head", head_src)):
+    # ctx files are recorded relative to the arm's src (the absolute under-src check
+    # was done per cell by _rel_under); one file and one version per arm.
+    ctx_files, ctx_versions = {}, {}
+    for arm in ("base", "head"):
         files = sorted({c["ctx_file"] for c in cells[arm]})
-        if len(files) != 1 or not _under(files[0], src):
-            raise SystemExit(f"{arm}: ctx.__file__ {files} not under {src}")
-        ctx_files[arm] = files[0]
+        vers = sorted({c["ctx_version"] for c in cells[arm]})
+        if len(files) != 1 or len(vers) != 1:
+            raise SystemExit(f"{arm}: cells disagree on the imported ctx: files {files}, versions {vers}")
+        ctx_files[arm], ctx_versions[arm] = files[0], vers[0]
     price_files = sorted({c["price_ctx_file"] for arm in cells for c in cells[arm]})
-    if any(not _under(f, head_src) for f in price_files):
-        raise SystemExit(f"price helper ctx files {price_files} not under {head_src}")
+    price_versions = sorted({c["price_ctx_version"] for arm in cells for c in cells[arm]})
+    if len(price_files) != 1 or len(price_versions) != 1:
+        raise SystemExit(f"price helper imported ctx inconsistently: {price_files} {price_versions}")
+    if ctx_versions["base"] == ctx_versions["head"]:
+        print(f"warning: both arms report ctx.__version__ {ctx_versions['base']!r}; "
+              "are --base-src and --head-src really two different releases?", file=sys.stderr)
+    prefixes = sorted({c["stub_prefix"] for arm in cells for c in cells[arm]})
+    if len(prefixes) != 1:
+        raise SystemExit(f"cells used different stub prefixes: {prefixes}")
 
-    lens = {c["state_dir_path_len"] for arm in cells for c in cells[arm]}
-    if lens != {STATE_DIR_PATH_LEN}:
-        print(f"warning: state-dir path length(s) {sorted(lens)} != {STATE_DIR_PATH_LEN}; stub sizes, and so "
-              "epoch/token numbers, will differ slightly from the reference run (use a shorter temp dir)",
-              file=sys.stderr)
-    rows = build_rows(cells["base"], cells["head"])
+    rows = build_rows(cells["base"], cells["head"], a.turns)
     summary = {
-        "probe": NAME, "rows": rows, "ctx_files": ctx_files, "price_ctx_files": price_files,
+        "probe": NAME, "rows": rows,
+        "ctx_files": ctx_files, "ctx_versions": ctx_versions,
+        "price_ctx_files": {"head_src": price_files[0]}, "price_ctx_version": price_versions[0],
         "environment": _environment(load_before),
-        "inputs": {"seed": SEED, "turns": TURNS, "target_final_raw_prompt_tokens": TARGET_FINAL_TOKENS,
+        "inputs": {"seed": SEED, "turns": a.turns, "target_final_raw_prompt_tokens": TARGET_FINAL_TOKENS,
                    "system_bytes": SYSTEM_BYTES, "bytes_per_token": BYTES_PER_TOKEN,
                    "models": [{"model": m, "beta_1m_header": b} for m, b in MODELS],
                    "rescue_pcts": pcts, "primary_pct": PRIMARY_PCT,
-                   "state_dir_path_len": sorted({c["state_dir_path_len"] for arm in cells for c in cells[arm]}),
-                   "state_dir_path_len_reference": STATE_DIR_PATH_LEN,
+                   "state_dir_layout": f"<temp workspace>/<LEDGER_DIR_NAME>/{STATE_SUBDIR}",
+                   "stub_prefix": prefixes[0], "workspace_id": WORKSPACE_ID,
                    "defaults": {"keep_recent": 6, "min_block_bytes": 1024, "superseded_min_bytes": 512},
                    "samples": "n/a (deterministic)", "runtime_s": round(time.time() - t0, 1)},
     }
+    _no_abs_paths(summary)
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     _print_table(rows)
-    print(f"\nctx_files: {ctx_files}\nsummary: {out / 'summary.json'}")
+    print(f"\nctx_files: {ctx_files}  versions: {ctx_versions}\nsummary: {out / 'summary.json'}")
 
 
 if __name__ == "__main__":

@@ -25,15 +25,33 @@ service logs, a jest and a java trace, and three stress logs. It is shared by bo
 the arms read byte-identical inputs. `ctx run` replays each input via a patched spawn
 inside the arm's own process (ctx.execution.capture_process), so no stub is put on PATH.
 
-How to run (worktrees of the two release tags, then this file from any directory):
-  git worktree add /path/to/base v1.2.2
-  git worktree add /path/to/head v1.3.0
+How to run (from the repo root; the two release tags become sibling worktrees):
+  git fetch --tags origin
+  git worktree add ../sj-v1.2.2 v1.2.2
+  git worktree add ../sj-v1.3.0 v1.3.0
   python evals/release_delta/digest_quality.py \
-      --base-src /path/to/base/src --head-src /path/to/head/src --out-dir /path/to/out
-  Add --corpus <earlier out-dir>/digest_quality/corpus.json to replay a frozen corpus and
-  get byte-identical inputs across runs and machines.
+      --base-src ../sj-v1.2.2/src --head-src ../sj-v1.3.0/src --out-dir <dir>
+Launch it with a Python 3.11+ that has ctx's dependencies installed (and pytest, plus tiktoken
+for the token rows): the arms and the corpus build reuse sys.executable. It is Linux-only: the
+leftover-process cleanup reads /proc/<pid>/environ and warns, without cleaning, elsewhere.
+The HEAD tree must contain evals/coverage_corpus.py (v1.3.0 does); otherwise pass --corpus.
+Add --corpus <earlier out-dir>/digest_quality/corpus.json to replay a frozen corpus and
+get byte-identical inputs across runs and machines.
+Runtime measured on a 4-core VM: see the end of this docstring (RUNTIME_PLACEHOLDER).
+Arm environment: os.environ minus every CTX_*, PYTHON*, XDG_* and GIT_* key, then PATH (with
+dirname(sys.executable) prepended), PYTHONPATH=<arm src>, PYTHONDONTWRITEBYTECODE=1,
+CTX_SEARCH_ENGINE=python, CTX_MAP_ENGINE=builtin, CTX_CODE_ENGINE=ast, and a fresh HOME,
+CTX_STATE_HOME, XDG_{CONFIG,CACHE,DATA,STATE}_HOME and TMPDIR under a per-arm temp dir. The
+runner deliberately adds TMPDIR and a per-run CTX_DQ_RUNNER_TOKEN (used to find leftover
+processes). The corpus build gets the same cleaned environment (no PYTHONPATH), a fresh HOME,
+CARGO_HOME, CTX_STATE_HOME and XDG_* under its temp dir, and RUSTUP_HOME pinned to the
+operator's existing one (read-only) so cargo still finds its toolchain.
 Outputs: <out-dir>/digest_quality/{base,head,base_repeat}.json (+ .digests.json),
-corpus.json, compare.json and summary.json.
+corpus.json, compare.json and summary.json (no absolute machine paths: ctx files are recorded
+relative to each arm's src, with each arm's ctx.__version__; the raw per-arm files keep them).
+Notes: pytest runs as `python -m pytest` (the original probe used the venv's entry point), so
+a freshly built corpus can differ from the probe's by sys.argv[0]/sys.path[0] details; frozen
+corpora are unaffected. Needs Python 3.9+ at minimum (str.removesuffix, Path.is_relative_to).
 
 Limits: needle recall is measured on uniform `frame NNNNNN ok` filler, so it describes the
 test gate, not field recall. Needle and test-contract rows are exact and must reproduce to
@@ -81,21 +99,29 @@ TRACE = (
 _OMITTED = re.compile(r"omitted stdout:L(\d+)-L(\d+) \(([\d,]+) lines\)")
 _RUN = re.compile(r"run:([0-9a-f]{12})")
 
-# exception-line visibility check (crude substring check, ported from the probe; not a headline)
+# exception-line visibility check (crude substring check, adapted from the probe; not a headline).
+# Each key is the EXACT corpus item name and maps to the needle looked for in that item's digest.
 VIS_NEED = [
-    ("traceback depth 3", "ValueError: bad input 42"), ("traceback depth 12", "ValueError: bad input 42"),
-    ("traceback depth 40", "ValueError: bad input 42"), ("traceback depth 120", "ValueError: bad input 42"),
-    ("traceback depth 400", "ValueError: bad input 42"), ("8 failing tests", "KeyError"),
-    ("40 failing tests", "KeyError"), ("150 failing tests", "KeyError"),
-    ("chained exception (from)", "RuntimeError: config load failed"), ("RecursionError", "RecursionError"),
-    ("--tb=short", "ValueError: bad input 42"), ("--tb=native", "ValueError: bad input 42"),
-    ("depth 15 (stderr)", "ConnectionError: upstream refused after 14 hops"),
-    ("depth 80 (stderr)", "ConnectionError: upstream refused after 79 hops"),
-    ("depth 3 (stderr)", "ConnectionError: upstream refused after 2 hops"),
-    ("chained exception (stderr)", "RuntimeError: startup failed"),
-    ("depth 6 in the middle", "KeyError: 'session_id'"), ("depth 30 in the middle", "KeyError: 'session_id'"),
-    ("jest failure", "TypeError: Cannot read properties of undefined"),
-    ("java stack", "IllegalStateException: pool exhausted"),
+    ("pytest -q: 1 failing test, traceback depth 3", "ValueError: bad input 42"),
+    ("pytest -q: 1 failing test, traceback depth 12", "ValueError: bad input 42"),
+    ("pytest -q: 1 failing test, traceback depth 40", "ValueError: bad input 42"),
+    ("pytest -q: 1 failing test, traceback depth 120", "ValueError: bad input 42"),
+    ("pytest -q: 1 failing test, traceback depth 400", "ValueError: bad input 42"),
+    ("pytest -q: 8 failing tests, depth 4 each", "KeyError"),
+    ("pytest -q: 40 failing tests, depth 4 each", "KeyError"),
+    ("pytest -q: 150 failing tests, depth 4 each", "KeyError"),
+    ("pytest -q: chained exception (from)", "RuntimeError: config load failed"),
+    ("pytest -q: RecursionError", "RecursionError"),
+    ("pytest --tb=short: depth 40", "ValueError: bad input 42"),
+    ("pytest --tb=native: depth 12", "ValueError: bad input 42"),
+    ("python script crash, traceback depth 15 (stderr)", "ConnectionError: upstream refused after 14 hops"),
+    ("python script crash, traceback depth 80 (stderr)", "ConnectionError: upstream refused after 79 hops"),
+    ("python script crash, traceback depth 3 (stderr)", "ConnectionError: upstream refused after 2 hops"),
+    ("python script crash, chained exception (stderr)", "RuntimeError: startup failed"),
+    ("service log 3000 lines, traceback depth 6 in the middle", "KeyError: 'session_id'"),
+    ("service log 3000 lines, traceback depth 30 in the middle", "KeyError: 'session_id'"),
+    ("jest failure, 35-frame TypeError stack", "TypeError: Cannot read properties of undefined"),
+    ("java stack trace with Caused by (50 frames)", "IllegalStateException: pool exhausted"),
 ]
 
 # `python -c` programs run inside an arm's process tree (never put on PATH).
@@ -121,25 +147,43 @@ _RUN_WRAPPER = ("import json, sys\n"
 # ---------------------------------------------------------------------------------------------
 # subprocess helpers (every child has a timeout; a timed-out child's process group is killed)
 # ---------------------------------------------------------------------------------------------
+def _killpg(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
 def sh(cmd, *, cwd=None, env=None, timeout=SUB_TIMEOUT_S):
+    """Run cmd in its own session; its whole process group is killed on timeout, on a non-zero
+    exit and on any exception. Raises subprocess.TimeoutExpired on timeout (see sh_step)."""
     p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True, errors="replace", start_new_session=True)
     try:
         out, err = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
-            pass
+    except BaseException:
+        _killpg(p.pid)
         p.communicate()
         raise
+    if p.returncode != 0:
+        _killpg(p.pid)
     return out, err, p.returncode
+
+
+def sh_step(step, cmd, *, timeout=SUB_TIMEOUT_S, **kw):
+    """sh() with a TimeoutExpired converted into a SystemExit naming the step."""
+    try:
+        return sh(cmd, timeout=timeout, **kw)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"step {step!r} timed out after {timeout}s") from None
 
 
 def kill_leftovers(token):
     """Kill any process still carrying this run's unique token in its environment (Linux)."""
     proc = Path("/proc")
     if not proc.is_dir():
+        print("warning: /proc not available (Linux only); leftover child processes were not cleaned up",
+              file=sys.stderr)
         return
     needle = f"{TOKEN_ENV}={token}".encode()
     me = os.getpid()
@@ -153,10 +197,36 @@ def kill_leftovers(token):
             continue
 
 
-def child_env(token, *, extra=None):
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")
+_DROP_PREFIXES = ("CTX_", "PYTHON", "XDG_", "GIT_")
+
+
+def clean_env():
+    """os.environ minus every CTX_*, PYTHON*, XDG_* and GIT_* key; PATH gets dirname(sys.executable)
+    prepended when that is non-empty."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(_DROP_PREFIXES)}
+    exe_dir = os.path.dirname(sys.executable)
+    if exe_dir:
+        env["PATH"] = exe_dir + os.pathsep + env.get("PATH", "")
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def isolated_dirs(root):
+    """Create fresh HOME/state/XDG dirs under root; returns the env entries pointing at them."""
+    env = {}
+    for sub in ("home", "state", "xdg-config", "xdg-cache", "xdg-data", "xdg-state"):
+        (root / sub).mkdir(parents=True, exist_ok=True)
+    env["HOME"] = str(root / "home")
+    env["CTX_STATE_HOME"] = str(root / "state")
+    env["XDG_CONFIG_HOME"] = str(root / "xdg-config")
+    env["XDG_CACHE_HOME"] = str(root / "xdg-cache")
+    env["XDG_DATA_HOME"] = str(root / "xdg-data")
+    env["XDG_STATE_HOME"] = str(root / "xdg-state")
+    return env
+
+
+def child_env(token, *, extra=None):
+    env = clean_env()
     env[TOKEN_ENV] = token
     if extra:
         env.update(extra)
@@ -183,18 +253,27 @@ def build_corpus(head_src, work, token):
     evals = head_src.parent / "evals"
     if not (evals / "coverage_corpus.py").is_file():
         raise SystemExit(f"coverage corpus not found: {evals / 'coverage_corpus.py'}")
-    env = child_env(token, extra={"PYTHONPATH": str(head_src)})
+    # fresh HOME / CARGO_HOME / CTX_STATE_HOME / XDG_* under the temp work dir: cargo, pip and
+    # pytest never touch the operator's real home. rustup finds its toolchains through RUSTUP_HOME
+    # (read only), which is pinned to the operator's before HOME changes.
+    iso = isolated_dirs(work / "build-home")
+    iso["CARGO_HOME"] = str(work / "build-home" / "cargo")
+    rustup = os.environ.get("RUSTUP_HOME") or str(Path.home() / ".rustup")
+    if Path(rustup).is_dir():
+        iso["RUSTUP_HOME"] = rustup
+    env = child_env(token, extra={"PYTHONPATH": str(head_src), **iso})
     gen_work = work / "cc-gen"
     gen_work.mkdir()
-    out, err, rc = sh([sys.executable, "-c", _COVERAGE_GEN, str(evals), str(gen_work)],
-                      cwd=str(head_src.parent), env=env, timeout=BUILD_TIMEOUT_S)
+    out, err, rc = sh_step("coverage corpus generation",
+                           [sys.executable, "-c", _COVERAGE_GEN, str(evals), str(gen_work)],
+                           cwd=str(gen_work), env=env, timeout=BUILD_TIMEOUT_S)
     if rc:
         raise SystemExit("coverage corpus generation failed:\n" + err[-2000:])
     items = json.loads(out)
 
-    benv = child_env(token)
+    benv = child_env(token, extra=iso)
     pyt = [sys.executable, "-m", "pytest"]
-    pv_out, pv_err, pv_rc = sh(pyt + ["--version"], env=benv)
+    pv_out, pv_err, pv_rc = sh_step("pytest --version", pyt + ["--version"], env=benv)
     pytest_version = (pv_out + pv_err).strip().replace("pytest ", "") if pv_rc == 0 else None
     pwork = work / "pytest-work"
     pwork.mkdir()
@@ -280,7 +359,7 @@ def build_corpus(head_src, work, token):
         d.mkdir()
         (d / fname).write_text(src, encoding="utf-8")
         argv = ["pytest", "-p", "no:cacheprovider"] + (["-q"] if "-v" not in extra else []) + extra
-        o, e, rc = sh(pyt + argv[1:] + [fname], cwd=str(d), env=benv)
+        o, e, rc = sh_step(f"pytest corpus item {name!r}", pyt + argv[1:] + [fname], cwd=str(d), env=benv)
         items.append(dict(name=name, family=fam, argv=argv + [fname], stdout=o, stderr=e,
                           exit_code=rc, source=f"live(pytest {pytest_version})"))
 
@@ -294,7 +373,8 @@ def build_corpus(head_src, work, token):
                      else "    raise ConnectionError(f'upstream refused after {x} hops')", ""]
         body += ["for i in range(120):", "    print(f'processed batch {i:04d} ok')", "f0(0)", ""]
         (d / "job.py").write_text("\n".join(body), encoding="utf-8")
-        o, e, rc = sh([sys.executable, "job.py"], cwd=str(d), env=benv)
+        o, e, rc = sh_step(f"python crash script depth {depth}", [sys.executable, "job.py"], cwd=str(d),
+                           env=benv)
         items.append(dict(name=f"python script crash, traceback depth {depth} (stderr)", family="python-traceback",
                           argv=["python", "job.py"], stdout=o, stderr=e, exit_code=rc, source="live(python)"))
     d = pwork / "crashchain"
@@ -311,7 +391,7 @@ def build_corpus(head_src, work, token):
             print(f'step {i} ok')
         run()
         """), encoding="utf-8")
-    o, e, rc = sh([sys.executable, "job.py"], cwd=str(d), env=benv)
+    o, e, rc = sh_step("python crash script (chained)", [sys.executable, "job.py"], cwd=str(d), env=benv)
     items.append(dict(name="python script crash, chained exception (stderr)", family="python-traceback",
                       argv=["python", "job.py"], stdout=o, stderr=e, exit_code=rc, source="live(python)"))
 
@@ -377,7 +457,8 @@ def worker(src, raw_out, work_dir, corpus_path, git):
     SRC = str(Path(src).resolve())
     sys.path.insert(0, SRC)
     import ctx
-    assert str(Path(ctx.__file__).resolve()).startswith(SRC), (ctx.__file__, SRC)
+    if not Path(ctx.__file__).resolve().is_relative_to(SRC):
+        raise RuntimeError(f"worker imported ctx from {ctx.__file__}, outside {SRC}")
     from ctx import hook
     from ctx.textutil import estimate_tokens
 
@@ -413,7 +494,9 @@ def worker(src, raw_out, work_dir, corpus_path, git):
         ws = root / "proj"
         ws.mkdir(parents=True)
         (ws / "ctx.toml").write_text("version = 1\n", encoding="utf-8")
-        subprocess.run([git, "init", "-q", "."], cwd=ws, check=True, timeout=SUB_TIMEOUT_S)
+        _o, e, rc = sh_step("git init (workspace)", [git, "init", "-q", "."], cwd=str(ws))
+        if rc:
+            raise RuntimeError(f"git init failed in {ws}: {e[-500:]}")
         return ws
 
     def set_state(root):
@@ -437,7 +520,8 @@ def worker(src, raw_out, work_dir, corpus_path, git):
 
     def digest_of(result):
         uto = result["hookSpecificOutput"]["updatedToolOutput"]
-        assert isinstance(uto, dict) and uto.get("stderr") == ""
+        if not (isinstance(uto, dict) and uto.get("stderr") == ""):
+            raise RuntimeError(f"hook returned an unexpected updatedToolOutput shape: {type(uto).__name__}")
         return uto["stdout"]
 
     def stored_and_window(ws, digest, line):
@@ -605,7 +689,8 @@ def worker(src, raw_out, work_dir, corpus_path, git):
         return sec, needle_digests
 
     def corpus_section():
-        items = json.load(open(corpus_path))[:MAX_CORPUS_ITEMS]
+        with open(corpus_path, encoding="utf-8") as f:
+            items = json.load(f)[:MAX_CORPUS_ITEMS]
         work = TMP / "corpus"
         set_state(work)
         ws_hook = setup_ws(work / "hookws")
@@ -624,8 +709,8 @@ def worker(src, raw_out, work_dir, corpus_path, git):
             # (a) the real `ctx run` CLI; the spawn is replaced by a replay of the frozen bytes
             ws = ws_run_root / f"i{idx:02d}"
             ws.mkdir()
-            subprocess.run([sys.executable, "-m", "ctx", "init"], cwd=str(ws), env=env_base,
-                           capture_output=True, timeout=SUB_TIMEOUT_S)
+            sh_step(f"ctx init (corpus item {idx})", [sys.executable, "-m", "ctx", "init"], cwd=str(ws),
+                    env=env_base)
             rdir = replay_root / f"i{idx:02d}"
             rdir.mkdir()
             (rdir / "o.bin").write_bytes(text_out.encode("utf-8"))
@@ -633,15 +718,15 @@ def worker(src, raw_out, work_dir, corpus_path, git):
             (rdir / "spec.json").write_text(json.dumps(
                 dict(argv=it["argv"], o=str(rdir / "o.bin"), e=str(rdir / "e.bin"), rc=it["exit_code"],
                      replay=_REPLAY)), encoding="utf-8")
-            p = subprocess.run([sys.executable, "-c", _RUN_WRAPPER, str(rdir / "spec.json")], cwd=str(ws),
-                               env=env_base, capture_output=True, text=True, timeout=SUB_TIMEOUT_S)
-            d_run = p.stdout
+            d_run, p_err, p_rc = sh_step(f"ctx run (corpus item {idx})",
+                                         [sys.executable, "-c", _RUN_WRAPPER, str(rdir / "spec.json")],
+                                         cwd=str(ws), env=env_base)
             if "[ctx run:" not in d_run:
                 raise SystemExit(f"ctx run produced no digest for corpus item {idx} ({it['name']}): "
-                                 f"rc={p.returncode} stderr={p.stderr[-800:]!r}")
+                                 f"rc={p_rc} stderr={p_err[-800:]!r}")
             m = re.search(r"profile=(\S+)\]", d_run)
             rec["run"] = dict(bytes=len(d_run.encode()), tokens_est=estimate_tokens(len(d_run.encode())),
-                              profile=m.group(1) if m else "?", rc=p.returncode)
+                              profile=m.group(1) if m else "?", rc=p_rc)
             # (b) the real PostToolUse hook (Bash). Under-budget results pass through untouched.
             res = run_post_raw(ws_hook, {"tool_input": {"command": " ".join(it["argv"])}}, text_out, text_err)
             hso = res.get("hookSpecificOutput", {}) or {}
@@ -682,8 +767,10 @@ def worker(src, raw_out, work_dir, corpus_path, git):
     results, digests = corpus_section()
     out = dict(ctx_file=ctx.__file__, ctx_version=getattr(ctx, "__version__", None), needles=nd, corpus=results,
                corpus_summary=summarize(results))
-    json.dump(out, open(raw_out, "w"), indent=1)
-    json.dump(dict(needles=needle_digests, corpus=digests), open(raw_out + ".digests.json", "w"))
+    with open(raw_out, "w", encoding="utf-8") as f:
+        json.dump(out, f, indent=1)
+    with open(raw_out + ".digests.json", "w", encoding="utf-8") as f:
+        json.dump(dict(needles=needle_digests, corpus=digests), f)
     print("ok", raw_out)
 
 
@@ -694,7 +781,8 @@ def count_tokens(paths):
     tok = lambda s: len(enc.encode(s, disallowed_special=()))  # noqa: E731
     out = {}
     for p in paths:
-        d = json.load(open(p))
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
         corpus = d["corpus"]
         out[p] = dict(
             needles=sum(tok(v) for v in d["needles"].values()),
@@ -713,31 +801,30 @@ def run_arm(arm, src, out_dir, corpus_file, git, token):
     src = str(Path(src).resolve())
     tmp = Path(tempfile.mkdtemp(prefix=f"dq-{arm}-"))
     try:
-        for sub in ("state", "home", "work"):
-            (tmp / sub).mkdir()
-        env = {
-            "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", ""),
+        (tmp / "work").mkdir()
+        env = clean_env()
+        env.update({
             "PYTHONPATH": src,
             "PYTHONDONTWRITEBYTECODE": "1",
             "CTX_SEARCH_ENGINE": "python", "CTX_MAP_ENGINE": "builtin", "CTX_CODE_ENGINE": "ast",
-            "CTX_STATE_HOME": str(tmp / "state"), "HOME": str(tmp / "home"),
+            **isolated_dirs(tmp),
             "TMPDIR": str(tmp), TOKEN_ENV: token,
-        }
-        if os.environ.get("LANG"):
-            env["LANG"] = os.environ["LANG"]
+        })
         raw = out_dir / f"{arm}.json"
-        try:
-            o, e, rc = sh([sys.executable, str(Path(__file__).resolve()), "--worker", "--src", src,
-                           "--raw-out", str(raw), "--work-dir", str(tmp / "work"), "--corpus", str(corpus_file),
-                           "--git", git], cwd=str(tmp), env=env, timeout=ARM_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            raise SystemExit(f"{arm} worker timed out after {ARM_TIMEOUT_S}s")
+        o, e, rc = sh_step(f"{arm} worker", [sys.executable, str(Path(__file__).resolve()), "--worker",
+                                             "--src", src, "--raw-out", str(raw), "--work-dir",
+                                             str(tmp / "work"), "--corpus", str(corpus_file), "--git", git],
+                           cwd=str(tmp), env=env, timeout=ARM_TIMEOUT_S)
         if rc != 0:
             raise SystemExit(f"{arm} worker failed ({rc}):\n{o[-1500:]}\n{e[-3000:]}")
-        data = json.load(open(raw))
+        with open(raw, encoding="utf-8") as f:
+            data = json.load(f)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    assert str(Path(data["ctx_file"]).resolve()).startswith(src + os.sep), (arm, data["ctx_file"], src)
+    ctx_file = Path(data["ctx_file"]).resolve()
+    if not ctx_file.is_relative_to(src):
+        raise RuntimeError(f"{arm}: ctx was imported from {data['ctx_file']}, outside {src}")
+    data["ctx_file_rel"] = ctx_file.relative_to(src).as_posix()
     return data
 
 
@@ -746,10 +833,10 @@ def environment(tmpbase, load_before, load_after, git):
            "git": None, "cpu_count": os.cpu_count(), "platform": platform.platform(),
            "tmp_fs_type": None, "load_avg_before": load_before, "load_avg_after": load_after}
     if git:
-        env["git"] = sh([git, "--version"], timeout=30)[0].strip()
+        env["git"] = sh_step("git --version", [git, "--version"], timeout=30)[0].strip()
     st = shutil.which("stat")
     if st:
-        env["tmp_fs_type"] = sh([st, "-f", "-c", "%T", tmpbase], timeout=30)[0].strip() or None
+        env["tmp_fs_type"] = sh_step("stat -f", [st, "-f", "-c", "%T", tmpbase], timeout=30)[0].strip() or None
     return env
 
 
@@ -757,19 +844,30 @@ def mask(s):
     return _RUN.sub("run:<id>", s)
 
 
-def vis_counts(corpus, digests):
-    n = {"run": 0, "hook": 0}
+def vis_counts(corpus, digests, skipped=()):
+    """Count needle hits per path. Every VIS_NEED key must match exactly one corpus item (by exact
+    name), except keys whose pytest variant was skipped at corpus build. Returns (hits, total, map)."""
     hit = {"run": 0, "hook": 0}
     total = 0
+    mapping = []
+    by_name = {}
     for rec in corpus:
-        for key, needle in VIS_NEED:
-            if key in rec["name"]:
-                d = digests["corpus"][str(rec["idx"])]
-                total += 1
-                for path in ("run", "hook"):
-                    hit[path] += needle in d[path]
-                break
-    return hit, total
+        by_name.setdefault(rec["name"], []).append(rec)
+    for key, needle in VIS_NEED:
+        recs = by_name.get(key, [])
+        if len(recs) != 1:
+            if not recs and key in skipped:
+                continue
+            raise RuntimeError(f"visibility key {key!r} matches {len(recs)} corpus items, expected exactly 1")
+        d = digests["corpus"][str(recs[0]["idx"])]
+        total += 1
+        row = {"item": key, "idx": recs[0]["idx"], "needle": needle}
+        for path in ("run", "hook"):
+            ok = needle in d[path]
+            hit[path] += ok
+            row[path] = bool(ok)
+        mapping.append(row)
+    return hit, total, mapping
 
 
 def fmt_change(b, h, *, pct=True):
@@ -782,7 +880,7 @@ def fmt_change(b, h, *, pct=True):
     return s
 
 
-def build_rows(base, head, bd, hd, tok, base2=None, bd2=None):
+def build_rows(base, head, bd, hd, tok, base2=None, bd2=None, skipped=()):
     rows = []
 
     def add(name, unit, b, h, change=None, pct=True):
@@ -791,44 +889,46 @@ def build_rows(base, head, bd, hd, tok, base2=None, bd2=None):
                 "unchanged" if b == h else "changed")
         rows.append(dict(name=name, unit=unit, base=b, head=h, change=change))
 
+    n_cells = len(MULTS) * len(POSITIONS) * len(KINDS)
+    n_kind = len(MULTS) * len(POSITIONS)
     bn, hn = base["needles"], head["needles"]
     ba, ha = bn["aggregate"], hn["aggregate"]
-    add("Needle test-contract (HEAD's own assertions), all kinds", "cells passing of 27",
+    add("Needle test-contract (HEAD's own assertions), all kinds", f"cells passing of {n_cells}",
         ba["ALL"]["test_contract_pass"], ha["ALL"]["test_contract_pass"], pct=False)
     for k in KINDS:
-        add(f"Needle test-contract, {k} cells", "cells passing of 9",
+        add(f"Needle test-contract, {k} cells", f"cells passing of {n_kind}",
             ba[k]["test_contract_pass"], ha[k]["test_contract_pass"], pct=False)
-    add("Needle decisive line shown verbatim with its real L<n> (all kinds)", "cells of 27",
+    add("Needle decisive line shown verbatim with its real L<n> (all kinds)", f"cells of {n_cells}",
         ba["ALL"]["decisive_shown"], ha["ALL"]["decisive_shown"], pct=False)
-    add("Needle decisive line addressed by omitted-span handle (all kinds)", "cells of 27",
+    add("Needle decisive line addressed by omitted-span handle (all kinds)", f"cells of {n_cells}",
         ba["ALL"]["decisive_addressed"], ha["ALL"]["decisive_addressed"], pct=False)
-    add("Needle decisive line lost (neither shown nor addressed)", "cells of 27",
+    add("Needle decisive line lost (neither shown nor addressed)", f"cells of {n_cells}",
         ba["ALL"]["decisive_lost"], ha["ALL"]["decisive_lost"], pct=False)
-    add("Traceback needle: exception line (`ValueError: needle-..`) shown", "cells of 9",
+    add("Traceback needle: exception line (`ValueError: needle-..`) shown", f"cells of {n_kind}",
         ba["trace"]["decisive_shown"], ha["trace"]["decisive_shown"], pct=False)
-    add("Traceback needle: exception line addressed", "cells of 9",
+    add("Traceback needle: exception line addressed", f"cells of {n_kind}",
         ba["trace"]["decisive_addressed"], ha["trace"]["decisive_addressed"], pct=False)
-    add("Traceback needle: exception line lost", "cells of 9",
+    add("Traceback needle: exception line lost", f"cells of {n_kind}",
         ba["trace"]["decisive_lost"], ha["trace"]["decisive_lost"], pct=False)
-    add("Traceback needle: planted traceback lines visible (6 lines x 9 cells = 54)", "lines",
+    add(f"Traceback needle: planted traceback lines visible ({len(TRACE)} lines x {n_kind} cells = {len(TRACE) * n_kind})", "lines",
         ba["trace"]["planted_lines_shown"], ha["trace"]["planted_lines_shown"], pct=False)
-    add("Quiet needle recall: shown verbatim", "cells of 9",
+    add("Quiet needle recall: shown verbatim", f"cells of {n_kind}",
         ba["quiet"]["decisive_shown"], ha["quiet"]["decisive_shown"], pct=False)
-    add("Quiet needle recall: addressed by handle", "cells of 9",
+    add("Quiet needle recall: addressed by handle", f"cells of {n_kind}",
         ba["quiet"]["decisive_addressed"], ha["quiet"]["decisive_addressed"], pct=False)
-    add("Signal needle recall: shown verbatim", "cells of 9",
+    add("Signal needle recall: shown verbatim", f"cells of {n_kind}",
         ba["signal"]["decisive_shown"], ha["signal"]["decisive_shown"], pct=False)
-    add("Stored stream byte round-trip and `ctx get --lines` read-back", "cells of 27",
+    add("Stored stream byte round-trip and `ctx get --lines` read-back", f"cells of {n_cells}",
         ba["ALL"]["roundtrip"], ha["ALL"]["roundtrip"], pct=False)
     for key, label in (("deterministic_same_state", "Determinism, same state (byte-identical)"),
                        ("deterministic_fresh_state_masked", "Determinism, fresh state (run id masked)")):
         add(label, "1 = holds", int(bn[key]), int(hn[key]), pct=False)
     for key in sorted(bn["extra"]):
         add(f"Check: {key.replace('_', ' ')}", "1 = holds", int(bn["extra"][key]), int(hn["extra"][key]), pct=False)
-    add("Needle-matrix digest bytes, 27 cells", "bytes",
+    add(f"Needle-matrix digest bytes, {n_cells} cells", "bytes",
         ba["ALL"]["digest_bytes_total"], ha["ALL"]["digest_bytes_total"])
     for k in KINDS:
-        add(f"Needle-matrix digest bytes, {k} cells (9)", "bytes",
+        add(f"Needle-matrix digest bytes, {k} cells ({n_kind})", "bytes",
             ba[k]["digest_bytes_total"], ha[k]["digest_bytes_total"])
     add("Needle-matrix largest single digest", "bytes (cap 16,384)",
         ba["ALL"]["digest_bytes_max"], ha["ALL"]["digest_bytes_max"])
@@ -866,7 +966,8 @@ def build_rows(base, head, bd, hd, tok, base2=None, bd2=None):
 
     changed = []
     for rb, rh in zip(base["corpus"], head["corpus"]):
-        assert rb["name"] == rh["name"], "arms replayed different corpora"
+        if rb["name"] != rh["name"]:
+            raise RuntimeError(f"arms replayed different corpora: {rb['name']!r} vs {rh['name']!r}")
         for path in ("run", "hook"):
             x = mask(bd["corpus"][str(rb["idx"])][path])
             y = mask(hd["corpus"][str(rb["idx"])][path])
@@ -888,14 +989,14 @@ def build_rows(base, head, bd, hd, tok, base2=None, bd2=None):
         f"{', '.join(map(str, inputs_changed)) or 'none'})",
         change=f"{len(inputs_changed)}/{len(base['corpus'])} changed; "
                f"{len(base['corpus']) - len(inputs_changed)} byte-identical"))
-    bh, bt_ = vis_counts(base["corpus"], bd)
-    hh, ht_ = vis_counts(head["corpus"], hd)
+    bh, bt_, bmap = vis_counts(base["corpus"], bd, skipped)
+    hh, ht_, hmap = vis_counts(head["corpus"], hd, skipped)
     rows.append(dict(
         name="Exception-line visibility on the real-traceback corpus items (crude substring check)", unit="items",
         base=f"ctx run {bh['run']}/{bt_}, hook {bh['hook']}/{bt_}",
         head=f"ctx run {hh['run']}/{ht_}, hook {hh['hook']}/{ht_}",
         change="unchanged" if (bh, bt_) == (hh, ht_) else "changed"))
-    return rows, changed
+    return rows, changed, {"base": bmap, "head": hmap}
 
 
 def print_table(rows):
@@ -937,6 +1038,8 @@ def main():
     for label, p in (("base", base_src), ("head", head_src)):
         if not (p / "ctx" / "__init__.py").is_file():
             raise SystemExit(f"--{label}-src has no ctx package: {p}")
+    if base_src == head_src:
+        raise SystemExit(f"--base-src and --head-src resolve to the same directory: {base_src}")
     git = shutil.which("git")
     if not git:
         raise SystemExit("git not found on PATH")
@@ -949,7 +1052,8 @@ def main():
         corpus_file = out / "corpus.json"
         corpus_meta = {"frozen_input": bool(a.corpus)}
         if a.corpus:
-            items = json.load(open(a.corpus))
+            with open(a.corpus, encoding="utf-8") as f:
+                items = json.load(f)
         else:
             items, meta = build_corpus(head_src, tmp, token)
             corpus_meta.update(meta)
@@ -961,10 +1065,17 @@ def main():
         base = run_arm("base", base_src, out, corpus_file, git, token)
         head = run_arm("head", head_src, out, corpus_file, git, token)
         base2 = None if a.no_noise_floor else run_arm("base_repeat", base_src, out, corpus_file, git, token)
+        if base["ctx_version"] == head["ctx_version"]:
+            print(f"warning: both trees report ctx.__version__ == {base['ctx_version']!r}; "
+                  "are the two worktrees really different releases?", file=sys.stderr)
         load_after = list(os.getloadavg()) if hasattr(os, "getloadavg") else None
 
-        dig = {arm: json.load(open(out / f"{arm}.json.digests.json")) for arm in ("base", "head")}
-        dig2 = json.load(open(out / "base_repeat.json.digests.json")) if base2 else None
+        def load_json(path):
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+
+        dig = {arm: load_json(out / f"{arm}.json.digests.json") for arm in ("base", "head")}
+        dig2 = load_json(out / "base_repeat.json.digests.json") if base2 is not None else None
         tok = None
         tokenizer = "unavailable"
         files = [str(out / "base.json.digests.json"), str(out / "head.json.digests.json")]
@@ -980,16 +1091,19 @@ def main():
         except (subprocess.TimeoutExpired, ValueError, IndexError):
             tokenizer = "unavailable (timed out or unparsable)"
 
-        rows, changed = build_rows(base, head, dig["base"], dig["head"], tok, base2, dig2)
+        rows, changed, vis_map = build_rows(base, head, dig["base"], dig["head"], tok, base2, dig2,
+                                            corpus_meta.get("pytest_variants_skipped", ()))
         (out / "compare.json").write_text(json.dumps(
-            dict(changed_digests=changed, tokens=tok, note="digests compared with the run id masked"), indent=1))
+            dict(changed_digests=changed, tokens=tok, visibility_check=vis_map,
+                 note="digests compared with the run id masked"), indent=1))
         fam_counts, src_counts = {}, {}
         for it in items:
             fam_counts[it["family"]] = fam_counts.get(it["family"], 0) + 1
             src_counts[it["source"].split("(")[0]] = src_counts.get(it["source"].split("(")[0], 0) + 1
         summary = {
             "probe": NAME, "rows": rows,
-            "ctx_files": {"base": base["ctx_file"], "head": head["ctx_file"]},
+            "ctx_files": {"base": base["ctx_file_rel"], "head": head["ctx_file_rel"]},
+            "ctx_versions": {"base": base["ctx_version"], "head": head["ctx_version"]},
             "environment": environment(str(out), load_before, load_after, git),
             "inputs": {
                 "seeds": None,
@@ -1009,7 +1123,8 @@ def main():
         }
         (out / "summary.json").write_text(json.dumps(summary, indent=1))
         print_table(rows)
-        print(f"\nctx_files: {summary['ctx_files']}\nsummary: {out / 'summary.json'}")
+        print(f"\nctx_files: {summary['ctx_files']}  ctx_versions: {summary['ctx_versions']}"
+              f"\nsummary: {out / 'summary.json'}")
     finally:
         kill_leftovers(token)
         shutil.rmtree(tmp, ignore_errors=True)
