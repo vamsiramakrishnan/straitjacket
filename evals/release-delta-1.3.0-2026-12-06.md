@@ -182,7 +182,12 @@ from −1.7% to +3.5%. The one exception is PostToolUse on a
 174 KB Bash result in the no-`.pyc` regime, which read `slower`: +34 ms on the
 medians, but +5.9 ms paired by round, and −2.2 ms in the warm regime. Its 20
 samples per arm fall into two clusters, around 360 ms and 420 ms, and the two
-arms' medians landed in different clusters. A second run of this runner is in progress.
+arms' medians landed in different clusters. A second run of the hook runner,
+made alone straight afterwards, read that row within noise (+9.0 ms on the
+medians, +0.02 ms paired). Instead, a different row read `slower`: the
+no-`.pyc` PreToolUse Read of a 102 KB file, +2.1 ms (+1.4%), which had
+read −0.1 ms in the first run. No row read slower in both runs, so neither
+is counted as a regression. The record keeps both runs.
 
 **Git** (`timing_safegit.py`). In v1.3.0 every sidecar git call goes through
 `ctx.safegit`. Five of seven call sites read `faster`, by 0.12 to 0.60 ms per
