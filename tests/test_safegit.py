@@ -538,6 +538,7 @@ def git_config_isolated(tmp_path, monkeypatch) -> Path:
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(safegit, "_git_version", lambda exe: (2, 43))
+    monkeypatch.setattr(safegit, "_FSMONITOR_MEMO", {})  # no answer from an earlier test
     return home
 
 
@@ -606,6 +607,107 @@ def test_fsmonitor_setting_is_false_outside_a_repo_and_without_a_root(tmp_path, 
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(_write(tmp_path / "g.gitconfig", "[core]\n\tfsmonitor = true\n")))
     assert safegit.fsmonitor_setting(None) == "false"
     assert safegit.fsmonitor_setting(tmp_path / "not-a-repo") == "false"
+
+
+# The memo: an answer is reused only while what it read is unchanged
+def _settle_at_once(monkeypatch) -> None:
+    """Every file counts as settled at once, so a test sees the memo used
+    without waiting out the timestamp margin (the rule has its own test)."""
+    monkeypatch.setattr(safegit, "_SETTLE_FINE_NS", -(10**15))
+    monkeypatch.setattr(safegit, "_SETTLE_COARSE_NS", -(10**15))
+
+
+def _count_reads(monkeypatch) -> list[str]:
+    reads: list[str] = []
+    real = safegit._read_text
+
+    def spy(path, seen=None):
+        reads.append(os.fspath(path))
+        return real(path, seen)
+
+    monkeypatch.setattr(safegit, "_read_text", spy)
+    return reads
+
+
+def test_fsmonitor_answer_is_reused_once_its_files_have_settled(tmp_path, monkeypatch, git_config_isolated):
+    _settle_at_once(monkeypatch)
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    assert safegit.fsmonitor_setting(root) == "true"
+    reads = _count_reads(monkeypatch)
+    assert safegit.fsmonitor_setting(root) == "true"
+    assert "core.fsmonitor=true" in safegit.argv("status", root=root)
+    assert reads == []  # no config file read or parsed again
+
+
+def test_fsmonitor_answer_is_read_again_until_its_files_settle(tmp_path, monkeypatch, git_config_isolated):
+    # A same-size rewrite inside one timestamp tick keeps every stat field,
+    # so a file whose timestamps are not yet older than the answer by the
+    # margin is read again.
+    monkeypatch.setattr(safegit, "_SETTLE_FINE_NS", 10**15)
+    monkeypatch.setattr(safegit, "_SETTLE_COARSE_NS", 10**15)
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    assert safegit.fsmonitor_setting(root) == "true"
+    reads = _count_reads(monkeypatch)
+    assert safegit.fsmonitor_setting(root) == "true"
+    assert str(tmp_path / "global.gitconfig") in reads
+
+
+def test_settle_margin_follows_the_timestamp_granularity():
+    second = 1_000_000_000
+    fine = ("f", 1, 2, 0, 10, 5 * second + 7, 5 * second + 9)  # sub-second timestamps
+    assert not safegit._settled(fine, 5 * second + 9 + safegit._SETTLE_FINE_NS)
+    assert safegit._settled(fine, 5 * second + 10 + safegit._SETTLE_FINE_NS)
+    coarse = ("f", 1, 2, 0, 10, 5 * second, 5 * second)  # a whole-second filesystem
+    assert not safegit._settled(coarse, 5 * second + safegit._SETTLE_FINE_NS + 1)
+    assert not safegit._settled(coarse, 5 * second + safegit._SETTLE_COARSE_NS)
+    assert safegit._settled(coarse, 5 * second + safegit._SETTLE_COARSE_NS + 1)
+    assert safegit._settled(None, 0) and safegit._settled(("o", 1, 2, 0, 0), 0)  # absent; a directory
+
+
+@pytest.mark.parametrize("change,want", [
+    ("global_off", "false"),           # the trusted file changed
+    ("repo_program", "false"),         # the repository named a program: never run
+    ("global_moved", "/usr/bin/user-watchman-hook"),  # GIT_CONFIG_GLOBAL names another file
+    ("old_git", "false"),              # the git that runs no longer has the daemon
+    ("nested_repo", "false"),          # a repository appeared between root and the old one
+])
+def test_fsmonitor_memo_sees_each_input_change(tmp_path, monkeypatch, git_config_isolated, change, want):
+    _settle_at_once(monkeypatch)
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    assert safegit.fsmonitor_setting(root / "sub") == "true"
+    if change == "global_off":
+        _write(tmp_path / "global.gitconfig", "[core]\n\tfsmonitor = false\n")
+    elif change == "repo_program":
+        _plain(root, "config", "core.fsmonitor", "/repo/chosen/program")
+    elif change == "global_moved":
+        other = _write(tmp_path / "other.gitconfig", "[core]\n\tfsmonitor = /usr/bin/user-watchman-hook\n")
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(other))
+    elif change == "old_git":
+        monkeypatch.setattr(safegit, "_git_version", lambda exe: (2, 30))
+    else:
+        _plain(root / "sub", "init", "-q")
+        _plain(root / "sub", "config", "core.fsmonitor", "false")
+    assert safegit.fsmonitor_setting(root / "sub") == want
+
+
+def test_a_trusted_program_file_replaced_is_checked_again(tmp_path, monkeypatch, git_config_isolated):
+    _settle_at_once(monkeypatch)
+    hook = _write(tmp_path / "bin" / "hook", "one\n")
+    root = _repo_with(tmp_path, None, str(hook), monkeypatch)
+    assert safegit.fsmonitor_setting(root) == str(hook)
+    reads = _count_reads(monkeypatch)
+    assert safegit.fsmonitor_setting(root) == str(hook) and reads == []
+    os.replace(_write(tmp_path / "bin" / "hook.new", "two\n"), hook)  # another file at that path
+    assert safegit.fsmonitor_setting(root) == str(hook) and reads  # its place was checked again
+
+
+def test_fsmonitor_answers_that_failed_or_found_no_repo_are_not_kept(tmp_path, monkeypatch, git_config_isolated):
+    _settle_at_once(monkeypatch)
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    _write(tmp_path / "global.gitconfig", '[includeIf "gitdir:~/"]\n\tpath = x\n[core]\n\tfsmonitor = true\n')
+    assert safegit.fsmonitor_setting(root) == "false"
+    assert safegit.fsmonitor_setting(tmp_path / "not-a-repo") == "false"
+    assert safegit._FSMONITOR_MEMO == {}
 
 
 def test_git_bool_matches_git_parse_maybe_bool():

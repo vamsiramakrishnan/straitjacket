@@ -34,7 +34,10 @@ config are followed; an ``[includeIf]`` in any file read, or any include in the
 repository's config, gives ``false``. The system file read is
 ``GIT_CONFIG_SYSTEM`` or ``/etc/gitconfig`` only. Every file is read with
 :func:`_read_text` (regular files of at most 1 MiB), because the repository's
-files are read before ``run``'s timeout starts.
+files are read before ``run``'s timeout starts. The answer is memoized per
+process and re-checked by the identity of what it read
+(``_FSMONITOR_MEMO``), so only a process's first git call in a repository
+pays for reading the config.
 
 Known residual: clean/smudge filter drivers named by ``.gitattributes`` plus
 ``filter.<name>.*`` config still run on commands that touch file content
@@ -52,6 +55,7 @@ import re
 import shutil
 import stat
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -158,6 +162,29 @@ _GIT_TRUE = frozenset({"true", "yes", "on"})
 _GIT_FALSE = frozenset({"false", "no", "off", ""})
 _GIT_INT = re.compile(r"([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)([kKmMgG]?)")
 _INT_UNITS = {"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
+
+#: fsmonitor_setting's memo, so a process that runs git many times does not
+#: re-read and re-parse every config file on each call (about 0.15 to 0.3 ms
+#: a call, a tenth of a ``git rev-parse``). Keyed by the resolved root, the
+#: git that runs, the effective uid and every environment value that moves a
+#: trusted file. An entry holds the answer, a mark for every path the answer
+#: read or found absent (_mark), the git version it used, and the wall-clock
+#: time the computation started. It is used only while every mark is the same
+#: and every file's timestamps are older than that start by more than the
+#: filesystem's timestamp granularity: a same-size rewrite inside one
+#: timestamp tick keeps every field (git's racy-clean rule; the margins are
+#: rescue's: 2 s on whole-second timestamps, else 50 ms). An answer that
+#: failed (any _Unsure or error) or found no repository is not kept. Even a
+#: stale answer is one this function gives (off, git's own daemon, or a
+#: program from the user's trusted config, passed with ``-c`` and so over the
+#: repository's own value): it never names a program the repository chose.
+_FSMONITOR_MEMO: dict[tuple, tuple[str, tuple, tuple[int, int] | None, int]] = {}
+_FSMONITOR_MEMO_MAX = 64
+_SETTLE_COARSE_NS = 2_000_000_000
+_SETTLE_FINE_NS = 50_000_000
+#: A mark that never equals another: a path whose stat failed for a reason
+#: other than "not there" cannot be shown unchanged.
+_UNKNOWN = ("?",)
 _ESCAPES = {"n": "\n", "t": "\t", "b": "\b", "\\": "\\", '"': '"'}
 _WANTED = frozenset({"core.fsmonitor", "extensions.worktreeconfig"})
 #: Sections whose keys are read; ``include`` for ``include.path``.
@@ -175,7 +202,46 @@ def _is_devnull(st: os.stat_result) -> bool:
         return False
 
 
-def _read_text(path: str | os.PathLike[str]) -> str | None:
+def _mark_of(st: os.stat_result) -> tuple:
+    """What the memo compares for one path. A regular file: device, inode,
+    owner, size, mtime and ctime. Anything else (a directory such as the git
+    dir, ``/dev/null``): device, inode, owner and type, without timestamps,
+    because a directory's timestamps move whenever git renames a file in it
+    (the index, on most commands). Every answer that depends on a directory
+    depends on which directory it is and who owns it, not on what is in it
+    beyond the files marked on their own."""
+    if stat.S_ISREG(st.st_mode):
+        return ("f", st.st_dev, st.st_ino, st.st_uid, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return ("o", st.st_dev, st.st_ino, st.st_uid, stat.S_IFMT(st.st_mode))
+
+
+def _mark(path: str) -> tuple | None:
+    """The mark of ``path`` now (following symlinks, as every read here
+    does), None when it is not there, _UNKNOWN when that cannot be told."""
+    if path == os.devnull:
+        return ("null",)
+    try:
+        return _mark_of(os.stat(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, ValueError):
+        return _UNKNOWN
+
+
+def _settled(mark: tuple | None, started_ns: int) -> bool:
+    """Whether a file's mark can prove it unchanged since ``started_ns``: its
+    mtime and ctime are older than that by more than the timestamp
+    granularity. Marks without timestamps (absent paths, directories) always
+    can."""
+    if mark is None or mark[0] != "f":
+        return True
+    mtime, ctime = mark[5], mark[6]
+    coarse = mtime % 1_000_000_000 == 0 or ctime % 1_000_000_000 == 0
+    margin = _SETTLE_COARSE_NS if coarse else _SETTLE_FINE_NS
+    return max(mtime, ctime) + margin < started_ns
+
+
+def _read_text(path: str | os.PathLike[str], seen: list | None = None) -> str | None:
     """The text of a small regular file; None when it does not exist.
 
     Most files read here are the repository's (``.git``, ``commondir``, its
@@ -187,23 +253,35 @@ def _read_text(path: str | os.PathLike[str]) -> str | None:
     because opening a device can itself act, and again on the open
     descriptor (non-blocking, so a FIFO swapped in between cannot hang it).
     Anything else raises :class:`_Unsure`. Decoded as git reads it: a UTF-8
-    byte-order mark is skipped."""
+    byte-order mark is skipped.
+
+    With ``seen``, appends ``(path, mark)`` for the memo (_mark): the mark of
+    the descriptor read, taken before the read, or None when absent."""
     if os.fspath(path) == os.devnull:
+        if seen is not None:
+            seen.append((os.fspath(path), ("null",)))
         return ""
     try:
         st = os.stat(path)
         if not stat.S_ISREG(st.st_mode):
             if _is_devnull(st):
+                if seen is not None:
+                    seen.append((os.fspath(path), _mark_of(st)))
                 return ""
             raise _Unsure(f"not a regular file: {path}")
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
     except (FileNotFoundError, NotADirectoryError):
+        if seen is not None:
+            seen.append((os.fspath(path), None))
         return None
     except OSError as exc:
         raise _Unsure(str(exc)) from None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
             raise _Unsure(f"not a regular file: {path}")
+        if seen is not None:
+            seen.append((os.fspath(path), _mark_of(fst)))
         data = b""
         while len(data) <= _READ_CAP:
             chunk = os.read(fd, _READ_CAP + 1 - len(data))
@@ -305,6 +383,7 @@ def _include_target(including: str | os.PathLike[str], value: str) -> str:
 
 def _config_entries(
     path: str | os.PathLike[str], *, trusted: bool, repo_dirs: tuple[str, ...], depth: int = 0,
+    seen: list | None = None,
 ) -> list[tuple[str, str]]:
     """``(key, value)`` for ``core.fsmonitor`` and ``extensions.worktreeconfig``
     in one config file, in the order git applies them (a bare key is
@@ -317,12 +396,16 @@ def _config_entries(
     skipped: HOME or XDG_CONFIG_HOME pointing into the repository makes that
     file the repository's. Any ``[includeIf]`` section, any other include
     form, and any include in a repository file raise _Unsure: what it would
-    set is not known here."""
+    set is not known here. ``seen`` collects the memo's marks (_read_text)."""
     if depth > _MAX_INCLUDE_DEPTH:
         raise _Unsure("config includes nested too deep")
     if trusted and _inside(path, repo_dirs):
+        if seen is not None:
+            # Skipped for where it really is: a different file there (HOME
+            # moved out of the repository) must be read on the next call.
+            seen.append((os.fspath(path), _mark(os.fspath(path))))
         return []
-    text = _read_text(path)
+    text = _read_text(path, seen)
     if text is None:
         return []
     out: list[tuple[str, str]] = []
@@ -334,7 +417,7 @@ def _config_entries(
             if value is None:
                 raise _Unsure("include.path without a value")
             target = _include_target(path, value)
-            out.extend(_config_entries(target, trusted=True, repo_dirs=repo_dirs, depth=depth + 1))
+            out.extend(_config_entries(target, trusted=True, repo_dirs=repo_dirs, depth=depth + 1, seen=seen))
         elif key in _WANTED:
             out.append((key, "true" if value is None else value))
 
@@ -394,33 +477,40 @@ def _config_entries(
     return out
 
 
-def _git_dirs(root: Path) -> tuple[Path, Path, Path] | None:
+def _git_dirs(root: Path, seen: list | None = None) -> tuple[Path, Path, Path] | None:
     """``(worktree, git_dir, common_dir)`` for the repository containing
     ``root``, found by walking up to a ``.git`` directory or ``gitdir:`` file;
     None outside one. On POSIX a ``.git``, git dir or common dir not owned by
     this user raises _Unsure, as git refuses such a repository ("dubious
-    ownership") by default."""
+    ownership") by default. ``seen`` collects the memo's marks: each ``.git``
+    passed on the way up as absent, then the three directories and the files
+    read."""
     for here in (root, *root.parents):
         dot = here / ".git"
         if dot.is_dir():
             git_dir = dot
         elif dot.is_file():
-            line = (_read_text(dot) or "").strip()
+            line = (_read_text(dot, seen) or "").strip()
             if not line.startswith("gitdir:"):
                 raise _Unsure("not a gitdir file")
             git_dir = Path(line[len("gitdir:"):].strip())
             if not git_dir.is_absolute():
                 git_dir = here / git_dir
         else:
+            if seen is not None:
+                seen.append((os.fspath(dot), _mark(os.fspath(dot))))
             continue
         common = git_dir
-        ref = (_read_text(git_dir / "commondir") or "").strip()
+        ref = (_read_text(git_dir / "commondir", seen) or "").strip()
         if ref:
             common = Path(ref) if Path(ref).is_absolute() else git_dir / ref
+        stats = [(p, os.stat(p)) for p in (dot, git_dir, common)]
         if hasattr(os, "geteuid"):
             uid = os.geteuid()
-            if any(os.stat(p).st_uid != uid for p in (dot, git_dir, common)):
+            if any(st.st_uid != uid for _p, st in stats):
                 raise _Unsure("repository owned by another user")
+        if seen is not None:
+            seen.extend((os.fspath(p), _mark_of(st)) for p, st in stats)
         return here, git_dir, common
     return None
 
@@ -501,36 +591,76 @@ def fsmonitor_setting(root: str | os.PathLike[str] | None, exe: str | None = Non
     read, any include in the repository's config, a file that is not a
     regular file of at most 1 MiB (an absent file and ``os.devnull`` read as
     empty), a line with more than ``_MAX_LINE_HEADERS`` section headers, and
-    any error. Never raises."""
+    any error. Never raises.
+
+    The answer is memoized (``_FSMONITOR_MEMO``): a later call for the same
+    root, git, user and environment re-checks the mark of every path the
+    answer read instead of reading them again."""
     if root is None:
         return "false"
     try:
-        found = _git_dirs(Path(os.fspath(root)).resolve())
-        if found is None:
-            return "false"
-        _worktree, git_dir, common = found
-        repo_dirs = tuple(_real(p) for p in found)
-        local = _config_entries(common / "config", trusted=False, repo_dirs=repo_dirs)
-        worktree_config = [v for k, v in local if k == "extensions.worktreeconfig"]
-        if worktree_config and _git_bool(worktree_config[-1]):
-            local += _config_entries(git_dir / "config.worktree", trusted=False, repo_dirs=repo_dirs)
-        values = [v for k, v in local if k == "core.fsmonitor"]
-        from_repo = bool(values)
-        if not from_repo:
-            values = [
-                v for f in _trusted_config_files()
-                for k, v in _config_entries(f, trusted=True, repo_dirs=repo_dirs) if k == "core.fsmonitor"
-            ]
-        if not values:
-            return "false"
-        flag = _git_bool(values[-1])
-        if flag:
-            return "true" if _git_version(exe or git_exe()) >= _FSMONITOR_BUILTIN else "false"
-        if flag is False or from_repo:
-            return "false"
-        return _trusted_program(values[-1], repo_dirs)
+        exe = exe or git_exe()
+        resolved = Path(os.fspath(root)).resolve()
+        key = (
+            os.fspath(resolved), exe, os.geteuid() if hasattr(os, "geteuid") else None,
+            os.environ.get("GIT_CONFIG_SYSTEM"), os.environ.get("GIT_CONFIG_GLOBAL"),
+            os.environ.get("XDG_CONFIG_HOME"), os.path.expanduser("~"),
+        )
+        hit = _FSMONITOR_MEMO.get(key)
+        if hit is not None:
+            answer, marks, version, started = hit
+            if (all(_mark(path) == mark and _settled(mark, started) for path, mark in marks)
+                    and (version is None or _git_version(exe) == version)):
+                return answer
+        started = time.time_ns()
+        seen: list = []
+        answer, version = _fsmonitor_answer(resolved, exe, seen)
     except Exception:
         return "false"
+    if answer is not None:
+        if len(_FSMONITOR_MEMO) >= _FSMONITOR_MEMO_MAX:
+            _FSMONITOR_MEMO.clear()
+        _FSMONITOR_MEMO[key] = (answer, tuple(dict.fromkeys(seen)), version, started)
+        return answer
+    return "false"
+
+
+def _fsmonitor_answer(
+    root: Path, exe: str | None, seen: list,
+) -> tuple[str | None, tuple[int, int] | None]:
+    """fsmonitor_setting's work: ``(answer, git version it used)``, with
+    ``seen`` filled with the marks of every path read. The answer is None
+    when it must not be memoized (no repository found); errors raise."""
+    found = _git_dirs(root, seen)
+    if found is None:
+        return None, None
+    _worktree, git_dir, common = found
+    repo_dirs = tuple(_real(p) for p in found)
+    local = _config_entries(common / "config", trusted=False, repo_dirs=repo_dirs, seen=seen)
+    worktree_config = [v for k, v in local if k == "extensions.worktreeconfig"]
+    if worktree_config and _git_bool(worktree_config[-1]):
+        local += _config_entries(git_dir / "config.worktree", trusted=False, repo_dirs=repo_dirs, seen=seen)
+    values = [v for k, v in local if k == "core.fsmonitor"]
+    from_repo = bool(values)
+    if not from_repo:
+        values = [
+            v for f in _trusted_config_files()
+            for k, v in _config_entries(f, trusted=True, repo_dirs=repo_dirs, seen=seen) if k == "core.fsmonitor"
+        ]
+    if not values:
+        return "false", None
+    flag = _git_bool(values[-1])
+    if flag:
+        version = _git_version(exe)
+        return ("true" if version >= _FSMONITOR_BUILTIN else "false"), version
+    if flag is False or from_repo:
+        return "false", None
+    program = _trusted_program(values[-1], repo_dirs)
+    if program != "false":
+        # Kept for where it really is: a symlink retargeted (into the
+        # repository, say) gives another mark, and the next call checks again.
+        seen.append((program, _mark(program)))
+    return program, None
 
 
 def _subcommand_index(args: tuple[str, ...]) -> int | None:
