@@ -6,6 +6,8 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+- **Release-delta runners** (`evals/release_delta/`): nine model-free runners that compare two source trees on the same inputs, with a receipt for v1.2.2 → v1.3.0 (`evals/release-delta-1.3.0-2026-12-06.md`). No change to `src/`.
+
 ## [1.3.0] - 2026-12-05
 
 - **Lessons from Microsoft FreeHand and Vercel fx.** Ideas were borrowed, not code. Design review: `docs/LEARNING-FROM-FREEHAND-AND-FX.md`.
