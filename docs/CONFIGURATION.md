@@ -652,9 +652,11 @@ When running multiple branches or agents in parallel across linked Git worktrees
   that is the same point in the session as on a 200K one, so a session is
   trimmed from about 140K prompt tokens rather than 700K. Set a positive token
   count to move the cap, or `window` to trim against the full context window.
-  Read by the proxy (`ctx wrap`) and, for telemetry without `budget_pct`, by
-  the hook. Warnings about the window itself (the status line's mark, the
-  checkpoint hint) still use the real `window_pct`.
+  Read by the proxy (`ctx wrap`), which writes `budget_pct`, and, for a
+  `window.json` without `budget_pct`, by every process that reads it: the
+  hook, `ctx run`, `ctx get`, the resolver, digest engagement, `ctx ladders`,
+  `ctx doctor` and `ctx stats`. Warnings about the window itself (the status
+  line's mark, the checkpoint hint) still use the real `window_pct`.
 
 ## Verifying your configuration
 

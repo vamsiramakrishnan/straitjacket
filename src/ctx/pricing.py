@@ -37,8 +37,8 @@ Aggregate usage (session totals, host result envelopes, status-line payloads)
 carries no per-request prompt size. With a request count,
 :meth:`Price.cost_usd_aggregate` estimates the long-card share by assuming the
 prompts grew evenly up to about the cached prompt size (the cache-write
-total, since a cached session writes each prompt token about once), or from
-about zero to twice the mean when the usage has no cache tokens, and its
+total, since a cached session writes each prompt token about once), or in
+even steps from about zero when the usage has no cache tokens, and its
 caveat bounds the error; without one, it and :func:`cost_usd` use the base
 rates, and :meth:`Price.long_context_caveat` says the figure may be low and by
 how much at most. Two sites show these caveats by name: the usage summary's
@@ -184,11 +184,21 @@ class Price:
         system prompt. A session that read from the cache but wrote none reads
         as flat, every prompt at the mean. Usage with no cache tokens at all
         (caching off, or a host that does not report it) says nothing about
-        the largest prompt, so its prompts are assumed to have grown from
-        about zero to twice the mean. A cache rewritten whole after an expiry
-        inflates the cache-write total, and the estimate then reads high: by
-        up to about 4x on a session that never passed the threshold. The
-        caveat says so and bounds the error: each
+        the largest prompt, so its prompts are assumed to have grown in even
+        steps from about zero (one request is its own prompt, exactly).
+
+        Where it is off, measured on synthetic Claude Code sessions against
+        Haiku 5.5's 5x card: a cached session whose prompt grows evenly across
+        the threshold lands within 15% of the per-request sum from about 30
+        requests, 0.7x to 1.4x at 10, and 0.5x to 1.6x at 5. One that jumps
+        across it (many small prompts, then a few large ones) can read as low
+        as about 0.4x. A cached session that never passes the threshold is
+        exact unless its largest prompt is within about one request's
+        uncached input of it (up to about 1.3x high there), or its cache was
+        rewritten whole after an expiry, which inflates the cache-write total
+        (up to about 4x high). Without cache tokens nothing anchors the
+        largest prompt: such sessions read from about 0.3x to about 4x.
+        The caveat bounds every case: each
         token costs between its base and long rate either way, so the exact
         figure is within the rate ratio of the estimate, in either direction.
         With ``requests`` unknown (0) the base card is used and the caveat
@@ -217,7 +227,9 @@ class Price:
         if cache_write_tokens > 0 or cache_read_tokens > 0:
             top = min(2 * mean, max(mean, cache_write_tokens + input_tokens / requests))
         else:
-            top = 2 * mean
+            # n prompts in even steps from about zero: the smallest is top / n,
+            # so one request is its own prompt (exact) and many approach 2x.
+            top = 2 * mean * requests / (requests + 1)
         start = 2 * mean - top  # the smallest prompt, so the mean stays put
         # Prompts p spread evenly over [start, top]. With T the threshold, the
         # share of REQUESTS above T is (top - T) / (top - start), and the share
@@ -262,8 +274,8 @@ class Price:
         # attempts a usage summary folds together.
         return cost, (
             f"{self.match}: long-context rate card estimated for aggregate usage, "
-            f"assuming prompts grew evenly up to about the cached prompt size (to "
-            f"twice the mean without cache tokens): the exact figure can be up to "
+            f"assuming prompts grew evenly up to about the cached prompt size (from "
+            f"about zero without cache tokens): the exact figure can be up to "
             f"{self.long_context_ratio():g}x higher or lower "
             f"(per-request figures, ctx stats --session, are exact)"
         )
@@ -336,10 +348,14 @@ def _long_context_from_row(row: dict[str, Any]) -> LongContext | None:
 
 def _usable_price(row: dict[str, Any]) -> Price | None:
     """The row as a :class:`Price`, or None when its base rates are not
-    prices (``"TBD"``, ``null``, an int too large for a float, a negative or
-    non-finite number). Such a row is skipped, never raised on: a typo in a
+    prices (a missing rate, ``"TBD"``, ``null``, an int too large for a
+    float, a negative or non-finite number). Such a row is skipped, never raised on: a typo in a
     repo's ``.ctx-prices.json`` must not fail ``ctx stats --session`` or
     silently drop the session-end scorecard."""
+    if any(key not in row for key in ("in", "out", "cache_write", "cache_read")):
+        # A missing rate read as $0 and counted as priced: a repo row with
+        # only in and out billed every cache token at nothing.
+        return None
     try:
         price = _price_from_row(row)
     except (TypeError, ValueError, OverflowError):

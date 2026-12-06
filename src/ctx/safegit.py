@@ -150,8 +150,10 @@ _MAX_LINE_HEADERS = 100
 #: The start of a value up to its first escape, quote or comment character.
 _PLAIN_VALUE = re.compile(r'[^\\"#;]*')
 #: Characters git versions read differently inside an unquoted value (2.43:
-#: as a space; 2.56: as written) or that no program or include path needs.
-_CONTROL = frozenset(chr(c) for c in range(0x20)) | {"\x7f"}
+#: as a space; 2.56: as written) or that no program or include path needs,
+#: and U+FFFD: a byte that is not UTF-8 is read as it (_read_text), so the
+#: path passed on would not be the one configured.
+_CONTROL = frozenset(chr(c) for c in range(0x20)) | {"\x7f", "\ufffd"}
 _GIT_TRUE = frozenset({"true", "yes", "on"})
 _GIT_FALSE = frozenset({"false", "no", "off", ""})
 _GIT_INT = re.compile(r"([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)([kKmMgG]?)")
@@ -220,14 +222,16 @@ def _read_text(path: str | os.PathLike[str]) -> str | None:
 def _git_bool(value: str) -> bool | None:
     """git's ``git_parse_maybe_bool``: ``true``/``yes``/``on`` and
     ``false``/``no``/``off``/empty in any case, or an integer that fits git's
-    int (decimal, octal or hex, optional k/m/g unit), true when non-zero.
-    None for anything else, which git reads as a program."""
+    int (decimal, octal or hex, optional k/m/g unit, leading whitespace
+    skipped as strtoimax skips it), true when non-zero. None for anything
+    else, which git reads as a program."""
     low = value.lower()
     if low in _GIT_TRUE:
         return True
     if low in _GIT_FALSE:
         return False
-    m = _GIT_INT.fullmatch(value)
+    # strtoimax skips leading C whitespace: git reads " 1" as true.
+    m = _GIT_INT.fullmatch(value.lstrip(" \t\n\v\f\r"))
     if m is None:
         return None
     _sign, digits, unit = m.groups()  # the sign cannot make a number zero
@@ -290,7 +294,7 @@ def _include_target(including: str | os.PathLike[str], value: str) -> str:
     if value.startswith("%(prefix)/"):
         raise _Unsure("include relative to git's install prefix")
     if _CONTROL.intersection(value):
-        raise _Unsure("include path with a tab or control character")  # git versions disagree
+        raise _Unsure("include path with a tab, control character or non-UTF-8 byte")
     target = os.path.expanduser(value)
     if target.startswith("~"):
         raise _Unsure("include path names an unknown user")
@@ -334,7 +338,9 @@ def _config_entries(
         elif key in _WANTED:
             out.append((key, "true" if value is None else value))
 
-    for raw in text.split("\n"):
+    # git's reader folds CRLF to LF and keeps a lone CR; without the fold a
+    # continuation line ending in backslash-CRLF read as a bad escape.
+    for raw in text.replace("\r\n", "\n").split("\n"):
         if pending is not None:
             key, buf, quoted = pending
             quoted, more = _scan_value(raw, buf, quoted)
@@ -464,7 +470,9 @@ def _trusted_program(value: str, repo_dirs: tuple[str, ...]) -> str:
     expansion, with no shell character and whose real path is outside the
     repository is kept, expanded. A control character (a tab or carriage
     return between words reads as a space in git 2.43 and as itself in 2.56)
-    is refused too, so the program never depends on the git version."""
+    is refused too, so the program never depends on the git version, and so
+    is a byte that is not UTF-8 (read as U+FFFD, it would name another
+    path)."""
     prog = os.path.expanduser(value)
     if (not os.path.isabs(prog) or _SHELL_META.intersection(prog) or _CONTROL.intersection(prog)
             or _inside(prog, repo_dirs)):

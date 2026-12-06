@@ -619,6 +619,21 @@ def test_git_bool_matches_git_parse_maybe_bool():
         assert safegit._git_bool(value) is want, value
 
 
+@pytest.mark.parametrize("raw", [b'" 1"', b'"\\t0"', b'"\\n1"', b'"\x0c1"', b'"\x0b1"', b'"\r1"', b'" true"', b'"1 "'])
+def test_git_bool_skips_whitespace_before_an_int_as_git_does(tmp_path, raw):
+    # git parses an int with strtoimax, which skips leading whitespace: a
+    # repository's worktreeConfig = " 1" is true to git, and its
+    # config.worktree is read. Text booleans and trailing blanks are not
+    # skipped. git is the oracle.
+    cfg = tmp_path / "c.gitconfig"
+    cfg.write_bytes(b"[core]\n\tfsmonitor = " + raw + b"\n")
+    git = subprocess.run(["git", "config", "--file", str(cfg), "--type=bool", "core.fsmonitor"],
+                         capture_output=True, text=True, check=False)
+    (value,) = [v for k, v in safegit._config_entries(cfg, trusted=True, repo_dirs=()) if k == "core.fsmonitor"]
+    want = {"true": True, "false": False}.get(git.stdout.strip()) if git.returncode == 0 else None
+    assert safegit._git_bool(value) is want, (raw, git)
+
+
 # Off is the empty value, and git's daemon needs 2.36
 def test_empty_fsmonitor_value_turns_a_repo_hook_off_on_the_installed_git(tmp_path, git_config_isolated):
     root, s = _hostile_repo(tmp_path)
@@ -964,6 +979,8 @@ def test_config_value_syntax_is_read_as_git_reads_it(tmp_path, monkeypatch, git_
     ('[branch "b"] merge = refs/heads/b\n[core] fsmonitor = on\n', ["on"]),
     ('[alias]\n\tx = "unterminated\n[core]\n\tfsmonitor = true\n', None),
     ("[alias]\n\tx = bad \\q escape\n[core]\n\tfsmonitor = true\n", None),
+    # CRLF folds to LF, as git's reader folds it, before a continuation is seen
+    ("[core]\r\n\tfsmonitor = tr\\\r\nu\\\r\ne\r\n", ["true"]),
 ])
 def test_config_values_read_as_git_reads_them(tmp_path, monkeypatch, git_config_isolated, text, want):
     root = _repo_with(tmp_path, None, None, monkeypatch)
@@ -983,7 +1000,8 @@ def test_config_values_read_as_git_reads_them(tmp_path, monkeypatch, git_config_
 
 
 @pytest.mark.parametrize("value", [
-    "/opt/hooks/inner\ttab", "/opt/hooks/inner\rcr", '"/opt/hooks/quoted\rcr"', "/opt/hooks/\x01ctl",
+    b"/opt/hooks/inner\ttab", b"/opt/hooks/inner\rcr", b'"/opt/hooks/quoted\rcr"', b"/opt/hooks/\x01ctl",
+    b"/opt/hooks\xff/watchman",  # not UTF-8: read as U+FFFD, it would name another path
 ])
 def test_a_program_with_a_tab_or_control_character_is_off_on_every_git(tmp_path, monkeypatch,
                                                                        git_config_isolated, value):
@@ -993,21 +1011,22 @@ def test_a_program_with_a_tab_or_control_character_is_off_on_every_git(tmp_path,
     # without the character is kept, so the check is not off for every value.
     root = _repo_with(tmp_path, None, None, monkeypatch)
     gcfg = tmp_path / "global.gitconfig"
-    gcfg.write_bytes(f"[core]\n\tfsmonitor = {value}\n".encode())
+    gcfg.write_bytes(b"[core]\n\tfsmonitor = " + value + b"\n")
     assert safegit.fsmonitor_setting(root) == "false"
     gcfg.write_bytes(b"[core]\n\tfsmonitor = /opt/hooks/plain\n")
     if sys.platform != "win32":
         assert safegit.fsmonitor_setting(root) == "/opt/hooks/plain"
 
 
-@pytest.mark.parametrize("sep", ["\t", "\r"])
+@pytest.mark.parametrize("sep", [b"\t", b"\r", b"\xff"])
 def test_an_include_path_with_a_tab_or_carriage_return_is_off_on_every_git(tmp_path, monkeypatch,
                                                                           git_config_isolated, sep):
-    # Which file git includes would depend on its version (see above), so
-    # the setting is unknown: off.
+    # Which file git includes would depend on its version (see above), or,
+    # for a byte that is not UTF-8, would not be the file named: the setting
+    # is unknown, so off.
     root = _repo_with(tmp_path, None, None, monkeypatch)
     gcfg = tmp_path / "global.gitconfig"
-    gcfg.write_bytes(f"[include]\n\tpath = on{sep}x.gitconfig\n[core]\n\tfsmonitor = true\n".encode())
+    gcfg.write_bytes(b"[include]\n\tpath = on" + sep + b"x.gitconfig\n[core]\n\tfsmonitor = true\n")
     assert safegit.fsmonitor_setting(root) == "false"
     gcfg.write_bytes(b"[core]\n\tfsmonitor = true\n")
     assert safegit.fsmonitor_setting(root) == "true"
