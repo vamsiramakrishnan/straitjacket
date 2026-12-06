@@ -682,3 +682,9 @@ Each configured stdio MCP server entry (for example in `.mcp.json`, `.codex/conf
 - `"allowlist"`: restricts inherited ambient variables to essential runtime/locale/TLS/proxy variables (`PATH`, `HOME`, `USER`, `LANG`, `TZ`, `TMPDIR`, `XDG_*`, `SSL_CERT_*`, `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`/`ALL_PROXY`, etc.) plus variables explicitly declared in the server's `env` block (expanded before filtering).
 
 Any unrecognized `env_mode` value raises `ValueError` at spawn time rather than inheriting secrets silently. A future release plans to change the default from `"inherit"` to `"allowlist"`; see [CAPABILITY-SURFACE.md](CAPABILITY-SURFACE.md#backend-mcp-environment-inheritance-env_mode).
+
+## Hardened git and `CTX_GIT_TRUST_LOCAL_CONFIG`
+
+Sidecar git calls (`src/ctx/safegit.py`) run with `core.fsmonitor`, `core.hooksPath`, `core.pager`, `log.showSignature`, `diff.external`, `diff.*.textconv`, config-defined hooks (`hook.<event>.enabled`), and promisor transports disabled, and drop inherited repo-steering `GIT_*` variables while keeping system and global git config trusted.
+
+Before content-touching, merge, or network git subcommands (`status`, `diff`, `add`, `checkout`, `stash`, `worktree`, `reset`, `apply`, `blame`, `merge`, `fetch`, etc.), `safegit` also inspects repository-local config (`git config --local --list -z --show-origin`, plus `config.worktree` when `extensions.worktreeConfig` is enabled) and refuses if a key the subcommand can execute is set (`filter.<name>.clean`/`.smudge`/`.process` — including `filter.lfs.*` written by `git lfs install --local` — `merge.<name>.driver`, or `core.sshCommand`). System and global config remain trusted. Set `CTX_GIT_TRUST_LOCAL_CONFIG=1` (`1`, `true`, `yes`, or `on`) only for trusted repositories that require local filter, merge, or SSH drivers.

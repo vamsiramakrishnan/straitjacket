@@ -65,6 +65,7 @@ No behavioural signal may weaken anything here.
 | `textutil.py` | Deterministic text: token estimation, ANSI/control stripping, **secret redaction**, bounded emission (SPEC §8, §16). |
 | `surface.py`, `surface_profiles.py`, `surface_gateway.py`, `surface_reconcile.py` | The input side: `ctx surface` capability-context audit, minimal-surface compilation, the progressive-disclosure MCP gateway, and shadow reconciliation. |
 | `surface_launch.py` | The launch-time surface plan `ctx wrap claude --surface` applies through ephemeral channels, and its `ctx.surface.wrap/v1` receipt. |
+| `safegit.py` | Hardened git runner: disables hooks/fsmonitor/pager/textconv/ext-diff/signature-verifiers/promisor-transports, scrubs repo-steering `GIT_*` env vars, and refuses repository-local executable config keys (`filter.*`, `merge.*.driver`, `core.sshCommand`, including `config.worktree`) before matching verbs unless `CTX_GIT_TRUST_LOCAL_CONFIG=1` is set. |
 | `prune.py` | `ctx prune` / `ctx setup --prune`: the audit's recommended disclosure levels applied as a decision at setup time (kernel and L0/L1 stay, L2+ deferred), compiled into each host's minimal config through `surface_profiles`, with a receipt of tokens per turn before and after. Never deletes. |
 
 ## Execution — running and capturing work
