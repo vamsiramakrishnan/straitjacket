@@ -25,7 +25,7 @@ apt-get install ripgrep universal-ctags
 
 ## Where the code lives
 
-`src/ctx/` is a flat package of ~60 modules organized into six planes
+`src/ctx/` is organized into six planes
 (Safety, Execution, Derivation, Evidence, Delivery, Behaviour).
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) is the map — start there with its
 "which file do I touch for X" table, then read the plane your change lands in.
