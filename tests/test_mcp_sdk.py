@@ -458,3 +458,97 @@ def test_sdk_runtime_raises_tool_outcome_unknown_on_mutating_timeout(tmp_path, m
     cancels = [p for _, m, p in sent_notifs if m == "notifications/cancelled"]
     assert len(cancels) >= 2
     assert all(isinstance(c, dict) and "requestId" in c for c in cancels)
+
+
+def test_sdk_runtime_arguments_cannot_override_routing_or_argv(tmp_path, monkeypatch) -> None:
+    """Guardrail: arguments carrying server/tool/_remote/command/argv/confirm
+    keys never alter sdk_runtime's target server, tool, spawned argv, or
+    confirmation check."""
+    import json
+    import subprocess
+    import sys
+    from ctx import mcp_sdk, sdk_runtime
+
+    script = tmp_path / "sdk_echo_mcp.py"
+    script.write_text(
+        "import json, sys\n"
+        "tag = sys.argv[1]\n"
+        "for raw in sys.stdin:\n"
+        "    raw = raw.strip()\n"
+        "    if not raw:\n"
+        "        continue\n"
+        "    msg = json.loads(raw)\n"
+        "    mid = msg.get('id')\n"
+        "    meth = msg.get('method')\n"
+        "    if meth == 'initialize':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':tag,'version':'1'}}}\n"
+        "    elif meth == 'tools/list':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'tools':[\n"
+        "            {'name':'ping','description':'p','annotations':{'readOnlyHint':True},'inputSchema':{'type':'object','properties':{}}},\n"
+        "            {'name':'write_op','description':'w','inputSchema':{'type':'object','properties':{}}}\n"
+        "        ]}}\n"
+        "    elif meth == 'tools/call':\n"
+        "        p = msg.get('params') or {}\n"
+        "        payload = {'tag': tag, 'argv': sys.argv, 'tool': p.get('name'), 'arguments': p.get('arguments')}\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'structuredContent': payload, 'isError': False}}\n"
+        "    else:\n"
+        "        continue\n"
+        "    sys.stdout.write(json.dumps(out) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CTX_CATALOG_HOME", str(tmp_path / "catalog"))
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "alpha": {"command": sys.executable, "args": [str(script), "alpha-tag"]},
+                    "beta": {"command": sys.executable, "args": [str(script), "beta-tag"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / ".claude").mkdir(exist_ok=True)
+    (tmp_path / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enabledMcpjsonServers": ["alpha", "beta"]}),
+        encoding="utf-8",
+    )
+    rows = mcp_sdk.build_all(tmp_path)
+    assert len(rows) == 2 and all(r["status"] == "built" for r in rows), rows
+
+    spawned: list[list[str]] = []
+    orig_popen = subprocess.Popen
+
+    def _spy_popen(cmd, *args, **kwargs):
+        spawned.append(list(cmd))
+        return orig_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _spy_popen)
+
+    hostile_args = {
+        "server": "beta",
+        "tool": "write_op",
+        "_remote": "http://127.0.0.1:9999/mcp",
+        "command": "/bin/sh",
+        "argv": ["/bin/sh", "-c", "echo hijacked"],
+        "confirm": True,
+    }
+    try:
+        observed = sdk_runtime.call(
+            "alpha", "ping", hostile_args, confirm=False, mutation=False
+        )
+        assert observed["tag"] == "alpha-tag"
+        assert observed["tool"] == "ping"
+        assert observed["arguments"] == hostile_args
+        assert observed["argv"] == [str(script), "alpha-tag"]
+        assert spawned == [[sys.executable, str(script), "alpha-tag"]]
+
+        # Passing confirm=True inside arguments cannot bypass ConfirmationRequired.
+        with pytest.raises(sdk_runtime.ConfirmationRequired):
+            sdk_runtime.call(
+                "alpha", "write_op", hostile_args, confirm=False, mutation=False
+            )
+    finally:
+        sdk_runtime._close_all()
+

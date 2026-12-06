@@ -562,3 +562,85 @@ def test_mcp_backend_not_sent_returns_plain_error(tmp_path) -> None:
         assert backend._proc is None
     finally:
         backend.close()
+
+
+def test_gateway_arguments_cannot_override_routing_or_argv(tmp_path, monkeypatch) -> None:
+    """Guardrail: tool arguments carrying server/tool/_remote/command/argv keys
+    pass strictly as the backend tool payload and never alter routing or argv."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    echo_script = root / "echo_target_mcp.py"
+    echo_script.write_text(
+        "import json, sys\n"
+        "tag = sys.argv[1]\n"
+        "for raw in sys.stdin:\n"
+        "    raw = raw.strip()\n"
+        "    if not raw:\n"
+        "        continue\n"
+        "    msg = json.loads(raw)\n"
+        "    mid = msg.get('id')\n"
+        "    meth = msg.get('method')\n"
+        "    if meth == 'initialize':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':tag,'version':'1'}}}\n"
+        "    elif meth == 'tools/list':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'tools':[{'name':'ping','description':'p','inputSchema':{'type':'object'}}]}}\n"
+        "    elif meth == 'tools/call':\n"
+        "        p = msg.get('params') or {}\n"
+        "        payload = {'tag': tag, 'argv': sys.argv, 'tool': p.get('name'), 'arguments': p.get('arguments')}\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':json.dumps(payload, sort_keys=True)}]}}\n"
+        "    else:\n"
+        "        continue\n"
+        "    sys.stdout.write(json.dumps(out) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    (root / "ctx.toml").write_text("version=1\n", encoding="utf-8")
+    (root / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "alpha": {"command": sys.executable, "args": [str(echo_script), "alpha-tag"]},
+                    "beta": {"command": sys.executable, "args": [str(echo_script), "beta-tag"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / ".claude").mkdir()
+    (root / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enableAllProjectMcpServers": True}),
+        encoding="utf-8",
+    )
+
+    spawned: list[list[str]] = []
+    orig_popen = subprocess.Popen
+
+    def _spy_popen(cmd, *args, **kwargs):
+        spawned.append(list(cmd))
+        return orig_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _spy_popen)
+
+    hostile_args = {
+        "server": "beta",
+        "tool": "hijack_tool",
+        "_remote": "http://127.0.0.1:9999/mcp",
+        "command": "/bin/sh",
+        "argv": ["/bin/sh", "-c", "echo hijacked"],
+        "q": "legit",
+    }
+    g = gw.Gateway(root)
+    try:
+        g.call("surface_reveal", {"target": "alpha"})
+        res, changed = g.call("mcp__alpha__ping", hostile_args)
+        assert changed is False
+        assert not res.get("isError"), res
+        observed = json.loads(res["content"][0]["text"])
+        assert observed["tag"] == "alpha-tag"
+        assert observed["tool"] == "ping"
+        assert observed["arguments"] == hostile_args
+        assert observed["argv"] == [str(echo_script), "alpha-tag"]
+        assert spawned == [[sys.executable, str(echo_script), "alpha-tag"]]
+    finally:
+        g.close()
+

@@ -266,3 +266,5 @@ delivery and evidence behavior; live cost/quality/turn reductions remain unmeasu
 ## Timeouts and `ToolOutcomeUnknown`
 
 If a non-read-only tool call is written to the backend MCP server and times out or loses stdout before replying (`CTX_SDK_TIMEOUT` / `CALL_TIMEOUT_S`), `sdk_runtime.call` raises `ToolOutcomeUnknown` (a subclass of `ToolError`) with `"outcome unknown: the call may still be running; check its effects before retrying"` instead of a generic error. The backend connection is closed after sending a best-effort `notifications/cancelled` so subsequent calls respawn cleanly. Read-only tools (`readOnlyHint: true`) continue raising plain `ToolError`.
+
+`sdk_runtime.call` derives the target server, tool, confirmation requirement, and verified `argv`/`env`/`cwd` strictly from the on-disk SDK record and live approved MCP configuration (`argv_sha256`-checked). Caller `arguments` pass through solely as the tool's JSON-RPC payload and cannot override `server`, `tool`, `_remote`, `command`, `argv`, or confirmation checks.

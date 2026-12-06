@@ -241,3 +241,7 @@ When `MCPBackend` transmits a `tools/call` request over stdio (`sent_no_response
 - Non-read-only or unannotated tools return `isError: true` with `"outcome unknown: the call may still be running; check its effects before retrying"` and `_meta.outcomeUnknown = true` rather than treating the timeout as a clean failure.
 
 Failures before the request is flushed (`not_sent`) close the connection and return a plain `request not sent` error.
+
+## Routing authority
+
+`Gateway.call` resolves the target server and tool strictly from the validated `mcp__<server>__<tool>` name against approved live/snapshot backend specs. The `arguments` object is forwarded exclusively as the backend tool's JSON-RPC `params.arguments` payload; keys such as `server`, `tool`, `_remote`, `command`, or `argv` inside `arguments` cannot redirect routing or alter spawned `argv`.
