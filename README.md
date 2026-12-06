@@ -248,4 +248,6 @@ The [evaluation guide](evals/README.md) shows how to check delivery without a mo
 
 ## Related projects
 
-- [branchyard](https://github.com/vamsiramakrishnan/branchyard). Run coding agents on isolated branches and review their changes.
+- [branchyard](https://github.com/vamsiramakrishnan/branchyard). Run coding agents on isolated branches, route turns through AIPlex, and review their changes (exports `sj_run` correlation tags when `ctx` is active).
+- [aiplex](https://github.com/vamsiramakrishnan/aiplex). Multi-tenant team access points, budgets, WIF/STS credentials, shared skills and agents, and prompt-cache/workflow telemetry (`aiplex usage summary --by tag:sj_run`).
+- [anvil](https://github.com/vamsiramakrishnan/anvil). Capability-scoped connector gateway, encrypted credential vault, and lean tool/skill packages for Branchyard and AIPlex.
