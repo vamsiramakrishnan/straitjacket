@@ -188,3 +188,52 @@ def test_a_number_too_large_for_a_float_fails_open(tmp_path, doc):
     d = hook.classify({"tool_name": "Read", "tool_input": {"file_path": str(big)},
                        "workspacePaths": [ws], "session_id": "s-huge"})
     assert d["decision"] == "deny" and "budgets tightened" not in d["reason"]
+
+
+def test_a_huge_window_number_in_a_gateway_file_is_ignored_by_stats_and_statusline(tmp_path, monkeypatch, capsys):
+    """CONFIGURATION.md says such numbers fail open; the gateway readers of
+    `ctx stats --session` and the status line must keep that promise."""
+    from ctx import statusline
+    from ctx.cli import main
+
+    gateway = tmp_path / "gateway.json"
+    gateway.write_text(json.dumps({"model": "claude-opus-5-5", "window_pct": _HUGE,
+                                   "context_tokens": _HUGE, "context_limit": _HUGE}), encoding="utf-8")
+    monkeypatch.setenv("CTX_WINDOW_FILE", str(gateway))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    assert main(["--workspace", str(ws), "stats", "--session"]) == 0
+    out = capsys.readouterr().out
+    assert "model: claude-opus-5-5" in out and "window:" not in out and "context tokens" not in out
+    line = statusline.render("claude-code", {"model": {"id": "claude-opus-5-5"}}, str(ws))
+    assert "claude-opus-5-5" in line
+
+
+def test_doctor_window_row_ignores_a_huge_window_number(tmp_path, monkeypatch):
+    from ctx import installer
+    from ctx.workspace import resolve_workspace
+
+    gateway = tmp_path / "gateway.json"
+    gateway.write_text(json.dumps({"window_pct": 50, "context_tokens": _HUGE, "context_limit": 1_000_000}),
+                       encoding="utf-8")
+    monkeypatch.setenv("CTX_WINDOW_FILE", str(gateway))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    row = [c for c in installer.doctor_checks(resolve_workspace(str(ws))) if c[0] == "window telemetry"]
+    assert row and "window=50%" in row[0][2] and "probe failed" not in row[0][2]
+
+
+@pytest.mark.parametrize("threshold", [_HUGE, -_HUGE])
+def test_a_huge_pressure_threshold_tightens_nothing_and_ladders_still_measure(tmp_path, threshold):
+    from ctx import ladders
+    from ctx.sessiondir import LEDGER_DIR_NAME, ledger_file
+
+    assert proxywindow.pressure_factor(50.0, threshold) is None
+    assert proxywindow.pressure_factor(_HUGE, 70) is None
+    ws = _ws_with_window(tmp_path, {"window_pct": 50})
+    cache = ledger_file(tmp_path / LEDGER_DIR_NAME, "guard-policy-cache.json")
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps({"policy": {"window_pressure_pct": threshold}}), encoding="utf-8")
+    assert ladders._pressure_threshold(tmp_path) == 70  # the unusable value is skipped
+    meas = ladders.measure(ws, ladders.BY_KEY["pressure"])
+    assert meas["records"] == 1 and meas["rungs"]["calm"] == 1

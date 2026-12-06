@@ -94,10 +94,9 @@ def cmd_stats(ws, ns) -> int:
     """`ctx stats [--session]` — bounded shape statistics, or the session's
     wire scorecard / gateway window summary when recorded."""
     if getattr(ns, "session", False):
-        import math
         import os
 
-        from ctx.proxywindow import PROXY_SUBDIR, read_window_doc
+        from ctx.proxywindow import PROXY_SUBDIR, finite_number, read_window_doc
         from ctx.scorecard import compute_scorecard, render_scorecard
         from ctx.sessiondir import session_reads_path
 
@@ -111,31 +110,31 @@ def cmd_stats(ws, ns) -> int:
             model = win.get("model")
             if isinstance(model, str) and model:
                 lines.append(f"model: {model}")
-            pct = win.get("window_pct")
-            if isinstance(pct, (int, float)) and not isinstance(pct, bool) and math.isfinite(float(pct)):
+            pct = finite_number(win.get("window_pct"))
+            if pct is not None:
                 from ctx.proxywindow import budget_pct
 
                 thr = ws.config.budgets.window_pressure_pct
                 bpct = budget_pct(win)
-                if bpct is None or abs(bpct - float(pct)) < 0.05:
-                    state = "pressure active" if float(pct) >= thr else "normal"
-                    lines.append(f"window: {float(pct):g}% ({state}, threshold {thr}%)")
+                if bpct is None or abs(bpct - pct) < 0.05:
+                    state = "pressure active" if pct >= thr else "normal"
+                    lines.append(f"window: {pct:g}% ({state}, threshold {thr}%)")
                 else:
                     state = "pressure active" if bpct >= thr else "normal"
-                    lines.append(f"window: {float(pct):g}%")
+                    lines.append(f"window: {pct:g}%")
                     lines.append(f"working budget: {bpct:g}% ({state}, threshold {thr}%)")
             tok = win.get("context_tokens") or win.get("last_input_tokens")
             lim = win.get("context_limit")
-            if isinstance(tok, (int, float)) and not isinstance(tok, bool) and math.isfinite(float(tok)):
-                if isinstance(lim, (int, float)) and not isinstance(lim, bool) and math.isfinite(float(lim)) and lim > 0:
+            if finite_number(tok) is not None:
+                if finite_number(lim) is not None and lim > 0:
                     lines.append(f"context tokens: {int(tok):,} / {int(lim):,}")
                 else:
                     lines.append(f"context tokens: {int(tok):,}")
             cache_read = win.get("cache_read_tokens")
-            if isinstance(cache_read, (int, float)) and not isinstance(cache_read, bool) and math.isfinite(float(cache_read)):
+            if finite_number(cache_read) is not None:
                 lines.append(f"cache read tokens: {int(cache_read):,}")
             carriage = win.get("turn_carriage_tokens")
-            if isinstance(carriage, (int, float)) and not isinstance(carriage, bool) and math.isfinite(float(carriage)):
+            if finite_number(carriage) is not None:
                 lines.append(f"turn carriage tokens: {int(carriage):,}")
             print("\n".join(lines))
             return 0

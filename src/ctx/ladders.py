@@ -339,15 +339,13 @@ def _pressure_threshold(root: Path) -> int:
     """The ``window_pressure_pct`` the guard used in this workspace, read
     from its policy cache the way the guard and epochs ladders read it, so
     the rungs follow a configured threshold rather than assuming 70."""
+    from ctx.proxywindow import finite_number
+
     for rec in _read_records(root, "guard-policy-cache.json"):
         flat = {**(rec.get("policy") or {}), **rec}
-        raw = flat.get("window_pressure_pct")
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-            continue
-        try:
-            return int(raw)
-        except (OverflowError, ValueError):
-            continue
+        val = finite_number(flat.get("window_pressure_pct"))
+        if val is not None:
+            return int(val)
     return _PRESSURE_THRESHOLD_DEFAULT
 
 

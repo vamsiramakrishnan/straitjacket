@@ -159,8 +159,9 @@ def pressure_factor(pct: float, threshold: float) -> float | None:
     for the hook, which applies it, and ``ctx ladders``, which reports which
     rung a session was on; with the default threshold 70, 84% full is 0.72
     and the floor is reached at 107.5%."""
-    if pct < threshold:
-        return None
+    pct, threshold = finite_number(pct), finite_number(threshold)
+    if pct is None or threshold is None or pct < threshold:
+        return None  # an unusable number (a 400-digit config int) tightens nothing
     return max(PRESSURE_FLOOR, 1 - (pct - threshold) / 100 * 2)
 
 
