@@ -163,6 +163,16 @@ _HOOKLESS = frozenset({
     "rev-parse", "status", "log", "show", "blame", "annotate", "ls-files", "ls-tree", "cat-file",
     "config", "version", "rev-list", "for-each-ref", "show-ref", "merge-base", "var",
 })
+#: Subcommands that never compare the worktree with the index, which is all
+#: fsmonitor speeds up: they read commits, trees, blobs, refs or config.
+#: :func:`argv` sends them fsmonitor off, as 1.3.0 sent it to every call,
+#: without working out fsmonitor_setting (its checks cost about a third of
+#: what hardening adds to a ``rev-parse``). Off is always safe.
+_WORKTREE_BLIND = frozenset({
+    "rev-parse", "log", "show", "blame", "annotate", "ls-tree", "cat-file", "config", "version",
+    "rev-list", "for-each-ref", "show-ref", "merge-base", "var", "whatchanged", "format-patch",
+    "diff-tree",
+})
 
 
 @functools.lru_cache(maxsize=8)
@@ -1029,8 +1039,11 @@ def argv(
     any with ``diff=True``) the external-diff and textconv switches that
     subcommand accepts are inserted right after it. With ``root``, the
     prelude's fsmonitor value is :func:`fsmonitor_setting` for it and this
-    git (its ``false`` stays the prelude's empty value). Raises
-    ``FileNotFoundError`` when there is no git."""
+    git (its ``false`` stays the prelude's empty value), for a subcommand
+    that may compare the worktree with the index; one that never does
+    (_WORKTREE_BLIND), or a call with no subcommand, keeps the empty value
+    and the setting is not worked out. Raises ``FileNotFoundError`` when
+    there is no git."""
     exe = exe or git_exe()
     if exe is None:
         raise FileNotFoundError("git")
@@ -1039,9 +1052,10 @@ def argv(
     if at is not None and (diff or args[at] in _DIFFING):
         tail[at + 1:at + 1] = _DIFFING.get(args[at], _DIFF_FLAGS)
     prelude = list(PRELUDE)
-    fsmonitor = fsmonitor_setting(root, exe=exe)
-    if fsmonitor != "false":
-        prelude[prelude.index(_FSMONITOR_OFF)] = f"core.fsmonitor={fsmonitor}"
+    if at is not None and args[at] not in _WORKTREE_BLIND:
+        fsmonitor = fsmonitor_setting(root, exe=exe)
+        if fsmonitor != "false":
+            prelude[prelude.index(_FSMONITOR_OFF)] = f"core.fsmonitor={fsmonitor}"
     return [exe, *prelude, *tail]
 
 

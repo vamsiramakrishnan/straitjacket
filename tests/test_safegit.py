@@ -612,6 +612,29 @@ def test_fsmonitor_setting_keeps_only_gits_own_daemon(tmp_path, monkeypatch, git
     assert f"core.fsmonitor={sent}" in out and out.count("-c") == len(safegit.PRELUDE) // 2 - 1
 
 
+@pytest.mark.parametrize("sub", sorted(safegit._WORKTREE_BLIND))
+def test_a_subcommand_that_never_compares_the_worktree_gets_fsmonitor_off_unasked(
+        tmp_path, monkeypatch, git_config_isolated, sub):
+    # Off is always safe, and fsmonitor speeds up nothing these do: the
+    # setting is not worked out for them, as it is for status.
+    root = _repo_with(tmp_path, "true", None, monkeypatch)
+    assert safegit.fsmonitor_setting(root) == "true"  # this repository would get the daemon
+    asked = []
+    real = safegit.fsmonitor_setting
+    monkeypatch.setattr(safegit, "fsmonitor_setting", lambda *a, **k: asked.append(a) or real(*a, **k))
+    assert "core.fsmonitor=" in safegit.argv(sub, root=root) and asked == []
+    assert "core.fsmonitor=" in safegit.argv("-C", os.fspath(root), "--no-pager", root=root) and asked == []
+    assert "core.fsmonitor=true" in safegit.argv("-C", os.fspath(root), "status", root=root) and len(asked) == 1
+
+
+def test_no_subcommand_that_reads_the_worktree_is_called_blind():
+    assert not safegit._WORKTREE_BLIND & {
+        "status", "ls-files", "diff", "diff-files", "diff-index", "add", "commit", "reset", "checkout",
+        "switch", "restore", "stash", "clean", "update-index", "worktree", "grep", "apply", "mv", "rm",
+        "merge", "rebase", "cherry-pick", "revert", "pull", "am", "read-tree", "checkout-index",
+    }
+
+
 def test_fsmonitor_setting_is_false_outside_a_repo_and_without_a_root(tmp_path, monkeypatch, git_config_isolated):
     # Even with the user's own global setting on: no repository, nothing to watch.
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(_write(tmp_path / "g.gitconfig", "[core]\n\tfsmonitor = true\n")))
