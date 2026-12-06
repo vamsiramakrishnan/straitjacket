@@ -91,9 +91,10 @@ packages = ["src/ctx"]
 "plugins/codex" = "ctx/data/codex"
 "contrib/ctx-agy/ctx_agy.py" = "ctx/data/ctx_agy.py"
 "src/ctx/data/model-prices.json" = "ctx/data/model-prices.json"
+"THIRD_PARTY_NOTICES.md" = "ctx/THIRD_PARTY_NOTICES.md"
 
 [tool.hatch.build.targets.sdist]
-include = ["src/ctx", "plugins", "contrib/ctx-agy", "README.md", "LICENSE"]
+include = ["src/ctx", "plugins", "contrib/ctx-agy", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]
 
 [tool.hatch.version]
 path = "src/ctx/__init__.py"

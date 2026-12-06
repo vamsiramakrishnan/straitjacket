@@ -78,10 +78,12 @@ REQUIRED_FILES = {
     "ctx/data/model-catalog.json",
     "ctx/data/model-prices.json",
     "ctx/prefix-manifest.json",
+    "ctx/THIRD_PARTY_NOTICES.md",
 }
 
 REQUIRED_SDIST_FILES = {
     "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
     "README.md",
     "pyproject.toml",
     "contrib/ctx-agy/ctx_agy.py",

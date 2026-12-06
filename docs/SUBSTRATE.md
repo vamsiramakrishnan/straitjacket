@@ -305,7 +305,7 @@ sites at the top of the `refs` engine ladder (**SCIP (exact) → jedi →
 ast**), disclosed per node (`ctx refs` / `code.refs` show `engine scip
 (exact)`). The protobuf runtime is the `[scip]` extra; the generated
 bindings are vendored (`ctx._vendor.scip_pb2`, committed alongside
-`scip.proto`); either absent → the ingester probes and degrades to None,
+`scip.proto` from `scip-code/scip` `v0.10.0`; see [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)); either absent → the ingester probes and degrades to None,
 the ladder falls through, absence costs nothing (the ripgrep pattern
 applied to a library). `find_index` reads `index.scip` at the workspace
 root or `$CTX_SCIP_INDEX`; the index is only *read*, never generated
