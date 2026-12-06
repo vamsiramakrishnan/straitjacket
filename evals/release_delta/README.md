@@ -3,6 +3,8 @@
 Nine model-free runners that compare two ctx-harness source trees on the same
 inputs. They were written to measure v1.2.2 against v1.3.0; the receipt is
 [`release-delta-1.3.0-2026-12-06.md`](../release-delta-1.3.0-2026-12-06.md).
+The unreleased fixes were measured against both releases in
+[`release-delta-unreleased-2026-12-06.md`](../release-delta-unreleased-2026-12-06.md).
 No model is called and nothing is billed.
 
 Each runner runs both arms itself. Every arm runs in its own process with its

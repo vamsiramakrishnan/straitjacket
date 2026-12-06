@@ -167,8 +167,8 @@ _HOOKLESS = frozenset({
 #: fsmonitor speeds up. Some read the index (a ``:path`` argument) or a
 #: worktree file (``blame``), but none stat-compares the two. :func:`argv`
 #: keeps the prelude's empty value for them, which is off on every git,
-#: without working out fsmonitor_setting, whose memo check alone is about
-#: 0.1 ms of Python between git calls. Off is always safe.
+#: without working out fsmonitor_setting, whose memo check alone is 60-90 µs
+#: of Python between git calls. Off is always safe.
 _WORKTREE_BLIND = frozenset({
     "rev-parse", "log", "show", "blame", "annotate", "ls-tree", "cat-file", "config", "version",
     "rev-list", "for-each-ref", "show-ref", "merge-base", "var", "whatchanged", "format-patch",
