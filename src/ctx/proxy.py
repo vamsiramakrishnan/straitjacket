@@ -385,6 +385,10 @@ class _RelayHandler(BaseHTTPRequestHandler):
 
     # One relay routine serves every method.
     def _relay(self) -> None:
+        rejection = self._check_loopback_headers()
+        if rejection is not None:
+            self._forbidden(rejection)
+            return
         t_start = time.monotonic()
         try:
             body = self._read_request_body()
@@ -588,6 +592,49 @@ class _RelayHandler(BaseHTTPRequestHandler):
                 )
             out += piece
         return bytes(out)
+
+    @staticmethod
+    def _is_loopback_host(raw: str) -> bool:
+        host = raw.strip()
+        if not host or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in host):
+            return False
+        if host.startswith("["):
+            if host == "[::1]":
+                return True
+            if host.startswith("[::1]:"):
+                port = host[6:]
+                return bool(port) and port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
+            return False
+        if any(ch in host for ch in "@/\\?#[]"):
+            return False
+        if ":" in host:
+            name, _, port = host.partition(":")
+            if ":" in port or not (port and port.isascii() and port.isdigit() and 1 <= int(port) <= 65535):
+                return False
+        else:
+            name = host
+        return name.lower() in ("127.0.0.1", "localhost")
+
+    def _check_loopback_headers(self) -> bytes | None:
+        if self.headers.get_all("Origin"):
+            return b'{"error":"ctx proxy: Origin header not allowed"}'
+        hosts = self.headers.get_all("Host")
+        if not hosts or len(hosts) != 1 or not self._is_loopback_host(hosts[0]):
+            return b'{"error":"ctx proxy: non-loopback or missing Host header"}'
+        return None
+
+    def _forbidden(self, payload: bytes) -> None:
+        try:
+            self.send_response_only(403, "Forbidden")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+        except Exception:
+            pass
+        self.close_connection = True
 
     def _bad_gateway(self) -> None:
         try:

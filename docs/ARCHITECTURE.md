@@ -83,7 +83,7 @@ No behavioural signal may weaken anything here.
 | `task_runtime.py`, `evidence_access.py`, `evidence_ops.py` | Shared durable task execution and scoped, registered evidence operations. Plans, semantic maps and SDK consumers share one root context. See [Task execution](TASK-EXECUTION.md). |
 | `wrap.py` | `ctx wrap <host>` — run an agent under the harness, ephemerally. |
 | `installer.py` | Plugin rendering, installation, and health checks; `ctx doctor`, `ctx antigravity install` (SPEC §4, §18). |
-| `proxy.py` | The Tier-0 observer proxy: byte-exact relay for API traffic that measures wire ground truth. |
+| `proxy.py` | The Tier-0 observer proxy: byte-exact relay for API traffic that measures wire ground truth (refuses non-loopback `Host` or any `Origin` with `403`). |
 | `rescue.py` | Lossless mid-session rescue: epoch-latched transcript elision (Tier-1). |
 | `mcp.py` | The bounded MCP retrieval server — one tool schema with an `op` discriminator. |
 | `cli.py`, `__main__.py` | CLI entry, the front door, argument parsing, and the `_COMMANDS` dispatch table (the `hook` subcommand is dispatched before argparse, for latency). |
