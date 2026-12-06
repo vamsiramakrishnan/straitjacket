@@ -7,25 +7,35 @@ No model is called and nothing is billed.
 
 Each runner runs both arms itself. Every arm runs in its own process with its
 own `PYTHONPATH`, a fresh `CTX_STATE_HOME` and `HOME`, and the builtin engines
-(`CTX_SEARCH_ENGINE=python CTX_MAP_ENGINE=builtin CTX_CODE_ENGINE=ast`). Each
-records the arm's `ctx.__file__` and fails if it is not under that arm's
-`--src`. The parent process is stdlib-only and does not import ctx.
+(`CTX_SEARCH_ENGINE=python CTX_MAP_ENGINE=builtin CTX_CODE_ENGINE=ast`).
+Inherited `CTX_*`, `PYTHON*`, `XDG_*` and `GIT_*` variables are dropped first,
+so the caller's shell cannot change what is measured. Each runner records the
+arm's `ctx.__file__` and fails if it is not under that arm's `--src`. The
+parent process is stdlib-only and does not import ctx.
 
 ## Run
 
-Check out the two trees as worktrees, then point a runner at them:
+From the repository root, check out the two release tags as worktrees,
+then point a runner at them:
 
 ```bash
-git worktree add ../sj-base v1.2.2
-git worktree add ../sj-head v1.3.0
+git fetch --tags origin
+git worktree add ../sj-v1.2.2 v1.2.2
+git worktree add ../sj-v1.3.0 v1.3.0
 python evals/release_delta/cost_accuracy.py \
-  --base-src ../sj-base/src --head-src ../sj-head/src --out-dir /tmp/sj-delta
+  --base-src ../sj-v1.2.2/src --head-src ../sj-v1.3.0/src --out-dir /tmp/sj-delta
 ```
 
+Launch the runners with a Python 3.11 or later that has ctx's dependencies
+installed (`pip install -e '.[dev]'` is enough): each arm reuses that
+interpreter. They are written for Linux; some use `/proc` to find and clean
+up leftover processes. Remove the worktrees afterwards with
+`git worktree remove`.
+
 Each runner writes raw per-arm data under `<out-dir>/<runner>/` and a
-`summary.json` with the headline rows, the arms' `ctx.__file__`, the inputs
-and the environment, and prints the rows as a table. Run with the Python you
-installed ctx's dependencies into (`pip install -e '.[dev]'` is enough).
+`summary.json` with the headline rows, each arm's ctx version and module
+path relative to its `--src`, the inputs and the environment, and prints the
+rows as a table. A runner stops if both arguments name the same tree.
 
 | Runner | Question | Kind |
 |---|---|---|
@@ -45,13 +55,14 @@ from live commands (`ps aux`, `pip list`, real pytest runs) at run time;
 those inputs, and so the absolute byte totals, depend on the machine.
 
 The timing runners interleave the arms with alternating order, discard
-warm-up runs, and report the median and p90 for each arm. Each arm's
-samples are split into a first and a second half; the noise floor is the
-larger of the two arms' differences between those halves' medians. A row
-reads `faster` or `slower` only when the median delta is more than twice
-that floor; otherwise it reads `within noise`. Run them on an idle machine
-and one at a time: they measure wall-clock time, and a concurrent job moves
-the numbers.
+warm-up runs, and report the median and p90 for each arm. Each arm's samples
+are split two ways: first half against second half, which catches drift
+over the run, and even-indexed against odd-indexed samples, which catches
+scatter. The noise floor is the largest difference between the medians of
+those halves, over both splits and both arms. A row reads `faster` or
+`slower` only when the median delta is more than twice that floor;
+otherwise it reads `within noise`. Run them on an idle machine and one at a
+time: they measure wall-clock time, and a concurrent job moves the numbers.
 
 ## Limits
 
