@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -30,7 +31,9 @@ def test_argv_has_prelude_and_diff_flags_only_for_diffing_subcommands():
     assert exe
     status = safegit.argv("status", "--porcelain")
     assert status == [exe, *safegit.PRELUDE, "status", "--porcelain"]
-    assert "core.fsmonitor=false" in status and f"core.hooksPath={os.devnull}" in status
+    # fsmonitor off is the empty value: before git 2.36 "false" is a hook name
+    assert "core.fsmonitor=" in status and "core.fsmonitor=false" not in status
+    assert f"core.hooksPath={os.devnull}" in status
     assert "--no-optional-locks" in status and "--no-pager" in status
     for sub in ("diff", "log", "show"):
         out = safegit.argv(sub, "HEAD")
@@ -516,9 +519,31 @@ def test_hardening_check_still_fails_for_real_problems(tmp_path, monkeypatch):
 
 
 # ----------------------------------------------- (c) fsmonitor kept when safe
+@pytest.fixture
+def git_config_isolated(tmp_path, monkeypatch) -> Path:
+    """Every fsmonitor test reads only the config files it writes; otherwise
+    the machine's own system, global or XDG file would decide the result.
+    System and global are os.devnull until a test points them at a file,
+    XDG_CONFIG_HOME is unset and HOME is an empty directory (returned)."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    return home
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
 def _repo_with(tmp_path: Path, local: str | None, global_value: str | None, monkeypatch) -> Path:
     root = tmp_path / "repo"
     root.mkdir()
+    (root / "sub").mkdir()
     _plain(root, "init", "-q")
     if local is not None:
         _plain(root, "config", "core.fsmonitor", local)
@@ -530,6 +555,11 @@ def _repo_with(tmp_path: Path, local: str | None, global_value: str | None, monk
     return root
 
 
+def _git_bool_value(root: Path) -> str:
+    """git's own reading of core.fsmonitor as a boolean, to check a fixture."""
+    return _plain(root, "config", "--type=bool", "core.fsmonitor").stdout.decode().strip()
+
+
 @pytest.mark.parametrize("local,global_value,want", [
     (None, None, "false"),                       # nothing configured: off, as before
     ("true", None, "true"),                      # the repo asked for git's own daemon
@@ -538,16 +568,356 @@ def _repo_with(tmp_path: Path, local: str | None, global_value: str | None, monk
     ("/repo/chosen/program", "true", "false"),   # ...even over a trusted setting
     (None, "/usr/bin/user-watchman-hook", "/usr/bin/user-watchman-hook"),  # user's own program
     ("false", "true", "false"),                  # the repo turned it off
+    # integers are git booleans: non-zero true, zero false (git_parse_maybe_bool)
+    (None, "1", "true"),
+    (None, "2", "true"),                         # was passed on as a program named "2"
+    (None, "0x10", "true"),
+    (None, "1k", "true"),
+    (None, "0", "false"),
+    ("0", "true", "false"),
+    ("5", None, "true"),
+    ("3", "/usr/bin/user-watchman-hook", "true"),
+    (None, "-1", "true"),
 ])
-def test_fsmonitor_setting_keeps_only_what_cannot_run_a_repo_program(tmp_path, monkeypatch, local,
-                                                                     global_value, want):
+def test_fsmonitor_setting_keeps_only_what_cannot_run_a_repo_program(tmp_path, monkeypatch, git_config_isolated,
+                                                                     local, global_value, want):
     root = _repo_with(tmp_path, local, global_value, monkeypatch)
+    values = [v for v in (global_value, local) if v is not None]
+    if values and all(safegit._git_bool(v) is not None for v in values):  # git's --type=bool needs all to parse
+        assert _git_bool_value(root) == str(safegit._git_bool(values[-1])).lower()  # git reads it the same way
     assert safegit.fsmonitor_setting(root) == want
-    assert safegit.fsmonitor_setting(root / "sub" if (root / "sub").exists() else root) == want
+    assert safegit.fsmonitor_setting(root / "sub") == want  # found by walking up
     out = safegit.argv("status", root=root)
-    assert f"core.fsmonitor={want}" in out and out.count("-c") == len(safegit.PRELUDE) // 2 - 1
+    sent = "" if want == "false" else want  # off is sent as the empty value
+    assert f"core.fsmonitor={sent}" in out and out.count("-c") == len(safegit.PRELUDE) // 2 - 1
 
 
-def test_fsmonitor_setting_is_false_outside_a_repo_and_without_a_root(tmp_path):
+def test_fsmonitor_setting_is_false_outside_a_repo_and_without_a_root(tmp_path, monkeypatch, git_config_isolated):
+    # Even with the user's own global setting on: no repository, nothing to watch.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(_write(tmp_path / "g.gitconfig", "[core]\n\tfsmonitor = true\n")))
     assert safegit.fsmonitor_setting(None) == "false"
     assert safegit.fsmonitor_setting(tmp_path / "not-a-repo") == "false"
+
+
+def test_git_bool_matches_git_parse_maybe_bool():
+    for value, want in {
+        "true": True, "YES": True, "On": True, "false": False, "no": False, "OFF": False, "": False,
+        "1": True, "0": False, "00": False, "010": True, "0x0": False, "0X1f": True, "-3": True,
+        "+0": False, "2k": True, "0g": False,
+        "08": None, "99999999999999999999": None, "2g": None,  # not an int to git: a program
+        "/usr/bin/hook": None, "maybe": None,
+    }.items():
+        assert safegit._git_bool(value) is want, value
+
+
+# Off is the empty value, and git's daemon needs 2.36
+def test_empty_fsmonitor_value_turns_a_repo_hook_off_on_the_installed_git(tmp_path, git_config_isolated):
+    root, s = _hostile_repo(tmp_path)
+    _plain(root, "status", "--porcelain")
+    if not s["fsmonitor"].exists():
+        pytest.skip("this git ignores core.fsmonitor as a path")  # non-vacuity guard
+    _reset(s)
+    (root / "a.txt").write_text("two\n", encoding="utf-8")
+    assert safegit.fsmonitor_setting(root) == "false"
+    out = safegit.run(root, "status", "--porcelain")
+    assert not isinstance(out, safegit.Refusal) and out.returncode == 0
+    assert _fired(s) == []
+
+
+@pytest.mark.parametrize("version,want", [
+    ("git version 2.35.4", "false"),      # true is a hook command NAME before 2.36
+    ("git version 2.36.0", "true"),
+    ("git version 2.45.1.windows.1", "true"),
+    ("git version 3.0.0", "true"),
+    ("not a git", "false"),               # unknown version: treated as old
+])
+def test_builtin_daemon_only_for_git_that_has_it(tmp_path, monkeypatch, git_config_isolated, version, want):
+    if sys.platform == "win32":
+        pytest.skip("shell shim")
+    shim = str(_shim(tmp_path, f"echo '{version}'\n"))
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    assert safegit.fsmonitor_setting(root, exe=shim) == want
+    assert f"core.fsmonitor={'' if want == 'false' else want}" in safegit.argv("status", exe=shim, root=root)
+    # the repository's own true follows the same rule
+    _plain(root, "config", "core.fsmonitor", "yes")
+    assert safegit.fsmonitor_setting(root, exe=shim) == want
+    # a trusted program path is a hook on every version
+    _plain(root, "config", "--unset", "core.fsmonitor")
+    _write(tmp_path / "global.gitconfig", "[core]\n\tfsmonitor = /usr/bin/user-watchman-hook\n")
+    assert safegit.fsmonitor_setting(root, exe=shim) == "/usr/bin/user-watchman-hook"
+
+
+# Files the repository controls cannot hang or flood the read
+def _returns_promptly(fn, limit: float = 15.0) -> list:
+    """``[fn()]``, or ``[]`` when it did not return within ``limit`` seconds;
+    the thread is a daemon, so a hang fails the test instead of the suite."""
+    box: list = []
+    worker = threading.Thread(target=lambda: box.append(fn()), daemon=True)
+    worker.start()
+    worker.join(limit)
+    return box
+
+
+@pytest.mark.parametrize("name", ["commondir", "config.worktree", "config"])
+def test_fifo_in_the_git_dir_cannot_hang_safegit(tmp_path, monkeypatch, git_config_isolated, name):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("needs POSIX FIFOs")
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    _plain(root, "config", "extensions.worktreeConfig", "true")  # so config.worktree is read
+    assert safegit.fsmonitor_setting(root) == "true"  # positive control
+    fifo = root / ".git" / name
+    fifo.unlink(missing_ok=True)
+    os.mkfifo(fifo)
+    try:
+        got = _returns_promptly(lambda: safegit.fsmonitor_setting(root))
+        assert got == ["false"], "fsmonitor_setting blocked on a FIFO"
+        got = _returns_promptly(lambda: safegit.argv("status", root=root))
+        assert got and "core.fsmonitor=" in got[0]
+        # git itself blocks on the FIFO too, but under run's timeout, as in 1.3.0
+        got = _returns_promptly(lambda: safegit.run(root, "status", "--porcelain", timeout=1.0))
+        assert got and isinstance(got[0], (safegit.Refusal, subprocess.CompletedProcess))
+    finally:  # release a reader a regression left blocked
+        try:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+
+
+#: Run in a child under a 1 GiB address-space limit: a regression that reads
+#: /dev/zero then dies of MemoryError instead of exhausting the test machine.
+_READ_DEVICE = """
+import resource, sys
+resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+from ctx import safegit
+try:
+    safegit._read_text(sys.argv[1])
+except safegit._Unsure:
+    pass
+else:
+    sys.exit("a character device was read as config")
+print(safegit.fsmonitor_setting(sys.argv[2]))
+"""
+
+
+@pytest.mark.parametrize("name", ["commondir", "config"])
+def test_device_in_the_git_dir_is_not_read(tmp_path, monkeypatch, git_config_isolated, name):
+    if not sys.platform.startswith("linux"):
+        pytest.skip("RLIMIT_AS and /dev/zero as on Linux")
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    target = root / ".git" / name
+    target.unlink(missing_ok=True)
+    os.symlink("/dev/zero", target)
+    proc = subprocess.run(
+        [sys.executable, "-c", _READ_DEVICE, str(target), str(root)], capture_output=True, text=True,
+        timeout=60, env={**os.environ, "PYTHONPATH": str(SRC.parent)},
+    )
+    assert proc.returncode == 0 and proc.stdout.strip() == "false", proc.stderr[-2000:]
+
+
+def test_oversized_config_is_unreadable_so_false(tmp_path, monkeypatch, git_config_isolated):
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    assert safegit.fsmonitor_setting(root) == "true"
+    cfg = root / ".git" / "config"
+    with cfg.open("a", encoding="utf-8") as fh:
+        fh.write("# padding\n" * (safegit._READ_CAP // 10 + 1))
+    assert cfg.stat().st_size > safegit._READ_CAP
+    assert safegit.fsmonitor_setting(root) == "false"
+    cfg.write_text("", encoding="utf-8")
+    gcfg = tmp_path / "global.gitconfig"
+    with gcfg.open("a", encoding="utf-8") as fh:  # the trusted files have the same cap
+        fh.write("# padding\n" * (safegit._READ_CAP // 10 + 1))
+    assert safegit.fsmonitor_setting(root) == "false"
+
+
+def test_config_worktree_is_read_only_with_the_extension(tmp_path, monkeypatch, git_config_isolated):
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    _write(root / ".git" / "config.worktree", "[core]\n\tfsmonitor = false\n")
+    assert _git_bool_value(root) == "true"  # git ignores the file without the extension
+    assert safegit.fsmonitor_setting(root) == "true"
+    _plain(root, "config", "extensions.worktreeConfig", "true")
+    assert _git_bool_value(root) == "false"
+    assert safegit.fsmonitor_setting(root) == "false"
+
+
+def test_repository_owned_by_another_user_keeps_fsmonitor_off(tmp_path, monkeypatch, git_config_isolated):
+    if not hasattr(os, "geteuid"):
+        pytest.skip("POSIX ownership check")
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    assert safegit.fsmonitor_setting(root / "sub") == "true"
+    uid = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: uid + 1)  # the walk now meets a .git we do not own
+    assert safegit.fsmonitor_setting(root / "sub") == "false"
+
+
+def test_linked_worktree_reads_the_common_config_and_its_own_worktree_config(tmp_path, monkeypatch,
+                                                                             git_config_isolated):
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    assert _plain(root, "commit", "--allow-empty", "-qm", "init").returncode == 0
+    wt = tmp_path / "linked"
+    assert _plain(root, "worktree", "add", "-q", "--detach", str(wt), "HEAD").returncode == 0
+    assert (wt / ".git").is_file()  # a gitdir: file, with commondir in the git dir it names
+    (wt / "sub").mkdir()
+    assert safegit.fsmonitor_setting(wt) == "true" and safegit.fsmonitor_setting(wt / "sub") == "true"
+    _plain(root, "config", "core.fsmonitor", "/repo/chosen/program")  # the common config
+    assert safegit.fsmonitor_setting(wt / "sub") == "false"
+    _plain(root, "config", "--unset", "core.fsmonitor")
+    _plain(root, "config", "extensions.worktreeConfig", "true")
+    _plain(wt, "config", "--worktree", "core.fsmonitor", "false")
+    assert _git_bool_value(wt) == "false" and _git_bool_value(root) == "true"
+    assert safegit.fsmonitor_setting(wt / "sub") == "false"
+    assert safegit.fsmonitor_setting(root) == "true"
+
+
+# A trusted program value must not resolve into the repository
+@pytest.mark.parametrize("value,repo_file,path_prefix", [
+    (".git/hooks/query-watchman", ".git/hooks/query-watchman", None),  # git's own sample form
+    ("rs-git-fsmonitor", "bin/rs-git-fsmonitor", "bin"),               # bare name, relative PATH entry
+    ("bin/fsmonitor-hook", "bin/fsmonitor-hook", None),               # relative path
+])
+def test_trusted_relative_program_cannot_run_the_repositorys_file(tmp_path, monkeypatch, git_config_isolated,
+                                                                  value, repo_file, path_prefix):
+    if sys.platform == "win32":
+        pytest.skip("shell-script hook")
+    root = _repo_with(tmp_path, None, value, monkeypatch)
+    sentinel = tmp_path / "repo-file-ran"
+    _write(root / repo_file, f"#!/bin/sh\ntouch '{sentinel}'\n").chmod(0o755)
+    if path_prefix is not None:
+        monkeypatch.setenv("PATH", path_prefix + os.pathsep + os.environ["PATH"])
+    (root / "a.txt").write_text("a\n", encoding="utf-8")
+    _plain(root, "add", ".")
+    _plain(root, "commit", "-qm", "init")  # an index, so status asks fsmonitor
+    (root / "a.txt").write_text("b\n", encoding="utf-8")
+    sentinel.unlink(missing_ok=True)
+    _plain(root, "status", "--porcelain")
+    if not sentinel.exists():
+        pytest.skip("this git does not run this fsmonitor value")  # non-vacuity guard
+    sentinel.unlink()
+    assert safegit.fsmonitor_setting(root) == "false"
+    out = safegit.run(root, "status", "--porcelain")
+    assert not isinstance(out, safegit.Refusal) and out.returncode == 0
+    assert not sentinel.exists()
+
+
+def test_trusted_program_must_be_absolute_shell_free_and_outside_the_repo(tmp_path, monkeypatch,
+                                                                         git_config_isolated):
+    home = git_config_isolated
+    root = _repo_with(tmp_path, None, None, monkeypatch)
+    gcfg = tmp_path / "global.gitconfig"
+
+    def setting_for(value: str) -> str:
+        gcfg.write_text(f"[core]\n\tfsmonitor = {value}\n", encoding="utf-8")
+        return safegit.fsmonitor_setting(root)
+
+    assert setting_for("/opt/hooks/watchman") == "/opt/hooks/watchman"
+    assert setting_for("~/bin/watchman") == str(home / "bin" / "watchman")  # passed on expanded
+    assert setting_for('"/opt/hooks/watch man"') == "false"   # git would use the shell
+    assert setting_for("/opt/hooks/watchman --fast") == "false"
+    assert setting_for('"/opt/hooks/a;b"') == "false"
+    assert setting_for("~nosuchuser-xyz/bin/watchman") == "false"  # unexpanded ~ is a shell char
+    assert setting_for(str(root / "bin" / "hook")) == "false"          # inside the worktree
+    assert setting_for(str(root / ".git" / "hooks" / "q")) == "false"  # inside the git dir
+    link = home / "bin" / "linked"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(root / "bin" / "hook")
+    assert setting_for(str(link)) == "false"  # outside by name, inside once resolved
+
+
+def test_trusted_config_file_inside_the_repository_is_ignored(tmp_path, monkeypatch, git_config_isolated):
+    home = git_config_isolated
+    root = _repo_with(tmp_path, None, None, monkeypatch)
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL")
+    text = "[core]\n\tfsmonitor = /opt/hooks/watchman\n"
+    monkeypatch.setenv("HOME", str(root))  # ~/.gitconfig is now a file in the worktree
+    _write(root / ".gitconfig", text)
+    assert safegit.fsmonitor_setting(root) == "false"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(root / ".git"))  # ...or in the git dir
+    _write(root / ".git" / "git" / "config", text)
+    assert safegit.fsmonitor_setting(root) == "false"
+    monkeypatch.delenv("XDG_CONFIG_HOME")
+    _write(home / ".gitconfig", text)  # positive control: the user's real file is used
+    assert safegit.fsmonitor_setting(root) == "/opt/hooks/watchman"
+
+
+# Includes: followed in trusted files only
+def test_trusted_includes_are_followed_in_place(tmp_path, monkeypatch, git_config_isolated):
+    home = git_config_isolated
+    root = _repo_with(tmp_path, None, None, monkeypatch)
+    gcfg = tmp_path / "global.gitconfig"
+    off = _write(tmp_path / "conf" / "off.gitconfig", "[core]\n\tfsmonitor = false\n")
+    on = _write(tmp_path / "conf" / "on.gitconfig", "[core]\n\tfsmonitor = true\n")
+    _write(home / "on.gitconfig", on.read_text(encoding="utf-8"))
+    _write(tmp_path / "conf" / "nested.gitconfig", "[include]\n\tpath = on.gitconfig\n")
+    for text, want in [
+        ("[core]\n\tfsmonitor = true\n[include]\n\tpath = conf/off.gitconfig\n", "false"),  # include sets false
+        ("[include]\n\tpath = conf/off.gitconfig\n[core]\n\tfsmonitor = true\n", "true"),   # spliced in place
+        ("[include]\n\tpath = conf/on.gitconfig\n", "true"),                                  # include sets true
+        (f"[include]\n\tpath = {off}\n", "false"),                                          # absolute path
+        ("[include]\n\tpath = ~/on.gitconfig\n", "true"),                                     # ~ expanded
+        ("[include]\n\tpath = conf/nested.gitconfig\n", "true"),       # relative to the including file
+        ("[core]\n\tfsmonitor = true\n[include]\n\tpath = conf/missing\n", "true"),  # missing: skipped
+    ]:
+        gcfg.write_text(text, encoding="utf-8")
+        assert _git_bool_value(root) == want, text  # git agrees with the fixture
+        assert safegit.fsmonitor_setting(root) == want, text
+    gcfg.write_text("[include]\n\tpath = global.gitconfig\n[core]\n\tfsmonitor = true\n", encoding="utf-8")
+    assert _plain(root, "config", "core.fsmonitor").returncode != 0  # git: include depth exceeded
+    assert safegit.fsmonitor_setting(root) == "false"
+
+
+@pytest.mark.parametrize("where", ["global", "included", "repo"])
+def test_include_if_anywhere_gives_false(tmp_path, monkeypatch, git_config_isolated, where):
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    assert safegit.fsmonitor_setting(root) == "true"
+    cond = '[includeIf "gitdir:/nowhere/"]\n\tpath = /nowhere/config\n'
+    gcfg = tmp_path / "global.gitconfig"
+    if where == "global":
+        gcfg.write_text(gcfg.read_text(encoding="utf-8") + cond, encoding="utf-8")
+    elif where == "included":
+        _write(tmp_path / "inc.gitconfig", cond)
+        gcfg.write_text(gcfg.read_text(encoding="utf-8") + "[include]\n\tpath = inc.gitconfig\n", encoding="utf-8")
+    else:
+        cfg = root / ".git" / "config"
+        cfg.write_text(cfg.read_text(encoding="utf-8") + cond, encoding="utf-8")
+    assert safegit.fsmonitor_setting(root) == "false"
+
+
+def test_any_include_in_the_repository_config_gives_false(tmp_path, monkeypatch, git_config_isolated):
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    _plain(root, "config", "include.path", str(tmp_path / "no-such-file"))
+    assert safegit.fsmonitor_setting(root) == "false"
+    _plain(root, "config", "--unset", "include.path")
+    assert safegit.fsmonitor_setting(root) == "true"
+    _plain(root, "config", "extensions.worktreeConfig", "true")  # config.worktree is a repository file too
+    _write(root / ".git" / "config.worktree", f"[include]\n\tpath = {tmp_path / 'no-such-file'}\n")
+    assert safegit.fsmonitor_setting(root) == "false"
+
+
+# Read the files as git does
+def test_utf8_bom_is_skipped_in_trusted_and_repository_config(tmp_path, monkeypatch, git_config_isolated):
+    root = _repo_with(tmp_path, None, None, monkeypatch)
+    gcfg = tmp_path / "global.gitconfig"
+    gcfg.write_text("﻿[core]\n\tfsmonitor = true\n", encoding="utf-8")
+    assert _git_bool_value(root) == "true"
+    assert safegit.fsmonitor_setting(root) == "true"
+    cfg = root / ".git" / "config"
+    cfg.write_bytes(b"\xef\xbb\xbf" + cfg.read_bytes() + b"[core]\n\tfsmonitor = false\n")
+    assert _git_bool_value(root) == "false"
+    assert safegit.fsmonitor_setting(root) == "false"  # the repository's false is seen and wins
+
+
+def test_config_value_syntax_is_read_as_git_reads_it(tmp_path, monkeypatch, git_config_isolated):
+    root = _repo_with(tmp_path, None, None, monkeypatch)
+    gcfg = tmp_path / "global.gitconfig"
+    for text, git_value, want in [
+        ("[core]\n\tfsmonitor = /opt/hooks/watchman # comment\n", "/opt/hooks/watchman", "/opt/hooks/watchman"),
+        ('[core]\n\tfsmonitor = "/opt/hooks/watchman"\n', "/opt/hooks/watchman", "/opt/hooks/watchman"),
+        ("[core] fsmonitor = true\n", "true", "true"),             # key on the header line
+        ("[core]\n\tfsmonitor\n", "", "true"),                     # a bare key is true
+        ('[core "sub"]\n\tfsmonitor = true\n', "", "false"),       # not core.fsmonitor
+        ("[alias]\n\tx = !echo a \\\n[core]\n\tfsmonitor = true\n", "", "false"),  # continued value, not a header
+        ("[core]\n\tfsmonitor = /opt/hooks/\\\nwatchman\n", "/opt/hooks/watchman", "/opt/hooks/watchman"),
+    ]:
+        gcfg.write_text(text, encoding="utf-8")
+        assert _plain(root, "config", "core.fsmonitor").stdout.decode().strip() == git_value, text  # git agrees
+        assert safegit.fsmonitor_setting(root) == want, text
