@@ -51,16 +51,26 @@ def test_env_is_an_allowlist_and_scrubs_git_steering(monkeypatch):
     for k, v in {
         "GIT_DIR": "/nonexistent", "GIT_WORK_TREE": "/elsewhere", "GIT_EXTERNAL_DIFF": "/bin/false",
         "GIT_SSH_COMMAND": "evil", "GIT_INDEX_FILE": "/x", "GIT_CONFIG_COUNT": "1", "AWS_SECRET": "s",
+        "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "/evil", "GIT_ALLOW_PROTOCOL": "file:ext",
     }.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setenv("HOME", "/home/someone")
     out = safegit.env()
     assert "GIT_CONFIG_NOSYSTEM" not in out and out["GIT_TERMINAL_PROMPT"] == "0"
     assert out["GIT_OPTIONAL_LOCKS"] == "0" and out["LC_ALL"] == "C" and out["LANG"] == "C"
+    # no transport, and every hook event's configured hooks off, through config the env carries
+    assert out["GIT_ALLOW_PROTOCOL"] == "" and out["GIT_NO_LAZY_FETCH"] == "1"
+    count = int(out["GIT_CONFIG_COUNT"])
+    pairs = [(out[f"GIT_CONFIG_KEY_{i}"], out[f"GIT_CONFIG_VALUE_{i}"]) for i in range(count)]
+    assert pairs == [(f"hook.{e}.enabled", "false") for e in safegit._HOOK_EVENTS]
     kept = {k for k in out if k.startswith("GIT_")}
-    assert kept == {"GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS"}
+    config = {f"GIT_CONFIG_{kind}_{i}" for kind in ("KEY", "VALUE") for i in range(count)}
+    assert kept == {"GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS", "GIT_ALLOW_PROTOCOL", "GIT_NO_LAZY_FETCH",
+                    "GIT_CONFIG_COUNT", *config}
     assert "AWS_SECRET" not in out and out["HOME"] == "/home/someone" and "PATH" in out
     assert safegit.env() == out  # deterministic
+    named = safegit.env(("my=hook",))  # a name is a key as written: a -c would split it at "="
+    assert named["GIT_CONFIG_COUNT"] == str(count + 1) and named[f"GIT_CONFIG_KEY_{count}"] == "hook.my=hook.enabled"
 
 
 # ----------------------------------------------------------- (b) hostile repo
@@ -714,7 +724,6 @@ def test_fsmonitor_memo_follows_home_and_xdg(tmp_path, monkeypatch, git_config_i
     # the memo key can tell that other files now count.
     _settle_at_once(monkeypatch)
     home = git_config_isolated
-    monkeypatch.setenv("USERPROFILE", str(home))  # Python's ~ on Windows
     root = _repo_with(tmp_path, None, None, monkeypatch)
     monkeypatch.delenv("GIT_CONFIG_GLOBAL")
     _write(home / (".gitconfig" if change == "home" else ".config/git/config"), "[core]\n\tfsmonitor = true\n")
@@ -723,7 +732,6 @@ def test_fsmonitor_memo_follows_home_and_xdg(tmp_path, monkeypatch, git_config_i
     elsewhere.mkdir()
     if change == "home":
         monkeypatch.setenv("HOME", str(elsewhere))
-        monkeypatch.setenv("USERPROFILE", str(elsewhere))
     else:
         monkeypatch.setenv("XDG_CONFIG_HOME", str(elsewhere))
     assert safegit.fsmonitor_setting(root) == "false"
@@ -781,9 +789,12 @@ def test_a_dot_git_created_while_the_walk_decides_is_seen_next_call(tmp_path, mo
     # The walk's decision for each .git and the mark it keeps come from one
     # stat. A .git created just after the walk found none there marks it
     # absent, so the next call sees the nested repository; a second stat for
-    # the mark would have marked the new .git and kept the outer answer.
+    # the mark would have marked the new .git and kept the outer answer. The
+    # outer repository turns it off and the nested one sets nothing, so the
+    # second answer, true from the global file, can only come from reading
+    # the nested repository, not from a failure.
     _settle_at_once(monkeypatch)
-    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    root = _repo_with(tmp_path, "false", "true", monkeypatch)
     nested = root / "sub" / ".git"
     real_stat = os.stat
     raced: list[bool] = []
@@ -794,15 +805,18 @@ def test_a_dot_git_created_while_the_walk_decides_is_seen_next_call(tmp_path, mo
         except FileNotFoundError:
             if os.fspath(path) == os.fspath(nested) and not raced:
                 raced.append(True)
-                nested.mkdir()
-                (nested / "config").write_text("[core]\n\tfsmonitor = false\n", encoding="utf-8")
+                for part in ("objects", "refs"):  # a git dir, as git's is_git_directory asks
+                    (nested / part).mkdir(parents=True)
+                (nested / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
             raise
 
     monkeypatch.setattr(os, "stat", racing_stat)
-    assert safegit.fsmonitor_setting(root / "sub") == "true"  # decided before the .git appeared
+    assert safegit.fsmonitor_setting(root / "sub") == "false"  # decided before the .git appeared
     monkeypatch.setattr(os, "stat", real_stat)
     assert raced == [True]
-    assert safegit.fsmonitor_setting(root / "sub") == "false"  # the nested repository's own value
+    git = _plain(root / "sub", "rev-parse", "--absolute-git-dir")
+    assert git.stdout.decode().strip() == str(nested.resolve())  # git uses the nested repository
+    assert safegit.fsmonitor_setting(root / "sub") == "true"
 
 
 def test_fsmonitor_memo_is_bounded(tmp_path, monkeypatch, git_config_isolated):
@@ -1083,10 +1097,9 @@ def test_no_program_from_trusted_config_is_passed_on(tmp_path, monkeypatch, git_
 def test_trusted_config_file_inside_the_repository_can_only_set_a_boolean(tmp_path, monkeypatch,
                                                                          git_config_isolated):
     # HOME or XDG_CONFIG_HOME inside the repository makes a trusted file the
-    # repository's. It needs no check of its own: a program is never passed
-    # on, and the daemon is what the repository's own config could ask for.
-    if sys.platform == "win32":
-        pytest.skip("Python's expanduser reads USERPROFILE, not HOME, on Windows")
+    # repository's. What it sets needs no check of its own: a program is
+    # never passed on, and the daemon is what the repository's own config
+    # could ask for. How much it makes the reader do is capped (below).
     home = git_config_isolated
     root = _repo_with(tmp_path, None, None, monkeypatch)
     monkeypatch.delenv("GIT_CONFIG_GLOBAL")
@@ -1171,19 +1184,22 @@ def test_utf8_bom_is_skipped_in_trusted_and_repository_config(tmp_path, monkeypa
 def test_config_value_syntax_is_read_as_git_reads_it(tmp_path, monkeypatch, git_config_isolated):
     root = _repo_with(tmp_path, None, None, monkeypatch)
     gcfg = tmp_path / "global.gitconfig"
-    for text, git_value, want in [
-        ("[core]\n\tfsmonitor = /opt/hooks/watchman # comment\n", "/opt/hooks/watchman", "false"),
-        ('[core]\n\tfsmonitor = "/opt/hooks/watchman"\n', "/opt/hooks/watchman", "false"),
-        ('[core]\n\tfsmonitor = "tr"ue # comment\n', "true", "true"),
-        ("[core] fsmonitor = true\n", "true", "true"),             # key on the header line
-        ("[core]\n\tfsmonitor\n", "", "true"),                     # a bare key is true
-        ('[core "sub"]\n\tfsmonitor = true\n', "", "false"),       # not core.fsmonitor
-        ("[alias]\n\tx = !echo a \\\n[core]\n\tfsmonitor = true\n", "", "false"),  # continued value, not a header
-        ("[core]\n\tfsmonitor = /opt/hooks/\\\nwatchman\n", "/opt/hooks/watchman", "false"),
-        ("[core]\n\tfsmonitor = y\\\nes\n", "yes", "true"),  # a continued boolean
+    for text, git_value, ours, want in [  # ours: the value _config_entries reads last, None for unset
+        ("[core]\n\tfsmonitor = /opt/hooks/watchman # comment\n", "/opt/hooks/watchman", "/opt/hooks/watchman",
+         "false"),
+        ('[core]\n\tfsmonitor = "/opt/hooks/watchman"\n', "/opt/hooks/watchman", "/opt/hooks/watchman", "false"),
+        ('[core]\n\tfsmonitor = "tr"ue # comment\n', "true", "true", "true"),
+        ("[core] fsmonitor = true\n", "true", "true", "true"),             # key on the header line
+        ("[core]\n\tfsmonitor\n", "", "true", "true"),                     # a bare key is true (git prints "")
+        ('[core "sub"]\n\tfsmonitor = true\n', "", None, "false"),         # not core.fsmonitor
+        ("[alias]\n\tx = !echo a \\\n[core]\n\tfsmonitor = true\n", "", None, "false"),  # continued, not a header
+        ("[core]\n\tfsmonitor = /opt/hooks/\\\nwatchman\n", "/opt/hooks/watchman", "/opt/hooks/watchman", "false"),
+        ("[core]\n\tfsmonitor = y\\\nes\n", "yes", "yes", "true"),  # a continued boolean
     ]:
         gcfg.write_text(text, encoding="utf-8")
         assert _plain(root, "config", "core.fsmonitor").stdout.decode().strip() == git_value, text  # git agrees
+        read = [v for k, v in safegit._config_entries(gcfg, trusted=True) if k == "core.fsmonitor"]
+        assert (read[-1] if read else None) == ours, text
         assert safegit.fsmonitor_setting(root) == want, text
 
 
@@ -1264,3 +1280,503 @@ def test_many_headers_on_one_line_are_read_in_linear_time(tmp_path, monkeypatch,
     assert _returns_promptly(lambda: safegit.fsmonitor_setting(root), limit=5.0) == ["false"]
     monkeypatch.setattr(safegit, "_MAX_LINE_HEADERS", count)  # every header read: still prompt
     assert _returns_promptly(lambda: safegit.fsmonitor_setting(root), limit=5.0) == ["true"]
+
+
+# ------------------------------------------- (d) other programs a repository can name
+def _commit_all(root: Path, message: str = "init") -> None:
+    _plain(root, "add", "-A")
+    assert _plain(root, "commit", "-qm", message).returncode == 0
+
+
+_SIGNATURES = {
+    # format: (signature's first line, config naming the verifying program, extra config)
+    "openpgp": ("-----BEGIN PGP SIGNATURE-----", "gpg.program", {}),
+    "x509": ("-----BEGIN SIGNED MESSAGE-----", "gpg.x509.program", {}),
+    "ssh": ("-----BEGIN SSH SIGNATURE-----", "gpg.ssh.program", {"gpg.ssh.allowedSignersFile": "signers"}),
+}
+
+
+@pytest.mark.parametrize("fmt", sorted(_SIGNATURES))
+def test_a_signed_commit_does_not_run_the_repositorys_verifier(tmp_path, fmt):
+    # With log.showSignature on, log and show verify a signed commit with
+    # the program the repository names.
+    if sys.platform == "win32":
+        pytest.skip("shell-script verifier")
+    first, key, extra = _SIGNATURES[fmt]
+    root = tmp_path / "signed"
+    root.mkdir()
+    _plain(root, "init", "-q")
+    (root / "a.txt").write_text("a\n", encoding="utf-8")
+    (root / "signers").write_text("t@t ssh-ed25519 AAAA\n", encoding="utf-8")
+    _commit_all(root)
+    tree = _plain(root, "rev-parse", "HEAD^{tree}").stdout.decode().strip()
+    parent = _plain(root, "rev-parse", "HEAD").stdout.decode().strip()
+    body = (f"tree {tree}\nparent {parent}\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n"
+            f"gpgsig {first}\n \n AAAA\n {first.replace('BEGIN', 'END')}\n\nsigned\n")
+    made = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin"], cwd=root, input=body.encode(),
+                          capture_output=True, check=True)
+    assert _plain(root, "update-ref", "HEAD", made.stdout.decode().strip()).returncode == 0
+    sentinel = tmp_path / "verifier-ran"
+    verifier = _write(tmp_path / "verify.sh", f"#!/bin/sh\ntouch '{sentinel}'\nexit 1\n")
+    verifier.chmod(0o755)
+    _plain(root, "config", "log.showSignature", "true")
+    _plain(root, "config", key, str(verifier))
+    for k, v in extra.items():
+        _plain(root, "config", k, v)
+    _plain(root, "log", "-1")
+    if not sentinel.exists():
+        pytest.skip(f"this git does not verify {fmt} signatures here")  # non-vacuity guard
+    for args in (("log", "-1"), ("show", "-s", "HEAD"), ("log", "-p", "-1")):
+        sentinel.unlink(missing_ok=True)
+        out = safegit.run(root, *args)
+        assert not isinstance(out, safegit.Refusal) and out.returncode == 0, (args, out)
+        assert not sentinel.exists(), args
+
+
+def _partial_clone(tmp_path: Path) -> tuple[Path, Path]:
+    """A repository missing one blob, whose promisor remote runs the
+    repository's own upload-pack program; returns (repository, sentinel)."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _plain(origin, "init", "-q")
+    (origin / "a.txt").write_text("secret\n", encoding="utf-8")
+    (origin / "b.txt").write_text("other\n", encoding="utf-8")
+    _commit_all(origin)
+    victim = tmp_path / "victim"
+    shutil.copytree(origin, victim)
+    sentinel = tmp_path / "transport-ran"
+    upload = _write(tmp_path / "upload.sh", f"#!/bin/sh\ntouch '{sentinel}'\nexec git-upload-pack \"$@\"\n")
+    upload.chmod(0o755)
+    for k, v in [("core.repositoryformatversion", "1"), ("extensions.partialClone", "evil"),
+                 ("remote.evil.promisor", "true"), ("remote.evil.url", str(origin)),
+                 ("remote.evil.uploadpack", str(upload)), ("protocol.file.allow", "always")]:
+        _plain(victim, "config", k, v)
+    blob = _plain(victim, "rev-parse", "HEAD:a.txt").stdout.decode().strip()
+    (victim / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    return victim, sentinel
+
+
+@pytest.mark.parametrize("args", [("show", "HEAD:a.txt"), ("log", "-p", "-1"), ("blame", "a.txt"), ("diff", "HEAD")])
+def test_a_missing_object_does_not_run_the_repositorys_transport(tmp_path, monkeypatch, args):
+    # A partial clone fetches a missing object from its promisor remote, with
+    # the transport the repository's config names. GIT_ALLOW_PROTOCOL empty
+    # refuses every transport whatever protocol.*.allow the repository sets
+    # (here protocol.file.allow=always); GIT_NO_LAZY_FETCH stops the fetch on
+    # git 2.44+. Each is checked alone: older git has only the first.
+    if sys.platform == "win32":
+        pytest.skip("shell-script transport")
+    (tmp_path / "plain").mkdir()
+    plain_root, sentinel = _partial_clone(tmp_path / "plain")
+    if args[0] == "diff":
+        (plain_root / "a.txt").write_text("changed\n", encoding="utf-8")
+    _plain(plain_root, *args)
+    if not sentinel.exists():
+        pytest.skip("this git does not fetch the missing object here")  # non-vacuity guard
+    real_env = safegit.env
+    for drop in (None, "GIT_NO_LAZY_FETCH", "GIT_ALLOW_PROTOCOL"):
+        (tmp_path / f"hardened-{drop}").mkdir()
+        root, sentinel = _partial_clone(tmp_path / f"hardened-{drop}")
+        if args[0] == "diff":
+            (root / "a.txt").write_text("changed\n", encoding="utf-8")
+        monkeypatch.setattr(safegit, "env", lambda *a, _d=drop: {k: v for k, v in real_env(*a).items() if k != _d})
+        out = safegit.run(root, *args)
+        assert not isinstance(out, safegit.Refusal), (drop, out)
+        assert not sentinel.exists(), drop
+
+
+def test_hooks_defined_in_config_do_not_run(tmp_path):
+    # git 2.54+ runs hooks defined in config (hook.<name>.command for each
+    # hook.<name>.event) beside the hooks directory; core.hooksPath does not
+    # turn them off. On older git this test skips (non-vacuity guard).
+    if sys.platform == "win32":
+        pytest.skip("shell-script hook")
+    sentinel = tmp_path / "hook-ran"
+    hook = _write(tmp_path / "hook.sh", f"#!/bin/sh\necho \"$*\" >> '{sentinel}'\n")
+    hook.chmod(0o755)
+
+    def repo(name: str) -> Path:
+        root = tmp_path / name
+        root.mkdir()
+        _plain(root, "init", "-q")
+        for f in ("a.txt", "b.txt"):
+            (root / f).write_text(f + "\n", encoding="utf-8")
+        _commit_all(root)
+        for event in ("post-checkout", "reference-transaction", "post-index-change"):
+            _plain(root, "config", "--add", "hook.evil.event", event)
+        _plain(root, "config", "hook.evil.command", str(hook))
+        _plain(root, "config", "hook.Odd=Name.command", str(hook))  # a name a -c could not turn off
+        _plain(root, "config", "hook.Odd=Name.event", "post-checkout")
+        _plain(root, "config", "hook.post-checkout.enabled", "true")  # trying to turn the event back on
+        return root
+
+    plain = repo("plain")
+    _plain(plain, "worktree", "add", "-q", "--detach", str(tmp_path / "plain-wt"), "HEAD")
+    if not sentinel.exists():
+        pytest.skip("this git runs no hook defined in config (git 2.54+)")
+    root = repo("hardened")
+    wt = tmp_path / "hardened-wt"
+
+    def touch_two(where: Path) -> None:  # stat-dirty, same content: git diff refreshes the index
+        for f in ("a.txt", "b.txt"):
+            os.utime(where / f, ns=(10**18, 10**18))
+
+    steps = [
+        (root, ("worktree", "add", "-q", "--detach", str(wt), "HEAD"), None),
+        (wt, ("reset", "-q", "--hard", "HEAD"), lambda w: (w / "a.txt").write_text("x\n", encoding="utf-8")),
+        (wt, ("add", "-A"), lambda w: (w / "new.txt").write_text("n\n", encoding="utf-8")),
+        (root, ("diff", "HEAD"), touch_two),
+    ]
+    plain_wt = tmp_path / "plain-wt"
+    for where, args, prepare in steps:
+        if prepare is not None:  # the same step on plain git, to show it would fire
+            prepare(plain_wt if where == wt else plain)
+            sentinel.unlink(missing_ok=True)
+            _plain(plain_wt if where == wt else plain, *args)
+            fired_plain = sentinel.exists()
+            prepare(where)
+        else:
+            fired_plain = True
+        sentinel.unlink(missing_ok=True)
+        out = safegit.run(where, *args)
+        assert not isinstance(out, safegit.Refusal) and out.returncode == 0, (args, out)
+        assert not sentinel.exists(), (args, fired_plain, sentinel.read_text() if sentinel.exists() else "")
+
+
+def test_git_2_54_hooks_are_turned_off_by_name(tmp_path, monkeypatch):
+    # git 2.54 has hooks defined in config but no per-event switch: run asks
+    # git for the names first, for any subcommand that can fire a hook.
+    root = tmp_path / "repo"
+    root.mkdir()
+    _plain(root, "init", "-q")
+    for name in ("evil", "Odd=Name", "dotted.name"):
+        _plain(root, "config", f"hook.{name}.event", "post-checkout")
+        _plain(root, "config", f"hook.{name}.command", "true")
+    _plain(root, "config", "hook.noevent.command", "true")  # no event: never fires
+    calls: list[tuple[list[str], dict]] = []
+    real = subprocess.run
+
+    def spy(cmd, *a, **k):
+        calls.append((list(cmd), dict(k.get("env") or {})))
+        return real(cmd, *a, **k)
+
+    monkeypatch.setattr(subprocess, "run", spy)
+    for version, args, probed in [
+        ((2, 54), ("diff", "HEAD"), True),
+        ((2, 54), ("status", "--porcelain"), False),  # fires no hook
+        ((2, 55), ("diff", "HEAD"), False),           # the per-event switch covers it
+        ((2, 53), ("diff", "HEAD"), False),           # no hooks defined in config
+    ]:
+        monkeypatch.setattr(safegit, "_git_version", lambda exe, _v=version: _v)
+        calls.clear()
+        out = safegit.run(root, *args)
+        assert not isinstance(out, safegit.Refusal), out
+        assert any("--get-regexp" in cmd for cmd, _env in calls) is probed, (version, args)
+        env = calls[-1][1]
+        keys = {env[f"GIT_CONFIG_KEY_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))}
+        named = {"hook.evil.enabled", "hook.Odd=Name.enabled", "hook.dotted.name.enabled"}
+        assert (named <= keys) is probed and "hook.noevent.enabled" not in keys, (version, args)
+        assert {f"hook.{e}.enabled" for e in safegit._HOOK_EVENTS} <= keys
+    monkeypatch.setattr(safegit, "_git_version", lambda exe: (2, 54))
+    (root / ".git" / "config").write_text("[broken", encoding="utf-8")  # git cannot list the names
+    assert safegit.run(root, "diff", "HEAD") == safegit.Refusal("hooks_unknown")
+
+
+def test_git_is_never_found_through_a_relative_path(tmp_path, monkeypatch):
+    # run starts git with the repository as its working directory, so a
+    # relative git path would name the repository's own file.
+    fake = _write(tmp_path / "bin" / "git", "#!/bin/sh\nexit 0\n")
+    fake.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    path = os.pathsep.join(["bin", "", os.environ.get("PATH", "")])
+    assert shutil.which("git", path=path) == os.path.join("bin", "git")  # what a plain lookup finds
+    monkeypatch.setenv("PATH", path)
+    exe = safegit.git_exe()
+    assert exe is not None and os.path.isabs(exe) and Path(exe).resolve() != fake.resolve()
+    monkeypatch.setenv("CTX_GIT", os.path.join("bin", "git"))
+    assert safegit.git_exe() == str(fake)  # the file meant, named absolutely
+
+
+# --------------------------------------- (e) the repository and files git would find
+def _git_at(case: Path, ceiling: Path, *args: str) -> subprocess.CompletedProcess:
+    """git from ``case``, looking no higher than just below ``ceiling``, for the oracle."""
+    return subprocess.run(["git", *args], cwd=case, capture_output=True, check=False,
+                          env={**os.environ, "GIT_CEILING_DIRECTORIES": str(ceiling)})
+
+
+@pytest.mark.parametrize("head,valid", [
+    (b"ref: refs/heads/main\n", True),
+    (b"ref:\trefs/heads/x", True),
+    (b"ref:refs/heads/x", True),
+    (b"ref: heads/x\n", False),
+    (b"a" * 40 + b"\n", True),
+    (b"a" * 39 + b"\n", False),
+    (b"0123456789" * 6 + b"abcd\n", True),          # a sha256 id starts with 40 hex digits
+    (b"ref: " + b" " * 251 + b"refs/heads/x", False),  # git reads 255 bytes
+    (b"ref: refs/\0", True),
+    (b"\0ref: refs/heads/x", False),
+    (b"\xef\xbb\xbfref: refs/heads/x", False),      # no byte-order mark here
+    (b"ref: \x0brefs/heads/x", False),               # git's blanks are space, tab, CR, LF
+    (None, False),                                    # no HEAD
+    ("link:refs/heads/main", True),
+    ("link:../outside", False),
+    ("dir", False),
+])
+def test_a_git_dir_is_what_git_calls_one(tmp_path, monkeypatch, git_config_isolated, head, valid):
+    # git passes over a .git directory that is not a git dir (is_git_directory:
+    # a valid HEAD, objects and refs) and uses the repository above.
+    if isinstance(head, str) and head.startswith("link:") and sys.platform == "win32":
+        pytest.skip("symlinks need a privilege on Windows")
+    _settle_at_once(monkeypatch)
+    root = _repo_with(tmp_path, "false", "true", monkeypatch)
+    case = root / "sub"
+    dot = case / ".git"
+    for part in ("objects", "refs"):
+        (dot / part).mkdir(parents=True)
+    if isinstance(head, bytes):
+        (dot / "HEAD").write_bytes(head)
+    elif head == "dir":
+        (dot / "HEAD").mkdir()
+    elif head is not None:
+        os.symlink(head[len("link:"):], dot / "HEAD")
+    git = _git_at(case, tmp_path, "rev-parse", "--absolute-git-dir")
+    used = git.stdout.decode().strip()
+    assert used == str((dot if valid else root / ".git").resolve()), (head, git.stderr)  # git's own reading
+    assert (safegit._git_directory(dot, None) is not None) is valid
+    want = "true" if valid else "false"  # the nested one sets nothing; the outer one turns it off
+    assert safegit.fsmonitor_setting(case) == want
+    reads = _count_reads(monkeypatch)
+    assert safegit.fsmonitor_setting(case) == want and reads == []  # kept, each path marked as it was looked at
+    if valid and sys.platform != "win32":  # objects/ no longer searchable: git's answer depends on the user
+        (dot / "objects").chmod(0)
+        try:
+            searchable = _git_at(case, tmp_path, "rev-parse", "--absolute-git-dir").stdout.decode().strip()
+            assert safegit.fsmonitor_setting(case) == ("true" if searchable == str(dot.resolve()) else "false")
+        finally:
+            (dot / "objects").chmod(0o755)
+        real_access = os.access  # as a user who is not root: no search without an x bit
+        monkeypatch.setattr(os, "access", lambda p, m: real_access(p, m) and (
+            not os.path.isdir(p) or not m & os.X_OK or bool(os.stat(p).st_mode & 0o111)))
+        (dot / "objects").chmod(0o644)  # only the mode moves: the memo must see it
+        try:
+            assert safegit.fsmonitor_setting(case) == "false"
+        finally:
+            (dot / "objects").chmod(0o755)
+        assert safegit.fsmonitor_setting(case) == "true"
+        monkeypatch.setattr(os, "access", real_access)
+    for part in ("objects", "refs"):  # the memo sees the git dir stop being one
+        shutil.rmtree(dot / part)
+        assert _git_at(case, tmp_path, "rev-parse", "--absolute-git-dir").stdout.decode().strip() == str(
+            (root / ".git").resolve())
+        assert safegit.fsmonitor_setting(case) == "false", part
+        (dot / part).mkdir()
+        assert safegit.fsmonitor_setting(case) == want, part
+
+
+def test_a_gitdir_file_must_name_a_git_dir_in_gits_format(tmp_path, monkeypatch, git_config_isolated):
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    case = root / "sub"
+    target = tmp_path / "target.git"
+    assert _plain(tmp_path, "init", "-q", "--bare", str(target)).returncode == 0
+    for text, ok in [
+        (f"gitdir: {target}\n", True),
+        (f"gitdir: {target}\r\n", True),
+        (f"gitdir:{target}\n", False),                     # git wants "gitdir: " with its space
+        (f"﻿gitdir: {target}\n", False),              # no byte-order mark
+        (f"gitdir: {tmp_path / 'not-a-git-dir'}\n", False),  # names a directory that is not a git dir
+        ("gitdir: \n", False),
+    ]:
+        (tmp_path / "not-a-git-dir").mkdir(exist_ok=True)
+        (case / ".git").write_bytes(text.encode())
+        git = _git_at(case, tmp_path, "rev-parse", "--absolute-git-dir")
+        assert (git.returncode == 0 and git.stdout.decode().strip() == str(target.resolve())) is ok, (text, git)
+        assert safegit.fsmonitor_setting(case) == ("true" if ok else "false"), text
+
+
+def test_a_bare_repository_or_a_git_dir_is_not_followed(tmp_path, monkeypatch, git_config_isolated):
+    # git takes a directory that is itself a git dir as a bare repository
+    # (or the git dir it was started in) before looking further up; the walk
+    # must not use the repository above it.
+    root = _repo_with(tmp_path, "true", None, monkeypatch)
+    bare = root / "b.git"
+    assert _plain(root, "init", "-q", "--bare", str(bare)).returncode == 0
+    (bare / "x").mkdir()
+    git = _plain(bare / "x", "rev-parse", "--absolute-git-dir")
+    assert git.stdout.decode().strip() == str(bare.resolve())  # git uses the bare repository
+    assert _git_bool_value(bare) != "true"
+    assert safegit.fsmonitor_setting(bare / "x") == "false"
+    assert safegit.fsmonitor_setting(bare) == "false"
+    assert safegit.fsmonitor_setting(root / ".git") == "false"  # started inside the git dir
+    assert safegit.fsmonitor_setting(root) == "true"  # the worktree itself, as before
+
+
+def test_trusted_config_files_are_found_where_git_finds_them(tmp_path, monkeypatch, git_config_isolated):
+    home = git_config_isolated
+    for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+        monkeypatch.delenv(name)
+    sys_default = "/etc/gitconfig"
+    for env_values, want in [
+        ({}, [sys_default, f"{home}/.config/git/config", f"{home}/.gitconfig"]),
+        ({"GIT_CONFIG_GLOBAL": ""}, [sys_default]),                      # set but empty: no global file
+        ({"GIT_CONFIG_SYSTEM": ""}, [f"{home}/.config/git/config", f"{home}/.gitconfig"]),  # no system file
+        ({"XDG_CONFIG_HOME": ""}, [sys_default, f"{home}/.config/git/config", f"{home}/.gitconfig"]),
+        ({"XDG_CONFIG_HOME": "/x"}, [sys_default, "/x/git/config", f"{home}/.gitconfig"]),
+        ({"HOME": None}, [sys_default]),                                 # git asks no user database
+        ({"HOME": None, "XDG_CONFIG_HOME": "/x"}, [sys_default, "/x/git/config"]),
+        ({"HOME": ""}, [sys_default, "/.config/git/config", "/.gitconfig"]),
+        ({"GIT_CONFIG_SYSTEM": "/a/b/../c//d/."}, ["/a/c/d", f"{home}/.config/git/config", f"{home}/.gitconfig"]),
+        ({"GIT_CONFIG_SYSTEM": os.devnull, "GIT_CONFIG_GLOBAL": os.devnull}, [os.devnull, os.devnull]),
+    ]:
+        with monkeypatch.context() as m:
+            for k, v in env_values.items():
+                if v is None:
+                    m.delenv(k, raising=False)
+                else:
+                    m.setenv(k, v)
+            assert safegit._trusted_config_files() == want, env_values
+    for k, v in [("GIT_CONFIG_GLOBAL", "rel.gitconfig"), ("GIT_CONFIG_SYSTEM", "rel"), ("HOME", "relhome"),
+                 ("XDG_CONFIG_HOME", "relxdg")]:
+        with monkeypatch.context() as m:  # git would read these from its working directory
+            m.setenv(k, v)
+            with pytest.raises(safegit._Unsure):
+                safegit._trusted_config_files()
+    monkeypatch.delenv("HOME")
+    with pytest.raises(safegit._Unsure):  # git cannot expand it either
+        safegit._include_target("/etc/gitconfig", "~/x")
+    monkeypatch.setenv("HOME", "")
+    assert safegit._include_target("/etc/gitconfig", "~/x") == "/x"
+
+
+def test_trusted_config_locations_match_gits_own_reading(tmp_path, monkeypatch, git_config_isolated):
+    if sys.platform == "win32":
+        pytest.skip("POSIX paths and symlinks")
+    home = git_config_isolated
+    root = _repo_with(tmp_path, None, None, monkeypatch)
+    _write(home / ".gitconfig", "[core]\n\tfsmonitor = true\n")
+    # GIT_CONFIG_GLOBAL set but empty: git reads no global file at all
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "")
+    assert _git_bool_value(root) == ""
+    assert safegit.fsmonitor_setting(root) == "false"
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL")
+    assert _git_bool_value(root) == "true" and safegit.fsmonitor_setting(root) == "true"
+    # HOME unset: no ~/.gitconfig, even though the user database has a home
+    monkeypatch.delenv("HOME")
+    assert _git_bool_value(root) == ""
+    assert safegit.fsmonitor_setting(root) == "false"
+    # the system path is folded as written, before any symlink is followed
+    sysdir = tmp_path / "sys"
+    (tmp_path / "other" / "deep").mkdir(parents=True)
+    sysdir.mkdir()
+    os.symlink(tmp_path / "other" / "deep", sysdir / "link")
+    _write(sysdir / "cfg", "[core]\n\tfsmonitor = true\n")             # what git reads
+    _write(tmp_path / "other" / "cfg", "[core]\n\tfsmonitor = false\n")  # what the kernel's path names
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(sysdir / "link" / ".." / "cfg"))
+    assert _git_bool_value(root) == "true"
+    assert safegit.fsmonitor_setting(root) == "true"
+
+
+def test_worktree_config_that_is_not_a_boolean_turns_it_off(tmp_path, monkeypatch, git_config_isolated):
+    # git dies on it, or reads 0b1 by its libc: either way the answer is not known.
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    _write(root / ".git" / "config.worktree", "[core]\n\tfsmonitor = false\n")
+    cfg = root / ".git" / "config"
+    base = cfg.read_text(encoding="utf-8")
+    for value, want in [("0b1", "false"), ("maybe", "false"), ("0", "true"), ("1", "false")]:
+        cfg.write_text(base + f"[extensions]\n\tworktreeConfig = {value}\n", encoding="utf-8")
+        assert safegit.fsmonitor_setting(root) == want, value
+
+
+def test_include_fan_out_is_capped(tmp_path, monkeypatch, git_config_isolated):
+    # HOME inside the repository makes ~/.gitconfig the repository's file,
+    # and its includes are followed. Ten includes per file, ten deep, is
+    # 10^10 reads before run's timeout starts; the files read per answer
+    # are capped.
+    root = _repo_with(tmp_path, None, None, monkeypatch)
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL")
+    monkeypatch.setenv("HOME", str(root))
+    inc = root / "inc"
+    for level in range(1, 10):  # layers, so no path passes git's depth limit: 10 + 10^2 + ... + 10^9 files
+        for i in range(10):
+            nxt = "".join(f"[include]\n\tpath = L{level + 1}_{j}\n" for j in range(10)) if level < 9 else ""
+            _write(inc / f"L{level}_{i}", nxt)
+    _write(root / ".gitconfig", "[core]\n\tfsmonitor = true\n" + "".join(f"[include]\n\tpath = inc/L1_{j}\n"
+                                                                            for j in range(10)))
+    reads = _count_reads(monkeypatch)
+    assert _returns_promptly(lambda: safegit.fsmonitor_setting(root), limit=10.0) == ["false"]
+    assert len(reads) <= safegit._MAX_CONFIG_FILES  # the files read, absent ones included, are capped
+    _write(inc / "a", "[include]\n\tpath = b\n")  # a short chain is followed
+    _write(inc / "b", "[core]\n\tfsmonitor = true\n")
+    _write(root / ".gitconfig", "[include]\n\tpath = inc/a\n")
+    assert safegit.fsmonitor_setting(root) == "true"
+    monkeypatch.setattr(safegit, "_MAX_CONFIG_CHARS", 20)  # and so are the characters read
+    assert safegit.fsmonitor_setting(root) == "false"
+
+
+# ----------------------------------------------------- (f) the memo's key and checks
+def test_fsmonitor_memo_keeps_two_repositories_apart(tmp_path, monkeypatch, git_config_isolated):
+    _settle_at_once(monkeypatch)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    on = _repo_with(tmp_path / "a", "true", None, monkeypatch)
+    off = _repo_with(tmp_path / "b", "false", None, monkeypatch)
+    for _ in range(2):
+        assert safegit.fsmonitor_setting(on) == "true"
+        assert safegit.fsmonitor_setting(off) == "false"
+    assert len(safegit._FSMONITOR_MEMO) == 2
+
+
+def test_fsmonitor_memo_follows_git_config_system(tmp_path, monkeypatch, git_config_isolated):
+    _settle_at_once(monkeypatch)
+    root = _repo_with(tmp_path, None, None, monkeypatch)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(_write(tmp_path / "sys1", "[core]\n\tfsmonitor = true\n")))
+    assert safegit.fsmonitor_setting(root) == "true"
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(tmp_path / "sys2"))  # absent: the old file is unchanged
+    assert safegit.fsmonitor_setting(root) == "false"
+
+
+def test_a_git_replaced_at_the_same_path_is_asked_again(tmp_path, monkeypatch, git_config_isolated):
+    if sys.platform == "win32":
+        pytest.skip("shell shim")
+    monkeypatch.setattr(safegit, "_git_version", _REAL_GIT_VERSION)
+    _settle_at_once(monkeypatch)
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    old = tmp_path / "old"
+    new = tmp_path / "new"
+    old.mkdir()
+    new.mkdir()
+    old_git = str(_shim(old, "echo 'git version 2.35.1'\n"))
+    new_git = str(_shim(new, "echo 'git version 2.40.0'\n"))
+    for _ in range(2):  # two gits in one process: the memo asks each one's version
+        assert safegit.fsmonitor_setting(root, exe=old_git) == "false"
+        assert safegit.fsmonitor_setting(root, exe=new_git) == "true"
+    _shim(old, "echo 'git version 2.36.10'\n")  # upgraded in place, at the same path
+    assert safegit.fsmonitor_setting(root, exe=old_git) == "true"
+
+
+@pytest.mark.parametrize("which", ["git_dir", "common_dir"])
+def test_a_linked_worktrees_dirs_given_to_another_user_turn_it_off(tmp_path, monkeypatch, git_config_isolated,
+                                                                    which):
+    if sys.platform == "win32" or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        pytest.skip("needs root to give a directory to another uid")
+    _settle_at_once(monkeypatch)
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    assert _plain(root, "commit", "--allow-empty", "-qm", "init").returncode == 0
+    wt = tmp_path / "linked"
+    assert _plain(root, "worktree", "add", "-q", "--detach", str(wt), "HEAD").returncode == 0
+    assert safegit.fsmonitor_setting(wt) == "true"
+    target = root / ".git" / ("worktrees/linked" if which == "git_dir" else "")
+    try:  # the directory alone: every file in it keeps its mark
+        shutil.chown(target, user="nobody")
+    except (LookupError, OSError):
+        pytest.skip("cannot chown the fixture to another uid")
+    assert safegit.fsmonitor_setting(wt) == "false"
+
+
+def test_an_empty_commondir_turns_it_off(tmp_path, monkeypatch, git_config_isolated):
+    # git dies reading an empty commondir; one holding only a newline names
+    # the git dir itself.
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    commondir = root / ".git" / "commondir"
+    for data, git_ok, want in [(b"", False, "false"), (b"\n", True, "true")]:
+        commondir.write_bytes(data)
+        assert (_plain(root, "rev-parse", "--absolute-git-dir").returncode == 0) is git_ok, data
+        assert safegit.fsmonitor_setting(root) == want, data
