@@ -127,7 +127,8 @@ ctx checkpoint                        # freeze a clean task boundary
 ```
 
 Capturing noisy test runs and logs on disk prevents bulky output from sitting
-in the transcript across turns. When window fullness climbs anyway, opt-in
+in the transcript across turns. When the working budget (the context window,
+at most `CTX_WORKING_BUDGET_TOKENS`, default 200K tokens) fills anyway, opt-in
 epoch-latched rescue (`--rescue-pct` on the Claude proxy) persists older
 oversized tool results to disk and replaces them with exact handles in one
 frozen epoch — freeing runway before lossy host compaction triggers, without

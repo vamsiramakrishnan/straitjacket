@@ -637,10 +637,13 @@ When running multiple branches or agents in parallel across linked Git worktrees
   Hooks and retrieval tighten budgets automatically under pressure, suggest
   `ctx checkpoint` once the window itself reaches `80%`, and surface the
   metrics in `ctx statusline` and `ctx stats --session`. Budgets follow
-  `budget_pct` when the file has it; otherwise it is computed from
-  `last_input_tokens` (or `context_tokens`) and `context_limit` when both are
-  present, and otherwise `window_pct` is used. Malformed or non-finite values
-  (`NaN`/`Infinity`) fail open and are ignored.
+  `budget_pct` when the file has it. Otherwise it is computed from
+  `context_tokens` (or `last_input_tokens`) against the working budget (below)
+  when `context_limit` is larger than that budget; in every other case the
+  file's own `window_pct` is used as written, and only a file with no
+  `window_pct` is computed from its tokens and `context_limit`. Malformed or
+  non-finite values (`NaN`/`Infinity`, or a number too large for a float) fail
+  open and are ignored.
 - **Working budget (`CTX_WORKING_BUDGET_TOKENS`)**: every output-trimming
   rule (guard budgets, `ctx run`'s inline cap, `ctx get`'s result budget,
   digest engagement and opt-in rescue) measures pressure against

@@ -39,10 +39,13 @@ from ctx.sessiondir import session_reads_dir
 
 __all__ = [
     "DEFAULT_WORKING_BUDGET_TOKENS",
+    "PRESSURE_FLOOR",
     "PROXY_SUBDIR",
     "WINDOW_FILENAME",
     "WORKING_BUDGET_ENV",
     "budget_pct",
+    "finite_number",
+    "pressure_factor",
     "read_window_doc",
     "window_path",
     "working_budget_cap",
@@ -60,10 +63,11 @@ WINDOW_FILENAME = "window.json"
 #: The working budget: how many prompt tokens ctx treats as "full" when it
 #: decides how hard to trim output (guard budgets, ``ctx run``'s inline cap,
 #: ``ctx get``'s result budget, digest engagement, opt-in rescue). It is
-#: ``min(context window, this)``, so a 200K-window model is unaffected and a
-#: 1M-window model is trimmed from the same token counts as before 1.3.0 read
-#: its real window. Warnings about the window itself (status line, checkpoint
-#: advice) still use the real ``window_pct``.
+#: ``min(context window, this)``. A 1M-window model is trimmed from the same
+#: token counts as before 1.3.0 read its real window. A window no larger than
+#: the budget is unaffected: :func:`budget_pct` then answers with the
+#: document's own ``window_pct``. Warnings about the window itself (status
+#: line, checkpoint advice) still use the real ``window_pct``.
 DEFAULT_WORKING_BUDGET_TOKENS = 200_000
 #: Override: a positive token count, or ``window`` to trim against the full
 #: context window (1.3.0's behaviour on 1M models).
@@ -101,10 +105,16 @@ def working_budget_tokens(context_limit) -> int:
     return limit if cap is None else min(limit, cap)
 
 
-def _finite_number(value):
+def finite_number(value) -> float | None:
+    """``value`` as a finite float, or None: bools, non-numbers, NaN,
+    infinities and ints too large for a float (a 400-digit token count) are
+    all unusable telemetry. Never raises."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    val = float(value)
+    try:
+        val = float(value)
+    except (OverflowError, ValueError):
+        return None
     return val if val == val and val not in (float("inf"), float("-inf")) else None
 
 
@@ -114,21 +124,44 @@ def budget_pct(doc) -> float | None:
 
     Prefers the proxy's own ``budget_pct``. A document without it (an older
     proxy, an external gateway via ``CTX_WINDOW_FILE``) is recomputed from its
-    token count and ``context_limit`` when both are present, and otherwise
-    falls back to ``window_pct``. None when the document carries no usable
-    number, so no pressure is applied because telemetry is missing."""
+    token count when its ``context_limit`` is larger than the working budget.
+    Otherwise the budget is the window, so the document's own ``window_pct``
+    is the answer: a gateway may round it or count more than
+    ``context_tokens``, and 1.3.0 trimmed on it as written. Only a document
+    with no ``window_pct`` is then recomputed from its tokens. None when the
+    document carries no usable number, so no pressure is applied because
+    telemetry is missing."""
     if not isinstance(doc, dict):
         return None
-    own = _finite_number(doc.get("budget_pct"))
+    own = finite_number(doc.get("budget_pct"))
     if own is not None:
         return own
-    tokens = _finite_number(doc.get("context_tokens"))
+    window = finite_number(doc.get("window_pct"))
+    tokens = finite_number(doc.get("context_tokens"))
     if tokens is None:
-        tokens = _finite_number(doc.get("last_input_tokens"))
-    limit = _finite_number(doc.get("context_limit"))
+        tokens = finite_number(doc.get("last_input_tokens"))
+    limit = finite_number(doc.get("context_limit"))
     if tokens is not None and tokens > 0 and limit is not None and limit > 0:
-        return round(100 * tokens / working_budget_tokens(int(limit)), 1)
-    return _finite_number(doc.get("window_pct"))
+        budget = working_budget_tokens(int(limit))
+        if budget < int(limit) or window is None:
+            return round(100 * tokens / budget, 1)
+    return window
+
+
+#: The guard never scales a budget below a quarter of its configured value.
+PRESSURE_FLOOR = 0.25
+
+
+def pressure_factor(pct: float, threshold: float) -> float | None:
+    """How much the guard scales its budgets when the working budget is
+    ``pct`` percent full: None below ``threshold`` (no tightening), else the
+    linear ramp ``max(0.25, 1 - (pct - threshold) / 100 * 2)``. One formula
+    for the hook, which applies it, and ``ctx ladders``, which reports which
+    rung a session was on; with the default threshold 70, 84% full is 0.72
+    and the floor is reached at 107.5%."""
+    if pct < threshold:
+        return None
+    return max(PRESSURE_FLOOR, 1 - (pct - threshold) / 100 * 2)
 
 
 def window_path(workspace_root) -> str:

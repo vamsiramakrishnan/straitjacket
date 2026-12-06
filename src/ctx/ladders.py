@@ -160,8 +160,12 @@ LADDERS: tuple[Ladder, ...] = (
         signal=Signal(ledger="proxy/window.json", field="budget_pct",
                       note=(
                           "observed working-budget fullness (window_pct when "
-                          "the window is no larger than the budget); bucketed "
-                          "onto the rungs"
+                          "the window is no larger than the budget), bucketed "
+                          "by the factor the guard scales budgets with at the "
+                          "workspace's window_pressure_pct: calm below it, "
+                          "70% while the factor is above 0.72, 84% down to "
+                          "the floor, floor 1/4 at 0.25. The two middle labels "
+                          "are the default threshold's points"
                       )),
     ),
     Ladder(
@@ -323,19 +327,51 @@ def _read_records(root: Path, ledger: str) -> list[dict]:
     return out
 
 
-def _bucket_pressure(value: Any, rungs: tuple[str, ...]) -> str | None:
-    """Window fullness onto its rungs — the one signal that is a number."""
-    try:
-        pct = float(value)
-    except (TypeError, ValueError):
+#: The guard's shipped ``window_pressure_pct``, used when the workspace has
+#: no policy cache to read the configured one from.
+_PRESSURE_THRESHOLD_DEFAULT = 70
+#: The factor at 84% full with the default threshold: where the "84%" rung
+#: starts, whatever the configured threshold is.
+_PRESSURE_RUNG_84_FACTOR = 0.72
+
+
+def _pressure_threshold(root: Path) -> int:
+    """The ``window_pressure_pct`` the guard used in this workspace, read
+    from its policy cache the way the guard and epochs ladders read it, so
+    the rungs follow a configured threshold rather than assuming 70."""
+    for rec in _read_records(root, "guard-policy-cache.json"):
+        flat = {**(rec.get("policy") or {}), **rec}
+        raw = flat.get("window_pressure_pct")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            continue
+        try:
+            return int(raw)
+        except (OverflowError, ValueError):
+            continue
+    return _PRESSURE_THRESHOLD_DEFAULT
+
+
+def _bucket_pressure(value: Any, rungs: tuple[str, ...],
+                     threshold: float = _PRESSURE_THRESHOLD_DEFAULT) -> str | None:
+    """Working-budget fullness onto its rungs — the one signal that is a
+    number. Bucketed on the factor the guard actually scales budgets with
+    (:func:`ctx.proxywindow.pressure_factor`), not on fixed percentages: the
+    floor rung only once the factor is floored at a quarter (107.5% full at
+    the default threshold, not 100%), and a configured threshold moves every
+    rung with it."""
+    from ctx.proxywindow import PRESSURE_FLOOR, finite_number, pressure_factor
+
+    pct = finite_number(value)
+    if pct is None:
         return None
-    if pct >= 100:
+    factor = pressure_factor(pct, threshold)
+    if factor is None:
+        return rungs[0] if rungs else None
+    if factor <= PRESSURE_FLOOR:
         return rungs[-1] if rungs else None
-    if pct >= 84:
+    if factor <= _PRESSURE_RUNG_84_FACTOR:
         return rungs[2] if len(rungs) > 2 else None
-    if pct >= 70:
-        return rungs[1] if len(rungs) > 1 else None
-    return rungs[0] if rungs else None
+    return rungs[1] if len(rungs) > 1 else None
 
 
 #: Emission budget thresholds, in tokens. Read from ctx.toml when available;
@@ -455,7 +491,7 @@ def measure(root: Path | str, lad: Ladder) -> dict[str, Any]:
             if raw is None:
                 continue
             seen += 1
-            rung = _bucket_pressure(raw, lad.rungs)
+            rung = _bucket_pressure(raw, lad.rungs, _pressure_threshold(Path(root)))
             if rung in counts:
                 counts[rung] += 1
             else:

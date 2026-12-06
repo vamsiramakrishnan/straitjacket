@@ -147,7 +147,7 @@ from ctx import governance as _gov
 
 # The house ledger directory, named and joined in exactly one place
 # (ctx.sessiondir). That module imports `os` only, for this contract.
-from ctx.proxywindow import budget_pct, read_window_doc
+from ctx.proxywindow import budget_pct, finite_number, pressure_factor, read_window_doc
 from ctx.sessiondir import LEDGER_DIR_NAME as _LEDGER_DIR_NAME
 from ctx.sessiondir import session_reads_dir
 from ctx.secretpaths import CREDENTIAL_PATTERN as _CREDENTIAL_PATTERN
@@ -796,13 +796,10 @@ def _load_guard_policy(workspace_root: str | None) -> dict[str, Any]:
 def _window_pct(workspace_root: str | None) -> float | None:
     """Ground-truth context-window fullness written by the Tier-0 proxy at
     ``<workspace>/.ctx-session-reads/proxy/window.json``. Fail-open by
-    contract: any missing file, IO error, or malformed document → None
-    (no pressure is ever applied because of broken telemetry)."""
-    pct = read_window_doc(workspace_root).get("window_pct")
-    if isinstance(pct, bool) or not isinstance(pct, (int, float)):
-        return None
-    val = float(pct)
-    return val if math.isfinite(val) else None
+    contract: any missing file, IO error, malformed document, or number too
+    large for a float → None (no pressure is ever applied because of broken
+    telemetry)."""
+    return finite_number(read_window_doc(workspace_root).get("window_pct"))
 
 
 def _pressure_pcts(workspace_root: str | None) -> tuple[float | None, float | None]:
@@ -812,10 +809,9 @@ def _pressure_pcts(workspace_root: str | None) -> tuple[float | None, float | No
     Fail-open: either is None when the telemetry does not carry it."""
     doc = read_window_doc(workspace_root)
     pressure = budget_pct(doc)
-    win = doc.get("window_pct")
-    window = None
-    if not isinstance(win, bool) and isinstance(win, (int, float)) and math.isfinite(float(win)):
-        window = float(win)
+    # finite_number, not float(): a 400-digit int would raise OverflowError
+    # here, and classify() runs this unguarded.
+    window = finite_number(doc.get("window_pct"))
     if pressure is not None and not math.isfinite(pressure):
         pressure = None
     return pressure, window
@@ -824,15 +820,17 @@ def _pressure_pcts(workspace_root: str | None) -> tuple[float | None, float | No
 def _apply_window_pressure(
     policy: dict[str, Any], workspace_root: str | None
 ) -> dict[str, Any]:
-    """Close the window-pressure loop. When the proxy-reported window
-    fullness reaches ``window_pressure_pct``, return a tightened copy of the
-    policy; otherwise return ``policy`` unchanged (byte-identical decisions).
+    """Close the window-pressure loop. When the proxy-reported working-budget
+    fullness (``budget_pct``) reaches ``window_pressure_pct``, return a
+    tightened copy of the policy; otherwise return ``policy`` unchanged
+    (byte-identical decisions).
 
     Tightening is the deterministic linear ramp
+    (:func:`ctx.proxywindow.pressure_factor`)
 
-        factor = max(0.25, 1 - (window_pct - threshold) / 100 * 2)
+        factor = max(0.25, 1 - (budget_pct - threshold) / 100 * 2)
 
-    i.e. budgets shrink 2 percentage points per point of window fullness
+    i.e. budgets shrink 2 percentage points per point of fullness
     above the threshold, floored at a quarter of their configured values
     (threshold 70: 84% full → factor 0.72; ≥ 107.5% would floor at 0.25).
     The factor scales ``max_inline_bytes``, ``session_read_budget_bytes``,
@@ -841,9 +839,10 @@ def _apply_window_pressure(
     if pct is None:
         return policy
     threshold = int(policy.get("window_pressure_pct", _WINDOW_PRESSURE_PCT_DEFAULT))
-    if pct < threshold:
+    # The same formula `ctx ladders` buckets on (ctx.proxywindow).
+    factor = pressure_factor(pct, threshold)
+    if factor is None:
         return policy
-    factor = max(0.25, 1 - (pct - threshold) / 100 * 2)
     tightened = dict(policy)
     tightened["max_inline_bytes"] = max(
         1, int(int(policy.get("max_inline_bytes", _MAX_INLINE_BYTES_DEFAULT)) * factor)

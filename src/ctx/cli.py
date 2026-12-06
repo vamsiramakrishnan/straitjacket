@@ -1542,8 +1542,9 @@ def _build_parser():
     p_proxy.add_argument("--workspace-id", default="", dest="workspace_id")
     p_proxy.add_argument(
         "--rescue-pct", type=float, default=0.0, dest="rescue_pct",
-        help="opt-in Tier-1 lossless rescue: at this window %%, elide old "
-        "large tool_results to file-backed stubs (0 = pure observer)",
+        help="opt-in Tier-1 lossless rescue: at this %% of the working budget "
+        "(the window, at most CTX_WORKING_BUDGET_TOKENS, default 200K tokens), "
+        "elide old large tool_results to file-backed stubs (0 = pure observer)",
     )
 
     p_agent = sub.add_parser(

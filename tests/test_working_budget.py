@@ -120,3 +120,71 @@ def test_rescue_runs_on_budget_pressure(tmp_path):
     assert obs.last_window_pct == 15.0  # the window alone would not open an epoch
     _, n = rs.maybe_rescue(body, obs.last_budget_pct)
     assert n == 2
+
+
+# A gateway's own window_pct on a window no larger than the budget is what
+# 1.3.0 trimmed on; recomputing from context_tokens overrode it (rounded, or
+# counting more than context_tokens) and changed 200K-window sessions.
+_GATEWAY_ROUNDED = {"window_pct": 70, "context_tokens": 139200, "context_limit": 200000}
+_GATEWAY_COUNTS_MORE = {"window_pct": 84, "context_tokens": 100000, "context_limit": 200000}
+
+
+def test_budget_pct_keeps_a_gateway_window_pct_when_the_window_is_the_budget():
+    assert budget_pct(_GATEWAY_ROUNDED) == 70.0
+    assert budget_pct(_GATEWAY_COUNTS_MORE) == 84.0
+    # still recomputed when the window is larger than the budget
+    assert budget_pct({"window_pct": 25, "context_tokens": 250_000,
+                       "context_limit": 1_000_000}) == 125.0
+    # and from tokens alone when there is no window_pct to keep
+    assert budget_pct({"context_tokens": 139_200, "context_limit": 200_000}) == 69.6
+
+
+def test_window_override_keeps_a_gateway_window_pct_on_a_1m_window(monkeypatch):
+    # "window" restores 1.3.0: the gateway's number, not a recount
+    monkeypatch.setenv(proxywindow.WORKING_BUDGET_ENV, "window")
+    assert budget_pct({"window_pct": 26, "context_tokens": 250_000,
+                       "context_limit": 1_000_000}) == 26.0
+
+
+@pytest.mark.parametrize("doc,inline,note", [
+    (_GATEWAY_ROUNDED, 16384, " [window 70% full — budgets tightened]"),
+    (_GATEWAY_COUNTS_MORE, 11796,
+     " (consider ctx checkpoint) [window 84% full — budgets tightened]"),
+])
+def test_guard_matches_1_3_0_on_gateway_docs_for_a_200k_window(tmp_path, doc, inline, note):
+    from ctx import hook
+
+    ws = _ws_with_window(tmp_path, doc)
+    tight = hook._apply_window_pressure({"window_pressure_pct": 70, "max_inline_bytes": 16384}, ws)
+    assert tight["max_inline_bytes"] == inline
+    assert tight["_window_note"] == note
+
+
+_HUGE = 10 ** 400  # too large for a float: float() raises OverflowError
+_FIELDS = ("last_input_tokens", "context_tokens", "context_limit", "budget_pct", "window_pct")
+
+
+def test_finite_number_rejects_an_int_too_large_for_a_float():
+    assert proxywindow.finite_number(_HUGE) is None
+    assert proxywindow.finite_number(-_HUGE) is None
+    assert proxywindow.finite_number(10 ** 300) == 1e300
+
+
+@pytest.mark.parametrize("doc", [{f: _HUGE} for f in _FIELDS] + [{f: _HUGE for f in _FIELDS}],
+                         ids=list(_FIELDS) + ["all"])
+def test_a_number_too_large_for_a_float_fails_open(tmp_path, doc):
+    from ctx import hook
+
+    assert budget_pct(doc) is None
+    ws = _ws_with_window(tmp_path, doc)
+    assert hook._window_pct(ws) is None
+    assert hook._pressure_pcts(ws) == (None, None)
+    policy = {"window_pressure_pct": 70, "max_inline_bytes": 16384}
+    assert hook._apply_window_pressure(policy, ws) is policy
+    # classify() runs the pressure loop unguarded; an exception there would
+    # fall to the internal-error policy (allow by default) instead.
+    big = tmp_path / "big.txt"
+    big.write_text("x" * 20_000, encoding="utf-8")
+    d = hook.classify({"tool_name": "Read", "tool_input": {"file_path": str(big)},
+                       "workspacePaths": [ws], "session_id": "s-huge"})
+    assert d["decision"] == "deny" and "budgets tightened" not in d["reason"]
