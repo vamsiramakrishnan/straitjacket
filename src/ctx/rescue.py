@@ -55,6 +55,7 @@ import re
 import stat as _stat
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1220,48 +1221,82 @@ def _bump(stats: dict[str, int] | None, key: str) -> None:
         stats[key] = stats.get(key, 0) + 1
 
 
-# Blobs this process has already verified (hashed) or written itself, keyed by
-# path, with the file identity they had then. A later check that finds the same
-# identity skips the re-read and SHA-256: the steady per-request cost is one
-# stat per elided block, as before 1.3.0, instead of a read and a hash. Any
-# rewrite, truncation, replacement or chmod changes the identity (inode, size,
-# mtime or ctime) and brings the full check back. A new process starts empty,
-# so a blob is always hashed once after a restart or crash.
-_VERIFIED_BLOBS: dict[str, tuple[int, int, int, int, int, str]] = {}
+# Blobs this process has verified (hashed) or written, keyed by path: the file
+# identity (device, inode, size, mtime, ctime) seen then, the sha, and the
+# wall-clock time the entry was made. A later check that finds the same
+# identity skips the re-read and SHA-256, so the steady per-request cost is one
+# stat per elided block, as before 1.3.0, instead of a read and a hash.
+#
+# An identity only proves "unchanged" once the file's timestamps are older than
+# the entry by more than the filesystem's timestamp granularity: a same-size
+# rewrite inside one timestamp tick keeps every field. So an entry is trusted
+# only when its mtime and ctime are older than the entry by a margin (git's
+# racy-clean rule): 2 s when a timestamp falls on a whole second (1 s and 2 s
+# filesystems), else 50 ms (a kernel tick, Windows' 15.6 ms timer, exFAT's
+# 10 ms). A blob checked again inside that margin, as just after an epoch, is
+# hashed again, as 1.3.0 always did. A new process starts empty, so a blob is
+# always hashed once after a restart or crash.
+#
+# An entry is made only after an elided/ fsync that followed the rename (or
+# that covers a blob found intact by hashing), so finding one also proves the
+# directory entry is durable.
+_BlobIdentity = tuple[int, int, int, int, int]
+_VERIFIED_BLOBS: dict[str, tuple[_BlobIdentity, str, int]] = {}
 _VERIFIED_BLOBS_MAX = 65_536
+_SETTLE_COARSE_NS = 2_000_000_000
+_SETTLE_FINE_NS = 50_000_000
 
 
-def _blob_identity(st: os.stat_result, sha: str) -> tuple[int, int, int, int, int, str]:
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, sha)
+def _blob_identity(st: os.stat_result) -> _BlobIdentity:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _remember_blob(path: Path, sha: str) -> None:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return
+def _settled(identity: _BlobIdentity, recorded_ns: int) -> bool:
+    mtime, ctime = identity[3], identity[4]
+    coarse = mtime % 1_000_000_000 == 0 or ctime % 1_000_000_000 == 0
+    margin = _SETTLE_COARSE_NS if coarse else _SETTLE_FINE_NS
+    return max(mtime, ctime) + margin < recorded_ns
+
+
+def _remember_blob(path: Path, entry: tuple[_BlobIdentity, str, int]) -> None:
     if len(_VERIFIED_BLOBS) >= _VERIFIED_BLOBS_MAX:
         _VERIFIED_BLOBS.clear()  # bounded: forgetting only costs a re-hash
-    _VERIFIED_BLOBS[str(path)] = _blob_identity(st, sha)
+    _VERIFIED_BLOBS[str(path)] = entry
 
 
-def _blob_intact(path: Path, sha: str, raw_bytes: bytes) -> bool:
-    """True when ``path`` already holds exactly ``raw_bytes``. The size check
-    short-circuits the common truncated-blob case; only a size match is hashed,
-    and only once per process while the file's identity is unchanged."""
+@dataclass(frozen=True)
+class _BlobCheck:
+    """What :func:`_check_blob` found at a path that holds the right bytes.
+    ``entry`` is the memo entry to store (None after a trusted memo hit);
+    ``durable`` says an earlier elided/ fsync already covers this file."""
+
+    entry: tuple[_BlobIdentity, str, int] | None
+    durable: bool
+
+
+def _check_blob(path: Path, sha: str, raw_bytes: bytes) -> _BlobCheck | None:
+    """None when ``path`` does not hold exactly ``raw_bytes`` (missing,
+    truncated, corrupt, or changing while read), so it must be written. The
+    size check short-circuits the common truncated-blob case; only a size match
+    is hashed, and a settled memo entry skips even that."""
     try:
+        now = time.time_ns()
         st = os.stat(path)
         if not _stat.S_ISREG(st.st_mode) or st.st_size != len(raw_bytes):
-            return False
-        if _VERIFIED_BLOBS.get(str(path)) == _blob_identity(st, sha):
-            return True
+            return None
+        identity = _blob_identity(st)
+        known = _VERIFIED_BLOBS.get(str(path))
+        same = known is not None and known[0] == identity and known[1] == sha
+        if same and _settled(identity, known[2]):
+            return _BlobCheck(None, True)
         with open(path, "rb") as fh:
+            # Memoize only the identity of the file actually hashed.
+            if _blob_identity(os.fstat(fh.fileno())) != identity:
+                return None
             ok = hashlib.sha256(fh.read()).hexdigest() == sha
     except OSError:
-        return False
-    if ok:
-        _remember_blob(path, sha)
-    return ok
+        return None
+    return _BlobCheck((identity, sha, now), same) if ok else None
 
 
 _LOOSE_DIRS_REPORTED: set[str] = set()
@@ -1312,11 +1347,11 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
-_BLOB_TMP_RE = re.compile(r"\.[0-9a-f]{64}\.\d+\.\d+\.tmp")
+_BLOB_TMP_RE = re.compile(r"\.[0-9a-f]{64}\.\d+\.\d+(?:\.\d+)?\.tmp")
 
 
 def _sweep_stale_blob_tmps(elided_dir: Path) -> int:
-    """Delete hidden ``.<sha>.<pid>.<tid>.tmp`` files a hard-killed writer left in
+    """Delete hidden ``.<sha>.<pid>.<tid>[.<n>].tmp`` files a hard-killed writer left in
     ``elided_dir`` (each is a full-size copy of an elided payload). Only call
     while holding the single-writer lock: no live writer owns such a file then.
     Returns the number removed; a missing directory or an unremovable file is
@@ -1336,41 +1371,16 @@ def _sweep_stale_blob_tmps(elided_dir: Path) -> int:
 
 
 def _write_blob_atomic(elided_dir: Path, path: Path, sha: str, raw_bytes: bytes) -> None:
-    """Write one blob durably: temp file, data fsync, rename, directory fsync.
-    :class:`_BlobBatch` does the same for many blobs at once."""
-    # Owner-only regardless of umask: elided bytes are verbatim transcript
-    # content and may carry secrets (elision does not redact).
-    elided_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = elided_dir / f".{sha}.{os.getpid()}.{threading.get_ident()}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    try:
-        try:
-            fd = os.open(tmp, flags, 0o600)
-        except FileExistsError:
-            # Our own pid+thread name left by a crashed earlier run; nobody else can hold it.
-            tmp.unlink()
-            fd = os.open(tmp, flags, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(raw_bytes)
-            fh.flush()
-            os.fsync(fh.fileno())  # the stub must never outlive a blob the disk lost
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
-    # The rename itself must survive power loss too, or an already-sent stub
-    # could point at a directory entry the disk never persisted.
-    _fsync_dir(elided_dir)
-    _remember_blob(path, sha)
+    """Write one blob durably: temp file, data fsync, rename, directory fsync."""
+    batch = _BlobBatch()
+    batch.add(elided_dir, path, sha, raw_bytes)
+    batch.flush()
 
 
-# Blobs per batch: bounds the file descriptors held open at once (an epoch can
-# archive hundreds of blocks) while still letting fsyncs overlap.
-_BLOB_BATCH_CHUNK = 32
-_BLOB_FSYNC_WORKERS = 8
+# Blobs written at once: each worker writes, fsyncs and closes one temp file at
+# a time, so a flush holds at most this many descriptors open, and up to this
+# many fsyncs overlap (a journaling filesystem then commits them together).
+_BLOB_WRITE_WORKERS = 8
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -1380,104 +1390,151 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[n:]
 
 
-def _fsync_fds(fds: list[int]) -> None:
-    """fsync every fd; concurrently when there are several, so a journaling
-    filesystem can commit them together instead of one commit per blob."""
-    if len(fds) <= 1:
-        for fd in fds:
-            os.fsync(fd)
-        return
-    from concurrent.futures import ThreadPoolExecutor
+@dataclass(frozen=True)
+class _StagedBlob:
+    tmp: Path
+    path: Path
+    sha: str
+    dev: int
+    ino: int
 
-    with ThreadPoolExecutor(max_workers=min(_BLOB_FSYNC_WORKERS, len(fds))) as pool:
-        for _ in pool.map(os.fsync, fds):  # re-raises the first failure
+
+def _stage_blob(elided_dir: Path, path: Path, sha: str, raw_bytes: bytes, tag: str) -> _StagedBlob:
+    """Write ``raw_bytes`` to a new temp file in ``elided_dir`` and fsync it:
+    the stub must never outlive a blob the disk lost. Owner-only regardless of
+    umask: elided bytes are verbatim transcript content and may carry secrets.
+    On any error the temp file is removed and the error re-raised."""
+    tmp = elided_dir / f".{sha}.{tag}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+    except FileExistsError:
+        # Our own pid+thread name, left by a crashed earlier run; nobody else can hold it.
+        tmp.unlink()
+        fd = os.open(tmp, flags, 0o600)
+    try:
+        try:
+            _write_all(fd, raw_bytes)
+            os.fsync(fd)
+            st = os.fstat(fd)
+        finally:
+            os.close(fd)  # exactly once, even when it fails: the fd is gone either way
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
             pass
+        raise
+    return _StagedBlob(tmp, path, sha, st.st_dev, st.st_ino)
+
+
+def _stage_blobs(items: list[tuple[Path, Path, str, bytes]]) -> list[_StagedBlob]:
+    """Stage every blob, concurrently when there are several. Returns them all
+    staged, or removes every temp file this call made and raises the first
+    error. Temp names carry the flushing thread and the blob's index, so
+    concurrent flushes and a sha queued twice (a .txt result and a .json edit
+    input with the same bytes) never share one."""
+    base = f"{os.getpid()}.{threading.get_ident()}"
+    staged: list[_StagedBlob | None] = [None] * len(items)
+    started = [False] * len(items)
+    errors: list[BaseException] = []
+
+    def stage(i: int) -> None:
+        started[i] = True
+        elided_dir, path, sha, raw = items[i]
+        try:
+            staged[i] = _stage_blob(elided_dir, path, sha, raw, f"{base}.{i}")
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        if len(items) > 1:
+            try:
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=min(_BLOB_WRITE_WORKERS, len(items))) as pool:
+                    for i in range(len(items)):
+                        pool.submit(stage, i)
+            except RuntimeError:
+                pass  # no worker could start (thread limit, interpreter exit): finish here
+        for i in range(len(items)):
+            if not started[i]:
+                stage(i)
+        if errors:
+            raise errors[0]
+    except BaseException:
+        for blob in staged:
+            if blob is not None:
+                try:
+                    blob.tmp.unlink()
+                except OSError:
+                    pass
+        raise
+    return [blob for blob in staged if blob is not None]
 
 
 class _BlobBatch:
-    """Blobs one :func:`apply_elision` call must archive, written together.
-
-    Each blob gets the same guarantees as :func:`_write_blob_atomic`: its data
-    is fsynced before its rename, and the directory is fsynced after the
-    rename, all before :meth:`flush` returns, and the caller sends no stub
-    until then. Only the scheduling differs: data fsyncs run concurrently,
-    and the directory is fsynced once per batch instead of once per blob."""
+    """Blobs one :func:`apply_elision` call must archive, made durable together
+    before any stub is sent: each blob's data is fsynced before its rename,
+    every rename happens after all data fsyncs, and each elided/ directory is
+    then fsynced once (best-effort, as :func:`_fsync_dir` says). A blob found
+    intact by hashing that no earlier fsync is known to cover gets the same
+    directory fsync, so a stub never goes out for a rename another request has
+    not yet made durable."""
 
     def __init__(self) -> None:
         self._pending: dict[Path, tuple[Path, str, bytes]] = {}
+        self._verified: dict[Path, tuple[Path, tuple[_BlobIdentity, str, int]]] = {}
 
     def add(self, elided_dir: Path, path: Path, sha: str, raw_bytes: bytes) -> None:
         self._pending.setdefault(path, (elided_dir, sha, raw_bytes))
 
-    def _chunks(self) -> list[list[tuple[Path, Path, str, bytes]]]:
-        # A temp name is keyed by sha, so one sha appears at most once per chunk
-        # (the same bytes elided as a .txt result and a .json edit input).
-        chunks: list[list[tuple[Path, Path, str, bytes]]] = []
-        for path, (elided_dir, sha, raw) in self._pending.items():
-            for chunk in chunks:
-                if len(chunk) < _BLOB_BATCH_CHUNK and all(item[2] != sha for item in chunk):
-                    chunk.append((path, elided_dir, sha, raw))
-                    break
-            else:
-                chunks.append([(path, elided_dir, sha, raw)])
-        return chunks
+    def add_verified(self, elided_dir: Path, path: Path, entry: tuple[_BlobIdentity, str, int]) -> None:
+        self._verified[path] = (elided_dir, entry)
 
     def flush(self) -> None:
-        """Write every pending blob durably. On any error, removes this
-        batch's unrenamed temp files and re-raises (the caller fails closed)."""
-        if not self._pending:
+        """Make every queued blob durable. On any error, removes this batch's
+        temp files, fsyncs the directory over any renames already made, and
+        re-raises (the caller fails closed)."""
+        if not self._pending and not self._verified:
             return
-        dirs: set[Path] = set()
-        written: list[tuple[Path, str]] = []
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        for chunk in self._chunks():
-            open_tmps: list[tuple[Path, Path, str, int | None]] = []
-            renamed: set[Path] = set()
-            try:
-                for path, elided_dir, sha, raw in chunk:
-                    # Owner-only regardless of umask: elided bytes are verbatim
-                    # transcript content and may carry secrets.
-                    elided_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    tmp = elided_dir / f".{sha}.{os.getpid()}.{threading.get_ident()}.tmp"
-                    try:
-                        fd = os.open(tmp, flags, 0o600)
-                    except FileExistsError:
-                        # Our own pid+thread name left by a crashed earlier run.
-                        tmp.unlink()
-                        fd = os.open(tmp, flags, 0o600)
-                    open_tmps.append((tmp, path, sha, fd))
-                    _write_all(fd, raw)
-                    dirs.add(elided_dir)
-                # The stub must never outlive a blob the disk lost.
-                _fsync_fds([fd for _, _, _, fd in open_tmps if fd is not None])
-                for i, (tmp, path, sha, fd) in enumerate(open_tmps):
-                    if fd is not None:
-                        os.close(fd)
-                        open_tmps[i] = (tmp, path, sha, None)
-                for tmp, path, sha, _ in open_tmps:
-                    os.replace(tmp, path)
-                    renamed.add(tmp)
-                    written.append((path, sha))
-            except BaseException:
-                for tmp, _, _, fd in open_tmps:
-                    if fd is not None:
-                        try:
-                            os.close(fd)
-                        except OSError:
-                            pass
-                    if tmp not in renamed:
-                        try:
-                            tmp.unlink()
-                        except OSError:
-                            pass
-                raise
+        items = [(edir, path, sha, raw) for path, (edir, sha, raw) in self._pending.items()]
+        dirs = {edir for edir, _, _, _ in items} | {edir for edir, _ in self._verified.values()}
+        started = time.time_ns()
+        for edir in sorted({edir for edir, _, _, _ in items}):
+            edir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        staged = _stage_blobs(items)
+        renamed: list[_StagedBlob] = []
+        try:
+            for blob in staged:
+                os.replace(blob.tmp, blob.path)
+                renamed.append(blob)
+        except BaseException:
+            for blob in staged[len(renamed):]:
+                try:
+                    blob.tmp.unlink()
+                except OSError:
+                    pass
+            for edir in sorted({blob.path.parent for blob in renamed}):
+                _fsync_dir(edir)
+            raise
         # The renames must survive power loss too, or an already-sent stub could
         # point at a directory entry the disk never persisted.
-        for directory in sorted(dirs):
-            _fsync_dir(directory)
-        for path, sha in written:
-            _remember_blob(path, sha)
+        for edir in sorted(dirs):
+            _fsync_dir(edir)
+        for blob in renamed:
+            try:
+                st = os.stat(blob.path)
+            except OSError:
+                continue
+            if (st.st_dev, st.st_ino) == (blob.dev, blob.ino):
+                # Settles only on a later check (see _settled): a written blob
+                # is hashed once more before the memo vouches for its bytes.
+                _remember_blob(blob.path, (_blob_identity(st), blob.sha, started))
+        for path, (_, entry) in self._verified.items():
+            _remember_blob(path, entry)
         self._pending.clear()
+        self._verified.clear()
 
 
 def _persist_elided_bytes(
@@ -1493,9 +1550,9 @@ def _persist_elided_bytes(
     """Persist raw bytes atomically to ``<elided_dir>/<sha>.<ext>`` and optional
     CAS ``store`` BEFORE any stub replaces them. Returns ``blob:<short_id>`` or None.
 
-    With ``batch``, a blob that needs writing is queued instead, and the caller
-    must :meth:`_BlobBatch.flush` it before sending any stub
-    (:func:`apply_elision` does).
+    With ``batch``, a blob that needs writing (or a directory fsync) is queued
+    instead, and the caller must :meth:`_BlobBatch.flush` it before sending any
+    stub (:func:`apply_elision` does).
 
     A pre-existing blob is verified against ``sha`` and rewritten when truncated
     or corrupt, so the stub's file-backed address always resolves to the right
@@ -1505,11 +1562,20 @@ def _persist_elided_bytes(
     path = elided_dir / f"{sha}.{ext}"
     if batch is None:  # apply_elision tightens once per call, not once per blob
         _tighten_elided_dir(elided_dir, stats)
-    if not _blob_intact(path, sha, raw_bytes):  # persist BEFORE replacing
+    found = _check_blob(path, sha, raw_bytes)  # persist BEFORE replacing
+    if found is None:
         if batch is None:
             _write_blob_atomic(elided_dir, path, sha, raw_bytes)
         else:
             batch.add(elided_dir, path, sha, raw_bytes)
+    elif found.entry is not None:
+        if found.durable:
+            _remember_blob(path, found.entry)
+        elif batch is None:
+            _fsync_dir(elided_dir)
+            _remember_blob(path, found.entry)
+        else:
+            batch.add_verified(elided_dir, path, found.entry)
     if store is not None:
         try:
             blob_id = store.put_blob(raw_bytes)
@@ -1656,7 +1722,7 @@ def apply_elision(
         new_msg = dict(msg)
         new_msg["content"] = new_content
         out_msgs.append(new_msg)
-    batch.flush()  # raises OSError like a direct write: the caller fails closed
+    batch.flush()  # raises like a direct write: the caller fails closed
     return out_msgs, n_elided
 
 

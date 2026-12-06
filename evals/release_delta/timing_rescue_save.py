@@ -6,7 +6,7 @@ What it measures
     (for example v1.3.0: atomic rescue.json with fsync and a directory fsync, a
     last-good copy, a single-writer lock, a durable blob archive written before
     the stub) against a tree that does not (for example v1.2.2: plain
-    write_text of JSON plus os.replace, with errors swallowed). Fourteen cells, each timed in-process around the
+    write_text of JSON plus os.replace, with errors swallowed). Sixteen cells, each timed in-process around the
     one real call, in ms:
       epoch_first_N      RescueState.maybe_rescue opening epoch 1 over a fresh
                          state: plan, archive N blobs, save, build the stubbed body
@@ -16,6 +16,11 @@ What it measures
                          elisions, no plan, no save
       steady_above_N     the same at 95% window, so the planner also runs and
                          finds nothing new, no save
+      steady_settled_N   steady_below_N, but timed 0.25 s and one request
+                         after the epoch: a tree that memoizes checked blobs
+                         by file identity (the fix after 1.3.0) trusts them only once their
+                         timestamps have settled, so the rows above show its
+                         first requests after an epoch and this one the rest
       save_repeat_N      RescueState._save alone, prior rescue.json present
       save_first_50      RescueState._save with no files on disk (the unlink is
                          untimed)
@@ -127,12 +132,14 @@ BLOCK = 16 * 1024
 WINDOW_PCT_THRESHOLD = 80.0
 WINDOW_PCT_ABOVE = 95.0
 WINDOW_PCT_BELOW = 50.0
+SETTLE_S = 0.25  # past the 50 ms settle margin rescue.py uses for sub-second timestamps
 
 CELLS = [  # (cell, n)
     ("epoch_first", 5), ("epoch_first", 50),
     ("epoch_second", 5), ("epoch_second", 50),
     ("steady_below", 5), ("steady_below", 50),
     ("steady_above", 5), ("steady_above", 50),
+    ("steady_settled", 5), ("steady_settled", 50),
     ("save_repeat", 5), ("save_repeat", 50),
     ("save_first", 50),
     ("blob_persist_16k", 1),
@@ -143,6 +150,7 @@ DESC = {
     "epoch_second": "epoch 2 elides {n} more; last-good and rescue.json already exist",
     "steady_below": "in-epoch request, window 50%, re-applies {n} elisions, no save",
     "steady_above": "in-epoch, window 95%, planner runs, nothing new, no save",
+    "steady_settled": "as steady_below, timed 0.25 s and one request after the epoch",
     "save_repeat": "RescueState._save alone, prior rescue.json present, {n} ordinals",
     "save_first": "_save with no files on disk, so no last-good step, {n} ordinals",
     "blob_persist_16k": "_persist_elided_bytes, one new 16 KB blob, new elided/ dir",
@@ -268,6 +276,14 @@ def worker_main(a) -> None:
                     # second steady call in the same state (page cache and dentries hot)
                     ns2, (b, k2) = tm(lambda: st.maybe_rescue(body1, wp))
                     out.update(ns2=ns2, ok=out["ok"] and k2 == n)
+                elif cell == "steady_settled":
+                    b, k = st.maybe_rescue(body1, WINDOW_PCT_ABOVE)
+                    require(k == n, f"setup call elided {k} blocks, expected {n}")
+                    time.sleep(SETTLE_S)
+                    b, k = st.maybe_rescue(body1, WINDOW_PCT_BELOW)
+                    require(k == n, f"settling call elided {k} blocks, expected {n}")
+                    ns, (b, k) = tm(lambda: st.maybe_rescue(body1, WINDOW_PCT_BELOW))
+                    out.update(ns=ns, k=k, ok=(k == n))
                 elif cell in ("save_repeat", "save_first"):
                     b, k = st.maybe_rescue(body1, WINDOW_PCT_ABOVE)
                     require(k == n, f"setup call elided {k} blocks, expected {n}")
