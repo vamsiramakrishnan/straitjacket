@@ -478,5 +478,38 @@ def main() -> int:
     return 0
 
 
+def _check_module_count_claims(root=None) -> list[str]:
+    """Fail if top-level or docs markdown claims a hardcoded module count that
+    drifted away from ``src/ctx/``."""
+    from pathlib import Path as _Path
+    import re as _re
+
+    repo = _Path(root) if root is not None else _Path(__file__).resolve().parent.parent
+    top_count = sum(1 for p in (repo / "src" / "ctx").glob("*.py") if p.name != "__init__.py")
+    all_count = sum(1 for _ in (repo / "src" / "ctx").rglob("*.py"))
+    errors: list[str] = []
+    targets = sorted([*repo.glob("*.md"), *(repo / "docs").rglob("*.md")])
+    for path in targets:
+        if path.name == "CHANGELOG.md":
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if "src/ctx" not in line and path.name != "CONTRIBUTING.md":
+                continue
+            for m in _re.finditer(r"~?\b(\d+)\s+(?:top-level\s+|python\s+)?modules\b", line, _re.I):
+                claimed = int(m.group(1))
+                if claimed not in (top_count, all_count):
+                    errors.append(
+                        f"{path.relative_to(repo)}:{lineno}: claims {m.group(0)!r}, "
+                        f"but src/ctx/ has {top_count} top-level modules ({all_count} .py files)"
+                    )
+    return errors
+
+
 if __name__ == "__main__":
+    mod_errors = _check_module_count_claims()
+    if mod_errors:
+        for err in mod_errors:
+            print(f"Documentation facts: FAIL: {err}", file=sys.stderr)
+        raise SystemExit(1)
     raise SystemExit(main())

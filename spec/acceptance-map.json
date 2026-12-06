@@ -1,8 +1,5 @@
 {
   "gaps": {
-    "A-CAP-3": "tests/test_capture_and_determinism.py::test_atomic_manifests_are_valid_json checks a happy-path manifest is valid JSON with no .tmp leftovers; no fault-injection test crashes between temp write and publish.",
-    "A-DET-2": "No test varies locale, timezone, clone path or restarts the process and compares digests; only same-process replay (A-DET-1) and absence of absolute paths (A-REPO-4) are pinned.",
-    "A-DET-3": "Sorted keys are asserted only on specific wire records (intervention events, reflex ledger); no test pins canonical key and coordinate order for manifests, blobs or result sets generally.",
     "A-HND-4": "No test uninstalls the plugin and asserts the store's artifacts survive; the separation is by design (ADR 002) but unasserted.",
     "A-REPO-1": "Git repo, plain folder, monorepo scope, symlink escape and changed-after-search fixtures are tested (test_workspace_and_plugin.py, test_retrieval.py), and nested repos are only covered at the reach level (test_reach_and_api_contracts.py::test_nested_repo_subdirectories_deduplicated_no_fake_cross_repo); no nested-repo, submodule, deleted-file or renamed-file fixture runs through search/get.",
     "A-SKL-1": "No ctx-harness-specific test discovers the standalone .agents/skills/ctx-harness/SKILL.md; generic .agents/skills root discovery is covered (test_surface_skill_roots.py) and this path is only used to prove the plugin installer refuses a duplicate."
@@ -32,10 +29,20 @@
       "tests/test_proc_mechanism.py::test_signal_death_is_not_an_exit_code",
       "tests/test_tool_session.py::test_timeout_records_partial_output_and_typed_termination"
     ],
+    "A-CAP-3": [
+      "tests/test_atomic_write.py::test_store_manifest_crash_between_write_and_replace_preserves_last_good_generation",
+      "tests/test_capture_and_determinism.py::test_atomic_manifests_are_valid_json"
+    ],
     "A-DET-1": [
       "tests/test_capture_and_determinism.py::test_digest_byte_identical_across_replays",
       "tests/test_headtail_digest.py::test_flood_digest_byte_identical_across_replays",
       "tests/test_logprofile.py::test_digest_byte_identical_across_runs"
+    ],
+    "A-DET-2": [
+      "tests/test_determinism_matrix.py::test_environment_variation_golden_matrix"
+    ],
+    "A-DET-3": [
+      "tests/test_determinism_matrix.py::test_canonical_json_keys_and_coordinate_order"
     ],
     "A-HND-1": [
       "tests/test_retrieval.py::test_ambiguous_short_id_refused"

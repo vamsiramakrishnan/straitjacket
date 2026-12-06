@@ -33,6 +33,8 @@ import hashlib
 import json
 import keyword
 import os
+
+from ctx._atomic import atomic_write
 import re
 from pathlib import Path
 from typing import Any
@@ -163,17 +165,7 @@ def _atomic_write(path: Path, text: str) -> bool:
             return False
     except OSError:
         pass
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            tmp.unlink()
+    atomic_write(path, data, prefix=f".{path.name}.", suffix=".tmp")
     return True
 
 

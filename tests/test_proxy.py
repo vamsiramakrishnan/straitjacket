@@ -354,7 +354,7 @@ def test_chunked_request_body_forwarded(proxy, upstream):
     payload = json.dumps({"model": "claude-sonnet-5", "messages": []}).encode()
     sock = socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=10)
     sock.sendall(
-        b"POST /v1/messages HTTP/1.1\r\nHost: local\r\n"
+        b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n"
         b"Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
     )
     for i in range(0, len(payload), 10):
@@ -633,3 +633,216 @@ def test_window_json_records_whether_the_window_is_known(tmp_path, model, limit,
     assert doc["window_known"] is known
     assert doc["window_pct"] == round(100 * 100_000 / limit, 1)
     assert obs.last_window_pct == doc["window_pct"]
+
+
+def _start_counting_proxy(tmp_path):
+    import http.server
+    import threading
+    from ctx import proxy as proxy_mod
+
+    hits: list[str] = []
+
+    class _Upstream(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            hits.append(f"GET {self.path}")
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length:
+                self.rfile.read(length)
+            hits.append(f"POST {self.path}")
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    up_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+    up_thread = threading.Thread(target=up_srv.serve_forever, daemon=True)
+    up_thread.start()
+    state_dir = tmp_path / "proxy-loopback-state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    proxy_srv = proxy_mod._make_server(
+        0,
+        f"http://127.0.0.1:{up_srv.server_address[1]}",
+        state_dir,
+    )
+    proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+    proxy_thread.start()
+    return up_srv, up_thread, proxy_srv, proxy_thread, hits, state_dir
+
+
+def _send_raw_http(port: int, raw: bytes) -> tuple[bytes, dict[str, str], bytes]:
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    try:
+        sock.sendall(raw)
+        chunks: list[bytes] = []
+        while True:
+            piece = sock.recv(65536)
+            if not piece:
+                break
+            chunks.append(piece)
+    finally:
+        sock.close()
+    data = b"".join(chunks)
+    head, _, body = data.partition(b"\r\n\r\n")
+    lines = head.split(b"\r\n")
+    status_line = lines[0]
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        k, _, v = line.decode("latin-1").partition(":")
+        headers[k.strip().lower()] = v.strip()
+    return status_line, headers, body
+
+
+@pytest.mark.parametrize(
+    "host_fmt",
+    [
+        "127.0.0.1",
+        "127.0.0.1:{port}",
+        "localhost",
+        "LocalHost:{port}",
+        "[::1]",
+        "[::1]:{port}",
+    ],
+)
+def test_proxy_allows_loopback_hosts_without_origin(tmp_path, host_fmt: str) -> None:
+    up_srv, up_t, p_srv, p_t, hits, _ = _start_counting_proxy(tmp_path)
+    try:
+        port = p_srv.server_address[1]
+        host = host_fmt.format(port=port)
+        raw = (
+            f"GET /v1/models HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        status_line, _, body = _send_raw_http(port, raw)
+        assert status_line.endswith(b"200 OK"), status_line
+        assert json.loads(body) == {"ok": True}
+        assert len(hits) == 1
+    finally:
+        p_srv.shutdown()
+        p_srv.server_close()
+        p_t.join(timeout=2)
+        up_srv.shutdown()
+        up_srv.server_close()
+        up_t.join(timeout=2)
+
+
+def test_proxy_allows_missing_host_http10_and_binds_loopback(tmp_path) -> None:
+    up_srv, up_t, p_srv, p_t, hits, _ = _start_counting_proxy(tmp_path)
+    try:
+        bind_host, port = p_srv.server_address
+        assert bind_host == "127.0.0.1"
+        raw = b"GET /v1/models HTTP/1.0\r\nConnection: close\r\n\r\n"
+        status_line, _, body = _send_raw_http(port, raw)
+        assert status_line.endswith(b"200 OK"), status_line
+        assert json.loads(body) == {"ok": True}
+        assert len(hits) == 1
+    finally:
+        p_srv.shutdown()
+        p_srv.server_close()
+        p_t.join(timeout=2)
+        up_srv.shutdown()
+        up_srv.server_close()
+        up_t.join(timeout=2)
+
+
+@pytest.mark.parametrize(
+    "header_block",
+    [
+        "Host: \r\n",
+        "Host: evil.example\r\n",
+        "Host: evil.example:8080\r\n",
+        "Host: localhost.evil.example\r\n",
+        "Host: 127.0.0.2\r\n",
+        "Host: 169.254.169.254\r\n",
+        "Host: 127.0.0.1@evil.example\r\n",
+        "Host: ::1\r\n",
+        "Host: 127.0.0.1:\r\n",
+        "Host: 127.0.0.1:0\r\n",
+        "Host: 127.0.0.1:65536\r\n",
+        "Host: 127.0.0.1:abc\r\n",
+        "Host: [::1]:0\r\n",
+        "Host: [::1]:65536\r\n",
+        "Host: [::1]extra\r\n",
+        "Host: 127.0.0.1\r\nHost: evil.example\r\n",
+    ],
+)
+def test_proxy_rejects_duplicate_or_non_loopback_host(
+    tmp_path, header_block: str
+) -> None:
+    up_srv, up_t, p_srv, p_t, hits, state_dir = _start_counting_proxy(tmp_path)
+    try:
+        port = p_srv.server_address[1]
+        raw = f"GET /v1/models HTTP/1.1\r\n{header_block}\r\n".encode("ascii")
+        status_line, headers, body = _send_raw_http(port, raw)
+        assert b"403 Forbidden" in status_line, status_line
+        assert headers.get("connection", "").lower() == "close"
+        parsed = json.loads(body)
+        assert parsed == {"error": "ctx proxy: non-loopback Host header"}
+        assert "evil" not in body.decode("utf-8")
+        assert hits == []
+        assert not (state_dir / "wire.jsonl").exists()
+        assert not (state_dir / "window.json").exists()
+        assert not (state_dir / "rescue.json").exists()
+    finally:
+        p_srv.shutdown()
+        p_srv.server_close()
+        p_t.join(timeout=2)
+        up_srv.shutdown()
+        up_srv.server_close()
+        up_t.join(timeout=2)
+
+
+@pytest.mark.parametrize(
+    "origin_header",
+    [
+        "Origin: https://evil.example\r\n",
+        "Origin: http://localhost:3000\r\n",
+        "Origin: http://127.0.0.1\r\n",
+        "Origin: null\r\n",
+        "Origin: \r\n",
+    ],
+)
+def test_proxy_rejects_any_origin_header(tmp_path, origin_header: str) -> None:
+    up_srv, up_t, p_srv, p_t, hits, state_dir = _start_counting_proxy(tmp_path)
+    try:
+        port = p_srv.server_address[1]
+        raw = (
+            f"POST /v1/messages HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"{origin_header}"
+            f"Content-Length: 10000000\r\n\r\n"
+        ).encode("ascii")
+        # Intentionally send no body bytes: proxy must reject before reading body.
+        status_line, headers, body = _send_raw_http(port, raw)
+        assert b"403 Forbidden" in status_line
+        assert headers.get("connection", "").lower() == "close"
+        assert json.loads(body) == {"error": "ctx proxy: Origin header not allowed"}
+        assert "evil" not in body.decode("utf-8")
+        assert hits == []
+        assert not (state_dir / "wire.jsonl").exists()
+        assert not (state_dir / "window.json").exists()
+        assert not (state_dir / "rescue.json").exists()
+        # Deterministic identical rejection on replay.
+        status2, _, body2 = _send_raw_http(port, raw)
+        assert status2 == status_line
+        assert body2 == body
+    finally:
+        p_srv.shutdown()
+        p_srv.server_close()
+        p_t.join(timeout=2)
+        up_srv.shutdown()
+        up_srv.server_close()
+        up_t.join(timeout=2)

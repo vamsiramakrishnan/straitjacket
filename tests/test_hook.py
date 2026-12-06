@@ -649,3 +649,112 @@ def test_text_readers_with_shell_metacharacters_keep_mains_verdict(tmp_path, cmd
     got = "captured" if "rewrite" in d else d["decision"]
     want = MAIN_META_VERDICTS.get(cmd) or DELIBERATE[cmd][1]
     assert got == want, (cmd, d)
+
+
+def test_hook_allowlists_match_verb_flags_and_mcp_tool_schema() -> None:
+    import re
+    from ctx import hook, mcp
+
+    def _camel(flag: str) -> str:
+        parts = flag.lstrip("-").split("-")
+        return parts[0] + "".join(p.capitalize() for p in parts[1:])
+
+    # 1. `get` flags <-> _MCP_GET_SELECTOR_KEYS <-> TOOL_SCHEMA selector description
+    get_flags_camel = {_camel(f) for f in hook._VERB_FLAGS["get"]}
+    assert get_flags_camel == set(hook._MCP_GET_SELECTOR_KEYS)
+    props = mcp.TOOL_SCHEMA["inputSchema"]["properties"]
+    selector_desc = props["selector"]["description"]
+    schema_selector_keys = set(re.findall(r"\{([A-Za-z0-9_]+):", selector_desc))
+    assert hook._MCP_GET_SELECTOR_KEYS <= schema_selector_keys
+    # Only explicit opt-in rendering (snapcompact) sits outside the hook rewrite map.
+    assert schema_selector_keys - set(hook._MCP_GET_SELECTOR_KEYS) == {"snapcompact"}
+
+    # 2. _VERB_FLAGS <-> _MCP_OP_OPTION_KEYS for shared verbs
+    for op in ("search", "map", "stats"):
+        assert {_camel(f) for f in hook._VERB_FLAGS[op]} == set(
+            hook._MCP_OP_OPTION_KEYS[op]
+        ), op
+    assert hook._MCP_OP_OPTION_KEYS["get"] == frozenset()
+
+    # 3. _MCP_OP_OPTION_KEYS ops and keys match TOOL_SCHEMA op enum & options doc
+    allowed_ops = set(props["op"]["enum"])
+    assert set(hook._MCP_OP_OPTION_KEYS) <= allowed_ops
+    options_desc = props["options"]["description"]
+    schema_ops: dict[str, set[str]] = {}
+    for seg in options_desc.split("·"):
+        m = re.search(r"([A-Za-z0-9_,/*]+):\s*\{([^}]+)\}", seg)
+        if not m:
+            continue
+        op_group, keys_csv = m.group(1), m.group(2)
+        keys = {k.strip() for k in keys_csv.split(",") if k.strip()}
+        for op_name in op_group.split("/"):
+            schema_ops[op_name.strip()] = keys
+    for op in ("search", "map", "q"):
+        assert set(hook._MCP_OP_OPTION_KEYS[op]) == schema_ops[op], op
+    assert set(hook._MCP_OP_OPTION_KEYS["def"]) <= schema_ops["def"]
+    assert set(hook._MCP_OP_OPTION_KEYS["refs"]) <= schema_ops["refs"]
+    assert hook._MCP_OP_OPTION_KEYS["stats"] == {"scope"}
+
+
+def test_hook_split_simple_chain_differential_parity_with_shsplit() -> None:
+    import random
+    from ctx import hook, shsplit
+
+    simple_chains = [
+        "ls && pwd",
+        "ls || pwd",
+        "ls ; pwd",
+        "  ls  &&  pwd || echo ok ; date  ",
+        "echo 'a && b || c ; d' && ls",
+        'echo "a && b || c ; d" ; pwd',
+        """echo 'a"b&&c' && echo "x'y;z" ; true""",
+        "FOO=bar baz && qux",
+        "rg foo src/ && git status",
+        "ctx search foo && ctx get a:1:10",
+        "echo a; echo b;",
+        'echo "" && ls',
+    ]
+    for cmd in simple_chains:
+        got = hook._split_simple_chain(cmd)
+        want = shsplit.split_segments(cmd)
+        assert got is not None, cmd
+        assert got == want, (cmd, got, want)
+
+    bailouts = [
+        "",
+        "echo single",
+        "cat file | grep foo",
+        "cat file > out && wc -l out",
+        "cat < in && pwd",
+        "echo $(date) && ls",
+        "echo `date` && ls",
+        "(echo a) && echo b",
+        "ls & pwd",
+        "echo a\\; b",
+        "echo a\\&& b",
+    ]
+    for cmd in bailouts:
+        assert hook._split_simple_chain(cmd) is None, cmd
+
+    rng = random.Random(2026)
+    atoms = [
+        "ls",
+        "pwd",
+        "echo hi",
+        'echo "a && b"',
+        "echo 'x;y||z'",
+        "FOO=1 cmd --flag val",
+        "git status",
+    ]
+    ops = [" && ", " || ", " ; ", "; "]
+    for _ in range(250):
+        n = rng.randint(2, 4)
+        parts = [rng.choice(atoms)]
+        for _ in range(n - 1):
+            parts.append(rng.choice(ops))
+            parts.append(rng.choice(atoms))
+        cmd = "".join(parts)
+        got = hook._split_simple_chain(cmd)
+        want = shsplit.split_segments(cmd)
+        assert got is not None, cmd
+        assert got == want, (cmd, got, want)

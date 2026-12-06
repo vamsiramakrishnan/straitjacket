@@ -237,3 +237,144 @@ def test_probe_surface_expands_servers_to_tools(tmp_path):
     ids = {p.id for p in probed}
     assert "mcp.fake.delete_branch" in ids
     assert "mcp.fake.search_code" in ids
+
+
+def test_server_spec_env_mode_parsing_and_validation(tmp_path) -> None:
+    import json
+    import pytest
+    from ctx import surface
+
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "defaulted": {"command": "echo", "args": ["a"]},
+                    "strict": {"command": "echo", "args": ["b"], "env_mode": "allowlist"},
+                    "camel": {"command": "echo", "args": ["c"], "envMode": "ALLOWLIST"},
+                    "bogus": {"command": "echo", "args": ["d"], "env_mode": "permissive"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    specs = {s.name: s for s in surface.mcp_server_specs(tmp_path, user_scope=False)}
+    assert specs["defaulted"].env_mode == "inherit"
+    assert specs["strict"].env_mode == "allowlist"
+    assert specs["camel"].env_mode == "allowlist"
+    assert specs["bogus"].env_mode == "permissive"
+    with pytest.raises(ValueError, match="invalid env_mode"):
+        surface.spawn_params(specs["bogus"], base_env={"PATH": "/bin"})
+
+
+def test_spawn_params_allowlist_restricts_ambient_env(capsys) -> None:
+    from ctx import surface
+
+    base_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/home/tester",
+        "LANG": "C.UTF-8",
+        "SSL_CERT_FILE": "/etc/ssl/cert.pem",
+        "HTTP_PROXY": "http://127.0.0.1:8888",
+        "https_proxy": "http://127.0.0.1:8889",
+        "ANTHROPIC_API_KEY": "sk-ant-topsecret",
+        "OPENAI_API_KEY": "sk-openai-topsecret",
+        "GITHUB_TOKEN": "ghp_declared_only",
+        "AWS_SECRET_ACCESS_KEY": "aws-topsecret",
+        "UNRELATED_AMBIENT": "do-not-pass",
+    }
+    spec = surface.ServerSpec(
+        name="gh",
+        host="claude",
+        scope="workspace",
+        source=".mcp.json",
+        transport="stdio",
+        command="tool",
+        args=("--home", "${HOME}", "--leak", "${ANTHROPIC_API_KEY:-redacted}"),
+        env={"GITHUB_TOKEN": "${GITHUB_TOKEN}", "STATIC_OPT": "yes"},
+        cwd="${HOME}/repo",
+        env_mode="allowlist",
+    )
+    argv, env, cwd = surface.spawn_params(spec, base_env=base_env)
+    err = capsys.readouterr().err
+    assert err == ""
+    assert argv == ["tool", "--home", "/home/tester", "--leak", "redacted"]
+    assert cwd == "/home/tester/repo"
+    assert env["PATH"] == "/usr/bin:/bin"
+    assert env["HOME"] == "/home/tester"
+    assert env["LANG"] == "C.UTF-8"
+    assert env["SSL_CERT_FILE"] == "/etc/ssl/cert.pem"
+    assert env["HTTP_PROXY"] == "http://127.0.0.1:8888"
+    assert env["https_proxy"] == "http://127.0.0.1:8889"
+    assert env["GITHUB_TOKEN"] == "ghp_declared_only"
+    assert env["STATIC_OPT"] == "yes"
+    for stripped in (
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "UNRELATED_AMBIENT",
+    ):
+        assert stripped not in env
+
+
+def test_spawn_params_inherit_warns_deterministically_without_values(capsys) -> None:
+    from ctx import surface
+
+    base_env = {
+        "PATH": "/usr/bin",
+        "PWD": "/work",
+        "SSH_PUBLIC_KEY": "ssh-ed25519 AAAA",
+        "MY_TOKEN": "tok-VALUE-ONE",
+        "ANTHROPIC_API_KEY": "sk-VALUE-TWO",
+        "DB_PASSWORD": "pw-VALUE-THREE",
+        "DECLARED_TOKEN": "tok-VALUE-FOUR",
+    }
+    spec = surface.ServerSpec(
+        name="srv",
+        host="claude",
+        scope="workspace",
+        source=".mcp.json",
+        transport="stdio",
+        command="echo",
+        env={"DECLARED_TOKEN": "${DECLARED_TOKEN}"},
+        env_mode="inherit",
+    )
+    _, env1, _ = surface.spawn_params(spec, base_env=base_env)
+    err1 = capsys.readouterr().err
+    _, env2, _ = surface.spawn_params(spec, base_env=base_env)
+    err2 = capsys.readouterr().err
+    assert env1["ANTHROPIC_API_KEY"] == "sk-VALUE-TWO"
+    assert env1 == env2
+    assert err1 == err2
+    assert err1.count("\n") == 1
+    assert "ANTHROPIC_API_KEY, DB_PASSWORD, MY_TOKEN" in err1
+    assert "DECLARED_TOKEN" not in err1
+    assert "PWD" not in err1
+    assert "SSH_PUBLIC_KEY" not in err1
+    for secret in ("VALUE-ONE", "VALUE-TWO", "VALUE-THREE", "VALUE-FOUR"):
+        assert secret not in err1
+
+
+def test_surface_inventory_and_explain_display_env_mode(tmp_path) -> None:
+    import json
+    from ctx import surface
+
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "alpha": {"command": "echo", "args": ["1"]},
+                    "beta": {"command": "echo", "args": ["2"], "env_mode": "allowlist"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    records = surface.collect_surface(tmp_path, user_scope=False)
+    by_id = {r.id: r for r in records}
+    assert "[env_mode=inherit]" in by_id["mcp.alpha"].detail
+    assert "[env_mode=allowlist]" in by_id["mcp.beta"].detail
+    inv = surface.render_inventory(records)
+    assert "env=inherit" in inv
+    assert "env=allowlist" in inv
+    exp_beta = surface.render_explain(by_id["mcp.beta"])
+    assert "env_mode      : allowlist" in exp_beta

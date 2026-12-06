@@ -65,6 +65,7 @@ No behavioural signal may weaken anything here.
 | `textutil.py` | Deterministic text: token estimation, ANSI/control stripping, **secret redaction**, bounded emission (SPEC §8, §16). |
 | `surface.py`, `surface_profiles.py`, `surface_gateway.py`, `surface_reconcile.py` | The input side: `ctx surface` capability-context audit, minimal-surface compilation, the progressive-disclosure MCP gateway, and shadow reconciliation. |
 | `surface_launch.py` | The launch-time surface plan `ctx wrap claude --surface` applies through ephemeral channels, and its `ctx.surface.wrap/v1` receipt. |
+| `safegit.py` | Hardened git runner: disables hooks/fsmonitor/pager/textconv/ext-diff/signature-verifiers/promisor-transports, scrubs repo-steering `GIT_*` env vars, and refuses repository-local executable config keys (`filter.*`, `merge.*.driver`, `core.sshCommand`, including `config.worktree`) before matching verbs unless `CTX_GIT_TRUST_LOCAL_CONFIG=1` is set. |
 | `prune.py` | `ctx prune` / `ctx setup --prune`: the audit's recommended disclosure levels applied as a decision at setup time (kernel and L0/L1 stay, L2+ deferred), compiled into each host's minimal config through `surface_profiles`, with a receipt of tokens per turn before and after. Never deletes. |
 
 ## Execution — running and capturing work
@@ -73,7 +74,7 @@ No behavioural signal may weaken anything here.
 |---|---|
 | `execution.py` | Birth-time capture runner; output spools to disk and is content-addressed before the model sees it (SPEC §6.2, §7). |
 | `sdk.py`, `toolresult.py`, `tooltelemetry.py` | Provider-independent async tool session, typed command results, serialized-size-aware delivery and operational observations. Shares execution, retrieval, resolver and capsule mechanisms. |
-| `store.py` | The content-addressed artifact store and quota enforcement (SPEC §12). |
+| `store.py`, `_atomic.py` | The content-addressed artifact store, quota enforcement (SPEC §12), and the shared stdlib-only leaf atomic-write helper (temp file, file fsync, `os.replace`, directory fsync). |
 | `intake.py` | `ctx intake`: store pasted text, a file, stdin or the clipboard once and return a bounded digest and a handle (`ctx.intake/v1`); binary goes to the store as a leased blob. |
 | `media.py` | `ctx view`: probe, overview, crop, frames, contact sheet, scene changes and subtitles for images and video, with Pillow and ffmpeg optional and ffmpeg pinned to an allow-list. |
 | `jobs.py` | Long-runner backgrounding: `ctx run --bg`, `ctx job(s)`. |
@@ -83,7 +84,7 @@ No behavioural signal may weaken anything here.
 | `task_runtime.py`, `evidence_access.py`, `evidence_ops.py` | Shared durable task execution and scoped, registered evidence operations. Plans, semantic maps and SDK consumers share one root context. See [Task execution](TASK-EXECUTION.md). |
 | `wrap.py` | `ctx wrap <host>` — run an agent under the harness, ephemerally. |
 | `installer.py` | Plugin rendering, installation, and health checks; `ctx doctor`, `ctx antigravity install` (SPEC §4, §18). |
-| `proxy.py` | The Tier-0 observer proxy: byte-exact relay for API traffic that measures wire ground truth. |
+| `proxy.py` | The Tier-0 observer proxy: byte-exact relay for API traffic that measures wire ground truth (refuses non-loopback `Host` or any `Origin` with `403`). |
 | `rescue.py` | Lossless mid-session rescue: epoch-latched transcript elision (Tier-1). |
 | `mcp.py` | The bounded MCP retrieval server — one tool schema with an `op` discriminator. |
 | `cli.py`, `__main__.py` | CLI entry, the front door, argument parsing, and the `_COMMANDS` dispatch table (the `hook` subcommand is dispatched before argparse, for latency). |

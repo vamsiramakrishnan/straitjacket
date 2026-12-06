@@ -544,7 +544,7 @@ def _apply_profile(root: Path, name: str, plan: LaunchPlan, specs: list[surface.
                              "(Claude Code config has no per-tool filter)" if restricted
                              else "revealed on demand through ctx surface gateway")
             entry: dict[str, Any] = {"command": spec.command, "args": list(spec.args),
-                                     "scope": spec.scope}
+                                     "scope": spec.scope, "env_mode": spec.env_mode}
             if spec.cwd:
                 entry["cwd"] = spec.cwd
             if spec.env:

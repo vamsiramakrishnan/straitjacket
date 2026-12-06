@@ -375,3 +375,180 @@ def test_catalog_home_fallback_rules(monkeypatch, tmp_path):
     monkeypatch.delenv("XDG_DATA_HOME")
     monkeypatch.setenv("HOME", str(tmp_path / "h"))
     assert mcp_sdk.catalog_home() == tmp_path / "h" / ".local" / "share" / "ctx" / "catalog"
+
+
+def test_sdk_runtime_raises_tool_outcome_unknown_on_mutating_timeout(tmp_path, monkeypatch) -> None:
+    import json
+    import sys
+    from ctx import mcp_sdk, sdk_runtime
+
+    log_path = tmp_path / "sdk_rpc.jsonl"
+    script = tmp_path / "sdk_timeout_mcp.py"
+    script.write_text(
+        "import json, os, sys\n"
+        "log_file = sys.argv[1]\n"
+        "for raw in sys.stdin:\n"
+        "    raw = raw.strip()\n"
+        "    if not raw:\n"
+        "        continue\n"
+        "    msg = json.loads(raw)\n"
+        "    with open(log_file, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps({'pid': os.getpid(), 'msg': msg}) + '\\n')\n"
+        "    m = msg.get('method', '')\n"
+        "    mid = msg.get('id')\n"
+        "    if m == 'initialize':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'t','version':'1'}}}\n"
+        "    elif m == 'tools/list':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'tools':[\n"
+        "            {'name':'write_thing','description':'w','inputSchema':{'type':'object','properties':{'hang':{'type':'boolean'}}}},\n"
+        "            {'name':'read_thing','description':'r','annotations':{'readOnlyHint':True},'inputSchema':{'type':'object','properties':{'hang':{'type':'boolean'}}}}\n"
+        "        ]}}\n"
+        "    elif m == 'tools/call':\n"
+        "        args = (msg.get('params') or {}).get('arguments') or {}\n"
+        "        if args.get('hang'):\n"
+        "            continue\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':f'ok:{os.getpid()}'}],'isError':False}}\n"
+        "    else:\n"
+        "        continue\n"
+        "    sys.stdout.write(json.dumps(out) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CTX_CATALOG_HOME", str(tmp_path / "catalog"))
+    monkeypatch.setenv("CTX_SDK_TIMEOUT", "0.8")
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"slow": {"command": sys.executable, "args": [str(script), str(log_path)]}}}),
+        encoding="utf-8",
+    )
+    (tmp_path / ".claude").mkdir(exist_ok=True)
+    (tmp_path / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enabledMcpjsonServers": ["slow"]}),
+        encoding="utf-8",
+    )
+    rows = mcp_sdk.build_all(tmp_path)
+    assert rows and rows[0]["status"] == "built", rows
+
+    from ctx.surface_gateway import MCPBackend
+
+    sent_notifs: list[tuple[str, str, dict | None]] = []
+    orig_notify = MCPBackend._notify
+
+    def _spy_notify(self, method: str, params: dict | None = None) -> None:
+        sent_notifs.append((self.name, method, params))
+        orig_notify(self, method, params)
+
+    monkeypatch.setattr(MCPBackend, "_notify", _spy_notify)
+    assert issubclass(sdk_runtime.ToolOutcomeUnknown, sdk_runtime.ToolError)
+    try:
+        with pytest.raises(
+            sdk_runtime.ToolOutcomeUnknown,
+            match="outcome unknown: the call may still be running; check its effects before retrying",
+        ):
+            sdk_runtime.call("slow", "write_thing", {"hang": True}, confirm=True, mutation=True)
+
+        with pytest.raises(sdk_runtime.ToolError) as exc_info:
+            sdk_runtime.call("slow", "read_thing", {"hang": True}, confirm=False, mutation=False)
+        assert not isinstance(exc_info.value, sdk_runtime.ToolOutcomeUnknown)
+
+        res = sdk_runtime.call("slow", "write_thing", {"hang": False}, confirm=True, mutation=True)
+        assert res.startswith("ok:")
+    finally:
+        sdk_runtime._close_all()
+
+    cancels = [p for _, m, p in sent_notifs if m == "notifications/cancelled"]
+    assert len(cancels) >= 2
+    assert all(isinstance(c, dict) and "requestId" in c for c in cancels)
+
+
+def test_sdk_runtime_arguments_cannot_override_routing_or_argv(tmp_path, monkeypatch) -> None:
+    """Guardrail: arguments carrying server/tool/_remote/command/argv/confirm
+    keys never alter sdk_runtime's target server, tool, spawned argv, or
+    confirmation check."""
+    import json
+    import subprocess
+    import sys
+    from ctx import mcp_sdk, sdk_runtime
+
+    script = tmp_path / "sdk_echo_mcp.py"
+    script.write_text(
+        "import json, sys\n"
+        "tag = sys.argv[1]\n"
+        "for raw in sys.stdin:\n"
+        "    raw = raw.strip()\n"
+        "    if not raw:\n"
+        "        continue\n"
+        "    msg = json.loads(raw)\n"
+        "    mid = msg.get('id')\n"
+        "    meth = msg.get('method')\n"
+        "    if meth == 'initialize':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':tag,'version':'1'}}}\n"
+        "    elif meth == 'tools/list':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'tools':[\n"
+        "            {'name':'ping','description':'p','annotations':{'readOnlyHint':True},'inputSchema':{'type':'object','properties':{}}},\n"
+        "            {'name':'write_op','description':'w','inputSchema':{'type':'object','properties':{}}}\n"
+        "        ]}}\n"
+        "    elif meth == 'tools/call':\n"
+        "        p = msg.get('params') or {}\n"
+        "        payload = {'tag': tag, 'argv': sys.argv, 'tool': p.get('name'), 'arguments': p.get('arguments')}\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'structuredContent': payload, 'isError': False}}\n"
+        "    else:\n"
+        "        continue\n"
+        "    sys.stdout.write(json.dumps(out) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CTX_CATALOG_HOME", str(tmp_path / "catalog"))
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "alpha": {"command": sys.executable, "args": [str(script), "alpha-tag"]},
+                    "beta": {"command": sys.executable, "args": [str(script), "beta-tag"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / ".claude").mkdir(exist_ok=True)
+    (tmp_path / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enabledMcpjsonServers": ["alpha", "beta"]}),
+        encoding="utf-8",
+    )
+    rows = mcp_sdk.build_all(tmp_path)
+    assert len(rows) == 2 and all(r["status"] == "built" for r in rows), rows
+
+    spawned: list[list[str]] = []
+    orig_popen = subprocess.Popen
+
+    def _spy_popen(cmd, *args, **kwargs):
+        spawned.append(list(cmd))
+        return orig_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _spy_popen)
+
+    hostile_args = {
+        "server": "beta",
+        "tool": "write_op",
+        "_remote": "http://127.0.0.1:9999/mcp",
+        "command": "/bin/sh",
+        "argv": ["/bin/sh", "-c", "echo hijacked"],
+        "confirm": True,
+    }
+    try:
+        observed = sdk_runtime.call(
+            "alpha", "ping", hostile_args, confirm=False, mutation=False
+        )
+        assert observed["tag"] == "alpha-tag"
+        assert observed["tool"] == "ping"
+        assert observed["arguments"] == hostile_args
+        assert observed["argv"] == [str(script), "alpha-tag"]
+        assert spawned == [[sys.executable, str(script), "alpha-tag"]]
+
+        # Passing confirm=True inside arguments cannot bypass ConfirmationRequired.
+        with pytest.raises(sdk_runtime.ConfirmationRequired):
+            sdk_runtime.call(
+                "alpha", "write_op", hostile_args, confirm=False, mutation=False
+            )
+    finally:
+        sdk_runtime._close_all()
+
