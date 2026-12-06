@@ -1,0 +1,12 @@
+{"action":"interrupt","subscriber":"claude","origin":"codex","topic":null,"kind":"interrupt","stage":null,"watch_id":null,"exclude_origin_host":null,"broadcast":null,"keep_seconds":null,"now":0}
+{"action":"publish","subscriber":null,"origin":"codex","topic":"peer","kind":null,"stage":null,"watch_id":null,"exclude_origin_host":false,"broadcast":true,"keep_seconds":null,"now":0}
+{"action":"poll_watcher","subscriber":"claude:s1","origin":null,"topic":null,"kind":null,"stage":null,"watch_id":null,"exclude_origin_host":null,"broadcast":null,"keep_seconds":null,"now":0}
+{"action":"drain","subscriber":"codex","origin":null,"topic":null,"kind":null,"stage":"post-tool-use","watch_id":null,"exclude_origin_host":null,"broadcast":null,"keep_seconds":null,"now":0}
+{"action":"drain","subscriber":"claude:s1","origin":null,"topic":null,"kind":null,"stage":"post-tool-use","watch_id":null,"exclude_origin_host":null,"broadcast":null,"keep_seconds":null,"now":0}
+{"action":"watch","subscriber":"codex","origin":null,"topic":"job","kind":"interrupt","stage":null,"watch_id":null,"exclude_origin_host":null,"broadcast":null,"keep_seconds":null,"now":0}
+{"action":"watch","subscriber":"claude:s1","origin":null,"topic":"job","kind":"advise","stage":null,"watch_id":null,"exclude_origin_host":null,"broadcast":null,"keep_seconds":null,"now":0}
+{"action":"tick","subscriber":null,"origin":null,"topic":null,"kind":null,"stage":null,"watch_id":null,"exclude_origin_host":null,"broadcast":null,"keep_seconds":null,"now":1}
+{"action":"drain","subscriber":"claude:s1","origin":null,"topic":null,"kind":null,"stage":"pre-tool-use","watch_id":null,"exclude_origin_host":null,"broadcast":null,"keep_seconds":null,"now":1}
+{"action":"gc","subscriber":null,"origin":null,"topic":null,"kind":null,"stage":null,"watch_id":null,"exclude_origin_host":null,"broadcast":null,"keep_seconds":0,"now":1}
+{"action":"unwatch","subscriber":null,"origin":null,"topic":null,"kind":null,"stage":null,"watch_id":1,"exclude_origin_host":null,"broadcast":null,"keep_seconds":null,"now":1}
+{"action":"tick","subscriber":null,"origin":null,"topic":null,"kind":null,"stage":null,"watch_id":null,"exclude_origin_host":null,"broadcast":null,"keep_seconds":null,"now":2}

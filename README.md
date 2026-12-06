@@ -22,7 +22,7 @@ transcript lean so sessions stay sharp longer.
   <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="assets/agents/dsh.svg" width="36" height="36" alt="DeepSeek Harness" title="DeepSeek Harness"></a>
 </p>
 
-Python 3.11+ · `ctx-harness` v1.3.0 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
+Python 3.11+ · `ctx-harness` v1.3.1 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
 
 **Why without lossy compression matters:** on a [20,001-line log replay](evals/cache-ab-2026-11-23.md),
 head-and-tail truncation cuts the output to 1,219 tokens and silently drops a
@@ -250,4 +250,6 @@ The [evaluation guide](evals/README.md) shows how to check delivery without a mo
 
 ## Related projects
 
-- [branchyard](https://github.com/vamsiramakrishnan/branchyard). Run coding agents on isolated branches and review their changes.
+- [branchyard](https://github.com/vamsiramakrishnan/branchyard). Run coding agents on isolated branches, route turns through AIPlex, and review their changes (exports `sj_run` correlation tags when `ctx` is active).
+- [aiplex](https://github.com/vamsiramakrishnan/aiplex). Multi-tenant team access points, budgets, WIF/STS credentials, shared skills and agents, and prompt-cache/workflow telemetry (`aiplex usage summary --by tag:sj_run`).
+- [anvil](https://github.com/vamsiramakrishnan/anvil). Capability-scoped connector gateway, encrypted credential vault, and lean tool/skill packages for Branchyard and AIPlex.

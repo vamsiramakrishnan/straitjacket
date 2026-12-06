@@ -790,21 +790,45 @@ def _compact_locked(
     delivered = {
         str(r.get("signal_id")) for r in rows if r.get("schema") == DELIVERY_SCHEMA
     }
-    keep: list[dict] = []
-    for r in rows:
+    latest_watch_exp = {
+        str(r.get("watch_id")): float(r.get("expires_at", 0))
+        for r in rows
+        if r.get("schema") == WATCH_SCHEMA
+    }
+    kept_signal_ids: set[str] = set()
+    kept_non_deliveries: set[int] = set()
+    for idx, r in enumerate(rows):
         age = now - float(r.get("ts", now))
-        if r.get("schema") == SIGNAL_SCHEMA:
-            done = str(r.get("signal_id")) in delivered or float(
-                r.get("expires_at", 0)
-            ) <= now
+        schema = r.get("schema")
+        if schema == SIGNAL_SCHEMA:
+            expired = float(r.get("expires_at", 0)) <= now
+            # A broadcast signal (`to == "*"`) can be drained by multiple
+            # subscribers, so it is not settled until it expires.
+            done = (
+                expired
+                if r.get("to") == "*"
+                else (str(r.get("signal_id")) in delivered or expired)
+            )
             if done and age > keep_seconds:
                 continue
-        elif r.get("schema") == DELIVERY_SCHEMA and age > keep_seconds:
-            continue
-        elif r.get("schema") == WATCH_SCHEMA and float(r.get("expires_at", 0)) <= now:
-            if age > keep_seconds:
+            kept_signal_ids.add(str(r.get("signal_id")))
+            kept_non_deliveries.add(idx)
+        elif schema == WATCH_SCHEMA:
+            wid = str(r.get("watch_id"))
+            if latest_watch_exp.get(wid, 0.0) <= now and age > keep_seconds:
                 continue
-        keep.append(r)
+            kept_non_deliveries.add(idx)
+        elif schema != DELIVERY_SCHEMA:
+            kept_non_deliveries.add(idx)
+
+    keep: list[dict] = []
+    for idx, r in enumerate(rows):
+        if r.get("schema") == DELIVERY_SCHEMA:
+            age = now - float(r.get("ts", now))
+            if str(r.get("signal_id")) in kept_signal_ids or age <= keep_seconds:
+                keep.append(r)
+        elif idx in kept_non_deliveries:
+            keep.append(r)
 
     dropped = len(rows) - len(keep)
     if not dropped:
