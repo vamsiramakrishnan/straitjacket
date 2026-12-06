@@ -345,3 +345,19 @@ def test_malformed_long_context_card_keeps_base_rates():
     assert p.long_context_malformed
     assert p.long_context_caveat() == "x-model: malformed long_context card ignored, base rates used"
     assert pricing.price_for("claude-sonnet-5-5").long_context_malformed is False
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("in", int("9" * 400)),              # no float holds it: OverflowError
+    ("above_prompt_tokens", float("inf")),  # int(inf): OverflowError
+    ("out", float("nan")),
+    ("cache_read", -0.05),
+], ids=["400-digit-int", "infinite-threshold", "nan", "negative"])
+def test_long_context_card_with_a_bad_rate_keeps_base_rates(field, bad):
+    card = {"above_prompt_tokens": 100_000, "in": 0.5, "out": 2.5, "cache_write": 0.625,
+            "cache_read": 0.05, field: bad}
+    tbl = {"models": [{"match": "x-model", "in": 1.0, "out": 2.0, "cache_write": 1.0,
+                       "cache_read": 0.1, "long_context": card}],
+           "fallback": {"in": 3.0, "out": 15.0, "cache_write": 3.75, "cache_read": 0.3}}
+    p, matched = pricing.price_match("x-model", table=tbl)
+    assert matched and (p.input, p.long_context, p.long_context_malformed) == (1.0, None, True)

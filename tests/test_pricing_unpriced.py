@@ -245,21 +245,58 @@ def _parse_turns(model, tmp_path, turns, **usage):
 
 _EVEN_GROWTH_CAVEAT = (
     "claude-haiku-5-5: long-context rate card estimated for aggregate usage, "
-    "assuming prompts grew evenly across requests: the exact figure can be up to "
-    "5x higher or lower (per-request figures, ctx stats --session, are exact)"
+    "assuming prompts grew evenly up to about the cached prompt size: the exact "
+    "figure can be up to 5x higher or lower (per-request figures, ctx stats "
+    "--session, are exact)"
 )
 
 
+def _haiku_cost(inp, read, write, out, *, token_share, request_share):
+    base = inp * 0.10 + read * 0.01 + write * 0.125
+    long_ = inp * 0.50 + read * 0.05 + write * 0.625
+    output = out * ((1 - request_share) * 0.50 + request_share * 2.50)
+    return ((1 - token_share) * base + token_share * long_ + output) / 1e6
+
+
 def test_aggregate_haiku_5_5_estimates_the_long_card_share_from_even_growth(tmp_path):
-    # 10 requests, 2M prompt tokens: a mean of 200K, so prompts are taken to
-    # run evenly from 0 to 400K. b = 100K / 400K = 0.25: 1 - b**2 = 93.75% of
-    # the prompt tokens and 1 - b = 75% of the requests (their output) are
-    # above the 100K line. 1.3.0's fix priced all of it on the long card.
-    row = _parse_turns("claude-haiku-5-5", tmp_path, 10, input_tokens=2_000_000, output_tokens=10_000)
-    prompt = 2_000_000 * (0.0625 * 0.10 + 0.9375 * 0.50)
-    output = 10_000 * (0.25 * 0.50 + 0.75 * 2.50)
-    assert row.cost_usd == pytest.approx((prompt + output) / 1e6)
+    # 10 requests, 1M prompt tokens: a mean of 100K. 148K written to the cache
+    # plus a 2K uncached tail put the largest prompt at about 150K, so prompts
+    # are taken to run evenly from 50K to 150K (the mean stays 100K).
+    # (150K**2 - 100K**2) / (150K**2 - 50K**2) = 62.5% of the prompt tokens and
+    # (150K - 100K) / (150K - 50K) = half the requests (their output) are above
+    # the 100K line. The previous estimate assumed 0 to 200K: 75% of the tokens.
+    row = _parse_turns("claude-haiku-5-5", tmp_path, 10, input_tokens=20_000,
+                       cache_read_input_tokens=832_000, cache_creation_input_tokens=148_000,
+                       output_tokens=10_000)
+    assert row.cost_usd == pytest.approx(
+        _haiku_cost(20_000, 832_000, 148_000, 10_000, token_share=0.625, request_share=0.5)
+    )
     assert row.pricing_caveat == _EVEN_GROWTH_CAVEAT
+
+
+def test_aggregate_cache_writes_past_twice_the_mean_assume_growth_from_zero(tmp_path):
+    # Cache expiry rewrote every prompt: 2M written over 10 requests of a 200K
+    # mean. The largest prompt cannot pass twice the mean (400K) with the mean
+    # held, so prompts run from 0 to 400K: b = 100K / 400K = 0.25, 1 - b**2 =
+    # 93.75% of the prompt tokens and 1 - b = 75% of the requests are above.
+    row = _parse_turns("claude-haiku-5-5", tmp_path, 10, cache_creation_input_tokens=2_000_000,
+                       output_tokens=10_000)
+    assert row.cost_usd == pytest.approx(
+        _haiku_cost(0, 0, 2_000_000, 10_000, token_share=0.9375, request_share=0.75)
+    )
+
+
+@pytest.mark.parametrize("prompt,share", [(90_000, 0.0), (110_000, 1.0)])
+def test_aggregate_without_cache_writes_reads_as_a_flat_session(tmp_path, prompt, share):
+    # No cache writes: nothing says how large the largest prompt was, so every
+    # prompt is taken to be the mean, and all of it sits on one card. Exact for
+    # a flat session on either side of the line (and no division by zero).
+    row = _parse_turns("claude-haiku-5-5", tmp_path, 40, input_tokens=40 * prompt,
+                       output_tokens=40_000)
+    assert row.cost_usd == pytest.approx(
+        _haiku_cost(40 * prompt, 0, 0, 40_000, token_share=share, request_share=share)
+    )
+    assert row.cost_usd == pytest.approx(_haiku_exact(_haiku_rows([prompt] * 40, 1_000, cached=False)))
 
 
 def test_aggregate_haiku_5_5_keeps_base_rates_when_twice_the_mean_prompt_is_at_most_100k(tmp_path):
@@ -340,55 +377,116 @@ def test_the_repo_row_marker_never_shows_in_a_dumped_table(tmp_path):
     assert "not a row" not in dumped["models"]  # a non-object row is dropped
 
 
-def _haiku_exact(prompts, out_each):
+def _haiku_rows(prompts, out_each=None, *, cached=True):
+    """Per-request usage of a session whose prompts are ``prompts``, shaped as
+    Claude Code's are with caching: request i reads the prefix the previous
+    request cached, writes what grew, and sends a 1-3K uncached tail. Output
+    is ``out_each`` per request, or 1-2K. ``cached=False``: all input."""
+    rows, prefix = [], 0
+    for i, prompt in enumerate(prompts):
+        out = (1_000 + (i * 389) % 1_001) if out_each is None else out_each
+        if not cached:
+            rows.append({"input": prompt, "cache_read": 0, "cache_write": 0, "output": out})
+            continue
+        tail = 1_000 + (i * 737) % 2_001
+        cached_now = max(prefix, prompt - tail, 0)
+        rows.append({"input": prompt - cached_now, "cache_read": prefix,
+                     "cache_write": cached_now - prefix, "output": out})
+        prefix = cached_now
+    return rows
+
+
+def _haiku_exact(rows):
     from ctx import pricing
 
-    p = pricing.price_for("claude-haiku-5-5")
-    return sum(p.cost_usd_request(input_tokens=x, output_tokens=out_each) for x in prompts)
+    return sum(pricing.cost_usd_request(r, "claude-haiku-5-5") for r in rows)
 
 
-def _haiku_estimate(prompts, out_each):
+def _haiku_estimate(rows):
     from ctx import pricing
 
-    p = pricing.price_for("claude-haiku-5-5")
-    return p.cost_usd_aggregate(
-        input_tokens=sum(prompts), output_tokens=out_each * len(prompts), requests=len(prompts),
+    return pricing.price_for("claude-haiku-5-5").cost_usd_aggregate(
+        input_tokens=sum(r["input"] for r in rows),
+        cache_read_tokens=sum(r["cache_read"] for r in rows),
+        cache_write_tokens=sum(r["cache_write"] for r in rows),
+        output_tokens=sum(r["output"] for r in rows),
+        requests=len(rows),
     )[0]
+
+
+def _ramp(first, last, n):
+    return [round(first + (last - first) * k / (n - 1)) for k in range(n)]
 
 
 @pytest.mark.parametrize("prompts", [
     [round(200_000 * k / 39) for k in range(40)],   # 0 .. 200K over 40 requests
     [5_000 * k for k in range(1, 41)],               # 5K .. 200K
     [round(150_000 * k / 39) for k in range(40)],   # 0 .. 150K
-], ids=["0-200K", "5K-200K", "0-150K"])
-@pytest.mark.parametrize("out_each", [0, 2_000])
+    _ramp(20_000, 300_000, 80),
+    _ramp(20_000, 150_000, 60),
+], ids=["0-200K", "5K-200K", "0-150K", "20K-300K", "20K-150K"])
+@pytest.mark.parametrize("out_each", [0, 2_000, None], ids=["out0", "out2K", "out1-2K"])
 def test_even_growth_estimate_tracks_the_exact_sum_on_a_growing_session(prompts, out_each):
-    # A session whose prompt grows with its transcript is the shape the
-    # estimate assumes: it lands within 10% of the per-request sum. 1.3.0's
-    # fix read 0.25x to 1.3x on these, depending on which side of 100K the
-    # mean fell.
-    assert _haiku_estimate(prompts, out_each) == pytest.approx(_haiku_exact(prompts, out_each), rel=0.10)
+    # A cached session whose prompt grows with its transcript across 100K is
+    # the shape the estimate assumes: it lands within 15% of the per-request
+    # sum (1.04x to 1.14x here; prompt tokens take one share in every
+    # category, while the per-request cache writes are spread like requests,
+    # so it reads a little high). 1.3.0's fix read 0.25x to 1.3x on all-input
+    # versions of the first three, depending on which side of 100K the mean
+    # fell. These rows were all input, with a 10% bound, before the estimate
+    # read the largest prompt from the cache writes: with no cache writes a
+    # session now reads as flat (see the no-cache-writes test), so all-input
+    # rows no longer describe a growing session.
+    rows = _haiku_rows(prompts, out_each)
+    assert _haiku_estimate(rows) == pytest.approx(_haiku_exact(rows), rel=0.15)
+
+
+@pytest.mark.parametrize("prompts", [
+    _ramp(30_000, 95_000, 60),
+    _ramp(14_000, 97_000, 60),
+    _ramp(60_000, 95_000, 60),
+    [90_000] * 50,
+    [99_000] * 100,
+], ids=["30K-95K", "14K-97K", "60K-95K", "flat-50x90K", "flat-100x99K"])
+def test_cached_session_that_stays_under_100k_is_priced_exactly(prompts):
+    # A session starts at its system prompt, not at zero. Assuming growth
+    # from zero to twice the mean put these 1.6x to 3.6x high although no
+    # request passed 100K; the cache writes show the largest prompt is under
+    # the line, so every token is on the base card, as it was.
+    rows = _haiku_rows(prompts)
+    assert _haiku_estimate(rows) == pytest.approx(_haiku_exact(rows))
 
 
 def test_even_growth_estimate_has_no_step_at_the_threshold():
     # 20 requests at 100K and one at 120K: the mean (~101K) is just over the
-    # line, and 1.3.0's fix put the whole aggregate on the long card, 4.1x the
-    # exact figure. The estimate is lower, though still well above the exact
-    # figure: a session growing evenly to 200K has the same totals and has 75%
-    # of its prompt tokens on the long card, so no figure from totals alone
-    # can be close for both. The caveat's bound (5x either way) covers it.
-    prompts = [100_000] * 20 + [120_000]
-    exact = _haiku_exact(prompts, 1_000)
-    old = (sum(prompts) * 0.50 + 21_000 * 2.50) / 1e6
-    est = _haiku_estimate(prompts, 1_000)
-    assert old / exact > 4.0
-    assert 1 < est / exact < 3.5
-    # Continuous: one token more across the mean moves the estimate a hair.
+    # line, and 1.3.0's fix put the whole aggregate on the long card: 4.1x the
+    # exact figure for all-input rows, 3.7x for these cached rows (the one
+    # long request carries a 20K cache write, a larger share of the bill).
+    # The estimate is lower, though still well above the exact figure: the
+    # cache writes say the largest prompt was about 120K, and a session
+    # growing evenly from 82K to 120K has the same totals with over half its
+    # prompt tokens on the long card, so no figure from totals alone can be
+    # close for both. The caveat's bound (5x either way) covers it.
     from ctx import pricing
 
     p = pricing.price_for("claude-haiku-5-5")
-    at = p.cost_usd_aggregate(input_tokens=2_000_000, requests=20)[0]
-    over = p.cost_usd_aggregate(input_tokens=2_000_020, requests=20)[0]
+    rows = _haiku_rows([100_000] * 20 + [120_000], 1_000)
+    exact = _haiku_exact(rows)
+    # 1.3.0's fix: the whole aggregate on the long card.
+    old = sum(
+        (r["input"] * 0.50 + r["cache_read"] * 0.05 + r["cache_write"] * 0.625 + r["output"] * 2.50) / 1e6
+        for r in rows
+    )
+    est = _haiku_estimate(rows)
+    assert old / exact > 3.5
+    assert 1 < est / exact < 3.5 and est < old
+    # Continuous for a session the cache writes show grew: one token more
+    # across the mean moves the estimate a hair. (A flat one, top == start,
+    # is all on one card: exact when every request sits on one side.)
+    at = p.cost_usd_aggregate(input_tokens=40_000, cache_write_tokens=150_000,
+                              cache_read_tokens=1_810_000, requests=20)[0]
+    over = p.cost_usd_aggregate(input_tokens=40_000, cache_write_tokens=150_000,
+                                cache_read_tokens=1_810_020, requests=20)[0]
     assert over == pytest.approx(at, rel=1e-4)
 
 
@@ -448,3 +546,66 @@ def test_session_end_scorecard_prices_with_the_repo_override(tmp_path):
     _emit_scorecard(ws)
     history = (ws / ".ctx-session-reads" / "scorecards.jsonl").read_text(encoding="utf-8")
     assert json.loads(history.splitlines()[-1])["est_cost_usd"] == pytest.approx(1.0)
+
+
+# A repo row whose rates are not prices: a placeholder, null, an int no float
+# holds, infinity, a negative number. Skipped, never raised on.
+_BAD_RATES = ["TBD", None, int("9" * 400), float("inf"), -1.0]
+_BAD_IDS = ["TBD", "null", "400-digit-int", "infinity", "negative"]
+
+
+@pytest.mark.parametrize("bad", _BAD_RATES, ids=_BAD_IDS)
+def test_a_repo_row_with_a_bad_rate_falls_through_to_the_next_row(tmp_path, bad):
+    from ctx import pricing
+
+    _write_prices(tmp_path, [{"match": "claude-opus-5-5", "in": bad, "out": 20}])
+    price, matched = pricing.price_match("claude-opus-5-5", workspace_root=tmp_path)
+    # the shipped claude-opus-5-5 row prices it, but not as the repo meant
+    assert (price.match, price.input, matched) == ("claude-opus-5-5", 4.0, False)
+    # a model with no later row reaches the fallback
+    _write_prices(tmp_path, [{"match": "house-model", "in": 1.0, "out": bad}])
+    price, matched = pricing.price_match("house-model-1", workspace_root=tmp_path)
+    assert (price.vendor, price.input, matched) == ("unknown", 3.0, False)
+
+
+@pytest.mark.parametrize("bad", _BAD_RATES, ids=_BAD_IDS)
+def test_a_repo_fallback_with_a_bad_rate_keeps_the_shipped_fallback(tmp_path, bad):
+    from ctx import pricing
+
+    doc = {"models": [], "fallback": {"in": bad, "out": 1.0, "cache_write": 1.0, "cache_read": 0.1}}
+    (tmp_path / ".ctx-prices.json").write_text(json.dumps(doc), encoding="utf-8")
+    assert pricing.load_table(tmp_path)["fallback"] == pricing.load_table()["fallback"]
+    price, matched = pricing.price_match("house-model-1", workspace_root=tmp_path)
+    assert (price.input, price.output, matched) == (3.0, 15.0, False)
+    # a bad fallback handed in directly still cannot raise
+    price, matched = pricing.price_match("house-model-1", table={"models": [], "fallback": doc["fallback"]})
+    assert (price.input, matched) == (3.0, False)
+
+
+def _bad_override_workspace(tmp_path, bad):
+    ws = _override_workspace(tmp_path)
+    _write_prices(ws, [{"match": "claude-opus-5-5", "in": bad, "out": 20, "cache_write": 5, "cache_read": 0.4}])
+    return ws
+
+
+@pytest.mark.parametrize("bad", _BAD_RATES[:3], ids=_BAD_IDS[:3])
+def test_stats_session_survives_a_repo_row_with_a_bad_rate(tmp_path, capsys, bad):
+    from ctx.cli import main
+
+    ws = _bad_override_workspace(tmp_path, bad)
+    assert main(["--workspace", str(ws), "stats", "--session"]) == 0
+    out = capsys.readouterr().out
+    assert "est cost $4.000" in out  # the shipped row, $4/M
+    assert "no price row (estimated rates): claude-opus-5-5" in out
+
+
+@pytest.mark.parametrize("bad", _BAD_RATES[:3], ids=_BAD_IDS[:3])
+def test_session_end_scorecard_survives_a_repo_row_with_a_bad_rate(tmp_path, bad):
+    from ctx.wrap import _emit_scorecard
+
+    ws = _bad_override_workspace(tmp_path, bad)
+    _emit_scorecard(ws)
+    history = (ws / ".ctx-session-reads" / "scorecards.jsonl").read_text(encoding="utf-8")
+    last = json.loads(history.splitlines()[-1])
+    assert last["est_cost_usd"] == pytest.approx(4.0)
+    assert last["unpriced_models"] == ["claude-opus-5-5"]

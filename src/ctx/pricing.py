@@ -36,11 +36,16 @@ scorecard (``ctx stats --session``) on the proxy's ``wire.jsonl`` rows.
 Aggregate usage (session totals, host result envelopes, status-line payloads)
 carries no per-request prompt size. With a request count,
 :meth:`Price.cost_usd_aggregate` estimates the long-card share by assuming the
-prompts grew evenly from about zero to twice the mean, and its caveat bounds
-the error; without one, it and :func:`cost_usd` use the base rates, and
-:meth:`Price.long_context_caveat` says the figure may be low and by how much
-at most. Either way the caveat is surfaced as a named ``pricing_caveats``
-entry.
+prompts grew evenly up to about the cached prompt size (the cache-write
+total, since a cached session writes each prompt token about once), and its
+caveat bounds the error; without one, it and :func:`cost_usd` use the base
+rates, and :meth:`Price.long_context_caveat` says the figure may be low and by
+how much at most. Two sites show these caveats by name: the usage summary's
+``pricing_caveats`` (either kind) and ``ctx gain`` (the base-rate kind: it
+has no request count). The status line, where a host reports no dollar cost
+(Antigravity payloads, Codex rollout summaries), prices its totals with
+:func:`cost_usd` at base rates and marks the figure only with its ``~``: it
+shows no caveat.
 
 Overridable per repo: a ``.ctx-prices.json`` at the workspace root, on the
 same schema, replaces or extends rows — published prices go stale, and a
@@ -55,6 +60,7 @@ vendor-neutral fallback so a cost estimate can never crash a session.
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -168,14 +174,19 @@ class Price:
 
         Without a ``long_context`` card this is :meth:`cost_usd` and no caveat.
         With one, per-request prompt sizes are unknown, so the long-card share
-        is estimated by assuming the prompts grew evenly (linearly) from about
-        zero to twice the mean prompt per request, the way a session's prompt
-        grows with its transcript. The caveat says so and bounds the error:
-        each token costs between its base and long rate either way, so the
-        exact figure is within the rate ratio of the estimate, in either
-        direction. With ``requests`` unknown (0) the base card is used and the
-        caveat says the figure may be low, and by how much at most.
-        Per-request usage (the scorecard, ``ctx stats --session``) is exact."""
+        is estimated. The largest prompt is taken to be about the cache-write
+        total plus one request's uncached input (with prompt caching, which
+        Claude Code always uses, each prompt token is written to the cache
+        about once), kept between the mean and twice the mean prompt per
+        request; the prompts are assumed to have grown evenly (linearly) up to
+        it, the way a session's prompt grows with its transcript from its
+        system prompt. A session with no cache writes reads as flat, every
+        prompt at the mean. The caveat says so and bounds the error: each
+        token costs between its base and long rate either way, so the exact
+        figure is within the rate ratio of the estimate, in either direction.
+        With ``requests`` unknown (0) the base card is used and the caveat
+        says the figure may be low, and by how much at most. Per-request usage
+        (the scorecard, ``ctx stats --session``) is exact."""
         kw = dict(
             input_tokens=input_tokens, cache_read_tokens=cache_read_tokens,
             cache_write_tokens=cache_write_tokens, output_tokens=output_tokens,
@@ -183,22 +194,36 @@ class Price:
         lc = self.long_context
         if lc is None or requests <= 0:
             return self.cost_usd(**kw), self.long_context_caveat()
-        # Prompts p spread evenly over [0, 2 * mean]. With T the threshold and
-        # b = T / (2 * mean) clipped to [0, 1], the share of REQUESTS above T is
-        # 1 - b, and the share of prompt TOKENS above T (the integral of p
-        # from T to 2 * mean over the integral from 0) is 1 - b**2. Prompt
+        # The largest prompt: every token written to the cache about once, plus
+        # the last request's uncached tail. Clamped, because a straight line
+        # that starts at zero or more peaks between the mean and twice the
+        # mean: cache-expiry rewrites can push the writes past twice the mean
+        # (growth from about zero is then assumed), and no caching leaves the
+        # mean (a flat session). Assuming growth from zero for every session
+        # priced one that started at its system prompt and never passed the
+        # threshold up to 4x high.
+        prompt = input_tokens + cache_read_tokens + cache_write_tokens
+        mean = prompt / requests
+        top = min(2 * mean, max(mean, cache_write_tokens + input_tokens / requests))
+        start = 2 * mean - top  # the smallest prompt, so the mean stays put
+        # Prompts p spread evenly over [start, top]. With T the threshold, the
+        # share of REQUESTS above T is (top - T) / (top - start), and the share
+        # of prompt TOKENS above T (the integral of p from T to top over the
+        # integral from start) is (top**2 - T**2) / (top**2 - start**2). Prompt
         # tokens take the token share; output tokens are billed on the card of
         # the request that produced them, so they take the request share. A
-        # continuous estimate: one request more or less cannot move the whole
-        # aggregate between cards, which a choice by the mean alone did (up to
-        # the rate ratio high or low).
-        prompt = input_tokens + cache_read_tokens + cache_write_tokens
-        top = 2 * prompt / requests
-        # Clipped at 0 too: a repo card with a negative threshold must not
-        # push a share outside [0, 1].
-        below = min(1.0, max(0.0, lc.above_prompt_tokens / top)) if top > 0 else 1.0
-        token_share = 1 - below * below
-        request_share = 1 - below
+        # growing session gets a continuous estimate: one request more or
+        # less cannot move the whole aggregate between cards. A flat one
+        # (top == start) is all on one card, which is exact for it.
+        t = lc.above_prompt_tokens
+        if t >= top:
+            token_share = request_share = 0.0
+        elif t <= start:
+            # Also a repo card with a negative threshold: every prompt is above.
+            token_share = request_share = 1.0
+        else:  # start < t < top, so top > start: no division by zero
+            token_share = (top * top - t * t) / (top * top - start * start)
+            request_share = (top - t) / (top - start)
         prompt_base = (
             input_tokens * self.input
             + cache_read_tokens * self.cache_read
@@ -218,8 +243,8 @@ class Price:
         # attempts a usage summary folds together.
         return cost, (
             f"{self.match}: long-context rate card estimated for aggregate usage, "
-            f"assuming prompts grew evenly across requests: the exact figure can be "
-            f"up to {self.long_context_ratio():g}x higher or lower "
+            f"assuming prompts grew evenly up to about the cached prompt size: the "
+            f"exact figure can be up to {self.long_context_ratio():g}x higher or lower "
             f"(per-request figures, ctx stats --session, are exact)"
         )
 
@@ -252,12 +277,18 @@ class Price:
         )
 
 
+def _usable_rates(*rates: float) -> bool:
+    # float() accepts "inf", "nan" and "-1"; none of them is a price, and an
+    # infinite or negative rate would put inf, nan or a refund on the bill.
+    return all(math.isfinite(r) and r >= 0 for r in rates)
+
+
 def _long_context_from_row(row: dict[str, Any]) -> LongContext | None:
     lc = row.get("long_context")
     if not isinstance(lc, dict):
         return None
     try:
-        return LongContext(
+        card = LongContext(
             above_prompt_tokens=int(lc["above_prompt_tokens"]),
             input=float(lc["in"]),
             output=float(lc["out"]),
@@ -265,8 +296,26 @@ def _long_context_from_row(row: dict[str, Any]) -> LongContext | None:
             cache_read=float(lc["cache_read"]),
             source=str(lc.get("source", "")),
         )
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None  # malformed card: the row keeps its base rates
+    if not _usable_rates(card.input, card.output, card.cache_write, card.cache_read):
+        return None
+    return card
+
+
+def _usable_price(row: dict[str, Any]) -> Price | None:
+    """The row as a :class:`Price`, or None when its base rates are not
+    prices (``"TBD"``, ``null``, an int too large for a float, a negative or
+    non-finite number). Such a row is skipped, never raised on: a typo in a
+    repo's ``.ctx-prices.json`` must not fail ``ctx stats --session`` or
+    silently drop the session-end scorecard."""
+    try:
+        price = _price_from_row(row)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not _usable_rates(price.input, price.output, price.cache_write, price.cache_read):
+        return None
+    return price
 
 
 def _price_from_row(row: dict[str, Any]) -> Price:
@@ -323,8 +372,11 @@ def load_table(workspace_root: Path | str | None = None) -> dict[str, Any]:
             raw = override.get("models")
             rows = raw if isinstance(raw, list) else []
             models = [_RepoRow(r) for r in rows if isinstance(r, dict)] + models
-            if isinstance(override.get("fallback"), dict):
-                fallback = dict(override["fallback"])
+            # An override fallback that is not a price ({"in": "TBD"}) keeps
+            # the shipped one, as a bad override row falls through to the next.
+            fb = override.get("fallback")
+            if isinstance(fb, dict) and _usable_price(fb) is not None:
+                fallback = dict(fb)
 
     if not models and not shipped:
         # Shipped data unreadable: still return a usable one-row table.
@@ -377,15 +429,26 @@ def price_match(
       ``gpt``). That row's price is returned, but it is an old list price for
       some other version, not this one's. A family row from the repo's
       ``.ctx-prices.json`` is the user's own price for that family, so it
-      counts as matched."""
+      counts as matched; or
+    - a matching row's rates were not prices (``"in": "TBD"``). The row is
+      skipped and matching goes on, so a later row or the fallback prices
+      the model, but not at the price that row meant to set.
+
+    Never raises on a bad row (the module's fail-open promise)."""
     tbl = table if table is not None else load_table(workspace_root)
+    skipped = False
     if (model or "").strip():
         for row in tbl.get("models") or []:
             match = str(row.get("match", ""))
             if _token_matches(match, model):
+                price = _usable_price(row)
+                if price is None:
+                    skipped = True
+                    continue
                 guess = not isinstance(row, _RepoRow) and _is_generic_guess(match, model)
-                return _price_from_row(row), not guess
-    return _price_from_row(tbl.get("fallback") or _EMBEDDED_FALLBACK), False
+                return price, not (guess or skipped)
+    fallback = _usable_price(tbl.get("fallback") or _EMBEDDED_FALLBACK)
+    return fallback or _price_from_row(_EMBEDDED_FALLBACK), False
 
 
 def _is_generic_guess(row_match: str, model: str) -> bool:
