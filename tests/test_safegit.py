@@ -623,16 +623,38 @@ def test_a_subcommand_that_never_compares_the_worktree_gets_fsmonitor_off_unaske
     real = safegit.fsmonitor_setting
     monkeypatch.setattr(safegit, "fsmonitor_setting", lambda *a, **k: asked.append(a) or real(*a, **k))
     assert "core.fsmonitor=" in safegit.argv(sub, root=root) and asked == []
+    # The subcommand is found past global options, not read off either end.
+    for call in (("-C", os.fspath(root), sub), ("-c", "x.y=z", "--no-pager", sub, "HEAD")):
+        assert "core.fsmonitor=" in safegit.argv(*call, root=root) and asked == []
     assert "core.fsmonitor=" in safegit.argv("-C", os.fspath(root), "--no-pager", root=root) and asked == []
     assert "core.fsmonitor=true" in safegit.argv("-C", os.fspath(root), "status", root=root) and len(asked) == 1
 
 
+#: Subcommands that compare the worktree with the index, or write it.
+_WORKTREE_READERS = frozenset({
+    "status", "ls-files", "diff", "diff-files", "diff-index", "describe", "add", "commit", "reset",
+    "checkout", "switch", "restore", "stash", "clean", "update-index", "worktree", "grep", "apply",
+    "mv", "rm", "merge", "rebase", "cherry-pick", "revert", "pull", "am", "read-tree", "checkout-index",
+    "difftool", "sparse-checkout", "submodule",
+})
+
+
 def test_no_subcommand_that_reads_the_worktree_is_called_blind():
-    assert not safegit._WORKTREE_BLIND & {
-        "status", "ls-files", "diff", "diff-files", "diff-index", "add", "commit", "reset", "checkout",
-        "switch", "restore", "stash", "clean", "update-index", "worktree", "grep", "apply", "mv", "rm",
-        "merge", "rebase", "cherry-pick", "revert", "pull", "am", "read-tree", "checkout-index",
-    }
+    assert not safegit._WORKTREE_BLIND & _WORKTREE_READERS
+
+
+@pytest.mark.parametrize("sub", ["status", "ls-files", "diff", "diff-files", "diff-index", "describe", "grep"])
+def test_a_subcommand_that_compares_the_worktree_still_gets_gits_daemon(
+        tmp_path, monkeypatch, git_config_isolated, sub):
+    # The gate leaves out only the blind set: every other subcommand gets the
+    # setting worked out, wherever it stands among the arguments.
+    root = _repo_with(tmp_path, "true", None, monkeypatch)
+    asked = []
+    real = safegit.fsmonitor_setting
+    monkeypatch.setattr(safegit, "fsmonitor_setting", lambda *a, **k: asked.append(a) or real(*a, **k))
+    assert "core.fsmonitor=true" in safegit.argv(sub, root=root) and len(asked) == 1
+    assert "core.fsmonitor=true" in safegit.argv("-C", os.fspath(root), sub, "--", "x", root=root)
+    assert len(asked) == 2
 
 
 def test_fsmonitor_setting_is_false_outside_a_repo_and_without_a_root(tmp_path, monkeypatch, git_config_isolated):
