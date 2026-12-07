@@ -105,8 +105,11 @@ whose entries are each shorter than their diff summary, is no candidate at
 all, except a resolved failed edit: it is elided for what it says, whatever
 its size, so one that grows counts against D. H = min(assistant turns so far, 50) is the
 number of later requests credited with reading D fewer tokens; h0 is the
-cache entry the request would read without the epoch, h the one it reads with
-it (the newest entry at or before c and within reach); P[x] is the prompt's
+cache entry the request would read without the epoch (the newest that may
+live within reach of one of its breakpoints or of its end), h the one it
+reads with it (the newest at or before c that surely lives within reach of
+one of its breakpoints: a breakpoint past the cut still finds an entry before
+it); P[x] is the prompt's
 tokens up to entry x; r is the model's cache write price over its read price,
 from the price table (with 5-minute caching: 25 for Sonnet 5.5 and Opus 5.5,
 12.5 for Haiku 5.5, 50 for Fable 5.2; a 1-hour write costs twice the input
@@ -120,38 +123,56 @@ The proxy keeps, for each conversation (its model and first message), the
 cache entries its recent requests left: one at each message a request puts a
 breakpoint on (a top-level `cache_control` puts it on the last message), with
 that breakpoint's lifetime (5 minutes, or 1 hour for `ttl: 1h`) and the time a
-request last wrote or read it. Each entry also carries two fingerprints. One
-is of the message it ends with (where the breakpoint sits, and whether a
-prompt is a string or one text block, are left out), so transcripts that share
-a first message, such as two subagents given the same prompt, each count only
-their own entries. The other is of what the request caches before its
-messages: its tool definitions (those loaded with `defer_loading` aside),
-system prompt, `tool_choice` and thinking setting. A change to any of them
-invalidates every message entry, so an entry written under another counts for
-none. An epoch forgets every entry past its cut, other transcripts' too: a
-fork holds the blocks it froze at the same positions, and a fingerprint of one
-message cannot tell a fork from a stranger. A transcript with no entry for its
-previous request (never seen, its entries evicted by busy siblings, forgotten
-that way, or written under another prefix) is taken to have that request
-cached, a guess that is never recorded as an entry.
+request last wrote or read it. Each entry also carries two identities. One is
+of the whole conversation up to its end (where a breakpoint sits, and whether
+a prompt is a string or one text block, are left out), so transcripts that
+share a first message, such as two subagents given the same prompt, each
+count only their own entries, even where they hold the same message at the
+same place. The other is a fingerprint of what the request sends that
+invalidates every message entry when it changes: its tool definitions (those
+loaded with `defer_loading` aside), system prompt, `tool_choice`, thinking
+setting, effort (`output_config`) and `speed`, and how many images and
+citation-enabled blocks its messages hold. An entry written under another
+fingerprint counts for none.
+
+An epoch forgets every entry past its cut, other transcripts' too, under
+every model: a fork holds the blocks it froze at the same positions, and so
+does the same transcript sent under another model (a plan step, a `/model`
+switch), since frozen ids are stubbed whatever the model. The proxy also
+notes each request it sees, with the entries it wrote. A transcript's cache
+is known when the proxy tracks an entry at its previous request or later, or
+saw that request, still tracks all it wrote, and then knew the transcript's
+cache: from its first message on, from a request that cached, or because the
+proxy has run longer than an hour, so nothing it never saw written can still
+live. A transcript whose cache is not known (unseen since the proxy started,
+an entry evicted by busy siblings, forgotten by an epoch, or written under
+another fingerprint) is taken to have its previous request cached, a guess
+that is never recorded as an entry.
 
 Doubt never makes an epoch look cheaper. An entry counts as surely alive for
 the cut only while a request surely wrote or read it within its lifetime minus
 60 s, and as possibly alive without the epoch while one may have within its
 lifetime plus 60 s. A request surely reads an entry only when it is the newest
-within reach and surely alive; one it reads in doubt (say, after a pause on a
-permission prompt) stays in doubt. A request that reads an entry while marking
-another lifetime may have refreshed it under either, so for the cut it counts
-with the shorter, and without the epoch with the longer.
+within reach and surely alive, and is a tracked entry, not the guess; one it
+reads in doubt (say, after a pause on a permission prompt) stays in doubt. A
+read refreshes an entry under its own lifetime or the reading breakpoint's
+(which one is not documented) and never shortens it: after a sure read it
+surely lives the shorter of its own and the longest of the breakpoints that
+reach it, unless what it had before lasts longer, and it may live the longest
+of them. So an hour-long breakpoint on the first message keeps only the
+entries it reaches alive for an hour, not the five-minute ones after it.
 
 Dead content is a candidate at any fullness; old large results only from T% on
 (with `--rescue-pct T`), never without a threshold. Two cases skip the cost
-test. When the cache is cold (none of this transcript's entries may still
-live, or its requests cache no message: no breakpoint on a message block, nor a
-top-level `cache_control`, since a breakpoint on `system` or `tools` alone
-caches only those), everything is written or billed in full anyway, so no cut
+test. When the cache is cold (the transcript's cache is known and none of its
+entries may still live), everything is written in full anyway, so no cut
 costs anything to rebuild: the cut that removes the most goes, if it removes
-anything at all. From
+anything at all. A request that caches no message (no breakpoint on a message
+block, nor a top-level `cache_control`, since a breakpoint on `system` or
+`tools` alone caches only those) reads nothing itself, but while its
+transcript's entries may live, its next cached request pays for the cut, so it
+is priced as that request, with a breakpoint at its end. A client that never
+caches a message is cold once the proxy knows it. From
 `max(T, min(T + 15, 90))`% full, the threshold plan opens regardless of cost,
 so the window never fills past where the threshold trigger would have rescued
 it. Each epoch's trigger is on its request's `wire.jsonl` record as
