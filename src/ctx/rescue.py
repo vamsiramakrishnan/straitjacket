@@ -2046,31 +2046,19 @@ def _breakpoint_ttls(doc: dict, messages: list[dict]) -> dict[int, tuple[float, 
     Empty when the request caches no message: a breakpoint on ``system`` or
     ``tools`` alone caches only those, and every message token is billed at
     the input price."""
-    out: dict[int, tuple[float, float]] = {}
+    return _with_top_level_breakpoint(doc, messages, _scan_messages(messages)[2])
 
-    def add(end: int, t: float) -> None:
-        lo, hi = out.get(end, (t, t))
-        out[end] = (min(lo, t), max(hi, t))
 
-    for i, msg in enumerate(messages):
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if not isinstance(content, list):
-            continue
-        for block in content:
-            if not isinstance(block, dict):
-                continue
-            marked = [block]
-            inner = block.get("content") if block.get("type") == "tool_result" else None
-            if isinstance(inner, list):
-                marked.extend(b for b in inner if isinstance(b, dict))
-            for b in marked:
-                t = _ttl_seconds(b.get("cache_control"))
-                if t is not None:
-                    add(i + 1, t)
+def _with_top_level_breakpoint(
+    doc: dict, messages: list[dict], ends: dict[int, tuple[float, float]]
+) -> dict[int, tuple[float, float]]:
+    """``ends`` (the message breakpoints' entries) with automatic caching's
+    top-level ``cache_control``, which caches through the last message."""
     t = _ttl_seconds(doc.get("cache_control"))
     if t is not None and messages:
-        add(len(messages), t)
-    return out
+        lo, hi = ends.get(len(messages), (t, t))
+        ends[len(messages)] = (min(lo, t), max(hi, t))
+    return ends
 
 
 #: Request fields whose change invalidates every message cache entry
@@ -2080,39 +2068,14 @@ def _breakpoint_ttls(doc: dict, messages: list[dict]) -> dict[int, tuple[float, 
 _PREFIX_FIELDS = ("tools", "system", "tool_choice", "thinking", "output_config", "speed", "mcp_servers")
 
 
-def _media_counts(messages: Any) -> tuple[int, int]:
-    """How many image blocks the messages hold, and how many blocks enable
-    citations, at the top of a message or inside a tool_result's content.
-    Adding or removing an image anywhere in the prompt, or toggling
-    citations, invalidates the messages cache."""
-    images = citations = 0
-    for msg in messages if isinstance(messages, list) else ():
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if not isinstance(content, list):
-            continue
-        for block in content:
-            if not isinstance(block, dict):
-                continue
-            blocks = [block]
-            inner = block.get("content") if block.get("type") == "tool_result" else None
-            if isinstance(inner, list):
-                blocks.extend(b for b in inner if isinstance(b, dict))
-            for b in blocks:
-                if b.get("type") == "image":
-                    images += 1
-                c = b.get("citations")
-                if isinstance(c, dict) and c.get("enabled"):
-                    citations += 1
-    return images, citations
-
-
-def _prefix_fingerprint(doc: dict) -> str:
+def _prefix_fingerprint(doc: dict, media: tuple[int, int] | None = None) -> str:
     """A short fingerprint of what a request sends whose change invalidates
     every message cache entry: :data:`_PREFIX_FIELDS` without their
-    breakpoints, and :func:`_media_counts` of its messages. A message cache
-    entry written under one fingerprint does not serve a request sent under
-    another. A tool loaded with ``defer_loading`` is not part of the cached
-    prefix. Never sent anywhere; only compared."""
+    breakpoints, and how many images and citation-enabled blocks its messages
+    hold (``media``, from :func:`_scan_messages` when not given). A message
+    cache entry written under one fingerprint does not serve a request sent
+    under another. A tool loaded with ``defer_loading`` is not part of the
+    cached prefix. Never sent anywhere; only compared."""
     head: dict[str, Any] = {}
     for k in _PREFIX_FIELDS:
         if k not in doc:
@@ -2126,50 +2089,96 @@ def _prefix_fingerprint(doc: dict) -> str:
                 if not (k == "tools" and isinstance(b, dict) and b.get("defer_loading") is True)
             ]
         head[k] = v
-    head[" media"] = _media_counts(doc.get("messages"))
+    head[" media"] = media if media is not None else _scan_messages(doc.get("messages"))[1]
     raw = json.dumps(head, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
-def _without_cache_control(value: Any, depth: int = 0) -> Any:
-    """``value`` with every ``cache_control`` key left out, at any depth."""
-    if depth > 64:
-        return value
+def _count_media(block: dict, media: list[int]) -> None:
+    """Count ``block`` into ``media`` if it is an image, or enables citations:
+    adding or removing an image anywhere in the prompt, or toggling
+    citations, invalidates the messages cache."""
+    if block.get("type") == "image":
+        media[0] += 1
+    c = block.get("citations")
+    if isinstance(c, dict) and c.get("enabled"):
+        media[1] += 1
+
+
+def _bare_chars(value: Any, media: list[int] | None, depth: int = 0) -> int:
+    """:func:`_value_chars` of ``value`` with its ``cache_control`` keys left
+    out, at any depth, without copying it; each block it meets is counted
+    into ``media`` (:func:`_count_media`)."""
+    if isinstance(value, str):
+        return len(value)
+    if depth > 6:
+        return 16
     if isinstance(value, dict):
-        return {
-            k: _without_cache_control(v, depth + 1) for k, v in value.items() if k != "cache_control"
-        }
+        if media is not None:
+            _count_media(value, media)
+        btype = value.get("type")
+        if btype in ("image", "document"):
+            source = value.get("source")
+            data = source.get("data") if isinstance(source, dict) else None
+            if isinstance(data, str):
+                return _IMAGE_CHARS if btype == "image" else max(_IMAGE_CHARS, len(data) // _DOCUMENT_B64_PER_CHAR)
+        return 2 + sum(
+            len(str(k)) + 4 + _bare_chars(v, media, depth + 1) for k, v in value.items() if k != "cache_control"
+        )
     if isinstance(value, list):
-        return [_without_cache_control(v, depth + 1) for v in value]
-    return value
+        return 2 + sum(_bare_chars(v, media, depth + 1) + 1 for v in value)
+    return 8
 
 
-def _message_parts(msg: Any) -> tuple:
+def _message_parts(msg: Any, media: list[int] | None = None, marks: list[float] | None = None) -> tuple:
     """What identifies one message for the cache tracker: its role, and its
-    blocks' types, ids and text, or sizes for blocks with no text (a cache
-    entry ending there survives no change to it). Two things a client changes
-    from one request to the next without changing the message are left out:
-    where its cache breakpoints sit (``cache_control``, on a block or nested
-    in a tool_result's content), and whether a text-only message is a string
-    or one text block (a client wraps its newest prompt in a block to mark
-    it)."""
+    blocks' types, ids and text, or sizes for blocks with no text (for an
+    image or document, of its source; a cache entry ending there survives no
+    change to it). Two things a client changes from one request to the next
+    without changing the message are left out: where its cache breakpoints
+    sit (``cache_control``, on a block or nested in a tool_result's content),
+    and whether a text-only message is a string or one text block (a client
+    wraps its newest prompt in a block to mark it). Its images and
+    citation-enabled blocks are counted into ``media``, and the lifetimes of
+    its cache breakpoints (on a block, or on a block in a tool_result's
+    content) appended to ``marks``."""
     content = msg.get("content") if isinstance(msg, dict) else None
     role = msg.get("role") if isinstance(msg, dict) else None
     if isinstance(content, str):
-        content = [{"type": "text", "text": content}]
+        return (role, ("text", "", content))
     if not isinstance(content, list):
         return (role, type(content).__name__)
     parts: list[Any] = [role]
+    append = parts.append
     for b in content:
         if not isinstance(b, dict):
-            parts.append(type(b).__name__)
+            append(type(b).__name__)
             continue
-        text = b.get("text")
-        parts.append((
-            b.get("type"), b.get("id") or b.get("tool_use_id") or "",
-            text if isinstance(text, str)
-            else _value_chars(_without_cache_control(b.get("content") or b.get("input"))),
-        ))
+        get = b.get
+        btype = get("type")
+        if media is not None:
+            if btype == "image":
+                media[0] += 1
+            c = get("citations")
+            if c is not None and isinstance(c, dict) and c.get("enabled"):
+                media[1] += 1
+        inner = get("content")
+        if marks is not None:
+            cc = get("cache_control")
+            if cc is not None and (t := _ttl_seconds(cc)) is not None:
+                marks.append(t)
+            if btype == "tool_result" and isinstance(inner, list):
+                for x in inner:
+                    cc = x.get("cache_control") if isinstance(x, dict) else None
+                    if cc is not None and (t := _ttl_seconds(cc)) is not None:
+                        marks.append(t)
+        text = get("text")
+        if not isinstance(text, str):
+            value = inner or get("input")
+            if value is None:
+                value = get("source")
+            text = len(value) if isinstance(value, str) else _bare_chars(value, media)
+        append((btype, get("id") or get("tool_use_id") or "", text))
     return tuple(parts)
 
 
@@ -2179,22 +2188,38 @@ def _message_mark(msg: Any) -> str:
     return hashlib.sha256(repr(_message_parts(msg)).encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
+def _scan_messages(
+    messages: Any,
+) -> tuple[list[int], tuple[int, int], dict[int, tuple[float, float]]]:
+    """In one pass over the messages: their :func:`_prefix_chain`; how many
+    images and citation-enabled blocks they hold (for
+    :func:`_prefix_fingerprint`); and the entries their breakpoints write,
+    as :func:`_breakpoint_ttls` gives them, without a top-level one."""
+    media = [0, 0]
+    chain = [0]
+    ends: dict[int, tuple[float, float]] = {}
+    marks: list[float] = []
+    h = 0
+    for i, msg in enumerate(messages if isinstance(messages, list) else ()):
+        parts = _message_parts(msg, media, marks)
+        if marks:
+            ends[i + 1] = (min(marks), max(marks))
+            marks.clear()
+        try:
+            h = hash((h, parts))
+        except TypeError:  # an unhashable id or type in a malformed block
+            h = hash((h, repr(parts)))
+        chain.append(h)
+    return chain, (media[0], media[1]), ends
+
+
 def _prefix_chain(messages: list[dict]) -> list[int]:
     """``chain[e]`` identifies ``messages[:e]`` as :func:`_message_parts` sees
     each message (``len(messages) + 1`` entries), so a cache entry ending at e
     is matched by the whole conversation up to its end, not by its last
     message alone. Python's hash: stable within the process, which is all the
     tracker needs, since it is never stored or sent."""
-    chain = [0]
-    h = 0
-    for msg in messages:
-        parts = _message_parts(msg)
-        try:
-            h = hash((h, parts))
-        except TypeError:  # an unhashable id or type in a malformed block
-            h = hash((h, repr(parts)))
-        chain.append(h)
-    return chain
+    return _scan_messages(messages)[0]
 
 
 @dataclass(frozen=True)
@@ -2218,7 +2243,8 @@ class _CacheView:
 
 
 def _cache_view(doc: dict, messages: list[dict]) -> _CacheView:
-    return _CacheView(_prefix_fingerprint(doc), _breakpoint_ttls(doc, messages), _prefix_chain(messages))
+    chain, media, ends = _scan_messages(messages)
+    return _CacheView(_prefix_fingerprint(doc, media), _with_top_level_breakpoint(doc, messages, ends), chain)
 
 
 #: Stands in for a block's sha256 when sizing its stub before any is written:
