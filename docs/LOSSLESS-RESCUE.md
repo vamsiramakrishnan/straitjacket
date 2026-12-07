@@ -126,11 +126,15 @@ cache entries its recent requests left: one at each message a request puts a
 breakpoint on (a top-level `cache_control` puts it on the last message), with
 that breakpoint's lifetime (5 minutes, or 1 hour for `ttl: 1h`) and the time a
 request last wrote or read it. Each entry also carries two identities. One is
-of the whole conversation up to its end (where a breakpoint sits, and whether
-a prompt or a tool result is a string or one text block, are left out), so transcripts that
-share a first message, such as two subagents given the same prompt, each
-count only their own entries, even where they hold the same message at the
-same place. The other is a fingerprint of what the request sends that
+of the whole conversation up to its end as the proxy sends it (where a
+breakpoint sits, and whether a prompt or a tool result is a string or one text
+block, are left out), so transcripts that share a first message, such as two
+subagents given the same prompt, each count only their own entries, even where
+they hold the same message at the same place. A frozen block the proxy sends as
+a stub counts as that stub, under the note it carries: a fork from before the
+call that made the block dead sends it as it is, and one that froze it under
+another note sends that note, so neither shares an entry with a branch that
+sends the first stub. The other is a fingerprint of what the request sends that
 invalidates every message entry when it changes: its tool definitions (those
 loaded with `defer_loading` aside), system prompt, `tool_choice`, thinking
 setting, effort (`output_config`) and `speed`, and how many images and
@@ -146,10 +150,17 @@ never changes a stub already sent. A breakpoint nested in a result sent as a
 stub moves onto the stub block, unless that block has one of its own
 (`"cache_control": null` is none), so the entry it asks for is still written.
 
-An epoch forgets every entry past its cut, other transcripts' too, under
-every model: a fork holds the blocks it froze at the same positions, and so
-does the same transcript sent under another model (a plan step, a `/model`
-switch), since frozen ids are stubbed whatever the model.
+Frozen ids are stubbed whatever the model, so after an epoch the entries past
+its cut match no request that sends its stubs: not the transcript's own, not
+those of a fork that holds the blocks it froze, and not those of the same
+transcript sent under another model (a plan step, a `/model` switch). They
+still match a branch that sends those blocks as they are, which may still read
+them. Another model's next request, which may come, rebuilds what the cut
+killed of its entries. So while another model may still read an entry of the
+transcript within reach of the request's end or its breakpoints (a tracked
+entry that may live, a span it never saw, or, in doubt, the transcript's
+previous request), no cut before that entry is taken, and the cache is not
+cold. The ceiling takes its plan regardless.
 
 What the proxy drops or never saw can only make an epoch look dearer:
 
@@ -175,8 +186,7 @@ What the proxy drops or never saw can only make an epoch look dearer:
   into its tracked time and lifetime, and puts it in doubt.
 - **Are all of its tracked entries that may live still held?** An entry
   dropped while it may live (evicted past the 32 a conversation keeps, those
-  that surely died going first, or forgotten by an epoch while another
-  transcript may still read it) puts every transcript of the conversation in
+  that surely died going first) puts every transcript of the conversation in
   doubt until no tracked entry may live. A transcript in doubt is taken to
   have its previous request cached without the epoch. No cut counts on
   reading that guess, and it is never recorded as an entry.
@@ -204,8 +214,9 @@ entries it reaches alive for an hour, not the five-minute ones after it.
 Dead content is a candidate at any fullness; old large results only from T% on
 (with `--rescue-pct T`), never without a threshold. Two cases skip the cost
 test. When the cache is cold (no tracked entry of the conversation may still
-live, and no span the proxy never saw lies within reach of the request's
-breakpoints), everything is written in full anyway, so no cut costs anything to
+live, no span the proxy never saw lies within reach of the request's
+breakpoints, and no other model may read an entry of the transcript),
+everything is written in full anyway, so no cut costs anything to
 rebuild: the cut that removes the most goes, if it removes anything at all. A
 request that caches no message (no breakpoint on a message block, nor a
 top-level `cache_control`, since a breakpoint on `system` or `tools` alone

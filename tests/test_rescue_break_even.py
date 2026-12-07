@@ -65,12 +65,13 @@ def _body(messages: list[dict], *, ttl: str | None = "5m", model: str = MODEL) -
     return json.dumps({"model": model, "messages": msgs}).encode()
 
 
-def _req_view(msgs: list[dict], body=None):
-    """The cache view of the request ``_body(msgs)`` (or ``body``) as the proxy sees it."""
+def _req_view(msgs: list[dict], body=None, rs=None):
+    """The cache view of the request ``_body(msgs)`` (or ``body``) as the proxy
+    sees it, and as ``rs`` sends it when given (its stubs)."""
     from ctx.rescue import _cache_view
 
     doc = json.loads(body if body is not None else _body(msgs))
-    return _cache_view(doc, doc["messages"])
+    return _cache_view(doc, doc["messages"], rs._sent(doc["messages"]) if rs is not None else None)
 
 
 def _stubbed(out: bytes) -> set[str]:
@@ -1260,17 +1261,21 @@ def test_a_tool_use_id_that_appears_twice_is_never_frozen(tmp_path):
     assert "w1" not in rs._elide_tool_use_ids
 
 
-def test_record_forgets_the_entries_an_epoch_invalidated():
+def test_entries_past_an_epochs_cut_match_only_what_still_sends_the_blocks_as_they_were():
+    """An epoch changed message 25 on: the entries past it match no request
+    that sends the change, and still match one that does not (a branch
+    rewound before the call that made the block dead)."""
     from ctx.rescue import _ConvTrack
 
     msgs = [{"role": "user", "content": f"m{i}"} for i in range(40)]
+    stubbed = msgs[:25] + [{"role": "user", "content": "stub"}] + msgs[26:]
     track = _ConvTrack()
     for n in (10, 20, 30):
         track.record(_view(msgs[:n], n), float(n))
-    # an epoch changed message 25 on
-    track.record(_view(msgs[:32], 32), 100.0, maybe={20: (300.0, 300.0)}, surely=20, cut=25)
-    assert {e: x.maybe for e, x in track.mine(_view(msgs[:32])).items()} == {10: 10.0, 20: 100.0, 32: 100.0}
-    assert track.live(_view(msgs[:32]), 100.0) == [10, 20, 32]
+    track.record(_view(stubbed[:32], 32), 100.0, maybe={20: (300.0, 300.0)}, surely=20)
+    assert {e: x.maybe for e, x in track.mine(_view(stubbed[:32])).items()} == {10: 10.0, 20: 100.0, 32: 100.0}
+    assert track.live(_view(stubbed[:32]), 100.0) == [10, 20, 32]
+    assert track.live(_view(msgs[:32]), 100.0) == [10, 20, 30]
 
 
 def test_the_payback_horizon_is_the_turns_so_far_capped_at_fifty(tmp_path, monkeypatch):
@@ -1518,9 +1523,8 @@ def _turns(tag: str, n: int) -> list[dict]:
 
 def test_transcripts_that_share_a_key_keep_their_own_cache_entries():
     """Two subagents given the same prompt share a conversation key. One's
-    request must not overwrite the other's entry at the same end. An epoch
-    forgets every entry past its cut, the other's too: a fork would hold the
-    blocks it froze, and a mark cannot tell a fork from a stranger."""
+    request must not overwrite the other's entry at the same end, and an
+    epoch that changes what one sends leaves the other's entries alone."""
     from ctx.rescue import _ConvTrack
 
     first = {"role": "user", "content": "same task"}
@@ -1530,19 +1534,20 @@ def test_transcripts_that_share_a_key_keep_their_own_cache_entries():
     track.record(_view(a[:10], 10), 0.0)
     track.record(_view(b[:10], 10), 1.0)  # the same end, another transcript
     assert track.live(_view(a), 2.0) == [10] and track.live(_view(b), 2.0) == [10]
-    track.record(_view(b, 12), 3.0, cut=10)  # an epoch in b changed message 10 on
+    track.record(_view(b, 12), 3.0)
     assert track.live(_view(a), 4.0) == [10] and track.live(_view(b), 4.0) == [10, 12]
-    track.record(_view(b, 12), 5.0, cut=2)  # an epoch in b changed message 2 on
-    assert track.live(_view(a), 6.0) == []
+    b = b[:2] + [{"role": "user", "content": "stub"}] + b[3:]  # an epoch in b changed message 2 on
+    track.record(_view(b, 12), 5.0)
+    assert track.live(_view(a), 6.0) == [10]
     assert track.live(_view(b), 6.0) == [12]
 
 
 def test_a_siblings_epoch_does_not_make_a_deep_rewrite_look_free(tmp_path):
     """The sibling shares this transcript's first message, and the proxy has
     seen it from there, so its entries are all tracked: its dead Read, just
-    past the first message, pays at once. That epoch forgets this
-    transcript's warm entries past its cut, which may still live: its own
-    deep dead Read is still not worth rewriting the conversation for."""
+    past the first message, pays at once. That epoch changes nothing this
+    transcript sends, so its warm entries stay tracked: its own deep dead
+    Read is still not worth rewriting the conversation for."""
     from ctx.rescue import RescueState
 
     clock = _Clock()
@@ -1556,7 +1561,8 @@ def test_a_siblings_epoch_does_not_make_a_deep_rewrite_look_free(tmp_path):
     clock.t += 5
     _, n = rs.maybe_rescue(_body(sibling), 10.0)
     assert rs.last_epoch == "break_even" and n == 1 and len(rs._convs) == 1
-    assert next(iter(rs._convs.values())).dropped
+    track = next(iter(rs._convs.values()))
+    assert not track.dropped and track.mine(_req_view(msgs, rs=rs))
     msgs = msgs + _edit_turn("e1", "src/app.py")
     clock.t += 5
     _, n = rs.maybe_rescue(_body(msgs), 10.0)
@@ -1742,7 +1748,7 @@ def test_an_epoch_forgets_the_entries_of_a_fork_past_its_cut(tmp_path):
     out, _ = rs.maybe_rescue(_body(b), 10.0)
     assert "big" in _stubbed(out)
     track = next(iter(rs._convs.values()))
-    assert list(track.mine(_req_view(b))) == [len(b)]
+    assert list(track.mine(_req_view(b, rs=rs))) == [len(b)]
     b = b + _edit_turn("eb", "src/b.py")
     clock.t += 5
     _, n = rs.maybe_rescue(_body(b), 10.0)
@@ -2514,10 +2520,14 @@ def test_an_image_sent_as_a_stub_does_not_count_in_the_fingerprint():
         for b in m["content"] if isinstance(m["content"], list) else []:
             if b.get("tool_use_id") == "s1":
                 b["content"] = "stub"
-    stubbed = _cache_view(doc, doc["messages"], ({"s1": 1}, set()))
+
+    def stub(kind, tid, block):
+        return ("stub", None) if kind == "r" and tid == "s1" else None
+
+    stubbed = _cache_view(doc, doc["messages"], stub)
     assert stubbed.prefix == _cache_view(plain, plain["messages"]).prefix
     assert stubbed.prefix != _cache_view(doc, doc["messages"]).prefix
-    assert _cache_view(doc, doc["messages"], ({"s1": 1}, {"s1"})).prefix == _cache_view(doc, doc["messages"]).prefix
+    assert _cache_view(doc, doc["messages"], lambda *_: None).prefix == _cache_view(doc, doc["messages"]).prefix
 
 
 def test_a_request_that_caches_no_message_counts_an_entry_marked_far_back(tmp_path):
@@ -2608,7 +2618,7 @@ def test_the_request_that_stubs_an_image_records_what_it_sends(tmp_path):
     (track,) = rs._convs.values()
     later = msgs + _edit_turn("e9", "/w/page.html")
     doc = json.loads(_body(later))
-    view = _cache_view(doc, doc["messages"], (rs._elide_ids, rs._gone(doc["messages"])[0]))
+    view = _cache_view(doc, doc["messages"], rs._sent(doc["messages"]))
     shot = next(i for i, m in enumerate(msgs, 1) if any(
         isinstance(b, dict) and b.get("tool_use_id") == "s1" for b in m["content"] if isinstance(m["content"], list)))
     mine = track.mine(view)
@@ -2685,34 +2695,36 @@ def test_entries_that_surely_died_are_dropped_before_a_live_one():
 
 
 def test_a_dropped_entry_is_in_doubt_until_the_key_is_quiet():
-    """An epoch forgets a live hour-long entry: no transcript under the key is
-    vouched for until no entry may live (the hour since the last cached
-    request), and the next cached request after that starts afresh."""
+    """Past the cap, a live hour-long entry is evicted: no transcript under
+    the key is vouched for until no entry may live (the hour since the last
+    cached request), and the next cached request after that starts afresh."""
     from ctx.rescue import COLD_MARGIN_S, _ConvTrack
 
     t = _bash_transcript()
     track = _ConvTrack()
     track.record(_req_view(t[:3], _body(t[:3], ttl="1h")), 0.0)
-    track.record(_req_view(t[:5]), 10.0)
-    assert track.vouched(11.0)
-    track.forget(2, 11.0)
-    assert track.dropped and not track.mine(_req_view(t[:5]))
-    quiet = 10.0 + 3600.0 + COLD_MARGIN_S
+    for k in range(5, 69, 2):
+        assert track.vouched(9.0 + k)
+        track.record(_req_view(t[:k]), 10.0 + k)
+    assert track.dropped and not track.mine(_req_view(t[:3]))
+    quiet = 10.0 + 67 + 3600.0 + COLD_MARGIN_S
     assert not track.vouched(quiet - 1.0)
     assert track.vouched(quiet + 1.0)
-    track.record(_req_view(t[:7]), quiet + 1.0)
+    track.record(_req_view(t[:71]), quiet + 1.0)
     assert not track.dropped and track.vouched(quiet + 6.0)
 
 
-def test_forgetting_an_entry_that_surely_died_leaves_no_doubt():
+def test_evicting_an_entry_that_surely_died_leaves_no_doubt():
     from ctx.rescue import _ConvTrack
 
     t = _bash_transcript()
     track = _ConvTrack()
     track.record(_req_view(t[:5]), 0.0)
-    track.record(_req_view(t[:3], _body(t[:3], ttl="1h")), 1000.0)  # a rewind
-    track.forget(4, 1001.0)  # the five-minute entry at 5 died long ago
-    assert not track.dropped and list(track.mine(_req_view(t[:5]))) == [3]
+    for k in range(7, 69, 2):
+        track.record(_req_view(t[:3], _body(t[:3], ttl="1h")), 1000.0)  # a rewind, read again
+        track.record(_req_view(t[:k]), 1000.0)
+    assert len(track.entries) == 32 and all(e != 5 for e, _c, _p in track.entries)
+    assert not track.dropped and 3 in track.mine(_req_view(t[:3]))
 
 
 # ------------------------------------------------------------------ what the tracker drops or never saw
@@ -3763,3 +3775,267 @@ def test_a_stub_reads_the_same_whether_its_result_came_as_a_string_or_one_text_b
     clock.t += 5
     again, _ = rs.maybe_rescue(_body(wrapped), None)
     assert _stubbed(again) == {"r1"} and r1(again) == r1(first)
+
+
+def _plan_step_session(turns: int = 40) -> list[dict]:
+    """A long session whose large early Read a late Edit supersedes."""
+    m: list[dict] = [{"role": "user", "content": "port the app"}]
+    m += _read_turn("r1", "/w/f.py", 30000)
+    for i in range(turns):
+        m += _bash_turn(f"b{i}", 8000)
+    return m + _edit_turn("e1", "/w/f.py")
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_a_cold_epoch_under_another_model_waits_for_the_transcripts_warm_cache(tmp_path, quiet):
+    """A plan step (or ``/model`` and back) sends the transcript under a
+    second model, whose own cache is cold. Frozen ids are stubbed under every
+    model, so stubbing the early dead Read would make the first model's next
+    request rebuild everything after it: while that model may still read its
+    entries, no cut before them opens; once it cannot, the cold epoch does."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += 3700  # up longer than any entry lives: an unseen key is known cold
+    m = _plan_step_session()
+    for n in range(1, len(m) + 1, 2):
+        clock.t += 10
+        rs.maybe_rescue(_body(m[:n]), 10.0)
+        assert rs.last_epoch is None  # the deep cut does not pay under the warm model
+    clock.t += 400 if quiet else 10
+    out, _ = rs.maybe_rescue(_body(m, model="claude-opus-5-5"), 10.0)
+    if quiet:
+        assert rs.last_epoch == "cold" and _stubbed(out) == {"r1"}
+    else:
+        assert rs.last_epoch is None and not _stubbed(out)
+        clock.t += 10
+        out, _ = rs.maybe_rescue(_body(m), 10.0)
+        assert rs.last_epoch is None and not _stubbed(out)
+
+
+def test_a_cut_past_what_another_model_may_read_still_opens(tmp_path):
+    """The other model's entry bounds the cut, not the epoch: a dead block
+    after the newest entry it may read is still free to elide."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += 3700
+    m = _plan_step_session(turns=4)
+    for n in range(1, len(m) + 1, 2):
+        clock.t += 10
+        rs.maybe_rescue(_body(m[:n], ttl="1h"), 10.0)
+    m = m + _read_turn("r2", "/w/g.py", 30000) + _edit_turn("e2", "/w/g.py")
+    clock.t += 400  # the first model's entry at len(m) - 4 may still live (1h)
+    rs.maybe_rescue(_body(m, model="claude-opus-5-5"), 10.0)
+    assert "r2" in rs._elide_ids and "r1" not in rs._elide_ids
+
+
+@pytest.mark.parametrize("keep, cut", [(0, 3), (3, 3), (4, None)])
+def test_break_even_cut_takes_no_cut_that_kills_what_another_model_may_read(keep, cut):
+    """``keep``: the newest entry another model's request may still read. A
+    cut before it would kill it; a cut at it leaves it whole."""
+    from ctx.rescue import break_even_cut
+
+    tokens = [100] * 12
+    tokens[3] = 30000
+    got = break_even_cut(tokens, list(range(13)), [], {3: 29000}, ratio=25.0, horizon=10, keep=keep)
+    assert (got[1] if got else None) == cut
+
+
+def _fork_session() -> list[dict]:
+    return [
+        {"role": "user", "content": "port app.py to this spec\n" + "spec " * 20000},
+        *_read_turn("r1", "/w/f.py", 40500),
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "p1"},
+        *_read_turn("g1", "/w/g.py", 10800),
+        *_edit_turn("e1", "/w/f.py"),
+        *_edit_turn("e2", "/w/g.py"),
+    ]
+
+
+def _last_two(messages: list[dict], users: bool = False) -> bytes:
+    """A client that marks its last two messages (or last two user messages)."""
+    msgs = json.loads(json.dumps(messages))
+    for m in [m for m in msgs if m["role"] == "user"][-2:] if users else msgs[-2:]:
+        if isinstance(m["content"], str):
+            m["content"] = [{"type": "text", "text": m["content"]}]
+        m["content"][-1]["cache_control"] = {"type": "ephemeral"}
+    return json.dumps({"model": MODEL, "messages": msgs}).encode()
+
+
+@pytest.mark.parametrize("users", [False, True])
+@pytest.mark.parametrize("fork", [False, True])
+def test_a_fork_that_sends_a_frozen_block_as_it_is_shares_no_entry_with_its_stub(tmp_path, fork, users):
+    """Two live branches of one conversation. After A's cold epoch stubs the
+    Read its Edit superseded, a fork from before that Edit sends the Read as
+    it is: the entry it writes is not one A's requests can read. Counting it
+    as A's would price a cut that rewrites A's whole prefix as cheap."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    a = _fork_session()
+
+    def send(msgs: list[dict]) -> set[str]:
+        out, _ = rs.maybe_rescue(_last_two(msgs, users), None)
+        return _stubbed(out)
+
+    for n in (1, 3, 5, 7):
+        send(a[:n])
+        clock.t += 5
+    clock.t += 400
+    assert send(a[:9]) == {"r1"} and rs.last_epoch == "cold"
+    clock.t += 5
+    if fork:
+        assert not send(a[:4] + [{"role": "user", "content": "p1, but in rust"}])
+        clock.t += 5
+    assert send(a[:11]) == {"r1"} and rs.last_epoch is None
+
+
+def test_the_tracker_tells_a_stub_from_its_block_and_one_note_from_another(tmp_path):
+    """The cache holds what the proxy sends. A frozen block goes as a stub
+    under the note of the entry that holds in its transcript, or as it is when
+    none holds or its stub would not be smaller: only the same bytes share an
+    entry."""
+    from ctx.rescue import RescueState, _prefix_chain
+
+    rs = RescueState(tmp_path, 0.0, break_even=True)
+    rs._freeze({"r1": "superseded by e1"}, {}, {("r", "r1"): "e1"})
+    rs._freeze({"r1": "superseded by e9"}, {}, {("r", "r1"): "e9"})
+    head = _fork_session()[:3]
+    a, b, c = (head + _edit_turn(e, "/w/f.py") for e in ("e1", "e9", "e8"))
+
+    def chain(m: list[dict]) -> list[int]:
+        return _req_view(m, rs=rs).chain
+
+    assert chain(a)[:3] == chain(b)[:3] == chain(c)[:3] == _prefix_chain(a)[:3]
+    assert len({chain(a)[3], chain(b)[3], chain(c)[3]}) == 3
+    assert chain(c) == _prefix_chain(c)  # sent as it is: the client's own bytes
+    tiny = [{"role": "user", "content": "go"}, *_bash_turn("t1", 10)]
+    rs._freeze({"t1": None}, {}, {})
+    assert chain(tiny) == _prefix_chain(tiny)  # its stub would not be smaller
+    big = {"file_path": "/w/f.py", "old_string": "x" * 5000, "new_string": "y"}
+    edit = [{"role": "user", "content": "go"}, _tu("u1", "Edit", big), _tr("u1", "Edited /w/f.py")]
+    assert chain(edit) == _prefix_chain(edit)
+    rs._freeze({}, {"u1": None}, {})
+    assert chain(edit)[:2] == _prefix_chain(edit)[:2] and chain(edit)[2] != _prefix_chain(edit)[2]
+
+
+_OPUS = "claude-opus-5-5"
+
+
+def _with_marks(messages: list[dict], *, model: str = MODEL, at: tuple[int, ...] = (), last: str | None = "5m") -> bytes:
+    """A request with a breakpoint of lifetime ``last`` on its last block (none
+    for None), and an hour-long one on each message index in ``at``."""
+    doc = json.loads(_body(messages, ttl=last, model=model))
+    for i in at:
+        m = doc["messages"][i]
+        if isinstance(m["content"], str):
+            m["content"] = [{"type": "text", "text": m["content"]}]
+        m["content"][-1]["cache_control"] = dict(_HOUR)
+    return json.dumps(doc).encode()
+
+
+def _sibling(tag: str, turns: int) -> list[dict]:
+    """A transcript with the same first message as _plan_step_session, and
+    nothing else in common."""
+    m: list[dict] = [{"role": "user", "content": "port the app"}]
+    for i in range(turns):
+        m += _bash_turn(f"{tag}{i}", 8000)
+    return m
+
+
+@pytest.mark.parametrize(
+    "case, opens",
+    [
+        ("same", False),  # its entry at the end of what it sent is within reach
+        ("uncached", False),  # within reach of the request's end, which stands for its next one's
+        ("sibling", True),  # it holds another transcript's entries, not this one's
+        ("far", True),  # its entry lies out of reach of the request's end
+        ("far, marked", False),  # ... but within reach of the request's own breakpoint
+        ("expired 330", False),  # may still live: 300 s plus the 60 s margin
+        ("expired 400", True),
+    ],
+)
+def test_another_models_entry_bounds_the_cut_only_where_its_next_request_may_read_it(tmp_path, case, opens):
+    """While the main model is warm (here kept so by a sibling transcript
+    where needed), a plan step under a second model takes the deep dead Read
+    only if no entry the main model may still read lies past it."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += 3700  # up longer than any entry lives: the plan model's own cache is known cold
+    m = _plan_step_session(turns=12)
+    n = len(m)
+    before = m[:5] if case.startswith("far") else _sibling("z", 13) if case == "sibling" else m[: n - 2]
+    rs.maybe_rescue(_with_marks(before), 10.0)
+    assert rs.last_epoch is None
+    age = int(case.split()[1]) if case.startswith("expired") else 10
+    if case.startswith("expired"):
+        clock.t += age - 10
+        rs.maybe_rescue(_with_marks(_sibling("z", 13)), 10.0)  # the main model is not quiet
+        clock.t += 10
+    else:
+        clock.t += age
+    body = _with_marks(m, model=_OPUS, at=(4,) if case == "far, marked" else (), last=None if case == "uncached" else "5m")
+    out, _ = rs.maybe_rescue(body, 10.0)
+    if opens:
+        assert rs.last_epoch == "cold" and _stubbed(out) == {"r1"}
+    else:
+        assert rs.last_epoch is None and not _stubbed(out)
+
+
+@pytest.mark.parametrize("same_first", [True, False])
+def test_another_models_doubt_bounds_the_cut_only_in_its_own_conversation(tmp_path, same_first):
+    """The main model's track dropped an entry that may still live (more
+    sibling transcripts than it keeps entries for), so any transcript of its
+    conversation may have its previous request cached: a plan step takes no
+    cut before it. A conversation with another first message says nothing
+    about this one."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += 3700
+    first = "port the app" if same_first else "another task"
+    for i in range(34):
+        clock.t += 1
+        rs.maybe_rescue(_with_marks([{"role": "user", "content": first}, *_bash_turn(f"s{i}", 300)]), 10.0)
+    (main,) = rs._convs.values()
+    assert main.dropped and not main.vouched(clock.t)
+    clock.t += 10
+    out, _ = rs.maybe_rescue(_with_marks(_plan_step_session(turns=12), model=_OPUS), 10.0)
+    if same_first:
+        assert rs.last_epoch is None and not _stubbed(out)
+    else:
+        assert rs.last_epoch == "cold" and _stubbed(out) == {"r1"}
+
+
+@pytest.mark.parametrize("last", ["5m", None])
+@pytest.mark.parametrize("resumed", [True, False])
+def test_what_another_model_may_hold_unseen_bounds_the_cut(tmp_path, resumed, last):
+    """A session resumed under a proxy younger than an hour may hold
+    hour-long entries the proxy never saw, under the main model, until an
+    hour after it was first seen, even once that model's tracked entries have
+    expired. A plan step an hour later, when the proxy knows its own model's
+    cache is cold, takes no cut before them, whether or not it caches a
+    message."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    m = _plan_step_session(turns=12)
+    if resumed:
+        clock.t += 10
+        rs.maybe_rescue(_with_marks(m[:-2]), 10.0)
+        assert rs.last_epoch is None
+    clock.t = 1000 + 3665  # the proxy is past an hour; that span is not
+    out, _ = rs.maybe_rescue(_with_marks(m, model=_OPUS, last=last), 10.0)
+    if resumed:
+        assert rs.last_epoch is None and not _stubbed(out)
+    else:
+        assert rs.last_epoch == "cold" and _stubbed(out) == {"r1"}
