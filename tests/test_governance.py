@@ -205,10 +205,15 @@ def test_claude_edit_failure_stage_records_not_found(ws):
 
 
 def test_failure_stage_is_dispatched_by_the_cli(ws):
+    from _cli_harness import run_ctx_inproc
+
     payload = {"tool_name": "Bash", "cwd": str(ws), "error": "Exit code 1\nboom"}
-    p = subprocess.run([sys.executable, "-m", "ctx", "hook", "claude-code",
-                        "post-tool-use-failure"], input=json.dumps(payload), text=True,
-                       capture_output=True, timeout=30, cwd=ws)
+    p = run_ctx_inproc(
+        ["hook", "claude-code", "post-tool-use-failure"],
+        cwd=ws,
+        stdin_text=json.dumps(payload),
+        text=True,
+    )
     assert p.returncode == 0 and json.loads(p.stdout) == {}
 
 
@@ -422,13 +427,14 @@ def test_ledger_failure_never_changes_a_decision(ws):
 
 # ------------------------------------------------------------- report
 def test_coverage_report_static_and_observed(ws):
+    from _cli_harness import run_ctx_inproc
+
     _run("post", {"tool_name": "WebFetch", "cwd": str(ws), "session_id": "a",
                   "tool_response": {"bytes": 1, "code": 200, "result": "z" * 40000, "url": "u"}},
          "claude-code")
     _run("failure", {"tool_name": "Bash", "cwd": str(ws), "session_id": "b",
                      "error": "Exit code 1\n" + "boom\n" * 300}, "claude-code")
-    p = subprocess.run([sys.executable, "-m", "ctx", "coverage", "--json"], cwd=ws,
-                       capture_output=True, text=True, timeout=60)
+    p = run_ctx_inproc(["coverage", "--json"], cwd=ws, text=True)
     assert p.returncode == 0, p.stderr
     data = json.loads(p.stdout)
     assert data["schema"] == "ctx.coverage-report/v1"
@@ -441,8 +447,7 @@ def test_coverage_report_static_and_observed(ws):
     assert obs["sessions"] == 2
     top = obs["ungoverned"][0]
     assert top["tool"] == "claude-code Bash" and top["why"] == {"failed": 1}
-    last = subprocess.run([sys.executable, "-m", "ctx", "coverage", "--host", "claude-code",
-                           "--session", "b"], cwd=ws, capture_output=True, text=True, timeout=60)
+    last = run_ctx_inproc(["coverage", "--host", "claude-code", "--session", "b"], cwd=ws, text=True)
     assert last.returncode == 0, last.stderr
     assert "claude-code  (rewrite input: Read limits yes; shell commands no" in last.stdout
     assert "codex  (" not in last.stdout
@@ -450,9 +455,10 @@ def test_coverage_report_static_and_observed(ws):
 
 
 def test_report_states_that_strict_has_no_code_path(ws):
+    from _cli_harness import run_ctx_inproc
+
     (ws / "ctx.toml").write_text('version = 1\n[guard]\nmode = "strict"\n', encoding="utf-8")
-    p = subprocess.run([sys.executable, "-m", "ctx", "coverage", "--host", "codex"], cwd=ws,
-                       capture_output=True, text=True, timeout=60)
+    p = run_ctx_inproc(["coverage", "--host", "codex"], cwd=ws, text=True)
     assert 'mode = "strict" has no code path of its own' in p.stdout
 
 

@@ -61,15 +61,21 @@ def test_unsplittable_is_none(command):
 
 # ------------------------------------------------------------ the rule
 def _decide(command, tmp_path, host="claude-code"):
+    from _cli_harness import run_ctx_inproc
+
     tmp_path.joinpath("ctx.toml").write_text("version = 1\n")
     tmp_path.joinpath("big.txt").write_text("x\n" * 30000)
     payload = {"tool_name": "Bash", "cwd": str(tmp_path), "session_id": "c",
                "permission_mode": "default", "tool_input": {"command": command}}
-    env = dict(os.environ, PYTHONPATH=SRC, HOME=str(tmp_path / "home"))
+    env = dict(os.environ, HOME=str(tmp_path / "home"))
     os.makedirs(tmp_path / "home" / ".claude", exist_ok=True)
-    out = subprocess.run([sys.executable, "-m", "ctx", "hook", host, "pre-tool-use"],
-                         input=json.dumps(payload), capture_output=True, text=True,
-                         env=env, cwd=tmp_path)
+    out = run_ctx_inproc(
+        ["hook", host, "pre-tool-use"],
+        cwd=tmp_path,
+        env=env,
+        stdin_text=json.dumps(payload),
+        text=True,
+    )
     return json.loads(out.stdout)
 
 
@@ -124,22 +130,29 @@ def test_vouched_parts_still_capture(tmp_path):
 
 # ------------------------------------------------------- working directory
 def test_capture_runs_in_the_callers_directory(tmp_path):
+    from _cli_harness import run_ctx_inproc
+
     (tmp_path / "ctx.toml").write_text("version = 1\n")
     (tmp_path / "f.txt").write_text("ROOT\n")
     (tmp_path / "a.txt").write_text("A\n")
     sub = tmp_path / "sub"
     sub.mkdir()
     (sub / "f.txt").write_text("SUB\n")
-    env = dict(os.environ, PYTHONPATH=SRC, CTX_STATE_HOME=str(tmp_path / "state"))
-    out = subprocess.run([sys.executable, "-m", "ctx", "run", "--passthrough", "--shell", "--",
-                          "cat f.txt; cat ../a.txt; pwd"], capture_output=True, text=True,
-                         cwd=sub, env=env)
+    env = dict(os.environ, CTX_STATE_HOME=str(tmp_path / "state"))
+    out = run_ctx_inproc(
+        ["run", "--passthrough", "--shell", "--", "cat f.txt; cat ../a.txt; pwd"],
+        cwd=sub,
+        env=env,
+        text=True,
+    )
     lines = out.stdout.splitlines()
     assert lines[:3] == ["SUB", "A", str(sub.resolve())], out
     assert out.returncode == 0
 
 
 def test_hook_from_a_subdirectory_uses_the_workspace_not_the_subdirectory(tmp_path):
+    from _cli_harness import run_ctx_inproc
+
     (tmp_path / "ctx.toml").write_text("version = 1\n")
     sub = tmp_path / "a" / "b"
     sub.mkdir(parents=True)
@@ -147,9 +160,14 @@ def test_hook_from_a_subdirectory_uses_the_workspace_not_the_subdirectory(tmp_pa
     (tmp_path / "big.txt").write_text("x\n" * 30000)
     payload = {"tool_name": "Bash", "cwd": str(sub), "session_id": "c",
                "tool_input": {"command": "cat ../../big.txt"}}
-    env = dict(os.environ, PYTHONPATH=SRC, HOME=str(tmp_path / "home"))
-    subprocess.run([sys.executable, "-m", "ctx", "hook", "claude-code", "pre-tool-use"],
-                   input=json.dumps(payload), capture_output=True, text=True, env=env, cwd=sub)
+    env = dict(os.environ, HOME=str(tmp_path / "home"))
+    run_ctx_inproc(
+        ["hook", "claude-code", "pre-tool-use"],
+        cwd=sub,
+        env=env,
+        stdin_text=json.dumps(payload),
+        text=True,
+    )
     assert not (sub / ".ctx-session-reads").exists()
     assert (tmp_path / ".ctx-session-reads").is_dir()
 

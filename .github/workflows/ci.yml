@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -57,8 +58,65 @@ jobs:
       - name: Validate source distribution and smoke-test installed wheel
         run: python scripts/check_distribution.py dist/*.whl dist/*.tar.gz
 
+  test-pr-testmon:
+    name: full (py3.12, testmon)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Install opportunistic engine binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep universal-ctags
+
+      - name: Install package with all extras
+        run: |
+          pip install -e '.[dev,map,fast,code,scip]'
+          pip install jedi
+
+      - name: Restore testmon impact DB from main
+        uses: actions/cache@v4
+        with:
+          path: .testmondata
+          key: testmon-full-py3.12-${{ github.sha }}
+          restore-keys: |
+            testmon-full-py3.12-
+
+      - name: Run affected acceptance tests (or full suite if global config/cold cache)
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$BASE_REF" || true
+          global_changed=0
+          if changed="$(git diff --name-only "origin/${BASE_REF}...HEAD" 2>/dev/null || true)"; then
+            if echo "$changed" | grep -qE '^(pyproject\.toml|tests/conftest\.py|tests/_cli_harness\.py|\.github/workflows/ci\.yml)$'; then
+              global_changed=1
+            fi
+          else
+            global_changed=1
+          fi
+          if [ -f .testmondata ] && [ "$global_changed" -eq 0 ]; then
+            echo "Running pytest --testmon against restored .testmondata"
+            python -m pytest --testmon -q
+          else
+            echo "Running full acceptance suite (global_changed=${global_changed}, db_present=$(test -f .testmondata && echo yes || echo no))"
+            python -m pytest -n auto --dist loadfile -q
+          fi
+
   test:
     name: full (py${{ matrix.python-version }}, ${{ matrix.shard }}/2)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -101,6 +159,39 @@ jobs:
           PY
           )
           python -m pytest -n auto --dist loadfile "${files[@]}" -q
+
+  seed-testmon:
+    name: seed testmon db (py3.12)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Install opportunistic engine binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep universal-ctags
+
+      - name: Install package with all extras
+        run: |
+          pip install -e '.[dev,map,fast,code,scip]'
+          pip install jedi
+
+      - name: Save testmon impact DB for main
+        uses: actions/cache@v4
+        with:
+          path: .testmondata
+          key: testmon-full-py3.12-${{ github.sha }}
+
+      - name: Build .testmondata
+        run: python -m pytest --testmon -q
 
   native:
     name: native hook parity (Rust ↔ Python)

@@ -336,9 +336,10 @@ def test_cli_clip_without_tools_is_not_a_crash(env, monkeypatch, capsys):
 def _ctx(args, cwd, stdin: bytes | None = None, env_extra=None):
     import os
 
+    from _cli_harness import run_ctx_inproc
+
     env = {**os.environ, **(env_extra or {})}
-    return subprocess.run([sys.executable, "-P", "-m", "ctx", *args], cwd=cwd, input=stdin,
-                          capture_output=True, env=env, timeout=120)
+    return run_ctx_inproc(args, cwd=cwd, env=env, stdin_bytes=stdin, text=False)
 
 
 def test_cli_reads_piped_stdin_without_an_argument(env, state_home):

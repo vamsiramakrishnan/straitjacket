@@ -389,9 +389,9 @@ _CANARY_ARGS = ["-e", "API_KEY=DOCKERCANARY_xyz", "--env", "TOK=ENVCANARY_v",
 
 
 def _run_ctx(ws: Path, *args: str) -> str:
-    env = {**os.environ, "PYTHONPATH": str(SRC)}
-    proc = subprocess.run([sys.executable, "-m", "ctx", "--workspace", str(ws), *args],
-                          capture_output=True, text=True, env=env, timeout=120)
+    from _cli_harness import run_ctx_inproc
+
+    proc = run_ctx_inproc(["--workspace", str(ws), *args], text=True)
     return proc.stdout + proc.stderr
 
 

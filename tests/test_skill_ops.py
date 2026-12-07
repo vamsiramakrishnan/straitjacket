@@ -38,9 +38,9 @@ def cat_env(tmp_path, monkeypatch, state_home, workspace_dir):
 
 
 def _ctx(env_ws, *args):
-    env = {**os.environ, "PYTHONPATH": str(SRC)}
-    p = subprocess.run([sys.executable, "-P", "-m", "ctx", "--workspace", str(env_ws), *args],
-                       cwd=env_ws, env=env, capture_output=True, text=True, timeout=120)
+    from _cli_harness import run_ctx_inproc
+
+    p = run_ctx_inproc(["--workspace", str(env_ws), *args], cwd=env_ws, text=True)
     return p.returncode, p.stdout, p.stderr
 
 

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from _cli_harness import run_ctx_inproc
 from conftest import make_store, make_ws
 
 _GIT_ENV = {
@@ -36,22 +37,10 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-_SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
-
-
 def _run_cli(*args: str, cwd: Path | None = None, env: dict[str, str] | None = None,
              stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
     merged = {**os.environ, **(env or {})}
-    existing_pp = merged.get("PYTHONPATH", "")
-    merged["PYTHONPATH"] = f"{_SRC_DIR}{os.pathsep}{existing_pp}" if existing_pp else _SRC_DIR
-    return subprocess.run(
-        [sys.executable, "-m", "ctx", *args],
-        cwd=cwd,
-        env=merged,
-        input=stdin_text,
-        text=True,
-        capture_output=True,
-    )
+    return run_ctx_inproc(args, cwd=cwd, env=merged, stdin_text=stdin_text, text=True)
 
 
 # ------------------------------------------------------------------ Part A: Finding #5
