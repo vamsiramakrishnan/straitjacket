@@ -50,10 +50,39 @@ files of at most 1 MiB), because the repository's files are read before
 by the identity of what it read (``_FSMONITOR_MEMO``), so only a process's
 first git call in a repository pays for reading the config.
 
-Known residual: clean/smudge filter drivers named by ``.gitattributes`` plus
-``filter.<name>.*`` config still run on commands that touch file content
-(``status`` on a stat-dirty file, ``add``, ``checkout``). Disabling them needs
-the driver names first, an extra process per call; it is not done here.
+Inert-config check: before content-touching, merge, or network subcommands
+(:data:`_CONTENT_VERBS`, :data:`_VERB_EXEC_KEYS`), :func:`check_inert_config`
+reads repository-local config (``git config --local --list -z --show-origin``
+and, when ``extensions.worktreeConfig`` is enabled, ``config.worktree`` via
+``--worktree``) and refuses to run if the local config sets any executable
+key that the subcommand can invoke and that :data:`PRELUDE` / ``_DIFF_FLAGS``
+do not already neutralise:
+
+- ``filter.<name>.clean`` / ``.smudge`` / ``.process`` (including
+  ``filter.lfs.*`` written by ``git lfs install --local``) on worktree/index
+  content-touching verbs (``status``, ``diff``, ``diff-files``, ``diff-index``,
+  ``add``, ``checkout``, ``switch``, ``restore``, ``stash``, ``worktree``,
+  ``reset``, ``apply``, ``blame``, ``annotate``, and merge/clone verbs);
+- ``merge.<name>.driver`` on merge-type verbs (``merge``, ``rebase``,
+  ``cherry-pick``, ``revert``, ``am``, ``merge-tree``, ``pull``, ``stash``);
+- ``core.sshCommand`` on network verbs (``fetch``, ``pull``, ``push``,
+  ``clone``, ``ls-remote``, ``remote``, ``submodule``).
+
+``alias.*`` (including ``!`` shell aliases) never apply because ``safegit``
+runs only built-in git subcommands (git ignores aliases shadowing built-ins).
+System and global config stay trusted and are not judged by this check. Set
+``CTX_GIT_TRUST_LOCAL_CONFIG=1`` (``1``/``true``/``yes``/``on``) only for
+trusted repositories where local filter/merge/ssh drivers are intentionally
+permitted.
+
+Known residual: :data:`PRELUDE` disables implicit submodule child-git spawning
+(``diff.submodule=short``, ``submodule.recurse=false``,
+``status.submoduleSummary=false``), while explicit ``git submodule`` commands
+recursing into nested ``.gitmodules`` / submodule-local config are not handled
+because ``safegit`` runs no submodule commands. A version manager's shim that
+lets the repository pick the git binary and a repository-local config file
+modified concurrently between the pre-check and command execution (TOCTOU) also
+remain residual risks if an untrusted process can steer them.
 
 ``run`` is lossless: no output cap, no escaping. Callers keep their own limits.
 Stdlib only and a leaf module; the hook hot path must never import it.
@@ -132,7 +161,7 @@ _UNSAFE = re.compile(r"^(?:(?:error|fatal): )?unknown (?:option: |config\b)", re
 class Refusal:
     """Named degradation: why the hardened git would not (or could not) run."""
 
-    reason: str  # git_missing | unsafe_git | timeout | spawn_failed | hooks_unknown
+    reason: str  # git_missing | unsafe_git | timeout | spawn_failed | hooks_unknown | unsafe_local_config: ...
 
 
 #: Every hook event git knows (``Documentation/githooks``, git 2.56). git 2.54
@@ -1032,6 +1061,254 @@ def _subcommand_index(args: tuple[str, ...]) -> int | None:
     return None
 
 
+def _leading_c_opts(args: tuple[str, ...]) -> tuple[str, ...]:
+    """Leading ``-C <dir>`` options before the subcommand so local-config
+    inspection targets the same repository as the git command itself."""
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] == "-C" and i + 1 < len(args):
+            out.extend(("-C", args[i + 1]))
+            i += 2
+        elif args[i] == "-c":
+            i += 2
+        elif args[i].startswith("-"):
+            i += 1
+        else:
+            break
+    return tuple(out)
+
+
+#: Explicit opt-in environment variable for trusted repositories where
+#: repository-local executable config keys (such as ``filter.lfs.*``,
+#: ``merge.*.driver``, or ``core.sshCommand``) are intentionally allowed.
+TRUST_LOCAL_CONFIG_ENV = "CTX_GIT_TRUST_LOCAL_CONFIG"
+_TRUST_TRUE = frozenset({"1", "true", "yes", "on"})
+_CONFIG_CHECK_TIMEOUT = 5.0
+
+#: Content-touching git subcommands (finalised from every ``safegit`` call site
+#: in ``src/ctx/`` plus standard worktree/index/content verbs).
+_CONTENT_VERBS: frozenset[str] = frozenset({
+    "status", "diff", "diff-files", "diff-index", "diff-tree",
+    "add", "checkout", "switch", "restore", "stash",
+    "worktree", "reset", "apply",
+    "show", "log", "blame", "annotate", "whatchanged", "format-patch",
+})
+
+#: Executable repository-local config key categories each git subcommand can
+#: actually invoke AND that :data:`PRELUDE` / ``_DIFF_FLAGS`` / :func:`env` do
+#: not already neutralise:
+#:
+#: - ``"filter"``: ``filter.<name>.clean``, ``filter.<name>.smudge``,
+#:   ``filter.<name>.process`` (including ``filter.lfs.*`` from
+#:   ``git lfs install --local``). Applies to verbs that read/write worktree or
+#:   index file content through ``.gitattributes`` filters.
+#: - ``"merge"``: ``merge.<name>.driver``. Applies only to merge-type verbs.
+#: - ``"ssh"``: ``core.sshCommand``. Applies only to network verbs (promisor
+#:   lazy-fetch transports on local reads are already blocked by
+#:   ``GIT_ALLOW_PROTOCOL=""`` and ``GIT_NO_LAZY_FETCH=1``).
+#:
+#: Explicitly NOT in this table:
+#: - ``show``, ``log``, ``diff-tree``, ``whatchanged``, ``format-patch`` map to
+#:   ``()`` because ``diff.external``/``diff.*.textconv`` are disabled by
+#:   ``_DIFF_FLAGS``, ``gpg.*program`` by ``log.showSignature=false`` in
+#:   :data:`PRELUDE`, and promisor transports by :func:`env`.
+#: - ``alias.*`` (including ``!`` shell aliases) never apply because
+#:   ``safegit`` invokes only built-in git subcommands (git ignores aliases
+#:   that shadow built-ins).
+#: - ``core.fsmonitor``, ``core.hooksPath``, ``core.pager``,
+#:   ``log.showSignature``, and ``hook.<name>.command`` are already neutralised
+#:   by :data:`PRELUDE` and :func:`env`.
+_VERB_EXEC_KEYS: dict[str, tuple[str, ...]] = {
+    # Worktree / index content-touching verbs (filter drivers)
+    "status": ("filter",),
+    "diff": ("filter",),
+    "diff-files": ("filter",),
+    "diff-index": ("filter",),
+    "add": ("filter",),
+    "checkout": ("filter",),
+    "switch": ("filter",),
+    "restore": ("filter",),
+    "worktree": ("filter",),
+    "reset": ("filter",),
+    "apply": ("filter",),
+    "blame": ("filter",),
+    "annotate": ("filter",),
+    # ODB-only content verbs: diff/textconv/gpg/transport already neutralised
+    "show": (),
+    "log": (),
+    "diff-tree": (),
+    "whatchanged": (),
+    "format-patch": (),
+    # Merge-type verbs
+    "stash": ("filter", "merge"),
+    "merge": ("filter", "merge"),
+    "rebase": ("filter", "merge"),
+    "cherry-pick": ("filter", "merge"),
+    "revert": ("filter", "merge"),
+    "am": ("filter", "merge"),
+    "merge-tree": ("merge",),
+    # Network verbs
+    "fetch": ("ssh",),
+    "pull": ("filter", "merge", "ssh"),
+    "push": ("ssh",),
+    "clone": ("filter", "ssh"),
+    "ls-remote": ("ssh",),
+    "remote": ("ssh",),
+    "submodule": ("filter", "ssh"),
+}
+
+
+def _trust_local_config() -> bool:
+    return os.environ.get(TRUST_LOCAL_CONFIG_ENV, "").strip().lower() in _TRUST_TRUE
+
+
+def _parse_config_z_with_origin(raw: bytes) -> list[tuple[str, str, str | None]]:
+    """Parse ``git config --list -z --show-origin`` output into
+    ``[(origin, key, value_or_none), ...]``.
+
+    With ``-z --show-origin``, git emits two NUL-terminated fields per entry:
+    ``<origin>\\0<key>\\n<value>\\0`` (or ``<origin>\\0<key>\\0`` for a
+    valueless boolean key).
+    """
+    if not raw:
+        return []
+    parts = raw.split(b"\0")
+    if parts and parts[-1] == b"":
+        parts.pop()
+    entries: list[tuple[str, str, str | None]] = []
+    for i in range(0, len(parts) - 1, 2):
+        origin = parts[i].decode("utf-8", "replace")
+        kv = parts[i + 1].decode("utf-8", "replace")
+        if "\n" in kv:
+            key, val = kv.split("\n", 1)
+            entries.append((origin, key, val))
+        else:
+            entries.append((origin, kv, None))
+    return entries
+
+
+def _matches_exec_category(key: str, categories: tuple[str, ...]) -> bool:
+    """Return True if lowercased-section/var config ``key`` belongs to any
+    executable category in ``categories``."""
+    parts = key.split(".")
+    if "filter" in categories and len(parts) >= 3:
+        if parts[0].lower() == "filter" and parts[-1].lower() in ("clean", "smudge", "process"):
+            return True
+    if "merge" in categories and len(parts) >= 3:
+        if parts[0].lower() == "merge" and parts[-1].lower() == "driver":
+            return True
+    if "ssh" in categories and key.lower() == "core.sshcommand":
+        return True
+    return False
+
+
+def check_inert_config(
+    root: str | os.PathLike[str],
+    *args: str,
+    exe: str | None = None,
+    timeout: float | None = None,
+) -> Refusal | None:
+    """Verify repository-local git config contains no executable key that the
+    requested subcommand can invoke (unless :data:`TRUST_LOCAL_CONFIG_ENV` is
+    enabled).
+
+    Reads only repository-local config via ``git config --local --list -z
+    --show-origin`` and, when ``extensions.worktreeConfig`` is enabled,
+    ``git config --worktree --list -z --show-origin``. System and global config
+    remain trusted. Returns ``None`` when safe to proceed, or a :class:`Refusal`.
+    """
+    if _trust_local_config():
+        return None
+    at = _subcommand_index(args)
+    if at is None:
+        return None
+    verb = args[at]
+    categories = _VERB_EXEC_KEYS.get(verb, ())
+    if not categories:
+        return None
+    exe = exe or git_exe()
+    if exe is None:
+        return Refusal("git_missing")
+
+    leading_c = _leading_c_opts(args)
+    check_timeout = _CONFIG_CHECK_TIMEOUT if timeout is None else min(timeout, _CONFIG_CHECK_TIMEOUT)
+
+    def _query(scope_flag: str) -> subprocess.CompletedProcess | Refusal:
+        try:
+            return subprocess.run(
+                [exe, *PRELUDE, *leading_c, "config", scope_flag, "--list", "-z", "--show-origin"],
+                cwd=os.fspath(root), env=env(), stdin=subprocess.DEVNULL,
+                capture_output=True, timeout=check_timeout, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return Refusal("timeout")
+        except OSError:
+            return Refusal("spawn_failed")
+
+    local_proc = _query("--local")
+    if isinstance(local_proc, Refusal):
+        return local_proc
+    if local_proc.returncode != 0:
+        err = local_proc.stderr.decode("utf-8", "replace")
+        if _UNSAFE.search(err):
+            return Refusal("unsafe_git")
+        low = err.lower()
+        if (
+            "--local can only be used inside a git repository" in low
+            or "not a git repository" in low
+            or "dubious ownership" in low
+        ):
+            return None
+        return Refusal(
+            f"unsafe_local_config: could not inspect repository-local git config for {verb}"
+        )
+
+    # Effective repository-local key -> value (last wins, matching git).
+    effective: dict[str, str | None] = {}
+    for _origin, key, val in _parse_config_z_with_origin(local_proc.stdout):
+        effective[key] = val
+
+    # Check extensions.worktreeConfig and read config.worktree when enabled.
+    wt_vals = [
+        val for k, val in effective.items() if k.lower() == "extensions.worktreeconfig"
+    ]
+    if wt_vals:
+        wt_enabled = _git_bool("true" if wt_vals[-1] is None else wt_vals[-1])
+        if wt_enabled is None:
+            return Refusal(
+                "unsafe_local_config: invalid extensions.worktreeConfig in repository-local git config"
+            )
+        if wt_enabled:
+            wt_proc = _query("--worktree")
+            if isinstance(wt_proc, Refusal):
+                return wt_proc
+            if wt_proc.returncode == 0:
+                for _origin, key, val in _parse_config_z_with_origin(wt_proc.stdout):
+                    effective[key] = val
+            else:
+                wt_err = wt_proc.stderr.decode("utf-8", "replace")
+                if _UNSAFE.search(wt_err):
+                    return Refusal("unsafe_git")
+                if not ("config.worktree" in wt_err and "No such file or directory" in wt_err):
+                    return Refusal(
+                        f"unsafe_local_config: could not inspect repository worktree git config for {verb}"
+                    )
+
+    blocked = sorted({
+        key for key, val in effective.items()
+        if _matches_exec_category(key, categories) and (val is None or bool(val.strip()))
+    })
+    if blocked:
+        return Refusal(
+            f"unsafe_local_config: repository-local git config sets executable key(s) "
+            f"for {verb}: {', '.join(blocked)} "
+            f"(note: git lfs install --local writes filter.lfs.*); "
+            f"set {TRUST_LOCAL_CONFIG_ENV}=1 only for trusted repositories"
+        )
+    return None
+
+
 def argv(
     *args: str, diff: bool = False, exe: str | None = None,
     root: str | os.PathLike[str] | None = None,
@@ -1115,7 +1392,10 @@ def _hooks_in_config(
 
 
 def command(
-    root: str | os.PathLike[str], *args: str, diff: bool = False,
+    root: str | os.PathLike[str],
+    *args: str,
+    diff: bool = False,
+    timeout: float | None = None,
 ) -> tuple[list[str], dict[str, str]] | Refusal:
     """``(argv, env)`` of the hardened git :func:`run` starts in ``root``, or
     the Refusal it would return before starting it, for a caller that starts
@@ -1126,6 +1406,9 @@ def command(
     hooks_off = _hooks_in_config(root, exe, args)
     if isinstance(hooks_off, Refusal):
         return hooks_off
+    inert_refusal = check_inert_config(root, *args, exe=exe, timeout=timeout)
+    if inert_refusal is not None:
+        return inert_refusal
     return argv(*args, diff=diff, exe=exe, root=root), env(hooks_off)
 
 
@@ -1138,7 +1421,7 @@ def run(
 ) -> subprocess.CompletedProcess | Refusal:
     """Run hardened git in ``root``. Returns the CompletedProcess whatever its
     exit code (the caller owns that policy) or a Refusal."""
-    prepared = command(root, *args)
+    prepared = command(root, *args, timeout=timeout)
     if isinstance(prepared, Refusal):
         return prepared
     cmd, git_env = prepared

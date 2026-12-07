@@ -210,3 +210,27 @@ def test_test_count_shares_the_walker_with_test_nodes(root):
 def test_the_real_repo_map_is_complete_and_current():
     """The named gate: fails with the message that names the stale or missing id."""
     assert facts.acceptance_failures(ROOT) == []
+
+
+def test_docs_have_no_stale_src_ctx_module_counts(tmp_path) -> None:
+    import importlib.util
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    script = root / "scripts" / "check_docs_facts.py"
+    spec = importlib.util.spec_from_file_location("check_docs_facts", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod._check_module_count_claims() == []
+    contributing = (root / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    assert "~60 modules" not in contributing
+
+    (tmp_path / "src" / "ctx").mkdir(parents=True)
+    (tmp_path / "src" / "ctx" / "a.py").write_text("", encoding="utf-8")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "CONTRIBUTING.md").write_text(
+        "`src/ctx/` has ~60 modules.\n", encoding="utf-8"
+    )
+    errs = mod._check_module_count_claims(tmp_path)
+    assert errs and "~60 modules" in errs[0]

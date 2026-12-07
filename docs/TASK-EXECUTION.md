@@ -197,6 +197,8 @@ the SDK. Migrating legacy orchestration requires adopting that contract too.
 | Cost | Reserve before model launch; reconcile upward; missing actual usage remains unknown |
 | Policy bounds | Maximum investigation rounds, probes and repairs, recorded in policy state |
 
+In [`ctx.usage`](../src/ctx/usage.py), `input_tokens` and `output_tokens` are guaranteed counters for Claude JSON, Codex JSONL, and Antigravity SDK JSON (cache/turn fields are optional). When a guaranteed counter is omitted without a host-reported dollar figure, `ActualUsage.unreported_fields` records the missing names and `cost_usd` stays `None` (`cost_basis="partial_unpriced"`, `cost_complete=False`), rather than pricing missing tokens as zero.
+
 Reservations are admission estimates, not provider billing guarantees. An ACP
 agent may make internal model calls or retries that ACP does not report. The
 ACP adapter therefore discards model-generated usage and reports actual usage

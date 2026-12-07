@@ -253,7 +253,7 @@ class PersistentWorktree:
     def git(self, *args, input_bytes=b"", root=None):
         from ctx.semantic.worker import CommandWorker
         cwd = root or self.path
-        prepared = safegit.command(cwd, *args)  # the hooks run() turns off, by name too
+        prepared = safegit.command(cwd, *args, timeout=30)  # hooks by name + inert-config check
         if isinstance(prepared, safegit.Refusal):
             raise _refused(prepared)
         command, git_env = prepared

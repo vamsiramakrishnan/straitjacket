@@ -114,39 +114,54 @@ class MCPBackend:
         self._notify("notifications/initialized")
         return self._proc
 
-    def _notify(self, method: str) -> None:
+    def _notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         if self._proc and self._proc.stdin:
+            msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+            if params is not None:
+                msg["params"] = params
             try:
-                self._proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method}) + "\n")
+                self._proc.stdin.write(json.dumps(msg) + "\n")
                 self._proc.stdin.flush()
-            except (BrokenPipeError, OSError):
+            except (BrokenPipeError, OSError, ValueError):
                 pass
 
     def _rpc(self, method: str, params: dict) -> dict | None:
-        """Send a request and read until the matching id response, bounded by a
-        wall-clock deadline so a hung backend cannot block the gateway. Skips
-        interleaved notifications/other-id messages. Best-effort → None."""
+        state, msg, _ = self._rpc_exchange(method, params)
+        return msg if state in ("ok", "error") else None
+
+    def _rpc_exchange(
+        self, method: str, params: dict
+    ) -> tuple[str, dict | None, int | None]:
+        """Send one JSON-RPC request and read until a matching id response,
+        bounded by a wall-clock deadline.
+
+        Returns ``(state, message, request_id)`` where *state* is:
+        - ``"not_sent"``: backend missing or stdin write/flush failed before send
+        - ``"sent_no_response"``: request was flushed but timeout, EOF, or read
+          failure occurred before a matching response arrived
+        - ``"error"``: backend returned a JSON-RPC response without ``result``
+        - ``"ok"``: backend returned a JSON-RPC response with ``result``
+        """
+        import os
         import select
         import time
 
         proc = self._proc
         if proc is None or proc.stdin is None or proc.stdout is None:
-            return None
+            return "not_sent", None, None
         self._id += 1
         rid = self._id
         try:
             proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid,
                                          "method": method, "params": params}) + "\n")
             proc.stdin.flush()
-        except (BrokenPipeError, OSError):
-            return None
+        except (BrokenPipeError, OSError, ValueError):
+            return "not_sent", None, rid
         # Read raw chunks under the deadline and split lines ourselves.
         # `select` then `readline()` only bounded the FIRST byte: a backend
         # that wrote half a line and hung -- the case the deadline exists for
         # -- left readline blocking for the newline with no timeout at all.
         # All reads go through this buffer, never the TextIOWrapper's.
-        import os
-
         fd = proc.stdout.fileno()
         deadline = time.monotonic() + self.timeout
         while True:
@@ -160,23 +175,36 @@ class MCPBackend:
                 except json.JSONDecodeError:
                     continue
                 if isinstance(msg, dict) and msg.get("id") == rid:
-                    return msg
+                    return ("ok" if "result" in msg else "error"), msg, rid
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return None
+                return "sent_no_response", None, rid
             try:
                 ready, _, _ = select.select([fd], [], [], remaining)
             except (OSError, ValueError):
-                return None
+                return "sent_no_response", None, rid
             if not ready:
-                return None  # timed out waiting for the backend
+                return "sent_no_response", None, rid
             try:
                 chunk = os.read(fd, 65536)
             except OSError:
-                return None
+                return "sent_no_response", None, rid
             if not chunk:
-                return None  # backend closed its stdout
+                return "sent_no_response", None, rid
             self._rbuf += chunk
+
+    def _is_read_only(self, tool: str) -> bool:
+        tools = self._tools if self._tools is not None else self.list_tools()
+        for t in tools:
+            if not isinstance(t, dict) or t.get("name") != tool:
+                continue
+            ann = t.get("annotations")
+            if isinstance(ann, dict) and ann.get("readOnlyHint") is True:
+                return True
+            if t.get("readOnlyHint") is True:
+                return True
+            return False
+        return False
 
     def list_tools(self) -> list[dict[str, Any]]:
         if self._tools is not None:
@@ -187,8 +215,11 @@ class MCPBackend:
         cursor: str | None = None
         for _ in range(50):  # bound the page count defensively
             params = {"cursor": cursor} if cursor else {}
-            resp = self._rpc("tools/list", params)
-            result = (resp or {}).get("result", {}) if resp else {}
+            state, resp, _ = self._rpc_exchange("tools/list", params)
+            if state != "ok" or not resp:
+                self.close()
+                return []
+            result = resp.get("result", {})
             tools.extend(t for t in result.get("tools", []) if isinstance(t, dict))
             cursor = result.get("nextCursor")
             if not cursor:
@@ -200,12 +231,39 @@ class MCPBackend:
         if self._ensure() is None:
             return {"content": [{"type": "text", "text": f"backend {self.name} unavailable"}],
                     "isError": True}
-        resp = self._rpc("tools/call", {"name": tool, "arguments": arguments})
-        if resp is None or "result" not in resp:
+        state, resp, rid = self._rpc_exchange("tools/call", {"name": tool, "arguments": arguments})
+        if state == "ok" and resp is not None and "result" in resp:
+            return resp["result"]
+        if state == "error":
             err = (resp or {}).get("error", {}).get("message", "no response")
             return {"content": [{"type": "text", "text": f"{self.name}.{tool}: {err}"}],
                     "isError": True}
-        return resp["result"]
+        if state == "not_sent":
+            self.close()
+            return {"content": [{"type": "text", "text": f"{self.name}.{tool}: request not sent"}],
+                    "isError": True}
+        # state == "sent_no_response": best-effort cancel, reset hung connection,
+        # and warn unless the tool is known readOnlyHint=True.
+        if rid is not None:
+            self._notify(
+                "notifications/cancelled",
+                {"requestId": rid, "reason": "timeout or missing response"},
+            )
+        self.close()
+        if self._is_read_only(tool):
+            return {"content": [{"type": "text", "text": f"{self.name}.{tool}: no response"}],
+                    "isError": True}
+        return {
+            "content": [{
+                "type": "text",
+                "text": (
+                    f"{self.name}.{tool}: outcome unknown: the call may still be "
+                    "running; check its effects before retrying"
+                ),
+            }],
+            "isError": True,
+            "_meta": {"outcomeUnknown": True},
+        }
 
     def close(self) -> None:
         proc = self._proc
@@ -309,6 +367,14 @@ def gateway_backend_specs(ws_root: Path | str, backends_file: Path | str | None 
             s.env = dict(src.env)
             s.cwd = src.cwd
             s.approved = src.approved
+            if src.env_mode not in ("inherit", "allowlist"):
+                s.env_mode = src.env_mode
+            elif src.env_mode == "allowlist" or s.env_mode == "allowlist":
+                s.env_mode = "allowlist"
+            elif s.env_mode not in ("inherit", "allowlist"):
+                pass  # keep unrecognized snapshot value so spawn_params fails closed
+            else:
+                s.env_mode = src.env_mode
             specs[name] = s
     return {n: s for n, s in specs.items() if not _is_gateway_argv(s.argv)}
 
@@ -588,6 +654,9 @@ class Gateway:
             lines.append("  also revealed: " + ", ".join(
                 sorted(self.revealed_servers)
                 + [f"mcp__{s_}__{t_}" for s_, t_ in sorted(self.revealed_tools)]))
+        if self.specs:
+            lines.append("  env_mode: " + ", ".join(
+                f"{n}={self.specs[n].env_mode}" for n in sorted(self.specs)))
         lines.append("● revealed  ○ available · surface_index query=<words> finds tools")
         return self._text("\n".join(lines))
 

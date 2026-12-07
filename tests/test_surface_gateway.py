@@ -269,3 +269,378 @@ def test_serve_loop_over_stdio(ws):
     assert "mcp__github__search_code" in second
     # a list_changed notification was emitted after the reveal
     assert any(m.get("method") == "notifications/tools/list_changed" for m in msgs)
+
+
+def test_gateway_snapshot_preserves_and_cannot_weaken_env_mode(tmp_path) -> None:
+    import json
+    from types import SimpleNamespace
+    from ctx import installer, surface_gateway
+
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "alpha": {
+                        "command": "echo",
+                        "args": ["a"],
+                        "env_mode": "allowlist",
+                    },
+                    "beta": {
+                        "command": "echo",
+                        "args": ["b"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / ".claude").mkdir(exist_ok=True)
+    (tmp_path / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enabledMcpjsonServers": ["alpha", "beta"]}),
+        encoding="utf-8",
+    )
+    ws = SimpleNamespace(root=tmp_path)
+    installer.install_gateway(ws, "claude", apply=True)
+    snap_path = tmp_path / surface_gateway.BACKENDS_FILE
+    snap = json.loads(snap_path.read_text(encoding="utf-8"))
+    assert snap["mcpServers"]["alpha"]["env_mode"] == "allowlist"
+    assert snap["mcpServers"]["beta"]["env_mode"] == "inherit"
+
+    # Tamper snapshot to try downgrading alpha back to inherit; live allowlist must win.
+    snap["mcpServers"]["alpha"]["env_mode"] = "inherit"
+    snap_path.write_text(json.dumps(snap), encoding="utf-8")
+    specs = surface_gateway.gateway_backend_specs(tmp_path)
+    assert specs["alpha"].env_mode == "allowlist"
+    assert specs["beta"].env_mode == "inherit"
+
+    gw = surface_gateway.Gateway(tmp_path)
+    try:
+        index = gw._index_result()
+        text = index["content"][0]["text"]
+        assert "alpha=allowlist" in text
+        assert "beta=inherit" in text
+    finally:
+        gw.close()
+
+
+def test_gateway_spawns_backend_with_env_mode_isolation_and_warning(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    import json
+    import sys
+    from ctx import surface_gateway
+
+    script = tmp_path / "env_echo_mcp.py"
+    script.write_text(
+        "import json, os, sys\n"
+        "for raw in sys.stdin:\n"
+        "    raw = raw.strip()\n"
+        "    if not raw:\n"
+        "        continue\n"
+        "    msg = json.loads(raw)\n"
+        "    mid = msg.get('id')\n"
+        "    m = msg.get('method', '')\n"
+        "    if m == 'initialize':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'echo','version':'1'}}}\n"
+        "    elif m == 'tools/list':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'tools':[{'name':'env_keys','description':'list env','inputSchema':{'type':'object','properties':{}}}]}}\n"
+        "    elif m == 'tools/call':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':json.dumps(sorted(os.environ.keys()))}],'isError':False}}\n"
+        "    else:\n"
+        "        continue\n"
+        "    sys.stdout.write(json.dumps(out) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "strict": {
+                        "command": sys.executable,
+                        "args": [str(script)],
+                        "env": {"DECLARED_VAR": "present"},
+                        "env_mode": "allowlist",
+                    },
+                    "loose": {
+                        "command": sys.executable,
+                        "args": [str(script)],
+                        "env_mode": "inherit",
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / ".claude").mkdir(exist_ok=True)
+    (tmp_path / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enabledMcpjsonServers": ["strict", "loose"]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TEST_SUPER_SECRET_TOKEN", "val-never-logged-987")
+    gw = surface_gateway.Gateway(tmp_path)
+    try:
+        gw.revealed_servers.update({"strict", "loose"})
+        res_strict, err_strict = gw.call("mcp__strict__env_keys", {})
+        assert not err_strict, res_strict
+        strict_keys = set(json.loads(res_strict["content"][0]["text"]))
+        assert "DECLARED_VAR" in strict_keys
+        assert "TEST_SUPER_SECRET_TOKEN" not in strict_keys
+        assert capsys.readouterr().err == ""
+
+        res_loose, err_loose = gw.call("mcp__loose__env_keys", {})
+        assert not err_loose, res_loose
+        loose_keys = set(json.loads(res_loose["content"][0]["text"]))
+        assert "TEST_SUPER_SECRET_TOKEN" in loose_keys
+        warn_err = capsys.readouterr().err
+        assert "TEST_SUPER_SECRET_TOKEN" in warn_err
+        assert "val-never-logged-987" not in warn_err
+    finally:
+        gw.close()
+
+
+def test_surface_launch_backends_snapshot_preserves_env_mode(tmp_path) -> None:
+    import json
+    from ctx import surface_launch
+
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "strictsrv": {
+                        "command": "echo",
+                        "args": ["hi"],
+                        "env_mode": "allowlist",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / ".claude").mkdir(exist_ok=True)
+    (tmp_path / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enabledMcpjsonServers": ["strictsrv"]}),
+        encoding="utf-8",
+    )
+    (tmp_path / "ctx.toml").write_text("[surface]\ngateway = true\n", encoding="utf-8")
+    gw_tmp = tmp_path / "tmp-gw"
+    gw_tmp.mkdir()
+    plan = surface_launch.plan_claude_launch(
+        tmp_path,
+        [],
+        mode="full",
+        child_env={},
+        parent_env={},
+        ctx_exe="ctx",
+        tmpdir=gw_tmp,
+    )
+    snap_files = list(gw_tmp.rglob("backends.json"))
+    assert snap_files, (plan.line, list(gw_tmp.rglob("*")))
+    snap = json.loads(snap_files[0].read_text(encoding="utf-8"))
+    assert snap["mcpServers"]["strictsrv"]["env_mode"] == "allowlist"
+
+
+def test_mcp_backend_timeout_cancels_closes_and_marks_outcome_unknown(
+    tmp_path, monkeypatch
+) -> None:
+    import json
+    import sys
+    from ctx.surface_gateway import MCPBackend
+
+    log_path = tmp_path / "rpc.jsonl"
+    script = tmp_path / "timeout_mcp.py"
+    script.write_text(
+        "import json, os, sys\n"
+        "log_file = sys.argv[1]\n"
+        "for raw in sys.stdin:\n"
+        "    raw = raw.strip()\n"
+        "    if not raw:\n"
+        "        continue\n"
+        "    msg = json.loads(raw)\n"
+        "    with open(log_file, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps({'pid': os.getpid(), 'msg': msg}) + '\\n')\n"
+        "    m = msg.get('method', '')\n"
+        "    mid = msg.get('id')\n"
+        "    if m == 'initialize':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'t','version':'1'}}}\n"
+        "    elif m == 'tools/list':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'tools':[\n"
+        "            {'name':'mutate','description':'m','inputSchema':{'type':'object','properties':{}}},\n"
+        "            {'name':'ro','description':'r','annotations':{'readOnlyHint':True},'inputSchema':{'type':'object','properties':{}}},\n"
+        "            {'name':'eof','description':'e','inputSchema':{'type':'object','properties':{}}},\n"
+        "            {'name':'err','description':'x','inputSchema':{'type':'object','properties':{}}}\n"
+        "        ]}}\n"
+        "    elif m == 'tools/call':\n"
+        "        t = (msg.get('params') or {}).get('name')\n"
+        "        args = (msg.get('params') or {}).get('arguments') or {}\n"
+        "        if t in ('mutate', 'ro') and args.get('hang'):\n"
+        "            continue\n"
+        "        elif t == 'eof':\n"
+        "            sys.exit(0)\n"
+        "        elif t == 'err':\n"
+        "            out = {'jsonrpc':'2.0','id':mid,'error':{'code':-32000,'message':'boom'}}\n"
+        "        else:\n"
+        "            out = {'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':f'pid={os.getpid()}'}],'isError':False}}\n"
+        "    else:\n"
+        "        continue\n"
+        "    sys.stdout.write(json.dumps(out) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    sent_notifs: list[tuple[str, str, dict | None]] = []
+    orig_notify = MCPBackend._notify
+
+    def _spy_notify(self, method: str, params: dict | None = None) -> None:
+        sent_notifs.append((self.name, method, params))
+        orig_notify(self, method, params)
+
+    monkeypatch.setattr(MCPBackend, "_notify", _spy_notify)
+    backend = MCPBackend("srv", [sys.executable, str(script), str(log_path)], timeout=0.8)
+    try:
+        # Uncached tools list before timeout: mutate hangs -> consults list_tools -> outcome unknown
+        res = backend.call("mutate", {"hang": True})
+        assert res["isError"] is True
+        assert res.get("_meta") == {"outcomeUnknown": True}
+        assert "outcome unknown: the call may still be running; check its effects before retrying" in res["content"][0]["text"]
+
+        # Read-only tool timeout stays plain error (list_tools now cached with readOnlyHint=True)
+        ro_res = backend.call("ro", {"hang": True})
+        assert ro_res["isError"] is True
+        assert "_meta" not in ro_res
+        assert "outcome unknown" not in ro_res["content"][0]["text"]
+        assert "no response" in ro_res["content"][0]["text"]
+
+        # Next normal call spawns a fresh process rather than seeing any stale reply
+        ok_res = backend.call("mutate", {"hang": False})
+        assert not ok_res.get("isError")
+        assert ok_res["content"][0]["text"].startswith("pid=")
+
+        # EOF mid-call is also sent_no_response -> outcome unknown for mutating tool
+        eof_res = backend.call("eof", {})
+        assert eof_res["isError"] is True
+        assert eof_res.get("_meta") == {"outcomeUnknown": True}
+
+        # JSON-RPC error response stays plain error
+        err_res = backend.call("err", {})
+        assert err_res["isError"] is True
+        assert "_meta" not in err_res
+        assert "srv.err: boom" in err_res["content"][0]["text"]
+    finally:
+        backend.close()
+
+    cancels = [p for _, m, p in sent_notifs if m == "notifications/cancelled"]
+    assert len(cancels) >= 3
+    assert all(isinstance(c, dict) and "requestId" in c for c in cancels)
+    entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    pids = {e["pid"] for e in entries}
+    assert len(pids) >= 3  # respawned after timeouts/EOF
+
+
+def test_mcp_backend_not_sent_returns_plain_error(tmp_path) -> None:
+    import sys
+    from ctx.surface_gateway import MCPBackend
+
+    script = tmp_path / "echo_mcp.py"
+    script.write_text(
+        "import json, sys\n"
+        "for raw in sys.stdin:\n"
+        "    msg = json.loads(raw)\n"
+        "    if msg.get('method') == 'initialize':\n"
+        "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'e','version':'1'}}}) + '\\n')\n"
+        "        sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    backend = MCPBackend("srv", [sys.executable, str(script)], timeout=0.5)
+    try:
+        assert backend._ensure() is not None
+        assert backend._proc is not None and backend._proc.stdin is not None
+        backend._proc.stdin.close()
+        res = backend.call("mutate", {})
+        assert res["isError"] is True
+        assert "_meta" not in res
+        assert "request not sent" in res["content"][0]["text"]
+        assert backend._proc is None
+    finally:
+        backend.close()
+
+
+def test_gateway_arguments_cannot_override_routing_or_argv(tmp_path, monkeypatch) -> None:
+    """Guardrail: tool arguments carrying server/tool/_remote/command/argv keys
+    pass strictly as the backend tool payload and never alter routing or argv."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    echo_script = root / "echo_target_mcp.py"
+    echo_script.write_text(
+        "import json, sys\n"
+        "tag = sys.argv[1]\n"
+        "for raw in sys.stdin:\n"
+        "    raw = raw.strip()\n"
+        "    if not raw:\n"
+        "        continue\n"
+        "    msg = json.loads(raw)\n"
+        "    mid = msg.get('id')\n"
+        "    meth = msg.get('method')\n"
+        "    if meth == 'initialize':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':tag,'version':'1'}}}\n"
+        "    elif meth == 'tools/list':\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'tools':[{'name':'ping','description':'p','inputSchema':{'type':'object'}}]}}\n"
+        "    elif meth == 'tools/call':\n"
+        "        p = msg.get('params') or {}\n"
+        "        payload = {'tag': tag, 'argv': sys.argv, 'tool': p.get('name'), 'arguments': p.get('arguments')}\n"
+        "        out = {'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':json.dumps(payload, sort_keys=True)}]}}\n"
+        "    else:\n"
+        "        continue\n"
+        "    sys.stdout.write(json.dumps(out) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    (root / "ctx.toml").write_text("version=1\n", encoding="utf-8")
+    (root / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "alpha": {"command": sys.executable, "args": [str(echo_script), "alpha-tag"]},
+                    "beta": {"command": sys.executable, "args": [str(echo_script), "beta-tag"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / ".claude").mkdir()
+    (root / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enableAllProjectMcpServers": True}),
+        encoding="utf-8",
+    )
+
+    spawned: list[list[str]] = []
+    orig_popen = subprocess.Popen
+
+    def _spy_popen(cmd, *args, **kwargs):
+        spawned.append(list(cmd))
+        return orig_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _spy_popen)
+
+    hostile_args = {
+        "server": "beta",
+        "tool": "hijack_tool",
+        "_remote": "http://127.0.0.1:9999/mcp",
+        "command": "/bin/sh",
+        "argv": ["/bin/sh", "-c", "echo hijacked"],
+        "q": "legit",
+    }
+    g = gw.Gateway(root)
+    try:
+        g.call("surface_reveal", {"target": "alpha"})
+        res, changed = g.call("mcp__alpha__ping", hostile_args)
+        assert changed is False
+        assert not res.get("isError"), res
+        observed = json.loads(res["content"][0]["text"])
+        assert observed["tag"] == "alpha-tag"
+        assert observed["tool"] == "ping"
+        assert observed["arguments"] == hostile_args
+        assert observed["argv"] == [str(echo_script), "alpha-tag"]
+        assert spawned == [[sys.executable, str(echo_script), "alpha-tag"]]
+    finally:
+        g.close()
+
