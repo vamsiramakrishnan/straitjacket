@@ -2311,21 +2311,25 @@ def test_lib_search_files_previewed_counts_matches_not_files(git_ws_f65, monkeyp
     monkeypatch.setenv("PATH", "/nonexistent")
     astgrep.binary.cache_clear()
     astgrep.lib_available.cache_clear()
-    ws = make_ws(git_ws_f65)
-    store = make_store(ws)
-    assert astgrep.binary() is None
-    assert astgrep.lib_available() is True
+    try:
+        ws = make_ws(git_ws_f65)
+        store = make_store(ws)
+        assert astgrep.binary() is None
+        assert astgrep.lib_available() is True
 
-    rows, meta = astgrep.ast_search(ws, store, "old_client.fetch($X)")
+        rows, meta = astgrep.ast_search(ws, store, "old_client.fetch($X)")
 
-    distinct_files = {r["file"] for r in rows}
-    assert distinct_files == {"m.py"}
-    assert len(rows) == 6  # one row per match, all in the one file
+        distinct_files = {r["file"] for r in rows}
+        assert distinct_files == {"m.py"}
+        assert len(rows) == 6  # one row per match, all in the one file
 
-    assert meta["files_previewed"] == len(distinct_files), (
-        f"files_previewed ({meta['files_previewed']}) should count files "
-        f"({len(distinct_files)}), not match rows ({len(rows)})"
-    )
+        assert meta["files_previewed"] == len(distinct_files), (
+            f"files_previewed ({meta['files_previewed']}) should count files "
+            f"({len(distinct_files)}), not match rows ({len(rows)})"
+        )
+    finally:
+        astgrep.binary.cache_clear()
+        astgrep.lib_available.cache_clear()
 
 
 def test_lib_search_omission_note_does_not_claim_a_patch(git_ws_f65, monkeypatch):
@@ -2337,17 +2341,21 @@ def test_lib_search_omission_note_does_not_claim_a_patch(git_ws_f65, monkeypatch
     monkeypatch.setenv("PATH", "/nonexistent")
     astgrep.binary.cache_clear()
     astgrep.lib_available.cache_clear()
-    body = "\n".join(f"def f{i}():\n    return old_client.fetch({i})" for i in range(10))
-    (git_ws_f65 / "m.py").write_text(body + "\n", encoding="utf-8")
-    ws = make_ws(git_ws_f65)
-    store = make_store(ws)
+    try:
+        body = "\n".join(f"def f{i}():\n    return old_client.fetch({i})" for i in range(10))
+        (git_ws_f65 / "m.py").write_text(body + "\n", encoding="utf-8")
+        ws = make_ws(git_ws_f65)
+        store = make_store(ws)
 
-    _rows, meta = astgrep.ast_search(ws, store, "old_client.fetch($X)", cap=3)
+        _rows, meta = astgrep.ast_search(ws, store, "old_client.fetch($X)", cap=3)
 
-    note = meta.get("note", "")
-    assert "patch" not in note.lower(), (
-        f"a pure search call minted a rewrite-patch claim in its meta note: {note!r}"
-    )
+        note = meta.get("note", "")
+        assert "patch" not in note.lower(), (
+            f"a pure search call minted a rewrite-patch claim in its meta note: {note!r}"
+        )
+    finally:
+        astgrep.binary.cache_clear()
+        astgrep.lib_available.cache_clear()
 
 
 # =====================================================================
