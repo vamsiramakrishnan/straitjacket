@@ -888,6 +888,87 @@ def test_apply_elision_compacts_each_frozen_edit_once_and_sends_the_same_bytes(t
     assert calls[8:] == ["MultiEdit"]
 
 
+def test_apply_elisions_memo_follows_each_edits_archive_handle(tmp_path):
+    """A frozen edit archived in the store is sent with its ``blob:``
+    handle, one archived only as a file with its path: the memo, kept
+    across both, gives each request what it would compute itself."""
+    from ctx.rescue import apply_elision
+    from ctx.store import Store
+
+    msgs, ids, notes = _frozen_edits_session()
+    memo: dict = {}
+    store = Store("ws_rescue_memo_test", state_root=tmp_path / "store")
+    try:
+        sent = []
+        for s in (None, store, None, store):
+            kw = {"elide_tool_use_ids": ids, "tool_use_notes_by_id": notes, "store": s}
+            got, n = apply_elision(json.loads(json.dumps(msgs)), set(), tmp_path / "state", compacted=memo, **kw)
+            want, m = apply_elision(json.loads(json.dumps(msgs)), set(), tmp_path / "state", **kw)
+            assert json.dumps(got) == json.dumps(want) and n == m
+            sent.append(json.dumps(got[1]))
+        assert sent[0] == sent[2] != sent[1] == sent[3]
+        assert "blob:" in sent[1] and "blob:" not in sent[0]
+    finally:
+        store.close()
+
+
+def _nested(depth: int) -> list:
+    value: list = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_a_deeply_nested_edit_input_keeps_every_stub_sent(tmp_path):
+    """An edit whose input nests 600 deep (deeper than Python code may
+    recurse, not deeper than the request's JSON parse goes) is compacted as
+    any other, with or without the memo, and freezing it takes back no stub
+    already sent."""
+    import ctx.rescue as R
+
+    big = "".join(f"    x{j} = compute({j})\n" for j in range(60))
+    base = [
+        {"role": "user", "content": "work"},
+        _tu("u0", "Read", {"file_path": "src/a.py"}),
+        _tr("u0", "# a\n" + "a = 1\n" * 300),
+        _tu("u1", "Bash", {"command": "pytest"}),
+        _tr("u1", "x" * 1500),
+        _tu("u2", "Bash", {"command": "ls"}),
+        _tr("u2", "ok"),
+    ]
+    later = [
+        _tu("e1", "Edit", {"file_path": "src/b.py", "old_string": big,
+                           "new_string": big.replace("(1", "(9"), "meta": _nested(600)}),
+        _tr("e1", "ok"),
+        _tu("u3", "Bash", {"command": "pytest -x"}),
+        _tr("u3", "y" * 1500),
+        _tu("u4", "Bash", {"command": "ls"}),
+        _tr("u4", "ok"),
+    ]
+    rs = R.RescueState(tmp_path / "state", threshold_pct=70.0, keep_recent=1, min_block_bytes=1024)
+    try:
+        sent = []
+        for msgs, pct in [(base, 75.0), (base + later[:2], 30.0), (base + later, 75.0), (base + later, 30.0)]:
+            out, n = rs.maybe_rescue(json.dumps({"messages": msgs}).encode(), window_pct=pct)
+            sent.append((n, json.loads(out)["messages"]))
+        assert all(R._is_rescue_stub(m[2]["content"][0]["content"]) for _n, m in sent)
+        assert "e1" in rs._elide_tool_use_ids and rs._compacted
+        n3, m3 = sent[2]
+        assert n3 > sent[0][0] and sent[3][0] == n3
+        assert m3[7]["content"][0]["input"]["old_string"] != big
+        assert m3[7]["content"][0]["input"]["meta"] == _nested(600)
+        assert json.dumps(sent[3][1][:8]) == json.dumps(m3[:8])
+    finally:
+        rs.close()
+    msgs = base + later
+    ids = {"e1"}
+    memo: dict = {}
+    want = R.apply_elision(msgs, set(), tmp_path / "plain", elide_tool_use_ids=ids)
+    for _ in range(2):
+        got = R.apply_elision(msgs, set(), tmp_path / "plain", elide_tool_use_ids=ids, compacted=memo)
+        assert json.dumps(got[0]) == json.dumps(want[0]) and got[1] == want[1] == 1
+
+
 def test_apply_elisions_compaction_memo_keeps_only_frozen_ids(tmp_path):
     """The memo is held to about twice the frozen edits: an id no longer
     frozen (its conversation done, the proxy's state reset) is dropped."""
