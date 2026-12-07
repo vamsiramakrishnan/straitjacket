@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 concurrency:
@@ -15,12 +16,15 @@ jobs:
   canary:
     name: tier-0 canary (py3.11, minimal)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
 
       - name: Install package (dev extra only)
         run: pip install -e '.[dev]'
@@ -30,17 +34,20 @@ jobs:
           CTX_SEARCH_ENGINE: python
           CTX_MAP_ENGINE: builtin
           CTX_CODE_ENGINE: ast
-        run: python -m pytest -m sj_canary -q
+        run: python -m pytest -m sj_canary -n auto --dist loadfile -q
 
   package:
     name: built wheel (self-contained)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
 
       - name: Build wheel and source distribution
         run: |
@@ -51,18 +58,22 @@ jobs:
         run: python scripts/check_distribution.py dist/*.whl dist/*.tar.gz
 
   test:
-    name: full (py${{ matrix.python-version }})
+    name: full (py${{ matrix.python-version }}, ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
 
       - name: Install opportunistic engine binaries
         run: |
@@ -74,18 +85,39 @@ jobs:
           pip install -e '.[dev,map,fast,code,scip]'
           pip install jedi
 
-      - name: Run acceptance suite
-        run: python -m pytest tests/ -q
+      - name: Run acceptance suite (shard ${{ matrix.shard }}/2)
+        run: |
+          mapfile -t files < <(python - <<'PY'
+          from pathlib import Path
+          files = sorted(Path("tests").glob("test_*.py"), key=lambda p: (-p.stat().st_size, p.name))
+          buckets = [[], []]
+          sizes = [0, 0]
+          for f in files:
+              i = 0 if sizes[0] <= sizes[1] else 1
+              buckets[i].append(str(f))
+              sizes[i] += f.stat().st_size
+          for f in buckets[int("${{ matrix.shard }}") - 1]:
+              print(f)
+          PY
+          )
+          python -m pytest -n auto --dist loadfile "${files[@]}" -q
 
   native:
     name: native hook parity (Rust ↔ Python)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/ctx-hook-native
 
       # ubuntu-latest ships a stable Rust toolchain; build the post-tool-use
       # shim so the byte-identical parity suite actually runs. Until now this
@@ -104,14 +136,21 @@ jobs:
         run: python -m pytest tests/test_native_hook.py -q
 
   minimal:
-    name: minimal (py3.11, builtin engines, stdlib fallbacks)
+    name: minimal (py3.11, builtin engines, stdlib fallbacks, ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
 
       # Deliberately NO ripgrep, NO universal-ctags, NO optional extras:
       # this job proves the deterministic-fallback story. The env pins
@@ -120,11 +159,26 @@ jobs:
         run: pip install -e '.[dev]'
 
       - name: Check swallowed-error ratchet
+        if: matrix.shard == 1
         run: python scripts/check_swallowed_errors.py
 
-      - name: Run acceptance suite on builtin engines
+      - name: Run acceptance suite on builtin engines (shard ${{ matrix.shard }}/2)
         env:
           CTX_SEARCH_ENGINE: python
           CTX_MAP_ENGINE: builtin
           CTX_CODE_ENGINE: ast
-        run: python -m pytest tests/ -q
+        run: |
+          mapfile -t files < <(python - <<'PY'
+          from pathlib import Path
+          files = sorted(Path("tests").glob("test_*.py"), key=lambda p: (-p.stat().st_size, p.name))
+          buckets = [[], []]
+          sizes = [0, 0]
+          for f in files:
+              i = 0 if sizes[0] <= sizes[1] else 1
+              buckets[i].append(str(f))
+              sizes[i] += f.stat().st_size
+          for f in buckets[int("${{ matrix.shard }}") - 1]:
+              print(f)
+          PY
+          )
+          python -m pytest -n auto --dist loadfile "${files[@]}" -q
