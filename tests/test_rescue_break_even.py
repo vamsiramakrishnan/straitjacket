@@ -346,16 +346,48 @@ def test_a_client_that_caches_nothing_gets_every_dead_block_elided_at_once(tmp_p
 
 
 def test_a_conversation_never_seen_before_is_not_called_cold(tmp_path):
+    """Cold is per key: that another conversation's entries died says nothing
+    of this one, which the proxy first sees part way through. Its earlier
+    requests may have written entries as long-lived as any."""
     from ctx.rescue import RescueState
 
     clock = _Clock()
     rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
     other = [{"role": "user", "content": "another conversation"}] + _bash_turn("z0")
     rs.maybe_rescue(_body(other), 10.0)
-    clock.t += 10_000
+    clock.t += 400
     msgs = [m for s in _deep_read_session() for m in s] + _edit_turn("e1", "src/app.py")
     _, n = rs.maybe_rescue(_body(msgs), 10.0)
     assert n == 0 and rs.last_epoch is None
+    clock.t += 3000  # its own unseen entries may live an hour from when it was first seen
+    _, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert n == 0 and rs.last_epoch is None
+
+
+@pytest.mark.parametrize("evicted", [False, True])
+def test_a_proxy_up_longer_than_any_entry_lives_knows_an_unseen_keys_cache(tmp_path, monkeypatch, evicted):
+    """Every request that could have left an entry that still lives came
+    through the proxy, and none under this key: its first request seen is
+    cold. Not if the proxy dropped the key's track: then it saw requests
+    under the key and no longer knows when."""
+    from ctx import rescue
+    from ctx.rescue import RescueState
+
+    monkeypatch.setattr(rescue, "_MAX_TRACKED_CONVERSATIONS", 2)
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs = [m for s in _deep_read_session() for m in s] + _edit_turn("e1", "src/app.py")
+    if evicted:
+        rs.maybe_rescue(_body(msgs[:1]), 10.0)
+        for i in range(2):
+            clock.t += 5
+            rs.maybe_rescue(_body([{"role": "user", "content": f"other {i}"}]), 10.0)
+    clock.t += 3700
+    _, n = rs.maybe_rescue(_body(msgs), 10.0)
+    if evicted:
+        assert n == 0 and rs.last_epoch is None
+    else:
+        assert rs.last_epoch == "cold" and "r1" in rs._elide_ids
 
 
 def _old_large_session() -> list[dict]:
@@ -713,23 +745,25 @@ def _view(msgs: list[dict], *ends: int, ttl: float = 300.0, prefix: str = "p"):
     return _CacheView(prefix, {e: (ttl, ttl) for e in ends}, _prefix_chain(msgs))
 
 
-def test_a_seen_request_whose_entry_was_evicted_is_not_known():
-    """The tracker keeps a bounded number of entries per key: an entry evicted
-    while it may still live is noted as lost, so its transcript's cache is not
-    known (its previous request is taken to be cached again) and the entry
-    counts as possibly alive, until it has surely died."""
-    from ctx.rescue import _ConvTrack
+def test_a_live_entry_evicted_vouches_for_no_transcript_until_the_key_is_quiet():
+    """The tracker keeps a bounded number of entries per key. Once it drops
+    one that may still live, it cannot tell whose it was, so it vouches for
+    no transcript under the key (each one's previous request is taken to be
+    cached again) until no entry under the key may live."""
+    from ctx.rescue import COLD_MARGIN_S, _ConvTrack
 
     msgs = [{"role": "user", "content": "t"}] + _bash_turn("a") + _bash_turn("b")
     track = _ConvTrack()
     track.record(_view(msgs[:3], 3), 0.0)
-    assert track.known(_view(msgs, 5), 10.0)
+    assert track.vouched(_view(msgs, 5), 10.0) and not track.dropped
     for i in range(16):
         other = [{"role": "user", "content": f"other {i}"}] + _bash_turn(f"o{i}")
         track.record(_view(other, 1, 3), 1.0 + i)
-    assert not track.mine(_view(msgs, 5)) and track.lost_ends(_view(msgs, 5), 20.0) == [3]
-    assert not track.known(_view(msgs, 5), 20.0)
-    assert track.known(_view(msgs, 5), 400.0) and not track.lost_ends(_view(msgs, 5), 400.0)
+    assert not track.mine(_view(msgs, 5)) and track.dropped
+    assert not track.vouched(_view(msgs, 5), 20.0)
+    quiet = 16.0 + 300.0 + COLD_MARGIN_S
+    assert not track.vouched(_view(msgs, 5), quiet - 1.0)
+    assert track.vouched(_view(msgs, 5), quiet + 1.0)
 
 
 def test_an_end_whose_message_changed_is_not_counted_as_cached():
@@ -1500,12 +1534,11 @@ def test_transcripts_that_share_a_key_keep_their_own_cache_entries():
 
 
 def test_a_siblings_epoch_does_not_make_a_deep_rewrite_look_free(tmp_path):
-    """The sibling caches no message, and the proxy has seen it from its
-    first message, so its cache is known: only the entry at the first message
-    it shares with this transcript may live, and its dead Read, just past
-    that entry, pays at once. That must not erase this transcript's warm
-    entries: its own deep dead Read is still not worth rewriting the
-    conversation for."""
+    """The sibling shares this transcript's first message, and the proxy has
+    seen it from there, so its entries are all tracked: its dead Read, just
+    past the first message, pays at once. That epoch forgets this
+    transcript's warm entries past its cut, which may still live: its own
+    deep dead Read is still not worth rewriting the conversation for."""
     from ctx.rescue import RescueState
 
     clock = _Clock()
@@ -1515,10 +1548,11 @@ def test_a_siblings_epoch_does_not_make_a_deep_rewrite_look_free(tmp_path):
     sibling += _read_turn("q1", "src/app.py") + _edit_turn("f1", "src/app.py")
     for k in (1, 3):
         clock.t += 5
-        rs.maybe_rescue(_body(sibling[:k], ttl=None), 10.0)
+        rs.maybe_rescue(_body(sibling[:k]), 10.0)
     clock.t += 5
-    _, n = rs.maybe_rescue(_body(sibling, ttl=None), 10.0)
+    _, n = rs.maybe_rescue(_body(sibling), 10.0)
     assert rs.last_epoch == "break_even" and n == 1 and len(rs._convs) == 1
+    assert next(iter(rs._convs.values())).dropped
     msgs = msgs + _edit_turn("e1", "src/app.py")
     clock.t += 5
     _, n = rs.maybe_rescue(_body(msgs), 10.0)
@@ -2276,21 +2310,50 @@ def test_cache_lifetimes_run_on_a_clock_that_counts_sleep(tmp_path):
         assert abs(rs._clock() - time.clock_gettime(time.CLOCK_BOOTTIME)) < 1.0
 
 
-def test_the_fallback_clock_counts_a_pause_the_monotonic_clock_missed():
-    from ctx.rescue import _SleepCountingClock
+def test_the_gap_watch_counts_a_pause_the_monotonic_clock_missed():
+    """Where the monotonic clock may stop while the machine sleeps, a jump of
+    the wall clock past it (a suspend, or the clock set forward) is counted;
+    the wall clock set back is not."""
+    from ctx.rescue import _GapWatch
 
     t = {"mono": 100.0, "wall": 5000.0}
-    clock = _SleepCountingClock(lambda: t["mono"], lambda: t["wall"])
-    assert clock() == 100.0
+    watch = _GapWatch(lambda: t["mono"], lambda: t["wall"])
+    assert watch() == 0
     t["mono"] += 10
     t["wall"] += 10
-    assert clock() == 110.0
+    assert watch() == 0
     t["mono"] += 5  # a 30-minute suspend: the wall clock ran on
     t["wall"] += 1805
-    assert clock() == 1915.0
+    assert watch() == 1
     t["mono"] += 1
     t["wall"] += 1
-    assert clock() == 1916.0
+    assert watch() == 1
+    t["mono"] += 1
+    t["wall"] -= 600
+    assert watch() == 1
+
+
+def test_after_a_gap_no_entry_counts_as_surely_alive(tmp_path):
+    """The monotonic clock may have missed a suspend: an entry it counts as
+    surely alive may have died, so a cut that pays only by reading it waits.
+    An entry may still live, so the request is not cold either."""
+    from ctx.rescue import RescueState
+
+    gaps = {"n": 0}
+    for gap, fires in ((False, True), (True, False)):
+        clock = _Clock()
+        rs = RescueState(tmp_path / str(gap), 70.0, break_even=True, clock=clock, gaps=lambda: gaps["n"])
+        steps = _shallow_read_steps()
+        _replay(rs, steps[:-1], clock=clock)
+        if gap:
+            gaps["n"] += 1
+        clock.t += 5
+        msgs = [m for st in steps for m in st]
+        _, n = rs.maybe_rescue(_body(msgs), 10.0)
+        if fires:
+            assert rs.last_epoch == "break_even" and "r1" in rs._elide_ids
+        else:
+            assert rs.last_epoch is None and n == 0
 
 
 def _marked(msgs: list[dict], *at: int, ttl: dict | None = None) -> bytes:
@@ -2571,10 +2634,11 @@ def test_a_cold_epoch_that_stubs_an_image_records_what_it_sends(tmp_path):
     assert rs.last_epoch == "cold" and "r9" in rs._elide_ids
 
 
-def test_a_request_that_caches_no_message_is_priced_at_its_transcripts_write(tmp_path):
-    """Its transcript's requests write for five minutes, so its next cached
-    request is priced at the five-minute write: the cut that the hour-long
-    write would not pay for goes."""
+def test_a_request_that_caches_no_message_opens_no_warm_epoch(tmp_path):
+    """It reads and writes no message entry, so a cut costs whatever the
+    transcript's next cached request pays, if one ever comes: while entries
+    may live, it opens no epoch, even one that would pay. The next cached
+    request weighs the same cut as any other."""
     from ctx.rescue import RescueState
 
     m = [{"role": "user", "content": "port app.py"}] + _read_turn("r1", "/w/app.py", 81000)
@@ -2587,7 +2651,10 @@ def test_a_request_that_caches_no_message_is_priced_at_its_transcripts_write(tmp
     rs.maybe_rescue(_body(m[:-2]), None)
     assert rs.last_epoch is None
     clock.t += 5
-    rs.maybe_rescue(_body(m, ttl=None), None)
+    _, n = rs.maybe_rescue(_body(m, ttl=None), None)
+    assert rs.last_epoch is None and n == 0
+    clock.t += 5
+    rs.maybe_rescue(_body(m), None)
     assert rs.last_epoch == "break_even" and "r1" in rs._elide_ids
 
 
@@ -2599,8 +2666,8 @@ def _bash_transcript(turns: int = 40) -> list[dict]:
 
 
 def test_entries_that_surely_died_are_dropped_before_a_live_one():
-    """Past the cap, a live entry dropped leaves its transcript unknown (no
-    cold epoch) until it has surely died; dead ones go first."""
+    """Past the cap, a live entry dropped leaves every transcript under the key
+    in doubt until the key is quiet; dead ones go first."""
     from ctx.rescue import _ConvTrack
 
     t = _bash_transcript()
@@ -2610,28 +2677,37 @@ def test_entries_that_surely_died_are_dropped_before_a_live_one():
         track.record(_req_view(t[:k]), 10.0 + k)
     assert len(track.entries) == 32
     track.record(_req_view(t[:69]), 1000.0)
-    assert not track.lost and 3 in track.mine(_req_view(t[:3]))
+    assert not track.dropped and 3 in track.mine(_req_view(t[:3]))
 
 
-def test_a_tracker_that_lets_go_of_a_lost_entry_knows_no_transcript_until_it_dies():
-    from ctx.rescue import COLD_MARGIN_S, _ConvTrack, _Entry
+def test_a_dropped_entry_is_in_doubt_until_the_key_is_quiet():
+    """An epoch forgets a live hour-long entry: no transcript under the key is
+    vouched for until no entry may live (the hour since the last cached
+    request), and the next cached request after that starts afresh."""
+    from ctx.rescue import COLD_MARGIN_S, _ConvTrack
 
     t = _bash_transcript()
     track = _ConvTrack()
-    track.record(_req_view(t[:3]), 0.0)
-    view = _req_view(t[:5])
-    assert track.known(view, 1.0)
-    for i in range(65):
-        track._lose((100 + i, i, "other"), _Entry(1.0, 1.0, 3600.0, 3600.0), 1.0)
-    assert len(track.lost) == 64 and not track.known(view, 2.0)
-    assert track.known(view, 1.0 + 3600.0 + COLD_MARGIN_S + 1.0)
+    track.record(_req_view(t[:3], _body(t[:3], ttl="1h")), 0.0)
+    track.record(_req_view(t[:5]), 10.0)
+    assert track.vouched(_req_view(t[:7]), 11.0)
+    track.forget(2, 11.0)
+    assert track.dropped and not track.mine(_req_view(t[:5]))
+    quiet = 10.0 + 3600.0 + COLD_MARGIN_S
+    assert not track.vouched(_req_view(t[:7]), quiet - 1.0)
+    assert track.vouched(_req_view(t[:7]), quiet + 1.0)
+    track.record(_req_view(t[:7]), quiet + 1.0)
+    assert not track.dropped and track.vouched(_req_view(t[:9]), quiet + 6.0)
 
 
-def test_an_entry_lost_twice_stays_in_doubt_until_the_later_end():
-    from ctx.rescue import COLD_MARGIN_S, _ConvTrack, _Entry
+def test_forgetting_an_entry_that_surely_died_leaves_no_doubt():
+    from ctx.rescue import _ConvTrack
 
+    t = _bash_transcript()
     track = _ConvTrack()
-    key = (3, 0, "p")
-    track._lose(key, _Entry(0.0, 0.0, 3600.0, 3600.0), 10.0)
-    track._lose(key, _Entry(100.0, 100.0, 300.0, 300.0), 110.0)
-    assert track.lost[key] == 3600.0 + COLD_MARGIN_S
+    track.record(_req_view(t[:5]), 0.0)
+    track.record(_req_view(t[:3], _body(t[:3], ttl="1h")), 1000.0)  # a rewind
+    track.forget(4, 1001.0)  # the five-minute entry at 5 died long ago
+    assert not track.dropped and list(track.mine(_req_view(t[:5]))) == [3]
+
+

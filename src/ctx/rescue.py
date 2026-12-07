@@ -199,11 +199,54 @@ _UNIFIED_PLUS_FILE_RE = re.compile(r"^\+\+\+\s+(?:b/)?([^\t\r\n]+)", re.MULTILIN
 _UNIFIED_MINUS_FILE_RE = re.compile(r"^---\s+(?:a/)?([^\t\r\n]+)", re.MULTILINE)
 
 
+def _single_text(content: Any) -> str | None:
+    """The text of a tool_result content list holding one text block and
+    nothing else (a breakpoint on it aside), which the API reads as that
+    string; else None."""
+    if isinstance(content, list) and len(content) == 1:
+        block = content[0]
+        if (
+            isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+            and all(k in ("type", "text", "cache_control") for k in block)
+        ):
+            return block["text"]
+    return None
+
+
 def _content_text(content: Any) -> str:
-    """Canonical text of a tool_result content field (str or block list)."""
+    """Canonical text of a tool_result content field (str or block list), as
+    the API caches it: without the breakpoints a client puts on its blocks
+    (``cache_control``), and a list of one text block as its text. So a stub
+    made from it never changes when the client moves a breakpoint or wraps
+    the text in a block to mark it."""
     if isinstance(content, str):
         return content
+    one = _single_text(content)
+    if one is not None:
+        return one
+    if isinstance(content, list) and any(isinstance(b, dict) and "cache_control" in b for b in content):
+        content = [
+            {k: v for k, v in b.items() if k != "cache_control"} if isinstance(b, dict) else b for b in content
+        ]
     return json.dumps(content, ensure_ascii=False, sort_keys=True)
+
+
+def _nested_mark(content: Any) -> dict | None:
+    """The longest-lived cache breakpoint on a block of a tool_result's
+    content list, if any. A stub replaces the content, so the breakpoint moves
+    onto the tool_result block, which ends where the content did; the longest
+    keeps the order the API requires (longer lifetimes first)."""
+    best: tuple[float, dict] | None = None
+    if isinstance(content, list):
+        for b in content:
+            cc = b.get("cache_control") if isinstance(b, dict) else None
+            if isinstance(cc, dict):
+                ttl = _ttl_seconds(cc) or 0.0
+                if best is None or ttl > best[0]:
+                    best = (ttl, cc)
+    return dict(best[1]) if best is not None else None
 
 
 def _canonical_json_bytes(obj: Any) -> bytes:
@@ -1802,6 +1845,10 @@ def apply_elision(
                         else:
                             new_block = dict(block)
                             new_block["content"] = stub
+                            if "cache_control" not in new_block:
+                                mark = _nested_mark(block.get("content"))
+                                if mark is not None:
+                                    new_block["cache_control"] = mark
                             new_content.append(new_block)
                             n_elided += 1
                 else:
@@ -1961,35 +2008,35 @@ COLD_MARGIN_S = 60.0
 LONGEST_CACHE_TTL_S = 3600.0
 
 
-class _SleepCountingClock:
-    """The monotonic clock plus every pause it did not count: when the wall
-    clock advanced by more than the monotonic clock between two readings, the
-    machine slept (or its clock was set forward), and the difference is added.
-    For platforms with no monotonic clock that counts sleep."""
+class _GapWatch:
+    """Counts the times the wall clock ran ahead of the monotonic clock by more
+    than a second between two readings: the machine slept, or its clock was
+    set forward. Either way the monotonic clock may have missed real time."""
 
     def __init__(self, mono: Any = time.monotonic, wall: Any = time.time) -> None:
         self._mono, self._wall = mono, wall
         self._lock = threading.Lock()
         self._last = (mono(), wall())
-        self._slept = 0.0
+        self.count = 0
 
-    def __call__(self) -> float:
+    def __call__(self) -> int:
         with self._lock:
             m, w = self._mono(), self._wall()
-            gap = (w - self._last[1]) - (m - self._last[0])
-            if gap > 1.0:
-                self._slept += gap
+            if (w - self._last[1]) - (m - self._last[0]) > 1.0:
+                self.count += 1
             self._last = (m, w)
-            return m + self._slept
+            return self.count
 
 
-def _cache_clock() -> Any:
-    """A clock for cache lifetimes that keeps counting while the machine
-    sleeps: the API's cache entries expire in real time, but
-    ``time.monotonic`` stops during a suspend on Linux and macOS, which would
-    keep expired entries counted as alive after a lid is closed. Linux's
-    ``CLOCK_BOOTTIME`` and macOS's ``CLOCK_MONOTONIC`` count sleep; elsewhere,
-    :class:`_SleepCountingClock`."""
+def _cache_clock() -> tuple[Any, Any]:
+    """A clock for cache lifetimes that never runs faster than real time, and
+    a watch for the moments it may have run slower (None where it never does).
+    The API's entries expire in real time, also while the machine sleeps:
+    Linux's ``CLOCK_BOOTTIME`` and macOS's ``CLOCK_MONOTONIC`` count sleep.
+    Elsewhere ``time.monotonic`` may stop during a suspend, and a jump of the
+    wall clock past it may be a suspend or the clock set forward: so what may
+    live is measured on the monotonic clock (never taken for dead too early),
+    and after such a jump no entry counts as surely alive."""
     name = (
         "CLOCK_BOOTTIME" if sys.platform.startswith("linux")
         else "CLOCK_MONOTONIC" if sys.platform == "darwin"
@@ -2002,12 +2049,13 @@ def _cache_clock() -> Any:
         except OSError:
             pass
         else:
-            return lambda: time.clock_gettime(clk)
-    return _SleepCountingClock()
+            return (lambda: time.clock_gettime(clk)), None
+    return time.monotonic, _GapWatch()
 
 
-#: The clock cache lifetimes are measured on (see _cache_clock).
-_CACHE_CLOCK = _cache_clock()
+#: The clock cache lifetimes are measured on, and its gap watch (see
+#: _cache_clock).
+_CACHE_CLOCK, _CACHE_GAPS = _cache_clock()
 #: Cache write/read price ratio used, at least, for a model the price table
 #: does not match: the highest 5-minute ratio in the table (Fable's), so an
 #: unpriced model opens fewer break-even epochs, not more.
@@ -2027,8 +2075,12 @@ _EDIT_STUB_TOKENS = 130
 MAX_FROZEN_IDS = 20_000
 _MAX_TRACKED_CONVERSATIONS = 64
 _MAX_TRACKED_ENDS = 32
-#: Dropped entries that may still live, remembered per key (see _ConvTrack.lost).
-_MAX_LOST_ENDS = 64
+#: Requests remembered per key, to vouch for their transcripts (see
+#: _ConvTrack.vouched); one forgotten only makes its transcript's epochs dearer.
+_MAX_SEEN_REQUESTS = 256
+#: Keys whose track was dropped, remembered so a recreated track is not taken
+#: for one the proxy never saw (see _ConvTrack.begin).
+_MAX_EVICTED_KEYS = 4096
 _MAX_SAVINGS_MEMO = 4096
 
 
@@ -2245,8 +2297,12 @@ def _message_parts(
             if value is None:
                 value = get("source")
             counted = media
-            if stubbed is not None and btype == "tool_result" and bid in stubbed[0] and bid not in stubbed[1]:
-                counted = None
+            if btype == "tool_result":
+                if stubbed is not None and bid in stubbed[0] and bid not in stubbed[1]:
+                    counted = None
+                one = _single_text(value)
+                if one is not None:
+                    value = one
             text = len(value) if isinstance(value, str) else _bare_chars(value, counted)
         append((btype, bid, text))
     return tuple(parts)
@@ -2484,7 +2540,6 @@ def break_even_cut(
     lookback: int = CACHE_LOOKBACK_POSITIONS,
     reusable: list[int] | None = None,
     anchors: list[int] | None = None,
-    anywhere: bool = False,
 ) -> tuple[float, int] | None:
     """The cut that makes eliding pay most, or None when none pays.
 
@@ -2509,9 +2564,7 @@ def break_even_cut(
     Without the epoch it reads the newest valid entry within ``lookback`` of
     any of them or of its end; with it, the newest reusable one within
     ``lookback`` of one of them (an entry at or before the cut is still found
-    from a breakpoint past it). ``anywhere``: without the epoch, the newest
-    valid entry wherever it sits (a request that caches no message, whose
-    next cached request's breakpoints are not known). Pure."""
+    from a breakpoint past it). Pure."""
     n = len(tokens)
     prefix = [0]
     for t in tokens:
@@ -2525,7 +2578,7 @@ def break_even_cut(
             if 0 < e <= n and any(e <= b and cumpos[b] - cumpos[e] <= lookback for b in frm)
         ]
 
-    valid = [e for e in ends if 0 < e <= n] if anywhere else reach(ends, tops)
+    valid = reach(ends, tops)
     valid_cut = reach(ends if reusable is None else reusable, cut_tops)
 
     def hit(d: int, es: list[int]) -> int:
@@ -2562,8 +2615,9 @@ class _Entry:
 @dataclass
 class _ConvTrack:
     """What the proxy has seen of the conversations that share one key (model
-    and first message): the cache entries their recent requests left, the
-    fullness the latest response reported, and the request it was measured on.
+    and first message): the cache entries their recent requests left, when
+    the key's cache may last have been touched, the fullness the latest
+    response reported, and the request it was measured on.
 
     An entry is keyed by its end (the message count it caches through), the
     identity of the conversation up to that end (:func:`_prefix_chain`), and
@@ -2572,7 +2626,21 @@ class _ConvTrack:
     subagents given the same prompt, a rewound branch) each see only their
     own entries (:meth:`mine`) and never overwrite each other's, and a changed
     system prompt, tool list, thinking or effort setting leaves none. An epoch
-    forgets every entry past its cut (:meth:`forget`)."""
+    forgets every entry past its cut (:meth:`forget`).
+
+    Two questions are answered without the entries, so that what the tracker
+    drops or never saw can only make an epoch look dearer:
+
+    - Whether any entry under the key may still live (:meth:`quiet`): from
+      the last request that carried a message breakpoint (it may have read or
+      written any entry within reach), and the longest lifetime any entry
+      may have. A key the proxy did not see begin (its track was created by a
+      request past the first message: the proxy restarted, or the track was
+      evicted) may hold hour-long entries it never saw, refreshed until then.
+    - Whether a transcript's entries are all tracked (:meth:`vouched`): the
+      proxy saw every one of its requests since its first message, or since
+      the key was last quiet, and dropped none that may still live. If not,
+      its previous request is assumed cached."""
 
     #: ``(end, chain id, prefix)`` -> the entry; least recently used first.
     entries: dict[tuple[int, int, str], _Entry] = field(default_factory=dict)
@@ -2585,20 +2653,18 @@ class _ConvTrack:
     #: The first message's identity, without the model: the tracks of one
     #: transcript sent under two models share it.
     first: str = ""
-    #: The requests seen, keyed like :attr:`entries` by their end (message
-    #: count), conversation identity and prefix, each with the ends its
-    #: breakpoints wrote and whether every entry its transcript may still have
-    #: had was known then (see :meth:`known`); least recently seen first.
-    seen: dict[tuple[int, int, str], tuple[tuple[int, ...], bool]] = field(default_factory=dict)
-    #: Entries dropped while they may still have lived (evicted to bound the
-    #: tracker, or forgotten by an epoch of a transcript that may not hold
-    #: them), keyed like :attr:`entries`, each with the time by which it has
-    #: surely died. While one of a transcript's may live, its cache is not
-    #: known (:meth:`known`) and the entry counts as possibly alive.
-    lost: dict[tuple[int, int, str], float] = field(default_factory=dict)
-    #: No transcript under the key is known before this time: :attr:`lost`
-    #: overflowed, and what it forgot may still live.
-    blind_until: float = float("-inf")
+    #: When the track began (None until its first break-even request).
+    born: float | None = None
+    #: The last time a request may have read or written an entry under the
+    #: key, and the longest lifetime one may have (see :meth:`quiet`).
+    last: float | None = None
+    life: float = 0.0
+    #: The requests seen, ``(end, chain id)`` -> whether their transcript was
+    #: vouched for (:meth:`vouched`); least recently seen first.
+    seen: dict[tuple[int, int], bool] = field(default_factory=dict)
+    #: An entry was dropped (evicted, or forgotten by an epoch) while it may
+    #: still have lived: no transcript is vouched for until the key is quiet.
+    dropped: bool = False
 
     def pct_for(self, messages: list[dict]) -> float | None:
         """``pct``, if ``messages`` still holds the request it was measured on
@@ -2629,64 +2695,69 @@ class _ConvTrack:
             if now - entry.maybe <= entry.hi + COLD_MARGIN_S
         )
 
-    def lost_ends(self, view: _CacheView, now: float) -> list[int]:
-        """Ends of the entries of the transcript ``view`` describes (as
-        :meth:`mine` matches them) that were dropped while they may still have
-        lived, and may still live."""
-        n = len(view.chain) - 1
-        return sorted(
-            e for (e, chain, pre), until in self.lost.items()
-            if until > now and pre == view.prefix and 0 < e <= n and view.chain[e] == chain
-        )
+    def begin(self, now: float, n: int, fresh: bool = False) -> None:
+        """Start the track at its first break-even request, of ``n`` messages:
+        a key not seen from its first message may hold entries the proxy never
+        saw, as long-lived as any, refreshed until now; unless it is
+        ``fresh``: the proxy has run longer than any entry lives and never
+        tracked the key, so none of its requests came by in that time."""
+        if self.born is not None:
+            return
+        self.born = now
+        if n > 1 and not fresh:
+            self.last, self.life = now, LONGEST_CACHE_TTL_S
 
-    def known(self, view: _CacheView, now: float, settled: bool = False) -> bool:
-        """Whether the entries :meth:`mine` holds are all that may live of the
-        cache of the transcript ``view`` describes. Never while an entry of it
-        that the tracker dropped may still live (:meth:`lost_ends`). Then it
-        is if the tracker holds an entry ending at its previous request (one
-        assistant and one user message ago) or later; or if it saw that
-        request, or a later one, under the same prefix, and then knew every
-        entry the transcript had: the request wrote one, began its
-        transcript, or followed a known request; or ``settled``, the process
-        has run longer than any entry it never saw can live."""
-        if now < self.blind_until or self.lost_ends(view, now):
+    def quiet(self, now: float) -> bool:
+        """Whether no entry under the key may still live: none was touched for
+        longer than the longest lifetime one may have, plus a margin."""
+        return self.last is None or now - self.last > self.life + COLD_MARGIN_S
+
+    def vouched(self, view: _CacheView, now: float) -> bool:
+        """Whether every entry the transcript ``view`` describes may have that
+        may still live is tracked: the key is quiet (none may live), or the
+        transcript begins with this request, or one of its last requests
+        (the previous one, or a retry) was seen and vouched for, and no entry
+        that may live was dropped since the key was last quiet."""
+        if self.quiet(now):
+            return True
+        if self.dropped:
             return False
         n = len(view.chain) - 1
-        if any(e >= n - 2 for e in self.mine(view)):
+        if n <= 1:
             return True
-        for m in range(max(n - 2, 1), n + 1):
-            got = self.seen.get((m, view.chain[m], view.prefix))
-            if got is not None and (got[1] or settled):
-                return True
-        return False
+        return any(self.seen.get((m, view.chain[m])) for m in range(max(n - 2, 1), n + 1))
 
-    def _lose(self, key: tuple[int, int, str], entry: _Entry, now: float) -> None:
-        """Note that ``entry``, dropped, may still live (:attr:`lost`)."""
-        until = entry.maybe + entry.hi + COLD_MARGIN_S
-        if until <= now:
-            return
-        self.lost[key] = max(until, self.lost.pop(key, until))
-        for k in [k for k, u in self.lost.items() if u <= now]:
-            del self.lost[k]
-        while len(self.lost) > _MAX_LOST_ENDS:
-            self.blind_until = max(self.blind_until, self.lost.pop(next(iter(self.lost))))
+    def note(self, view: _CacheView, now: float) -> bool:
+        """Before pricing a request: whether its transcript is vouched for.
+        One that is not, whose last requests the proxy never saw, may have
+        read or written entries under the key until now, as long-lived as
+        any; so the key is not quiet for that long."""
+        vouched = self.vouched(view, now)
+        n = len(view.chain) - 1
+        if not vouched and not any((m, view.chain[m]) in self.seen for m in range(max(n - 2, 1), n + 1)):
+            self.last, self.life = now, LONGEST_CACHE_TTL_S
+        return vouched
 
-    def forget(self, cut: int, now: float, view: _CacheView | None = None) -> None:
+    def doubt(self) -> None:
+        """Time may have passed unseen (the clock may have stopped while the
+        machine slept): no entry surely lives any more."""
+        for entry in self.entries.values():
+            entry.surely = None
+
+    def _drop(self, entry: _Entry, now: float) -> None:
+        if now - entry.maybe <= entry.hi + COLD_MARGIN_S:
+            self.dropped = True
+
+    def forget(self, cut: int, now: float) -> None:
         """Drop every entry past the first message an epoch changed, of every
         transcript under the key, not only the one that opened it: a fork that
         shares the prefix holds the frozen blocks at the same positions, so
-        its entries past the cut are stale too. Nothing tells a fork that
-        diverged after the cut from an unrelated transcript, whose entries
-        live on: so each entry not on the epoch's own conversation (``view``)
-        that may still live is noted as lost, and its transcript is not known
-        until it has surely died, which only makes its epochs look dearer."""
-        n = len(view.chain) - 1 if view is not None else -1
+        its entries past the cut are stale too. But a transcript that shares
+        the prefix and not the call that made a frozen block dead (a branch
+        rewound before it) sends the block as it is and still reads them: so
+        one that may still live is dropped (:attr:`dropped`)."""
         for key in [k for k in self.entries if k[0] > cut]:
-            entry = self.entries.pop(key)
-            if not (view is not None and key[0] <= n and view.chain[key[0]] == key[1]):
-                self._lose(key, entry, now)
-        for key in [k for k in self.seen if k[0] > cut]:
-            del self.seen[key]
+            self._drop(self.entries.pop(key), now)
 
     def record(
         self,
@@ -2695,7 +2766,7 @@ class _ConvTrack:
         maybe: dict[int, tuple[float, float]] | None = None,
         surely: int | None = None,
         cut: int | None = None,
-        settled: bool = False,
+        vouched: bool = True,
     ) -> None:
         """After a request: every entry past an epoch's ``cut`` is gone
         (:meth:`forget`); each entry the request may have read (``maybe``,
@@ -2711,14 +2782,20 @@ class _ConvTrack:
         lifetime and the reading breakpoints' longest, unless what it had
         before lasts longer; and it may live the longest of all of them.
 
-        The request is noted as seen (:meth:`known`), with what it wrote. Past
-        :data:`_MAX_TRACKED_ENDS`, entries that have surely died go first,
-        then the least recently used, each noted as lost while it may live."""
+        A request with a message breakpoint may have read or written any
+        entry within reach, so the key is touched now, and an entry may live
+        as long as the longest of its breakpoints, or of what may already
+        live. The request is noted as seen, with whether its transcript was
+        ``vouched`` for. Past :data:`_MAX_TRACKED_ENDS`, entries that have
+        surely died go first, then the least recently used."""
         n = len(view.chain) - 1
-        wrote = tuple(sorted(e for e in view.ends if 0 < e <= n))
-        whole = bool(wrote) or n == 1 or self.known(view, now, settled)
         if cut is not None:
-            self.forget(cut, now, view)
+            self.forget(cut, now)
+        if view.ends:
+            if self.quiet(now):
+                self.life, self.dropped = 0.0, False
+            self.last = now
+            self.life = max(self.life, max(hi for _, hi in view.ends.values()))
         readers: dict[int, list[tuple[float, float]]] = {}
         for e, ttl in (maybe or {}).items():
             readers.setdefault(e, []).append(ttl)
@@ -2746,13 +2823,12 @@ class _ConvTrack:
             for key in [k for k, x in self.entries.items() if now - x.maybe > x.hi + COLD_MARGIN_S]:
                 del self.entries[key]
         while len(self.entries) > _MAX_TRACKED_ENDS:
-            key = next(iter(self.entries))
-            self._lose(key, self.entries.pop(key), now)
+            self._drop(self.entries.pop(next(iter(self.entries))), now)
         if n > 0:
-            key = (n, view.chain[n], view.prefix)
-            self.seen.pop(key, None)
-            self.seen[key] = (wrote, whole)
-            while len(self.seen) > _MAX_TRACKED_ENDS:
+            key2 = (n, view.chain[n])
+            self.seen.pop(key2, None)
+            self.seen[key2] = vouched
+            while len(self.seen) > _MAX_SEEN_REQUESTS:
                 del self.seen[next(iter(self.seen))]
 
 
@@ -2771,9 +2847,9 @@ class RescueState:
     Reads and edit payloads, resolved failed edits) is a candidate at any
     fullness, old large blocks only at or above ``threshold_pct`` (never when it
     is 0), and the cut is chosen to pay most. Two cases skip the cost test: a
-    cold cache (none of this transcript's cache entries was written or read
-    within its time to live, or its requests cache no message, so everything
-    is written or billed in full anyway) opens every candidate, and fullness
+    cold cache (no cache entry of the conversation may still live, so
+    everything is written or billed in full anyway) opens every candidate, and
+    a request that caches no message opens nothing else; fullness
     at or above the ceiling opens the threshold plan. A candidate is weighed
     at what eliding it would remove (:func:`_elision_saving`); one that would
     be sent as it is never opens or joins an epoch.
@@ -2800,6 +2876,7 @@ class RescueState:
         horizon: int = BREAK_EVEN_HORIZON,
         workspace_root: Path | None = None,
         clock: Any = None,
+        gaps: Any = None,
         estimate_budget: Any = None,
     ) -> None:
         self.state_dir = Path(state_dir)
@@ -2818,10 +2895,15 @@ class RescueState:
         if workspace_root is None and self.state_dir.parent.name == LEDGER_DIR_NAME:
             workspace_root = self.state_dir.parent.parent  # the `ctx wrap` layout
         self.workspace_root = workspace_root
-        self._clock = clock or _CACHE_CLOCK
-        # When this instance started: a cache entry it never saw written is
-        # gone LONGEST_CACHE_TTL_S after that (see _ConvTrack.known).
+        # Cache lifetimes are measured on ``clock``; ``gaps`` counts the moments
+        # it may have missed time (see _cache_clock).
+        self._clock, self._gaps = (clock, gaps) if clock is not None else (_CACHE_CLOCK, _CACHE_GAPS)
+        self._gap_count = self._gaps() if self._gaps is not None else 0
+        # When this instance started, and the keys whose track it dropped (or
+        # True once too many to keep): a key it never tracked, seen after
+        # longer than any entry lives, holds no entry it did not see.
         self._started = self._clock()
+        self._evicted: set[str] | bool = set()
         # model -> working budget in tokens, used to estimate fullness from the
         # request's own size while no response has reported usage yet (a proxy
         # that just started, for a resumed session that may be past the window).
@@ -3325,7 +3407,7 @@ class RescueState:
         now: float,
         view: _CacheView,
         gone: tuple[set[str], set[str]] = (set(), set()),
-        settled: bool = False,
+        vouched: bool = True,
     ) -> tuple[
         dict[str, str | None], dict[str, str | None], dict[tuple[str, str], str],
         str | None, int | None, tuple[dict[int, tuple[float, float]], int | None], str | None,
@@ -3334,49 +3416,39 @@ class RescueState:
         freeze, their evidence (see _new_ids), the trigger, the first message the
         epoch changes, the tracked entries the request may read and the one
         it surely reads (see :meth:`_ConvTrack.record`; never the guessed one
-        of an unseen transcript), and, when the epoch stubs an image or a
+        of a transcript not vouched for), and, when the epoch stubs an image or a
         citation-enabled block, the prefix fingerprint of the request as sent
         (it no longer reads the entries written before, and writes its own
-        under that). ``gone``: see :meth:`_gone`.
+        under that). ``gone``: see :meth:`_gone`. ``vouched``: whether every
+        entry of the transcript that may live is tracked
+        (:meth:`_ConvTrack.note`).
 
         Doubt never makes an epoch look cheaper: ``alive``, the entries the
         request may read without the epoch, counts every entry that may still
-        live, and ``sure``, those a cut may read instead, only those that
-        surely do."""
+        live, and ``sure``, those a cut may read instead, only tracked ones
+        that surely do. A request that caches no message reads nothing, and
+        its transcript's next cached request, whose breakpoints are not known
+        yet, pays for the cut: it opens only an epoch that costs nothing to
+        rebuild (a cold cache) or the ceiling."""
         n = len(messages)
         ttls = view.ttls
         mine = track.mine(view)
-        # Known: the tracker holds all that may live of this transcript's cache
-        # (_ConvTrack.known).
-        known = track.known(view, now, settled)
         # An entry lives its time to live after the start of the last request
         # that read or wrote it; within COLD_MARGIN_S of that, its fate is
-        # uncertain. A request that only may have read it leaves it uncertain,
-        # and so does dropping it from the tracker.
-        alive = sorted(
-            {e for e, x in mine.items() if now - x.maybe <= x.hi + COLD_MARGIN_S}
-            | set(track.lost_ends(view, now))
-        )
+        # uncertain. A request that only may have read it leaves it uncertain.
+        alive = sorted(e for e, x in mine.items() if now - x.maybe <= x.hi + COLD_MARGIN_S)
         sure = sorted(
             e for e, x in mine.items()
             if x.surely is not None and now - x.surely <= max(x.lo - COLD_MARGIN_S, 0.0)
         )
-        # Cold: none of this transcript's entries may still live, and the
-        # previous request is known. A request that caches no message (nothing
-        # is marked, or only system or tools are) reads nothing itself, but
-        # while entries live, its transcript's next cached request pays for
-        # the cut: it is priced as that request, with a breakpoint at its end.
-        cold = known and not alive
-        if not cold and not known:
-            # A transcript this process has not seen, or whose previous request
-            # it no longer knows all of (an entry evicted, forgotten by an epoch
-            # in a fork, or written under another prefix): assume the previous
-            # request is cached, as the request would read it, both without the
-            # epoch and for a cut at or past it. It is a guess, so it is never
-            # recorded.
-            guess = max(0, n - 2)
-            alive = sorted({*alive, guess})
-            sure = sorted({*sure, guess})
+        # Cold: no entry under the key may still live (_ConvTrack.quiet), so
+        # nothing this request could read is cached.
+        cold = track.quiet(now)
+        if not cold and not vouched:
+            # A transcript some of whose entries may live untracked: assume its
+            # previous request is cached, as the request would read it without
+            # the epoch. It is a guess: never surely read, and never recorded.
+            alive = sorted({*alive, max(0, n - 2)})
         breakpoints = sorted(view.ends)
         positions: list[list[int]] = []
 
@@ -3416,6 +3488,8 @@ class RescueState:
         def none() -> tuple:
             return ({}, {}, {}, None, None, reads(n), None)
 
+        if not (cold or must or breakpoints):
+            return none()
         # The full plan already holds every dead block (those rules ignore keep_recent).
         cand_tr, cand_tu, cand_ev = self._new_ids(
             self._plan(messages, dead_only=not (old_ok or must)), *gone
@@ -3488,14 +3562,8 @@ class RescueState:
             return none()
         turns = sum(1 for m in messages if isinstance(m, dict) and m.get("role") == "assistant")
         horizon = min(turns, self.horizon)
-        # The longest lifetime of what is written, for the write price: this
-        # request's; for one that caches no message, its transcript's, if its
-        # cache is known, or else the longest there is.
-        if ttls is not None:
-            longest: float | None = ttls[1]
-        else:
-            longest = max((x.hi for x in mine.values()), default=None) if known else None
-            longest = longest if longest is not None else LONGEST_CACHE_TTL_S
+        # The write price is that of the longest lifetime this request writes.
+        longest = ttls[1] if ttls is not None else LONGEST_CACHE_TTL_S
         ratio = self._write_read_ratio(str(doc.get("model") or ""), longest, sum(lay.tokens))
         if cold:
             # Nothing is cached, so no cut rebuilds anything: the epoch pays
@@ -3505,12 +3573,9 @@ class RescueState:
         elif horizon <= 0:
             return none()
         else:
-            # A request that caches no message is priced as its transcript's
-            # next cached request: a breakpoint at its end for the cut, and
-            # any entry that may live without the epoch.
             got = break_even_cut(
                 lay.tokens, lay.cumpos, alive, savings, ratio=ratio, horizon=horizon, reusable=sure,
-                anchors=breakpoints or None, anywhere=not breakpoints,
+                anchors=breakpoints,
             )
         if got is None:
             return none()
@@ -3543,7 +3608,11 @@ class RescueState:
                 track = self._convs.pop(key, None) or _ConvTrack(first=self._first_key(messages))
                 self._convs[key] = track  # most recently used last
                 while len(self._convs) > _MAX_TRACKED_CONVERSATIONS:
-                    self._convs.popitem(last=False)
+                    old, _ = self._convs.popitem(last=False)
+                    if isinstance(self._evicted, set):
+                        self._evicted.add(old)
+                        if len(self._evicted) > _MAX_EVICTED_KEYS:
+                            self._evicted = True
                 self._tls.key = key
                 self._tls.at = (len(messages), _message_mark(messages[-1]) if messages else "")
                 gone = self._gone(messages)
@@ -3564,10 +3633,19 @@ class RescueState:
                         window_pct = None
                 if self.break_even:
                     now = self._clock()
+                    if self._gaps is not None and (g := self._gaps()) != self._gap_count:
+                        # Time may have passed that the clock did not count.
+                        self._gap_count = g
+                        for other in self._convs.values():
+                            other.doubt()
+                    track.begin(now, len(messages), fresh=(
+                        now - self._started > LONGEST_CACHE_TTL_S + COLD_MARGIN_S
+                        and isinstance(self._evicted, set) and key not in self._evicted
+                    ))
                     view = _cache_view(doc, messages, (self._elide_ids, gone[0]))
-                    settled = now - self._started > LONGEST_CACHE_TTL_S + COLD_MARGIN_S
+                    vouched = track.note(view, now)
                     new_tr, new_tu, new_ev, trigger, cut, (maybe, surely), post = self._break_even_epoch(
-                        doc, messages, window_pct, track, now, view, gone, settled
+                        doc, messages, window_pct, track, now, view, gone, vouched
                     )
                     if new_tr or new_tu:
                         self._freeze(new_tr, new_tu, new_ev)
@@ -3580,12 +3658,12 @@ class RescueState:
                         # past the cut too.
                         for other in self._convs.values():
                             if other is not track and other.first == track.first:
-                                other.forget(cut, now, view)
+                                other.forget(cut, now)
                     if post is not None:
                         # Its writes are under what it sends: the next request
                         # sends those stubs too.
                         view = _CacheView(post, view.ends, view.chain, view.media)
-                    track.record(view, now, maybe, surely, cut, settled)
+                    track.record(view, now, maybe, surely, cut, vouched=vouched)
                 elif window_pct is not None and window_pct >= self.threshold_pct:
                     new_tr, new_tu, new_ev = self._new_ids(self._plan(messages, dead_only=False), *gone)
                     if new_tr or new_tu:
