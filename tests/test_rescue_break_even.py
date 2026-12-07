@@ -1191,7 +1191,7 @@ def test_record_forgets_the_entries_an_epoch_invalidated():
     for n in (10, 20, 30):
         track.record(msgs[:n], float(n), None, None)
     track.record(msgs[:32], 100.0, 20, 25)  # an epoch changed message 25 on
-    assert track.ends == [10, 20, 32] and track.used[20] == 100.0
+    assert track.mine(msgs[:32]) == {10: 10.0, 20: 100.0, 32: 100.0}
     assert track.live(msgs[:32], 100.0, None) == [10, 20, 32]
 
 
@@ -1427,3 +1427,172 @@ def test_a_breakpoint_inside_a_tool_results_content_counts_as_message_caching():
     assert _messages_ttl([{"role": "user", "content": "go"}, nested]) == 3600.0
     plain = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "out"}]}
     assert _messages_ttl([plain]) is None
+
+
+# ------------------------------------------- third review: shared keys, exact savings, marks
+def _turns(tag: str, n: int) -> list[dict]:
+    return [{"role": "assistant" if i % 2 else "user", "content": f"{tag}{i}"} for i in range(1, n)]
+
+
+def test_transcripts_that_share_a_key_keep_their_own_cache_entries():
+    """Two subagents given the same prompt share a conversation key. One's
+    request must neither overwrite the other's entry at the same end nor drop
+    the other's entries when an epoch of its own changes an early message."""
+    from ctx.rescue import _ConvTrack
+
+    first = {"role": "user", "content": "same task"}
+    a = [first] + _turns("a", 12)
+    b = [first] + _turns("b", 12)
+    track = _ConvTrack()
+    track.record(a[:10], 0.0, None, None)
+    track.record(b[:10], 1.0, None, None)  # the same end, another transcript
+    assert track.live(a, 2.0, None) == [10] and track.live(b, 2.0, None) == [10]
+    track.record(b, 3.0, None, 2)  # an epoch in b changed message 2 on
+    assert track.live(a, 4.0, None) == [10]
+    assert track.live(b, 4.0, None) == [12]
+    assert track.mine(a) == {10: 0.0}
+
+
+def test_a_siblings_epoch_does_not_make_a_deep_rewrite_look_free(tmp_path):
+    """The sibling caches nothing, so its dead Read goes at once, from its
+    second message on. That must not erase this transcript's warm entries:
+    its own deep dead Read is still not worth rewriting the conversation for."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs, _ = _replay(rs, _deep_read_session(), clock=clock)
+    sibling = [{"role": "user", "content": "refactor app.py"}]
+    sibling += _read_turn("q1", "src/app.py") + _edit_turn("f1", "src/app.py")
+    clock.t += 5
+    _, n = rs.maybe_rescue(_body(sibling, ttl=None), 10.0)
+    assert rs.last_epoch == "cold" and n == 1 and len(rs._convs) == 1
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    clock.t += 5
+    _, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert rs.last_epoch is None and n == 0 and "r1" not in rs._elide_ids
+
+
+def _multi_edit_session(entries: int) -> list[list[dict]]:
+    """A MultiEdit a later edit supersedes, each of whose entries is shorter
+    than the diff header and stubs compaction gives it."""
+    edits = [{"old_string": f"a{i} = 1\n" * 20, "new_string": f"b{i} = 2\n" * 20} for i in range(entries)]
+    steps = [[{"role": "user", "content": "rename things"}]]
+    steps += [_bash_turn(f"b{i}") for i in range(6)]
+    steps += [[_tu("m1", "MultiEdit", {"file_path": "src/app.py", "edits": edits}),
+               _tr("m1", f"Applied {entries} edits to src/app.py")]]
+    steps += [_edit_turn("e1", "src/app.py")]
+    return steps
+
+
+@pytest.mark.parametrize("ttl", [None, "5m"])
+def test_an_edit_compaction_would_not_shrink_opens_no_epoch(tmp_path, ttl):
+    """The candidate's saving is what apply_elision would send, not a fixed
+    stub size: a MultiEdit whose entries would each grow is sent as it is, so
+    no epoch opens for it, cold (ttl None) or by the cost test."""
+    from ctx.rescue import RescueState, _canonical_json_bytes, _elision_saving
+
+    steps = _multi_edit_session(40)
+    block = steps[-2][0]["content"][0]
+    assert _elision_saving("u", block, None, str(tmp_path), False) is None
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=_Clock())
+    msgs, out = _replay(rs, steps, ttl=ttl, clock=rs._clock)
+    assert rs.last_epoch is None and "m1" not in rs._elide_tool_use_ids
+    assert _canonical_json_bytes(json.loads(out)) == _canonical_json_bytes(json.loads(_body(msgs, ttl=ttl)))
+
+
+def test_a_dead_result_whose_stub_is_no_smaller_opens_no_epoch(tmp_path):
+    """A stub carries its archive's address; under a long state path it is
+    longer than a 600-byte Read, which apply_elision then sends as it is."""
+    from ctx.rescue import RescueState, _elision_saving
+
+    state = tmp_path / ("d" * 200) / ("e" * 200) / "proxy"
+    steps = [[{"role": "user", "content": "fix app.py"}], _read_turn("r1", "src/app.py", 600)]
+    steps += [_edit_turn("e1", "src/app.py")]
+    block = steps[1][1]["content"][0]
+    assert _elision_saving("r", block, "superseded_edit:app.py", str(state), False) is None
+    rs = RescueState(state, 70.0, break_even=True, clock=_Clock())
+    _replay(rs, steps, ttl=None)
+    assert rs.last_epoch is None and "r1" not in rs._elide_ids
+
+
+def test_the_saving_is_what_apply_elision_removes(tmp_path):
+    from ctx.rescue import _block_tokens, _elision_saving, apply_elision
+
+    read = _read_turn("r1", "src/app.py", 4000)
+    edit = _multi_edit_session(1)[-2]
+    edit[0]["content"][0]["input"]["edits"][0]["new_string"] = "c = 3\n" * 400
+    msgs = [{"role": "user", "content": "go"}] + read + edit
+    out, n = apply_elision(
+        msgs, set(), tmp_path, elide_ids={"r1"}, elide_tool_use_ids={"m1"},
+        result_notes_by_id={"r1": "superseded_edit:app.py"},
+    )
+    assert n == 2
+    for kind, i, note in (("r", 2, "superseded_edit:app.py"), ("u", 3, None)):
+        before, after = msgs[i]["content"][0], out[i]["content"][0]
+        saved = _elision_saving(kind, before, note, str(tmp_path), False)
+        assert saved == _block_tokens(before) - _block_tokens(after) > 0
+
+
+def test_a_prompt_sent_as_a_string_after_a_block_keeps_its_mark():
+    """A client wraps its newest prompt in a text block to put a breakpoint on
+    it, and sends it as a string on the next request."""
+    from ctx.rescue import _message_mark
+
+    plain = {"role": "user", "content": "now tidy up"}
+    marked = {"role": "user", "content": [
+        {"type": "text", "text": "now tidy up", "cache_control": {"type": "ephemeral"}}]}
+    assert _message_mark(plain) == _message_mark(marked)
+    assert _message_mark(plain) != _message_mark({"role": "user", "content": "now tidy up!"})
+
+
+def test_the_fullness_measured_on_a_prompt_carries_to_the_next_tool_round(tmp_path):
+    from ctx.rescue import RescueState
+
+    rs = RescueState(tmp_path, 70.0)
+    msgs = [{"role": "user", "content": "task"}]
+    for i in range(40):
+        msgs += _bash_turn(f"a{i}", 6000)
+    msgs += [{"role": "assistant", "content": "done"}, {"role": "user", "content": "now tidy up"}]
+    rs.maybe_rescue(_body(msgs), 50.0)
+    rs.note_budget_pct(95.0)
+    _, n = rs.maybe_rescue(_body(msgs + _bash_turn("next", 6000)), None)
+    assert n > 0 and rs.last_epoch == "threshold"
+
+
+def _nested_body(messages: list[dict]) -> bytes:
+    """As _body, but tool_result content is a block list and the breakpoint
+    sits on its last block, as some SDKs send it."""
+    msgs = json.loads(json.dumps(messages))
+    for m in msgs:
+        for b in m["content"] if isinstance(m["content"], list) else []:
+            if b.get("type") == "tool_result" and isinstance(b.get("content"), str):
+                b["content"] = [{"type": "text", "text": b["content"]}]
+    last = msgs[-1]
+    if isinstance(last["content"], str):
+        last["content"] = [{"type": "text", "text": last["content"]}]
+    blk = last["content"][-1]
+    target = blk["content"][-1] if blk.get("type") == "tool_result" else blk
+    target["cache_control"] = {"type": "ephemeral"}
+    return json.dumps({"model": MODEL, "messages": msgs}).encode()
+
+
+def test_a_breakpoint_nested_in_a_result_does_not_hide_the_warm_cache(tmp_path):
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs: list[dict] = []
+    for step in _deep_read_session():
+        msgs = msgs + step
+        clock.t += 5
+        rs.maybe_rescue(_nested_body(msgs), 10.0)
+    rs.note_budget_pct(42.0)
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    clock.t += 30
+    track = next(iter(rs._convs.values()))
+    sent = json.loads(_nested_body(msgs))["messages"]
+    assert track.live(sent, clock.t, None)[-1] == len(msgs) - 2
+    assert track.pct_for(sent) == 42.0
+    _, n = rs.maybe_rescue(_nested_body(msgs), 10.0)
+    assert rs.last_epoch is None and n == 0

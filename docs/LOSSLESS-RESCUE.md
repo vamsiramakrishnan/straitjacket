@@ -99,7 +99,10 @@ c (eliding every candidate block from c on), in units of one cached token read:
 
     net = H·D − ((P[h0] − P[h] − D)·r + (P[h] − P[h0]))
 
-D is the tokens the epoch removes; H = min(assistant turns so far, 50) is the
+D is the tokens the epoch removes, each block sized as the stub or compacted
+edit it would be sent as (a block that would not shrink, such as a MultiEdit
+whose entries are each shorter than their diff summary, is no candidate at
+all); H = min(assistant turns so far, 50) is the
 number of later requests credited with reading D fewer tokens; h0 is the
 cache entry the request would read without the epoch, h the one it reads with
 it (the newest entry at or before c and within reach); P[x] is the prompt's
@@ -114,15 +117,19 @@ shallow one goes.
 
 The proxy keeps, for each conversation (its model and first message), the ends
 of its recent requests, where the API holds cache entries, with the time each
-was last written or read. An entry is counted as surely alive for the cut only
+was last written or read. Each entry also carries a fingerprint of the message
+it ends with (where the breakpoint sits, and whether a prompt is a string or
+one text block, are left out), so transcripts that share a first message, such
+as two subagents given the same prompt, each count only their own entries, and
+an epoch in one forgets only its own. An entry is counted as surely alive for the cut only
 when it is at most its lifetime minus 60 s old, and as possibly alive without
 the epoch up to its lifetime plus 60 s, so doubt never makes an epoch look
 cheaper. The lifetime is 5 minutes, or 1 hour when the request marks `ttl: 1h`.
 
 Dead content is a candidate at any fullness; old large results only from T% on
 (with `--rescue-pct T`), never without a threshold. Two cases skip the cost
-test. When the cache is cold (the conversation's last request started more
-than its lifetime plus 60 s ago, or its requests cache no message: no
+test. When the cache is cold (none of this transcript's entries was written or
+read within its lifetime plus 60 s, or its requests cache no message: no
 breakpoint on a message block, nor a top-level `cache_control`, since a
 breakpoint on `system` or `tools` alone caches only those),
 everything is written or billed in full anyway, so every candidate goes. From
