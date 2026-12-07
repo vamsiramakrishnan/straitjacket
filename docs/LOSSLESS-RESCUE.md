@@ -132,8 +132,12 @@ same place. The other is a fingerprint of what the request sends that
 invalidates every message entry when it changes: its tool definitions (those
 loaded with `defer_loading` aside), system prompt, `tool_choice`, thinking
 setting, effort (`output_config`) and `speed`, and how many images and
-citation-enabled blocks its messages hold. An entry written under another
-fingerprint counts for none.
+citation-enabled blocks its messages hold as sent (one in a result sent as a
+stub does not count). An entry written under another fingerprint counts for
+none. So stubbing an image rebuilds every message entry written since it
+came: only a cold epoch or the ceiling stubs one. That request reads none of
+those entries, and its own are recorded under the prompt as sent, which is
+also the prompt of the entries written before the image came.
 
 An epoch forgets every entry past its cut, other transcripts' too, under
 every model: a fork holds the blocks it froze at the same positions, and so
@@ -144,10 +148,19 @@ is known when the proxy tracks an entry at its previous request or later, or
 saw that request, still tracks all it wrote, and then knew the transcript's
 cache: from its first message on, from a request that cached, or because the
 proxy has run longer than an hour, so nothing it never saw written can still
-live. A transcript whose cache is not known (unseen since the proxy started,
-an entry evicted by busy siblings, forgotten by an epoch, or written under
-another fingerprint) is taken to have its previous request cached, a guess
-that is never recorded as an entry.
+live. An entry the proxy lets go of while it may still live keeps its
+transcript's cache unknown until it has surely died: one evicted past the 32
+entries a conversation keeps (those that have surely died go first), or one
+of another transcript that an epoch forgot. Past 64 such entries in one
+conversation, the proxy knows none of its transcripts' caches until the
+oldest it let go has surely died. A
+transcript whose cache is not known (unseen since the proxy started, an entry
+let go of, or written under another fingerprint) is taken to have its
+previous request cached, a guess that is never recorded as an entry.
+Lifetimes run on a clock that keeps counting while the machine sleeps
+(`CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on macOS; elsewhere the
+monotonic clock plus any jump of the wall clock past it), since the API's
+entries expire in real time.
 
 Doubt never makes an epoch look cheaper. An entry counts as surely alive for
 the cut only while a request surely wrote or read it within its lifetime minus
@@ -171,8 +184,12 @@ anything at all. A request that caches no message (no breakpoint on a message
 block, nor a top-level `cache_control`, since a breakpoint on `system` or
 `tools` alone caches only those) reads nothing itself, but while its
 transcript's entries may live, its next cached request pays for the cut, so it
-is priced as that request, with a breakpoint at its end. A client that never
-caches a message is cold once the proxy knows it. From
+is priced as that request, with a breakpoint at its end: without the epoch it
+reads the newest entry that may live, however far back (a client may keep an
+hour-long breakpoint far behind), and it writes at the longest lifetime of
+its transcript's tracked entries, or at the 1-hour price when the proxy does
+not know its transcript's cache or tracks none of it. A client that never caches a message is cold once
+the proxy knows it. From
 `max(T, min(T + 15, 90))`% full, the threshold plan opens regardless of cost,
 so the window never fills past where the threshold trigger would have rescued
 it. Each epoch's trigger is on its request's `wire.jsonl` record as
