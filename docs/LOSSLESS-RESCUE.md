@@ -55,9 +55,12 @@ same pure function to a byte-identical prefix. Further crossings latch further
 epochs; sets only grow, up to the cap below; state survives restarts
 (`rescue.json` persists `elide_ids` and `elide_tool_use_ids`, each block id
 mapped to the epoch that froze it). Fullness is the conversation's own: the
-prompt size its last response reported, or, before its first response, an
-estimate from the request (messages at about 4 characters a token, images and
-documents at what they are billed). A subagent's requests never read the main
+prompt size its last response reported, while the request extends the one that
+response answered, or else an estimate of the request as it will be sent
+(messages at about 4 characters a token, frozen blocks at their stub size,
+images and documents at what they are billed, tools marked `defer_loading` left
+out). So a proxy restarted under a resumed session, a model switch or a
+rewound branch is not taken for fuller than it is. A subagent's requests never read the main
 session's fullness, nor the other way round. Through 1.3.3 the proxy used
 whichever conversation had answered last.
 
@@ -119,7 +122,9 @@ cheaper. The lifetime is 5 minutes, or 1 hour when the request marks `ttl: 1h`.
 Dead content is a candidate at any fullness; old large results only from T% on
 (with `--rescue-pct T`), never without a threshold. Two cases skip the cost
 test. When the cache is cold (the conversation's last request started more
-than its lifetime plus 60 s ago, or its requests mark nothing for caching),
+than its lifetime plus 60 s ago, or its requests cache no message: no
+breakpoint on a message block, nor a top-level `cache_control`, since a
+breakpoint on `system` or `tools` alone caches only those),
 everything is written or billed in full anyway, so every candidate goes. From
 `max(T, min(T + 15, 90))`% full, the threshold plan opens regardless of cost,
 so the window never fills past where the threshold trigger would have rescued
@@ -137,8 +142,34 @@ stubbed only while that call is in the transcript. A conversation rewound to
 before the edit (Claude Code's double-Esc) gets the `Read` back verbatim,
 not a stub saying it was superseded by an edit it no longer has. Appending
 never removes a call, so a growing transcript keeps a byte-identical prefix.
+On such a branch the block is live, so it can be frozen again (say, once the
+edit is redone, or once it is old and large) under a later entry with its own
+note and evidence (`result_alternates_by_id`, `tool_use_alternates_by_id`),
+at most four per block. The first entry that holds in a transcript gives the
+stub, so a branch still holding the first edit keeps its stub byte for byte.
 
-<!-- break-even measurements: filled from evals/release-delta-break-even-2026-12-07.md -->
+**What it measured** (the [break-even receipt](../evals/release-delta-break-even-2026-12-07.md):
+one synthetic 360-turn session, about 900K raw tokens at the end, no model
+called):
+
+- **Dead content alone** (`--rescue-break-even` with no `--rescue-pct`): it goes
+  from request 10, where the threshold trigger would wait until the threshold,
+  or forever without one. Cache read + write dollars drop 14% against no rescue,
+  and 32% with idle gaps. The prompt still reaches 706K tokens.
+- **Break-even at 70 against the threshold at 70:**
+  - 38% fewer cache dollars under the 20-position lookback (5% under a
+    per-message accounting that ignores the lookback); Haiku 5.5 saves 29%.
+  - It rewrites the whole conversation 12 times instead of 32.
+  - It lets the prompt grow further before the ceiling: 172K peak instead of
+    146K, and a 2% larger mean.
+- **`--rescue-pct 85` alone** comes within 3% of break-even 70's dollars, with a
+  9% larger mean prompt and its first epoch at request 82.
+- **Thresholds of 25 and 50**, with or without break-even, cost two to three
+  times as much as no rescue under the lookback accounting, while the
+  per-message accounting has them saving: keep T at 70 or above.
+
+Its effect on answer quality (a model re-reading a file whose `Read` was stubbed)
+is not measured, which is why break-even is opt-in.
 
 **No shortcuts, by construction:**
 

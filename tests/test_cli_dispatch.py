@@ -281,6 +281,10 @@ def test_wrap_rescue_pct_that_is_not_a_number_degrades_to_zero(
     # a valueless --rescue-pct must not swallow the next flag, nor the separator
     (["--rescue-pct", "--rescue-break-even", "--", "-p"], ["-p"], 0.0, True, True),
     (["--rescue-pct", "--", "-p"], ["-p"], 0.0, False, True),
+    # nor claude's short flags, while a negative number is still a value
+    (["--rescue-pct", "-p", "fix it"], ["-p", "fix it"], 0.0, False, True),
+    (["--rescue-break-even", "--rescue-pct", "-c"], ["-c"], 0.0, True, True),
+    (["--rescue-pct", "-5", "--", "-p"], ["-p"], -5.0, False, True),
     # after `--` both belong to claude, untouched
     (["--", "-p", "--rescue-break-even"], ["-p", "--rescue-break-even"], 0.0, False, False),
     (["--", "--rescue-pct", "70"], ["--rescue-pct", "70"], 0.0, False, False),

@@ -1623,6 +1623,59 @@ def _persist_elided_bytes(
     return None
 
 
+#: Later entries one frozen id may gain. An entry is added only on a branch
+#: where none of the id's entries holds (a conversation rewound past the call
+#: that made the block dead, which then gives it a new reason to go); past this
+#: many, the block stays verbatim on such a branch.
+MAX_FROZEN_ALTERNATES = 4
+
+
+def _tool_use_ids_in(messages: list[dict]) -> set[str]:
+    """The ids of every tool_use block in ``messages``."""
+    out: set[str] = set()
+    for msg in messages:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    out.add(str(block.get("id") or ""))
+    return out
+
+
+def _entry_for(
+    tid: str,
+    notes: dict[str, str],
+    proofs: dict[str, str],
+    alternates: dict[str, Any],
+    present: set[str],
+) -> tuple[bool, str | None]:
+    """Whether frozen id ``tid`` is elided in a transcript holding the tool_use
+    ids ``present``, and under which note: its first entry (``notes`` /
+    ``proofs``) if that entry's evidence call is present, else the first later
+    entry (``alternates``: ``(note, evidence)`` pairs, oldest first) whose is.
+    An entry without evidence always holds."""
+    proof = proofs.get(tid)
+    if not proof or proof in present:
+        return True, notes.get(tid)
+    for note, evidence in alternates.get(tid, ()):
+        if not evidence or evidence in present:
+            return True, note
+    return False, None
+
+
+def _gone_ids(
+    frozen: Any, proofs: dict[str, str], alternates: dict[str, Any], present: set[str]
+) -> set[str]:
+    """The ids in ``frozen`` none of whose entries holds in a transcript
+    holding the tool_use ids ``present`` (see :func:`_entry_for`): sent
+    verbatim there, so free to be planned again."""
+    return {
+        tid for tid, proof in proofs.items()
+        if proof and proof not in present and tid in frozen
+        and not _entry_for(tid, {}, proofs, alternates, present)[0]
+    }
+
+
 def apply_elision(
     messages: list[dict],
     elide: set[int],
@@ -1639,6 +1692,8 @@ def apply_elision(
     tool_use_notes_by_id: dict[str, str] | None = None,
     result_evidence_by_id: dict[str, str] | None = None,
     tool_use_evidence_by_id: dict[str, str] | None = None,
+    result_alternates_by_id: dict[str, Any] | None = None,
+    tool_use_alternates_by_id: dict[str, Any] | None = None,
 ) -> tuple[list[dict], int]:
     """Replace the selected tool_result and edit tool_use blocks with stubs,
     persisting each block's verbatim bytes first. Returns
@@ -1657,6 +1712,11 @@ def apply_elision(
     rewound to before that call gets the block back verbatim, never a stub
     saying it was superseded by an edit it no longer has. Appending never
     removes a call, so a growing transcript keeps a byte-identical prefix.
+    An id may also have later entries (``result_alternates_by_id``,
+    ``tool_use_alternates_by_id``: ``(note, evidence)`` pairs, oldest first),
+    frozen on a branch where the first did not hold; the first entry that
+    holds in ``messages`` gives the note (see :func:`_entry_for`). An id's note
+    applies only to a block selected by id.
 
     A block whose stub would not be smaller than the bytes it replaces is left
     verbatim (a pure function of content, so still deterministic). ``stats``,
@@ -1673,17 +1733,13 @@ def apply_elision(
     tu_id_notes = tool_use_notes_by_id or {}
     tr_id_proof = result_evidence_by_id or {}
     tu_id_proof = tool_use_evidence_by_id or {}
-    # Ids of the tool_use blocks in this transcript; the marker stands for "no
-    # evidence id", which counts as present.
-    present_marker = "\0"
-    present: set[str] = {present_marker}
-    if (tr_id_proof and tr_ids) or (tu_id_proof and tu_ids):
-        for msg in messages:
-            content = msg.get("content") if isinstance(msg, dict) else None
-            if isinstance(content, list):
-                for block in content:
-                    if isinstance(block, dict) and block.get("type") == "tool_use":
-                        present.add(str(block.get("id") or ""))
+    tr_id_alts = result_alternates_by_id or {}
+    tu_id_alts = tool_use_alternates_by_id or {}
+    # Ids of the tool_use blocks in this transcript, for the evidence checks.
+    present: set[str] = (
+        _tool_use_ids_in(messages)
+        if (tr_id_proof and tr_ids) or (tu_id_proof and tu_ids) else set()
+    )
 
     out_msgs: list[dict] = []
     tr_ordinal = 0
@@ -1709,9 +1765,11 @@ def apply_elision(
                 by_ordinal = tr_ordinal in elide
                 tr_id = str(block.get("tool_use_id") or "") if tr_ids else ""
                 by_id = bool(tr_id) and tr_id in tr_ids
-                if by_id and not by_ordinal and (tr_id_proof.get(tr_id) or present_marker) not in present:
-                    by_id = False  # rewound past what made it dead: live again
-                    _bump(stats, "evidence_gone")
+                id_note = None
+                if by_id:
+                    by_id, id_note = _entry_for(tr_id, tr_id_notes, tr_id_proof, tr_id_alts, present)
+                    if not by_id and not by_ordinal:
+                        _bump(stats, "evidence_gone")  # rewound past what made it dead: live again
                 if by_ordinal or by_id:
                     text = _content_text(block.get("content", ""))
                     if _is_rescue_stub(text):
@@ -1724,8 +1782,8 @@ def apply_elision(
                             batch=batch,
                         )
                         note = tr_notes.get(tr_ordinal) if by_ordinal else None
-                        if note is None and tr_id:
-                            note = tr_id_notes.get(tr_id)
+                        if note is None and by_id:
+                            note = id_note
                         stub = stub_for(
                             text,
                             sha,
@@ -1753,15 +1811,17 @@ def apply_elision(
                 tu_by_ordinal = tu_ordinal in tu_set
                 tu_id = str(block.get("id") or "") if tu_ids else ""
                 tu_by_id = bool(tu_id) and tu_id in tu_ids
-                if tu_by_id and not tu_by_ordinal and (tu_id_proof.get(tu_id) or present_marker) not in present:
-                    tu_by_id = False  # rewound past what made it dead: live again
-                    _bump(stats, "evidence_gone")
+                tu_id_note = None
+                if tu_by_id:
+                    tu_by_id, tu_id_note = _entry_for(tu_id, tu_id_notes, tu_id_proof, tu_id_alts, present)
+                    if not tu_by_id and not tu_by_ordinal:
+                        _bump(stats, "evidence_gone")  # rewound past what made it dead: live again
                 if tu_by_ordinal or tu_by_id:
                     name = str(block.get("name") or "")
                     orig_input = block.get("input")
                     tu_note = tu_notes.get(tu_ordinal) if tu_by_ordinal else None
-                    if tu_note is None and tu_id:
-                        tu_note = tu_id_notes.get(tu_id)
+                    if tu_note is None and tu_by_id:
+                        tu_note = tu_id_note
                     force_stub = bool(tu_note and tu_note.startswith("resolved_failed:"))
                     if (
                         isinstance(orig_input, dict)
@@ -1975,15 +2035,22 @@ def _ttl_seconds(cache_control: Any) -> float | None:
 
 
 def _messages_ttl(messages: list[dict]) -> float | None:
-    """Longest cache time to live marked on any message block, else None."""
+    """Longest cache time to live marked on any message block, or on a block
+    inside a tool_result's content, else None."""
     ttl: float | None = None
     for msg in messages:
         content = msg.get("content") if isinstance(msg, dict) else None
         if not isinstance(content, list):
             continue
         for block in content:
-            if isinstance(block, dict) and "cache_control" in block:
-                t = _ttl_seconds(block.get("cache_control"))
+            if not isinstance(block, dict):
+                continue
+            marked = [block]
+            inner = block.get("content") if block.get("type") == "tool_result" else None
+            if isinstance(inner, list):
+                marked.extend(b for b in inner if isinstance(b, dict))
+            for b in marked:
+                t = _ttl_seconds(b.get("cache_control"))
                 if t is not None:
                     ttl = t if ttl is None else max(ttl, t)
     return ttl
@@ -1992,11 +2059,12 @@ def _messages_ttl(messages: list[dict]) -> float | None:
 def _message_mark(msg: Any) -> str:
     """A short fingerprint of one message, to tell whether a request still
     holds the message an earlier request ended with: its blocks' types, ids and
-    sizes, and the start of its text."""
+    sizes, and its text (a cache entry ending there survives no change to it).
+    Never sent anywhere; only compared."""
     content = msg.get("content") if isinstance(msg, dict) else None
     role = msg.get("role") if isinstance(msg, dict) else None
     if isinstance(content, str):
-        parts: list[Any] = [role, len(content), content[:64]]
+        parts: list[Any] = [role, content]
     elif isinstance(content, list):
         parts = [role]
         for b in content:
@@ -2006,11 +2074,10 @@ def _message_mark(msg: Any) -> str:
             text = b.get("text")
             parts.append((
                 b.get("type"), b.get("id") or b.get("tool_use_id") or "",
-                len(text) if isinstance(text, str) else _value_chars(b.get("content") or b.get("input")),
-                text[:64] if isinstance(text, str) else "",
+                text if isinstance(text, str) else _value_chars(b.get("content") or b.get("input")),
             ))
     else:
-        parts = [role, repr(content)[:64]]
+        parts = [role, type(content).__name__]
     return hashlib.sha256(repr(parts).encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
@@ -2025,7 +2092,12 @@ class _Layout:
     tu_at: dict[str, tuple[int, int]]  # tool_use id -> (message index, tokens saved by compaction)
 
 
-def _layout(messages: list[dict], frozen_tr: Any, frozen_tu: Any) -> _Layout:
+def _layout(
+    messages: list[dict], frozen_tr: Any, frozen_tu: Any, gone_tr: Any = (), gone_tu: Any = ()
+) -> _Layout:
+    """``frozen_tr`` / ``frozen_tu`` are the frozen ids; those in ``gone_tr`` /
+    ``gone_tu`` (see :func:`_gone_ids`) are sent verbatim, so they count at
+    full size and as candidates."""
     tokens: list[int] = []
     cumpos = [0]
     tr_at: dict[str, tuple[int, int]] = {}
@@ -2050,14 +2122,14 @@ def _layout(messages: list[dict], frozen_tr: Any, frozen_tu: Any) -> _Layout:
             k = _block_tokens(block)
             if btype == "tool_result":
                 tid = str(block.get("tool_use_id") or "")
-                if tid and tid in frozen_tr:
+                if tid and tid in frozen_tr and tid not in gone_tr:
                     k = min(k, _STUB_TOKENS)
                 elif tid:
                     tr_at[tid] = (i, k - _STUB_TOKENS)
             elif btype == "tool_use":
                 tid = str(block.get("id") or "")
                 payload = _edit_payload_bytes(block.get("name"), block.get("input")) // 4
-                if tid and tid in frozen_tu:
+                if tid and tid in frozen_tu and tid not in gone_tu:
                     k = max(k - payload, 0) + _EDIT_STUB_TOKENS if payload > _EDIT_STUB_TOKENS else k
                 elif tid:
                     # Compaction replaces the edit's payload fields, not the call.
@@ -2068,33 +2140,36 @@ def _layout(messages: list[dict], frozen_tr: Any, frozen_tu: Any) -> _Layout:
     return _Layout(tokens, cumpos, tr_at, tu_at)
 
 
-def _estimate_prompt_tokens(doc: dict, messages: list[dict]) -> int:
+def _estimate_prompt_tokens(
+    doc: dict,
+    messages: list[dict],
+    frozen_tr: Any = (),
+    frozen_tu: Any = (),
+    gone_tr: Any = (),
+    gone_tu: Any = (),
+) -> int:
     """A request's prompt tokens, estimated before any response reports them:
-    the messages as :func:`_layout` prices them (images and documents at what
-    they are billed, not their base64 length), the rest (system, tools) at
-    serialized characters / 4."""
+    the messages as :func:`_layout` prices them as sent (frozen blocks at stub
+    size; images and documents at what they are billed, not their base64
+    length), the rest (system, tools) at serialized characters / 4, leaving out
+    tools marked ``defer_loading`` (not in the prompt until a search finds them)."""
     rest = {k: v for k, v in doc.items() if k != "messages"}
-    return sum(_layout(messages, (), ()).tokens) + len(json.dumps(rest, ensure_ascii=False)) // 4
+    tools = rest.get("tools")
+    if isinstance(tools, list):
+        rest["tools"] = [t for t in tools if not (isinstance(t, dict) and t.get("defer_loading") is True)]
+    msg_tokens = sum(_layout(messages, frozen_tr, frozen_tu, gone_tr, gone_tu).tokens)
+    return msg_tokens + len(json.dumps(rest, ensure_ascii=False)) // 4
 
 
 def _request_ttl(doc: dict, messages_ttl: float | None) -> float | None:
     """The cache time to live of this conversation's message entries: the
-    longest marked on a message block, else the longest the request asks for
-    elsewhere (system, tools, or automatic caching's top-level
-    ``cache_control``), or None when it marks nothing for caching."""
+    longest marked on a message block, else that of automatic caching's
+    top-level ``cache_control`` (which caches up to the last message), or None
+    when no message is cached. A breakpoint on ``system`` or ``tools`` alone
+    caches only those, and every message token is billed at the input price."""
     if messages_ttl is not None:
         return messages_ttl
-    ttl: float | None = None
-    candidates: list[Any] = [doc.get("cache_control")]
-    for key in ("system", "tools"):
-        part = doc.get(key)
-        if isinstance(part, list):
-            candidates.extend(b.get("cache_control") for b in part if isinstance(b, dict))
-    for cc in candidates:
-        t = _ttl_seconds(cc)
-        if t is not None:
-            ttl = t if ttl is None else max(ttl, t)
-    return ttl
+    return _ttl_seconds(doc.get("cache_control"))
 
 
 def break_even_cut(
@@ -2170,6 +2245,20 @@ class _ConvTrack:
     #: This conversation's own fullness (percent of the working budget), as
     #: its latest response's usage reported it; see note_budget_pct.
     pct: float | None = None
+    #: The message count and last message's mark of the request ``pct`` was
+    #: measured on.
+    pct_at: tuple[int, str] | None = None
+
+    def pct_for(self, messages: list[dict]) -> float | None:
+        """``pct``, if ``messages`` still holds the request it was measured on
+        (an append-only extension of it); a rewound branch does not, nor a
+        retry that changed that request's last message."""
+        if self.pct is None or self.pct_at is None:
+            return None
+        n, mark = self.pct_at
+        if n <= 0 or len(messages) < n or _message_mark(messages[n - 1]) != mark:
+            return None
+        return self.pct
 
     def live(self, messages: list[dict], now: float, max_age: float | None) -> list[int]:
         """Ends this request still holds (the message before each is the one
@@ -2216,15 +2305,17 @@ class RescueState:
     fullness, old large blocks only at or above ``threshold_pct`` (never when it
     is 0), and the cut is chosen to pay most. Two cases skip the cost test: a
     cold cache (this conversation's last request started more than its cache
-    time to live ago, or its requests mark nothing for caching, so everything
-    is written or billed in full anyway) opens every candidate, and fullness
+    time to live ago, or its requests cache no message, so everything is
+    written or billed in full anyway) opens every candidate, and fullness
     at or above the ceiling opens the threshold plan.
 
     Fullness is per conversation: the fullness passed in, else the one its own
-    last response reported (:meth:`note_budget_pct`), else an estimate from
-    the request (``estimate_budget``). A block frozen because a later call made
-    it dead is stubbed only while that call is in the transcript, so a
-    conversation rewound past the call gets the block back verbatim."""
+    last response reported (:meth:`note_budget_pct`) if this request extends
+    the one it was measured on, else an estimate of the request as it will be
+    sent (``estimate_budget``). A block frozen because a later call made it
+    dead is stubbed only while that call is in the transcript, so a
+    conversation rewound past the call gets the block back verbatim, and the
+    block may be frozen again there under a later entry."""
 
     def __init__(
         self,
@@ -2274,6 +2365,10 @@ class RescueState:
         # EpochPlan.result_evidence); a block without one is always elided.
         self._result_evidence: dict[str, str] = {}
         self._tool_use_evidence: dict[str, str] = {}
+        # id -> later (note, evidence) entries, oldest first, each frozen on a
+        # branch where none of the id's earlier entries held (see _entry_for).
+        self._result_alts: dict[str, list[tuple[str | None, str | None]]] = {}
+        self._tool_use_alts: dict[str, list[tuple[str | None, str | None]]] = {}
         self._epochs = 0
         self._rewrite_legacy = False
         self._snapshot()
@@ -2317,7 +2412,9 @@ class RescueState:
         ``maybe_rescue`` request reported, on that request's conversation. The
         next request of the same conversation that comes without a fullness
         uses it, so one conversation's fullness never triggers another's
-        epoch (a subagent's, say, while the main session is nearly full)."""
+        epoch (a subagent's, say, while the main session is nearly full), as
+        long as it extends that request (a branch rewound to before it is
+        estimated afresh)."""
         if pct is None or isinstance(pct, bool) or not isinstance(pct, (int, float)):
             return
         if not math.isfinite(pct) or pct < 0:
@@ -2329,6 +2426,7 @@ class RescueState:
             track = self._convs.get(key)
             if track is not None:
                 track.pct = float(pct)
+                track.pct_at = getattr(self._tls, "at", None)
 
     def _degrade(self, reason: str, detail: str = "") -> None:
         reasons = self.degraded_reason.split(",") if self.degraded_reason else []
@@ -2404,6 +2502,23 @@ class RescueState:
                     raise ValueError(f"{key}[{k!r}] is not a string")
             return dict(raw)
 
+        def alternates(key: str) -> dict[str, list[tuple[str | None, str | None]]]:
+            raw = doc.get(key, {})
+            if not isinstance(raw, dict):
+                raise ValueError(f"{key} is not an object")
+            out: dict[str, list[tuple[str | None, str | None]]] = {}
+            for k, v in raw.items():
+                if not isinstance(v, list):
+                    raise ValueError(f"{key}[{k!r}] is not a list")
+                entries: list[tuple[str | None, str | None]] = []
+                for e in v:
+                    if not (isinstance(e, list) and len(e) == 2
+                            and all(x is None or isinstance(x, str) for x in e)):
+                        raise ValueError(f"{key}[{k!r}] holds an entry that is not [note, evidence]")
+                    entries.append((e[0], e[1]))
+                out[k] = entries
+            return out
+
         epochs = doc.get("epochs", 0)
         if type(epochs) is not int or epochs < 0:
             raise ValueError("epochs is not a non-negative integer")
@@ -2414,6 +2529,8 @@ class RescueState:
             "tool_use_notes": notes("tool_use_notes_by_id"),
             "result_evidence": notes("result_evidence_by_id"),
             "tool_use_evidence": notes("tool_use_evidence_by_id"),
+            "result_alts": alternates("result_alternates_by_id"),
+            "tool_use_alts": alternates("tool_use_alternates_by_id"),
             "epochs": epochs,
             "legacy": bool(doc.get("elide") or doc.get("elide_tool_use")),
             "legacy_keys": any(k in doc for k in ("elide", "elide_tool_use", "result_notes", "tool_use_notes")),
@@ -2430,6 +2547,8 @@ class RescueState:
         self._tool_use_notes = parsed["tool_use_notes"]
         self._result_evidence = parsed["result_evidence"]
         self._tool_use_evidence = parsed["tool_use_evidence"]
+        self._result_alts = parsed["result_alts"]
+        self._tool_use_alts = parsed["tool_use_alts"]
         self._epochs = parsed["epochs"]
         self._snapshot()
         self._rewrite_legacy = bool(parsed.get("legacy_keys"))
@@ -2501,6 +2620,14 @@ class RescueState:
                 payload["result_evidence_by_id"] = self._result_evidence
             if self._tool_use_evidence:
                 payload["tool_use_evidence_by_id"] = self._tool_use_evidence
+            if self._result_alts:
+                payload["result_alternates_by_id"] = {
+                    k: [list(e) for e in v] for k, v in self._result_alts.items()
+                }
+            if self._tool_use_alts:
+                payload["tool_use_alternates_by_id"] = {
+                    k: [list(e) for e in v] for k, v in self._tool_use_alts.items()
+                }
             # Previous generation first: a torn or lost rescue.json then costs at
             # most the newest epoch, never the frozen ordinals stubs depend on.
             try:
@@ -2539,31 +2666,50 @@ class RescueState:
 
     # ---------------------------------------------------------------- epochs
     def _new_ids(
-        self, plan: EpochPlan
+        self, plan: EpochPlan, gone_tr: Any = (), gone_tu: Any = ()
     ) -> tuple[dict[str, str | None], dict[str, str | None], dict[tuple[str, str], str]]:
         """The plan's blocks as ``{id: note}`` for tool_results and tool_uses,
         leaving out ids already frozen, empty ids and ids that appear more than
         once in the transcript (freezing one would elide every copy); third, the
-        evidence id of each that has one, keyed ``("r"|"u", id)``."""
+        evidence id of each that has one, keyed ``("r"|"u", id)``. A frozen id
+        in ``gone_tr`` / ``gone_tu`` (none of its entries holds in this
+        transcript: see :func:`_gone_ids`) counts as not frozen, up to
+        :data:`MAX_FROZEN_ALTERNATES` later entries."""
         evidence: dict[tuple[str, str], str] = {}
 
-        def pick(kind, ordinals, ids, notes, proofs, frozen):
+        def pick(kind, ordinals, ids, notes, proofs, frozen, gone, alts):
             dup = {i for i, c in Counter(ids).items() if c > 1}
             out: dict[str, str | None] = {}
             for o in ordinals:
                 tid = ids[o] if 0 <= o < len(ids) else ""
-                if tid and tid not in dup and tid not in frozen:
-                    out[tid] = notes.get(o)
-                    if proofs.get(o):
-                        evidence[(kind, tid)] = proofs[o]
+                if not tid or tid in dup:
+                    continue
+                if tid in frozen and not (
+                    tid in gone and len(alts.get(tid, ())) < MAX_FROZEN_ALTERNATES
+                ):
+                    continue
+                out[tid] = notes.get(o)
+                if proofs.get(o):
+                    evidence[(kind, tid)] = proofs[o]
             return out
 
         return (
             pick("r", plan.elide_tool_results, plan.tool_result_ids, plan.result_notes,
-                 plan.result_evidence, self._elide_ids),
+                 plan.result_evidence, self._elide_ids, gone_tr, self._result_alts),
             pick("u", plan.elide_tool_uses, plan.tool_use_ids, plan.tool_use_notes,
-                 plan.tool_use_evidence, self._elide_tool_use_ids),
+                 plan.tool_use_evidence, self._elide_tool_use_ids, gone_tu, self._tool_use_alts),
             evidence,
+        )
+
+    def _gone(self, messages: list[dict]) -> tuple[set[str], set[str]]:
+        """The frozen ids none of whose entries holds in ``messages`` (see
+        :func:`_gone_ids`), for tool_results and tool_uses. Caller holds _LOCK."""
+        if not self._result_evidence and not self._tool_use_evidence:
+            return set(), set()
+        present = _tool_use_ids_in(messages)
+        return (
+            _gone_ids(self._elide_ids, self._result_evidence, self._result_alts, present),
+            _gone_ids(self._elide_tool_use_ids, self._tool_use_evidence, self._tool_use_alts, present),
         )
 
     def _plan(self, messages: list[dict], *, dead_only: bool) -> EpochPlan:
@@ -2586,6 +2732,8 @@ class RescueState:
             dict(self._tool_use_notes),
             dict(self._result_evidence),
             dict(self._tool_use_evidence),
+            {k: tuple(v) for k, v in self._result_alts.items()},
+            {k: tuple(v) for k, v in self._tool_use_alts.items()},
         )
 
     def _freeze(
@@ -2595,24 +2743,31 @@ class RescueState:
         evidence: dict[tuple[str, str], str] | None = None,
     ) -> None:
         """Open one epoch. Notes and evidence are frozen ONLY for newly frozen
-        ids, so stubs already sent stay byte-identical across epochs."""
+        ids, so stubs already sent stay byte-identical across epochs. An id
+        frozen before (one :meth:`_new_ids` let through because none of its
+        entries holds in this transcript) gains a later entry instead, so the
+        stub a branch that still holds an earlier entry was sent stays
+        byte-identical too."""
         evidence = evidence or {}
         self._epochs += 1
-        for tid, note in sorted(new_tr.items()):
-            self._elide_ids[tid] = self._epochs
-            if note:
-                self._result_notes[tid] = note
-            if evidence.get(("r", tid)):
-                self._result_evidence[tid] = evidence[("r", tid)]
-        for tid, note in sorted(new_tu.items()):
-            self._elide_tool_use_ids[tid] = self._epochs
-            if note:
-                self._tool_use_notes[tid] = note
-            if evidence.get(("u", tid)):
-                self._tool_use_evidence[tid] = evidence[("u", tid)]
-        for frozen, notes, proofs in (
-            (self._elide_ids, self._result_notes, self._result_evidence),
-            (self._elide_tool_use_ids, self._tool_use_notes, self._tool_use_evidence),
+        for kind, new, frozen, notes, proofs, alts in (
+            ("r", new_tr, self._elide_ids, self._result_notes, self._result_evidence, self._result_alts),
+            ("u", new_tu, self._elide_tool_use_ids, self._tool_use_notes, self._tool_use_evidence,
+             self._tool_use_alts),
+        ):
+            for tid, note in sorted(new.items()):
+                proof = evidence.get((kind, tid))
+                if tid in frozen:
+                    alts.setdefault(tid, []).append((note or None, proof or None))
+                else:
+                    if note:
+                        notes[tid] = note
+                    if proof:
+                        proofs[tid] = proof
+                frozen[tid] = self._epochs  # pruning keeps the newest epochs' ids
+        for frozen, notes, proofs, alts in (
+            (self._elide_ids, self._result_notes, self._result_evidence, self._result_alts),
+            (self._elide_tool_use_ids, self._tool_use_notes, self._tool_use_evidence, self._tool_use_alts),
         ):
             if len(frozen) > MAX_FROZEN_IDS:
                 keep = sorted(frozen, key=lambda k: (-frozen[k], k))[:MAX_FROZEN_IDS]
@@ -2621,6 +2776,7 @@ class RescueState:
                     del frozen[tid]
                     notes.pop(tid, None)
                     proofs.pop(tid, None)
+                    alts.pop(tid, None)
                 # A pruned id still in a live transcript goes back to verbatim:
                 # one cache rebuild for that conversation, so say it once.
                 self._degrade(
@@ -2687,6 +2843,7 @@ class RescueState:
         track: _ConvTrack,
         now: float,
         ttl: float | None,
+        gone: tuple[set[str], set[str]] = (set(), set()),
     ) -> tuple[
         dict[str, str | None], dict[str, str | None], dict[tuple[str, str], str],
         str | None, int | None, int | None,
@@ -2694,12 +2851,13 @@ class RescueState:
         """Decide this request's epoch in break-even mode. Returns the ids to
         freeze, their evidence (see _new_ids), the trigger, the first message the
         epoch changes, and the end whose cache entry the request reads (None
-        when it reads none)."""
+        when it reads none). ``gone``: see :meth:`_gone`."""
         n = len(messages)
         if ttl is None:
-            # The request marks nothing for caching, so the API caches nothing:
-            # every token is billed at the input price on every request, and
-            # eliding rebuilds nothing. Treated as a cold cache.
+            # The request caches no message (nothing is marked, or only system
+            # or tools are): every message token is billed at the input price
+            # on every request, and eliding rebuilds nothing. Treated as a
+            # cold cache.
             alive = sure = []
         elif not track.ends:
             # A conversation this process has not seen: assume the previous
@@ -2720,10 +2878,12 @@ class RescueState:
         old_ok = t > 0 and known and window_pct >= t  # type: ignore[operator]
         must = t > 0 and known and window_pct >= self.ceiling_pct  # type: ignore[operator]
         # The full plan already holds every dead block (those rules ignore keep_recent).
-        cand_tr, cand_tu, cand_ev = self._new_ids(self._plan(messages, dead_only=not (old_ok or must)))
+        cand_tr, cand_tu, cand_ev = self._new_ids(
+            self._plan(messages, dead_only=not (old_ok or must)), *gone
+        )
         if not cand_tr and not cand_tu:
             return none
-        lay = _layout(messages, self._elide_ids, self._elide_tool_use_ids)
+        lay = _layout(messages, self._elide_ids, self._elide_tool_use_ids, *gone)
         where = {("r", tid): lay.tr_at[tid] for tid in cand_tr if tid in lay.tr_at}
         where.update({("u", tid): lay.tu_at[tid] for tid in cand_tu if tid in lay.tu_at})
         if not where:
@@ -2776,6 +2936,7 @@ class RescueState:
         self._tls.stats = stats
         self._tls.epoch = None
         self._tls.key = None
+        self._tls.at = None
         if self.observe_only:
             return body, 0
         try:
@@ -2790,23 +2951,28 @@ class RescueState:
                 while len(self._convs) > _MAX_TRACKED_CONVERSATIONS:
                     self._convs.popitem(last=False)
                 self._tls.key = key
+                self._tls.at = (len(messages), _message_mark(messages[-1]) if messages else "")
+                gone = self._gone(messages)
                 if window_pct is None:
                     # This conversation's own last fullness (note_budget_pct),
-                    # else an estimate from the body itself: never another
-                    # conversation's.
-                    window_pct = track.pct
+                    # if this request extends the one it was measured on, else
+                    # an estimate from the body as it will be sent: never
+                    # another conversation's.
+                    window_pct = track.pct_for(messages)
                 if window_pct is None and self._estimate_budget is not None:
                     try:
                         budget = self._estimate_budget(str(doc.get("model") or ""))
                         if budget and budget > 0:
-                            window_pct = 100.0 * _estimate_prompt_tokens(doc, messages) / budget
+                            window_pct = 100.0 * _estimate_prompt_tokens(
+                                doc, messages, self._elide_ids, self._elide_tool_use_ids, *gone
+                            ) / budget
                     except Exception:  # fail-open: an estimate must never stop the request
                         window_pct = None
                 if self.break_even:
                     now = self._clock()
                     ttl = _request_ttl(doc, _messages_ttl(messages))
                     new_tr, new_tu, new_ev, trigger, cut, read = self._break_even_epoch(
-                        doc, messages, window_pct, track, now, ttl
+                        doc, messages, window_pct, track, now, ttl, gone
                     )
                     if new_tr or new_tu:
                         self._freeze(new_tr, new_tu, new_ev)
@@ -2815,12 +2981,12 @@ class RescueState:
                         cut = None
                     track.record(messages, now, read, cut)
                 elif window_pct is not None and window_pct >= self.threshold_pct:
-                    new_tr, new_tu, new_ev = self._new_ids(self._plan(messages, dead_only=False))
+                    new_tr, new_tu, new_ev = self._new_ids(self._plan(messages, dead_only=False), *gone)
                     if new_tr or new_tu:
                         self._freeze(new_tr, new_tu, new_ev)
                         self._tls.epoch = "threshold"
                 (elide_ids, elide_tool_use_ids, result_notes, tool_use_notes,
-                 result_evidence, tool_use_evidence) = self._frozen_view
+                 result_evidence, tool_use_evidence, result_alts, tool_use_alts) = self._frozen_view
             if not elide_ids and not elide_tool_use_ids:
                 return body, 0
             active_store = self.store
@@ -2846,6 +3012,8 @@ class RescueState:
                     tool_use_notes_by_id=tool_use_notes,
                     result_evidence_by_id=result_evidence,
                     tool_use_evidence_by_id=tool_use_evidence,
+                    result_alternates_by_id=result_alts,
+                    tool_use_alternates_by_id=tool_use_alts,
                     stats=stats,
                 )
             except OSError as exc:

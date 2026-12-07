@@ -49,6 +49,14 @@ def _recover_stale_sessions() -> None:
                 print(line, file=sys.stderr)
 
 
+def _is_number(token: str) -> bool:
+    try:
+        float(token)
+    except ValueError:
+        return False
+    return True
+
+
 def cmd_wrap(ns) -> int:
     """`ctx wrap <host>` — hook the harness into a coding agent. Resolves its
     own workspace, because `--print-config` must work outside one."""
@@ -143,9 +151,12 @@ def cmd_wrap(ns) -> int:
         tail = agent_args.index("--") if "--" in agent_args else len(agent_args)
         i = agent_args.index("--rescue-pct")
         if i < tail:
-            # The value must sit before `--` and must not be another flag;
-            # otherwise only the flag goes, and the percentage degrades to 0.
-            has_value = i + 1 < tail and not agent_args[i + 1].startswith("--")
+            # The value must sit before `--` and must not be another flag (a
+            # token starting with "-" counts as one unless it is a number, so
+            # claude's `-p` is never taken for the percentage); otherwise only
+            # the flag goes, and the percentage degrades to 0.
+            nxt = agent_args[i + 1] if i + 1 < tail else None
+            has_value = nxt is not None and not (nxt.startswith("-") and not _is_number(nxt))
             if has_value:
                 try:
                     rescue_pct = float(agent_args[i + 1])

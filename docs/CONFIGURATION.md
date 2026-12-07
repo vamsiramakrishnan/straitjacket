@@ -611,8 +611,12 @@ Tier-1 rescue is off unless you opt in on the Claude proxy (`ctx wrap claude
 epoch whenever the conversation's working budget is at least T% full and there is
 an old large result or a dead block not yet elided. Fullness is per conversation:
 the prompt size the conversation's own last response reported (before its first
-response, the request body's bytes / 4), so a subagent is never rescued because the
-main session is full. `--rescue-break-even` (alone, or with `--rescue-pct`) opens
+response, or on a rewound branch, an estimate of the request as it will be sent:
+frozen blocks at stub size, images and documents as billed), so a subagent is never
+rescued because the main session is full. Keep T at
+70 or above: in the [break-even receipt](../evals/release-delta-break-even-2026-12-07.md)
+a T of 25 or 50 opened an epoch on most requests, and each rewrote the cache, at
+two to three times the cost of no rescue at all. `--rescue-break-even` (alone, or with `--rescue-pct`) opens
 one only when it pays for the cache it rebuilds: dead content (superseded Reads and
 edit payloads, resolved failed edits) is elided at any fullness, old large results
 only from T% on, and from `max(T, min(T + 15, 90))`% the threshold plan opens

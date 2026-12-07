@@ -718,7 +718,8 @@ def test_the_messages_own_ttl_decides_when_the_conversation_goes_cold():
     msgs = json.loads(_body([{"role": "user", "content": "t"}], ttl="5m"))["messages"]
     doc = {"system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}
     assert _request_ttl(doc, _messages_ttl(msgs)) == 300.0
-    assert _request_ttl(doc, _messages_ttl([{"role": "user", "content": "t"}])) == 3600.0
+    # a breakpoint on system alone caches no message: billed in full, as uncached
+    assert _request_ttl(doc, _messages_ttl([{"role": "user", "content": "t"}])) is None
     assert _request_ttl({}, None) is None
     assert _request_ttl({"cache_control": {"type": "ephemeral"}}, None) == 300.0
 
@@ -1219,3 +1220,210 @@ def test_mixed_cache_lifetimes_take_the_longest():
     ]
     assert _messages_ttl(msgs) == 3600.0
     assert _messages_ttl(list(reversed(msgs))) == 3600.0
+
+
+# ------------------------------------------- second review: rewinds, estimates, cache markers
+def _sys_only_body(messages: list[dict]) -> bytes:
+    """A client whose only breakpoint is on its system prompt."""
+    return json.dumps({
+        "model": MODEL,
+        "system": [{"type": "text", "text": "you are helpful", "cache_control": {"type": "ephemeral"}}],
+        "messages": messages,
+    }).encode()
+
+
+def test_a_redo_after_a_rewind_freezes_the_block_again_under_a_later_entry(tmp_path):
+    """Rewind past the edit that killed a Read, then redo the edit: the Read is
+    dead again and goes again. The first entry is kept, so the branch that
+    still holds the first edit keeps its stub byte for byte."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs, msgs = _superseded_read_session(tmp_path, clock)
+    original = msgs + _bash_turn("b9")
+    clock.t += 5
+    before, _ = rs.maybe_rescue(_body(original), 10.0)
+    redo = _rewound(msgs) + _edit_turn("e1b", "src/app.py")
+    clock.t += 5
+    out, _ = rs.maybe_rescue(_body(redo), 10.0)
+    assert _stubbed(out) == {"r1"} and rs.last_epoch is not None
+    note = rs._result_notes["r1"]
+    assert rs._result_evidence == {"r1": "e1"}
+    assert rs._result_alts == {"r1": [(note, "e1b")]}
+    clock.t += 5
+    after, _ = rs.maybe_rescue(_body(original), 10.0)
+    assert after == before
+    # a branch holding neither edit gets the Read verbatim
+    clock.t += 5
+    neither, _ = rs.maybe_rescue(_body(_rewound(msgs)), 10.0)
+    assert "r1" not in _stubbed(neither)
+    rs.close()
+    saved = json.loads((tmp_path / "rescue.json").read_text())
+    assert saved["result_alternates_by_id"] == {"r1": [[note, "e1b"]]}
+    again = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    assert again._result_alts == {"r1": [(note, "e1b")]}
+    assert again.maybe_rescue(_body(redo), 10.0)[0] == out
+    assert again.maybe_rescue(_body(original), 10.0)[0] == before
+
+
+def _old_read_rewound(tmp_path):
+    """Threshold mode: a large Read, superseded and old, frozen with its
+    edit as evidence; then a rewind to just after the Read and more work."""
+    from ctx.rescue import RescueState
+
+    rs = RescueState(tmp_path, 70.0)
+    msgs = [{"role": "user", "content": "fix app.py"}]
+    msgs += _read_turn("r1", "src/app.py", size=20000) + _edit_turn("e1", "src/app.py")
+    for i in range(8):
+        msgs += _bash_turn(f"b{i}")
+    out, _ = rs.maybe_rescue(_body(msgs, ttl=None), 80.0)
+    assert "r1" in _stubbed(out) and rs._result_evidence["r1"] == "e1"
+    rew = msgs[:3] + [{"role": "assistant", "content": "ok"},
+                      {"role": "user", "content": "leave app.py alone; do other things"}]
+    for i in range(10):
+        rew += _bash_turn(f"c{i}")
+    return rs, rew
+
+
+def test_the_threshold_trigger_reclaims_a_block_a_rewind_brought_back(tmp_path):
+    rs, rew = _old_read_rewound(tmp_path)
+    out, _ = rs.maybe_rescue(_body(rew, ttl=None), 95.0)
+    assert rs.last_epoch == "threshold" and "r1" in _stubbed(out)
+    r1 = next(b for m in json.loads(out)["messages"] if isinstance(m["content"], list)
+              for b in m["content"] if b.get("tool_use_id") == "r1")
+    assert "superseded" not in r1["content"]  # old and large: no edit to name
+    assert rs._result_alts == {"r1": [(None, None)]}
+
+
+def test_a_frozen_id_gains_only_a_bounded_number_of_later_entries(tmp_path, monkeypatch):
+    import ctx.rescue as rescue_mod
+
+    monkeypatch.setattr(rescue_mod, "MAX_FROZEN_ALTERNATES", 0)
+    rs, rew = _old_read_rewound(tmp_path)
+    out, _ = rs.maybe_rescue(_body(rew, ttl=None), 95.0)
+    assert "r1" not in _stubbed(out) and rs._result_alts == {}
+
+
+def test_apply_elision_gives_an_ids_note_only_to_a_block_it_selected_by_id(tmp_path):
+    """Selected by ordinal on a branch without the id's evidence: elided, but
+    never under a note naming an edit the branch does not hold."""
+    from ctx.rescue import apply_elision
+
+    msgs = [{"role": "user", "content": "go"}] + _read_turn("r1", "app.py")
+    out, n = apply_elision(
+        msgs, {0}, tmp_path, elide_ids={"r1"},
+        result_notes_by_id={"r1": "superseded_edit:app.py"}, result_evidence_by_id={"r1": "e1"},
+    )
+    assert n == 1 and "superseded" not in json.dumps(out)
+
+
+@pytest.mark.parametrize("bad", [
+    {"r1": "x"}, {"r1": [["n"]]}, {"r1": [[1, None]]}, ["r1"],
+])
+def test_malformed_later_entries_quarantine_the_state_file(bad):
+    from ctx.rescue import RescueState
+
+    with pytest.raises(ValueError):
+        RescueState._parse_text(json.dumps({"epochs": 1, "elide_ids": {"r1": 1},
+                                            "result_alternates_by_id": bad}))
+
+
+@pytest.mark.parametrize("break_even", [False, True])
+@pytest.mark.parametrize("how", ["restart", "model_switch"])
+def test_the_estimate_counts_frozen_blocks_at_their_stub_size(tmp_path, break_even, how):
+    """A resumed session after a proxy restart, or the same transcript under
+    another model: the request goes out with every frozen block stubbed, so
+    the estimate must not count them at full size and open an epoch the
+    conversation's real fullness is far below."""
+    from ctx.rescue import RescueState, _estimate_prompt_tokens
+
+    budget = 200_000
+
+    def body(msgs, model=MODEL):
+        return json.loads(_body(msgs, model=model)) | {}
+
+    kw = {"break_even": True, "clock": _Clock()} if break_even else {}
+    msgs = [{"role": "user", "content": "task"}]
+    for i in range(30):
+        msgs += _bash_turn(f"a{i}", 16_000)
+    rs = RescueState(tmp_path, 60.0, estimate_budget=lambda m: budget, **kw)
+    out, n = rs.maybe_rescue(_body(msgs), 62.0)
+    assert n > 20
+    sent = 100 * len(out) / 4 / budget
+    assert sent < 40
+    if how == "restart":
+        rs.close()
+        rs = RescueState(tmp_path, 60.0, estimate_budget=lambda m: budget, **kw)
+        model = MODEL
+    else:
+        model = "claude-opus-5-5"
+    frozen = set(rs._elide_ids)
+    doc = body(msgs, model)
+    est = 100 * _estimate_prompt_tokens(doc, doc["messages"], rs._elide_ids, ()) / budget
+    assert est < 45  # about what is sent, not the 120% of the raw transcript
+    rs.maybe_rescue(_body(msgs, model=model), None)
+    assert rs.last_epoch is None and set(rs._elide_ids) == frozen
+
+
+def test_the_estimate_leaves_out_tools_the_api_defers(tmp_path):
+    from ctx.rescue import _estimate_prompt_tokens
+
+    msgs = [{"role": "user", "content": "hi"}]
+    tool = {"name": "search_everything", "description": "d" * 80_000, "input_schema": {"type": "object"}}
+    eager = {"model": MODEL, "tools": [tool], "messages": msgs}
+    deferred = {"model": MODEL, "tools": [tool | {"defer_loading": True}], "messages": msgs}
+    assert _estimate_prompt_tokens(eager, msgs) > 20_000
+    assert _estimate_prompt_tokens(deferred, msgs) < 100
+
+
+def test_a_rewound_branch_is_not_handed_the_fullness_measured_before_it(tmp_path):
+    """The conversation key survives a rewind (same model, same first message),
+    but the fullness the pre-rewind branch's last response reported does not
+    describe the shorter branch: it is estimated afresh."""
+    from ctx.rescue import RescueState
+
+    msgs = [{"role": "user", "content": "task"}]
+    for i in range(40):
+        msgs += _bash_turn(f"a{i}", 6000)
+    rs = RescueState(tmp_path, 70.0, estimate_budget=lambda m: 200_000)
+    rs.maybe_rescue(_body(msgs), 50.0)
+    rs.note_budget_pct(95.0)
+    branch = msgs[:21] + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "instead, do this"}]
+    out, n = rs.maybe_rescue(_body(branch), None)
+    assert n == 0 and rs.last_epoch is None
+    # the branch that grew from the measured request still uses it
+    rs.maybe_rescue(_body(msgs), 50.0)
+    rs.note_budget_pct(95.0)
+    _, n = rs.maybe_rescue(_body(msgs + _bash_turn("next", 6000)), None)
+    assert n > 0 and rs.last_epoch == "threshold"
+
+
+def test_a_breakpoint_on_the_system_prompt_alone_caches_no_message(tmp_path):
+    """Only the system prompt is cached, so every message token is billed at
+    the input price on every request: eliding rebuilds nothing, and a deep
+    dead Read goes as soon as it is dead, as for a client that caches nothing."""
+    from ctx.rescue import RescueState, _messages_ttl, _request_ttl
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    msgs: list[dict] = []
+    for step in _deep_read_session():
+        msgs = msgs + step
+        clock.t += 5
+        rs.maybe_rescue(_sys_only_body(msgs), None)
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    clock.t += 5
+    doc = json.loads(_sys_only_body(msgs))
+    assert _request_ttl(doc, _messages_ttl(msgs)) is None
+    out, _ = rs.maybe_rescue(_sys_only_body(msgs), None)
+    assert rs.last_epoch == "cold" and _stubbed(out) == {"r1"}
+
+
+def test_a_breakpoint_inside_a_tool_results_content_counts_as_message_caching():
+    from ctx.rescue import _messages_ttl
+
+    nested = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [
+        {"type": "text", "text": "out", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}]}
+    assert _messages_ttl([{"role": "user", "content": "go"}, nested]) == 3600.0
+    plain = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "out"}]}
+    assert _messages_ttl([plain]) is None

@@ -718,9 +718,11 @@ def _make_server(
             # The repository whose price override break-even reads; None
             # leaves RescueState to infer it from the `ctx wrap` state layout.
             workspace_root=workspace_root,
-            # Until a response reports usage, fullness is estimated from the
-            # body (bytes / 4) against the model's working budget, assuming no
-            # 1M beta header (the smaller window, so the higher percentage).
+            # Until a conversation's first response reports usage, its
+            # fullness is estimated from the body (rescue's priced estimate:
+            # messages as laid out, images and documents as billed) against
+            # the model's working budget, assuming no 1M beta header (the
+            # smaller window, so the higher percentage).
             estimate_budget=lambda model: working_budget_tokens(_context_window(model, False)[0]),
         )
         if server.ctx_rescue.observe_only:
