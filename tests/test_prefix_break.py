@@ -54,7 +54,7 @@ def _session(state_dir):
         out, _n = rs.maybe_rescue(body, _pct(turn))
         inputs.append(body)
         outputs.append(out)
-        snaps.append((set(rs._elide), set(rs._elide_tool_use),
+        snaps.append((set(rs._elide_ids), set(rs._elide_tool_use_ids),
                       dict(rs._result_notes), dict(rs._tool_use_notes)))
     return inputs, outputs, snaps
 
@@ -114,10 +114,10 @@ def test_elide_sets_only_grow_and_frozen_notes_never_change(run):
     _state, _inputs, _outputs, snaps = run
     for (e0, u0, rn0, un0), (e1, u1, rn1, un1) in zip(snaps, snaps[1:]):
         assert e0 <= e1 and u0 <= u1
-        for ordinal, note in rn0.items():
-            assert rn1[ordinal] == note
-        for ordinal, note in un0.items():
-            assert un1[ordinal] == note
+        for tid, note in rn0.items():
+            assert rn1[tid] == note
+        for tid, note in un0.items():
+            assert un1[tid] == note
     assert snaps[-1][0], "the second epoch must have frozen something"
     assert len(snaps[SECOND_CROSSING - 1][0]) > len(snaps[FIRST_CROSSING - 1][0])
 

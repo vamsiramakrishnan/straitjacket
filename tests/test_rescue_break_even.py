@@ -1,0 +1,1221 @@
+"""Rescue epochs frozen by block id, and the opt-in break-even trigger.
+
+Covers:
+- Id freezing: a frozen set elides only the blocks it was planned on, so a
+  later session or a subagent in the same workspace never gets another
+  conversation's stubs; duplicate ids are never frozen; the frozen sets are
+  capped by dropping the oldest epochs; apply_elision selects by id.
+- break_even_cut, the pure cost test: a change within the cache's 20-position
+  lookback pays, one beyond it rewrites the whole conversation.
+- RescueState(break_even=True): a shallow superseded Read is elided as soon
+  as it is dead; a deep one is not while the cache is warm, and is once the
+  cache's time to live (5 minutes or 1 hour) has passed; fullness at the
+  ceiling opens the threshold plan whatever it costs.
+- The prefix property under break-even epochs, last_epoch and the wire's
+  rescue_epoch field, and the CLI wiring of --rescue-break-even.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+MODEL = "claude-sonnet-5-5"
+
+
+def _tu(tid: str, name: str, inp: dict) -> dict:
+    return {"role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": name, "input": inp}]}
+
+
+def _tr(tid: str, text: str, *, is_error: bool = False) -> dict:
+    block: dict = {"type": "tool_result", "tool_use_id": tid, "content": text}
+    if is_error:
+        block["is_error"] = True
+    return {"role": "user", "content": [block]}
+
+
+def _bash_turn(tid: str, size: int = 300) -> list[dict]:
+    return [_tu(tid, "Bash", {"command": f"echo {tid}"}), _tr(tid, f"out {tid} " + "o" * size)]
+
+
+def _read_turn(tid: str, path: str, size: int = 4000) -> list[dict]:
+    return [_tu(tid, "Read", {"file_path": path}), _tr(tid, f"# {path}\n" + "line = 1\n" * (size // 9))]
+
+
+def _edit_turn(tid: str, path: str) -> list[dict]:
+    return [
+        _tu(tid, "Edit", {"file_path": path, "old_string": "line = 1", "new_string": "line = 2"}),
+        _tr(tid, f"Edited {path}"),
+    ]
+
+
+def _body(messages: list[dict], *, ttl: str | None = "5m", model: str = MODEL) -> bytes:
+    """A request as Claude Code sends it: a cache breakpoint on the last block."""
+    msgs = json.loads(json.dumps(messages))
+    if ttl is not None:
+        cc: dict = {"type": "ephemeral"}
+        if ttl == "1h":
+            cc["ttl"] = "1h"
+        last = msgs[-1]
+        if isinstance(last.get("content"), str):
+            last["content"] = [{"type": "text", "text": last["content"]}]
+        last["content"][-1]["cache_control"] = cc
+    return json.dumps({"model": model, "messages": msgs}).encode()
+
+
+def _stubbed(out: bytes) -> set[str]:
+    """Ids of the blocks a rescued body carries as stubs."""
+    ids = set()
+    for m in json.loads(out)["messages"]:
+        for b in m["content"] if isinstance(m.get("content"), list) else []:
+            if b.get("type") == "tool_result" and "ctx rescue" in str(b.get("content")):
+                ids.add(b["tool_use_id"])
+            elif b.get("type") == "tool_use" and "ctx rescue" in json.dumps(b.get("input")):
+                ids.add(b["id"])
+    return ids
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _replay(rs, steps, *, pct=10.0, ttl="5m", clock=None, gap=5.0):
+    """Send each prefix of the transcript once, as a growing session does.
+    ``steps`` is a list of message lists; request k holds steps[0..k]."""
+    msgs: list[dict] = []
+    out = None
+    for step in steps:
+        msgs = msgs + step
+        if clock is not None:
+            clock.t += gap
+        out, _ = rs.maybe_rescue(_body(msgs, ttl=ttl), pct)
+    return msgs, out
+
+
+# ------------------------------------------------------------------ id freezing
+def test_a_later_session_never_gets_an_earlier_sessions_stubs(tmp_path):
+    """Frozen ordinals made session B's first results stubs because session A
+    froze the same positions; ids are unique to a conversation."""
+    from ctx.rescue import RescueState
+
+    def session(tag: str, n: int) -> list[dict]:
+        msgs = [{"role": "user", "content": f"task {tag}"}]
+        for i in range(n):
+            msgs += [_tu(f"{tag}{i}", "Bash", {"command": "x"}), _tr(f"{tag}{i}", tag * 4000)]
+        return msgs
+
+    state = tmp_path / "proxy"
+    rs = RescueState(state, 70.0)
+    _, n = rs.maybe_rescue(json.dumps({"messages": session("a", 10)}).encode(), 80.0)
+    assert n == 4  # ten results, the six most recent kept
+    rs.close()
+
+    rs2 = RescueState(state, 70.0)  # a new session in the same workspace
+    body = json.dumps({"messages": session("b", 10)}).encode()
+    out, n2 = rs2.maybe_rescue(body, None)
+    assert n2 == 0 and out == body
+    out, n2 = rs2.maybe_rescue(body, 10.0)
+    assert n2 == 0 and out == body
+
+
+def test_a_subagents_requests_between_the_main_sessions_pass_through_untouched(tmp_path):
+    from ctx.rescue import RescueState
+
+    main = [{"role": "user", "content": "main task"}]
+    for i in range(10):
+        main += _bash_turn(f"m{i}", 3000)
+    sub = [{"role": "user", "content": "subagent: find the config"}]
+    for i in range(3):
+        sub += _bash_turn(f"s{i}", 3000)
+
+    rs = RescueState(tmp_path, 70.0)
+    first, n = rs.maybe_rescue(json.dumps({"messages": main}).encode(), 80.0)
+    assert n == 4
+    sub_body = json.dumps({"messages": sub}).encode()
+    out, n_sub = rs.maybe_rescue(sub_body, 10.0)
+    assert n_sub == 0 and out == sub_body  # the main session's ids are not in it
+    again, n_again = rs.maybe_rescue(json.dumps({"messages": main}).encode(), 10.0)
+    assert n_again == 4 and again == first  # and its stubs are unchanged
+
+
+def test_an_id_that_appears_twice_is_never_frozen(tmp_path):
+    """Freezing a repeated id would elide every block that carries it."""
+    from ctx.rescue import RescueState
+
+    msgs = [{"role": "user", "content": "task"}]
+    msgs += _bash_turn("dup", 3000) + _bash_turn("dup", 3000) + _bash_turn("solo", 3000)
+    for i in range(7):
+        msgs += _bash_turn(f"r{i}", 50)
+    rs = RescueState(tmp_path, 70.0)
+    out, n = rs.maybe_rescue(json.dumps({"messages": msgs}).encode(), 80.0)
+    assert set(rs._elide_ids) == {"solo"}
+    assert _stubbed(out) == {"solo"} and n == 1
+
+
+def test_frozen_ids_are_capped_by_dropping_the_oldest_epochs(tmp_path, monkeypatch):
+    from ctx import rescue
+    from ctx.rescue import RescueState
+
+    monkeypatch.setattr(rescue, "MAX_FROZEN_IDS", 3)
+    rs = RescueState(tmp_path, 70.0)
+    rs._freeze({"a0": "n-a0", "a1": None}, {})
+    rs._freeze({"b0": "n-b0"}, {"tb0": "note"})
+    rs._freeze({"c0": None, "c1": "n-c1"}, {})
+    assert rs._elide_ids == {"b0": 2, "c0": 3, "c1": 3}
+    assert "a0" not in rs._result_notes and rs._result_notes["b0"] == "n-b0"
+    assert rs._elide_tool_use_ids == {"tb0": 2}
+    saved = json.loads((tmp_path / "rescue.json").read_text())
+    assert saved["elide_ids"] == {"b0": 2, "c0": 3, "c1": 3} and saved["epochs"] == 3
+    rs.close()
+    again = RescueState(tmp_path, 70.0)
+    assert again._elide_ids == rs._elide_ids and again._result_notes == rs._result_notes
+
+
+def test_apply_elision_selects_blocks_by_id_whatever_their_position(tmp_path):
+    from ctx.rescue import apply_elision
+
+    msgs = [
+        _tr("x", "first " + "x" * 2000),
+        _tu("e1", "Write", {"file_path": "a.py", "content": "w" * 3000}),
+        _tr("y", "second " + "y" * 2000),
+    ]
+    out, n = apply_elision(
+        msgs, set(), tmp_path,
+        elide_ids={"y"}, elide_tool_use_ids={"e1"},
+        result_notes_by_id={"y": "superseded_edit:a.py"},
+    )
+    assert n == 2
+    assert out[0] == msgs[0]  # not selected
+    assert "superseded by later edit to a.py" in out[2]["content"][0]["content"]
+    assert "w" * 100 not in json.dumps(out[1])
+    # An ordinal note given for the same block wins over the id note.
+    out2, _ = apply_elision(
+        msgs, {1}, tmp_path, elide_ids={"y"},
+        result_notes={1: "resolved_failed:Edit:a.py"},
+        result_notes_by_id={"y": "superseded_edit:a.py"},
+    )
+    assert "resolved failed Edit to a.py" in out2[2]["content"][0]["content"]
+    assert "superseded" not in out2[2]["content"][0]["content"]
+
+
+# --------------------------------------------------------- the pure cost test
+def test_break_even_cut_shallow_change_pays_deep_change_does_not():
+    from ctx.rescue import break_even_cut
+
+    # 30 one-position messages of 100 tokens; message 27 holds 900 removable.
+    tokens = [100] * 30
+    tokens[27] = 1000
+    cumpos = list(range(31))
+    ends = [28]  # the previous request ended after message 27
+    shallow = break_even_cut(tokens, cumpos, ends + [26], {27: 900}, ratio=25.0, horizon=10)
+    assert shallow is not None and shallow[1] == 27
+    # Same savings at message 2: no cached end at or before it lies within 20
+    # positions of the request's end, so the whole conversation is rewritten.
+    tokens2 = [100] * 30
+    tokens2[2] = 1000
+    assert break_even_cut(tokens2, cumpos, [28, 1], {2: 900}, ratio=25.0, horizon=10) is None
+    # ... unless it is large enough to pay for that within the horizon.
+    tokens3 = [100] * 30
+    tokens3[2] = 80_000
+    deep = break_even_cut(tokens3, cumpos, [28], {2: 79_000}, ratio=25.0, horizon=10)
+    assert deep is not None and deep[1] == 2
+
+
+def test_break_even_cut_is_free_when_nothing_is_cached_and_never_pays_for_nothing():
+    from ctx.rescue import break_even_cut
+
+    tokens = [100] * 40
+    cumpos = list(range(41))
+    # The only end is out of reach: every token is written with or without the epoch.
+    got = break_even_cut(tokens, cumpos, [5], {10: 50}, ratio=50.0, horizon=1)
+    assert got is not None and got[1] == 10
+    assert break_even_cut(tokens, cumpos, [38], {}, ratio=25.0, horizon=50) is None
+    assert break_even_cut(tokens, cumpos, [38], {37: 0}, ratio=25.0, horizon=50) is None
+
+
+def test_break_even_cut_picks_the_cut_that_pays_most():
+    from ctx.rescue import break_even_cut
+
+    tokens = [100] * 30
+    tokens[3] = 600
+    tokens[26] = 2000
+    cumpos = list(range(31))
+    # Taking message 3 too would rewrite 23 messages for 500 more tokens a request.
+    got = break_even_cut(tokens, cumpos, [28, 25], {3: 500, 26: 1900}, ratio=25.0, horizon=20)
+    assert got is not None and got[1] == 26
+    # With a long enough horizon the deeper cut pays more.
+    got = break_even_cut(tokens, cumpos, [28, 25], {3: 500, 26: 1900}, ratio=25.0, horizon=5000)
+    assert got is not None and got[1] == 3
+
+
+# ------------------------------------------------------ the break-even trigger
+def test_a_superseded_read_is_elided_as_soon_as_it_is_dead(tmp_path):
+    from ctx.rescue import RescueState
+
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=_Clock())
+    steps = [[{"role": "user", "content": "fix app.py"}]]
+    steps += [_bash_turn(f"b{i}") for i in range(4)]
+    steps += [_read_turn("r1", "src/app.py")]
+    msgs, out = _replay(rs, steps)
+    assert rs.last_epoch is None and _stubbed(out) == set()  # alive: nothing elided
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert rs.last_epoch == "break_even"
+    assert n == 1 and _stubbed(out) == {"r1"}
+    assert "superseded by later edit to app.py" in json.dumps(json.loads(out)["messages"][-3])
+    # Only dead content is a candidate below the threshold: the Bash results stay.
+    assert rs._elide_ids.keys() == {"r1"}
+
+
+def _deep_read_session() -> list[list[dict]]:
+    steps = [[{"role": "user", "content": "refactor app.py"}], _read_turn("r1", "src/app.py")]
+    steps += [_bash_turn(f"b{i}") for i in range(25)]
+    return steps
+
+
+def test_a_deep_dead_read_is_kept_while_the_cache_is_warm(tmp_path):
+    """The Read is 52 messages back: eliding it rewrites the conversation,
+    which 900 fewer tokens a request does not pay back."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs, _ = _replay(rs, _deep_read_session(), clock=clock)
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    clock.t += 30
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert rs.last_epoch is None and n == 0
+    assert json.loads(out) == json.loads(_body(msgs))
+
+
+@pytest.mark.parametrize("ttl,gap,fires", [
+    ("5m", 300 + 61, True),
+    ("5m", 300 + 59, False),
+    ("1h", 300 + 61, False),
+    ("1h", 3600 + 61, True),
+])
+def test_a_cold_cache_elides_every_dead_block_for_free(tmp_path, ttl, gap, fires):
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs, _ = _replay(rs, _deep_read_session(), ttl=ttl, clock=clock)
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    clock.t += 10
+    out, n = rs.maybe_rescue(_body(msgs, ttl=ttl), 10.0)
+    assert n == 0  # warm
+    clock.t += gap  # the user stepped away
+    msgs = msgs + _bash_turn("after")
+    out, n = rs.maybe_rescue(_body(msgs, ttl=ttl), 10.0)
+    if fires:
+        assert rs.last_epoch == "cold" and _stubbed(out) == {"r1"}
+    else:
+        assert rs.last_epoch is None and n == 0
+
+
+def test_a_client_that_caches_nothing_gets_every_dead_block_elided_at_once(tmp_path):
+    """No cache_control anywhere: the API caches nothing, so every token is
+    billed at the input price on every request and an elision rebuilds no
+    cache. Even a deep dead Read goes as soon as it is dead."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs, out = _replay(rs, _deep_read_session(), ttl=None, clock=clock)
+    assert _stubbed(out) == set()  # nothing is dead yet
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    clock.t += 10
+    out, n = rs.maybe_rescue(_body(msgs, ttl=None), 10.0)
+    assert rs.last_epoch == "cold" and _stubbed(out) == {"r1"} and n == 1
+    # live blocks still wait for the threshold
+    assert rs._elide_ids.keys() == {"r1"}
+
+
+def test_a_conversation_never_seen_before_is_not_called_cold(tmp_path):
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    other = [{"role": "user", "content": "another conversation"}] + _bash_turn("z0")
+    rs.maybe_rescue(_body(other), 10.0)
+    clock.t += 10_000
+    msgs = [m for s in _deep_read_session() for m in s] + _edit_turn("e1", "src/app.py")
+    _, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert n == 0 and rs.last_epoch is None
+
+
+def _old_large_session() -> list[dict]:
+    msgs = [{"role": "user", "content": "investigate"}] + _bash_turn("big", 6000)
+    for i in range(25):
+        msgs += _bash_turn(f"b{i}")
+    return msgs
+
+
+def test_old_large_results_wait_for_the_threshold_and_open_at_the_ceiling(tmp_path):
+    from ctx.rescue import RescueState
+
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=_Clock())
+    assert rs.ceiling_pct == 85.0
+    body = _body(_old_large_session())
+    for pct in (None, 10.0, 75.0, 84.9):  # below the threshold, or deep and warm
+        out, n = rs.maybe_rescue(body, pct)
+        assert n == 0 and rs.last_epoch is None, pct
+    out, n = rs.maybe_rescue(body, 85.0)
+    assert rs.last_epoch == "ceiling" and "big" in _stubbed(out)
+    out2, _ = rs.maybe_rescue(body, 10.0)  # frozen: stays elided below the threshold
+    assert out2 == out and rs.last_epoch is None
+
+
+@pytest.mark.parametrize("pct,ceiling", [(0.0, 15.0), (70.0, 85.0), (80.0, 90.0), (95.0, 95.0)])
+def test_the_ceiling_is_fifteen_points_over_the_threshold_capped_at_90(tmp_path, pct, ceiling):
+    from ctx.rescue import RescueState
+
+    assert RescueState(tmp_path, pct, break_even=True).ceiling_pct == ceiling
+
+
+def test_without_a_threshold_break_even_never_elides_live_blocks(tmp_path):
+    from ctx.rescue import RescueState
+
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=_Clock())
+    for pct in (50.0, 99.0):
+        out, n = rs.maybe_rescue(_body(_old_large_session()), pct)
+        assert n == 0 and rs.last_epoch is None
+
+
+def test_an_unpriced_model_is_charged_the_highest_write_read_ratio(tmp_path):
+    from ctx.rescue import UNPRICED_WRITE_READ_RATIO, RescueState
+
+    rs = RescueState(tmp_path, 70.0, break_even=True)
+    assert rs._write_read_ratio("claude-sonnet-5-5", 300.0, 10_000) == pytest.approx(25.0)
+    assert rs._write_read_ratio("claude-sonnet-5-5", 3600.0, 10_000) == pytest.approx(40.0)
+    assert rs._write_read_ratio("mystery-model", 300.0, 10_000) == UNPRICED_WRITE_READ_RATIO
+    assert rs._write_read_ratio("", None, 0) == UNPRICED_WRITE_READ_RATIO
+
+
+def test_break_even_epochs_keep_every_sent_prefix_until_their_cut(tmp_path):
+    """The Prompt-Cache Law under break-even: a request with no new epoch
+    extends the previous one byte for byte, an epoch changes nothing before
+    the first block it freezes, and a stub once sent never changes."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    steps = [[{"role": "user", "content": "work"}]]
+    for k in range(12):
+        steps.append(_read_turn(f"r{k}", f"src/m{k % 4}.py", 2500))
+        steps.append(_bash_turn(f"b{k}", 200))
+        if k % 3 == 2:
+            steps.append(_edit_turn(f"e{k}", f"src/m{k % 4}.py"))
+    msgs: list[dict] = []
+    prev = None
+    epochs = 0
+    for step in steps:
+        msgs = msgs + step
+        clock.t += 5
+        frozen_tr, frozen_tu = set(rs._elide_ids), set(rs._elide_tool_use_ids)
+        out = json.loads(rs.maybe_rescue(_body(msgs), 10.0)[0])["messages"]
+        new_tr, new_tu = set(rs._elide_ids) - frozen_tr, set(rs._elide_tool_use_ids) - frozen_tu
+        for m in out:  # the breakpoint moves with the last block; compare without it
+            if isinstance(m["content"], str):
+                m["content"] = [{"type": "text", "text": m["content"]}]
+            for b in m["content"]:
+                b.pop("cache_control", None)
+        if prev is not None:
+            head = out[: len(prev)]
+            if rs.last_epoch is None:
+                assert head == prev
+            else:
+                epochs += 1
+                # the first message holding a block this epoch froze ...
+                cut = min(
+                    i for i, m in enumerate(msgs) if isinstance(m["content"], list)
+                    for b in m["content"]
+                    if (b.get("type") == "tool_result" and b.get("tool_use_id") in new_tr)
+                    or (b.get("type") == "tool_use" and b.get("id") in new_tu)
+                )
+                # ... is where the sent prompt first changes; nothing before it does
+                first = next(i for i, (a, b) in enumerate(zip(head, prev)) if a != b)
+                assert first == cut and head[:cut] == prev[:cut]
+                for a, b in zip(head, prev):  # only newly frozen blocks differ
+                    for x, y in zip(a["content"], b["content"]) if isinstance(a["content"], list) else []:
+                        if x != y:
+                            key = x.get("tool_use_id") or x.get("id")
+                            assert "ctx rescue" not in json.dumps(y) and key in (
+                                rs._elide_ids.keys() | rs._elide_tool_use_ids.keys()
+                            )
+        prev = out
+    assert epochs >= 2
+
+
+def test_last_epoch_is_per_thread_and_resets_each_call(tmp_path):
+    import threading
+
+    from ctx.rescue import RescueState
+
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=_Clock())
+    steps = [[{"role": "user", "content": "t"}]] + [_bash_turn(f"b{i}") for i in range(4)]
+    msgs, _ = _replay(rs, steps + [_read_turn("r1", "a.py"), _edit_turn("e1", "a.py")])
+    assert rs.last_epoch == "break_even"
+    seen = []
+    th = threading.Thread(target=lambda: seen.append(rs.last_epoch))
+    th.start(); th.join()
+    assert seen == [None]
+    rs.maybe_rescue(_body(msgs), 10.0)
+    assert rs.last_epoch is None
+
+
+def test_the_threshold_trigger_reports_its_epochs_too(tmp_path):
+    from ctx.rescue import RescueState
+
+    rs = RescueState(tmp_path, 70.0)
+    rs.maybe_rescue(json.dumps({"messages": _old_large_session()}).encode(), 80.0)
+    assert rs.last_epoch == "threshold"
+
+
+# ------------------------------------------------------------------ the wire
+def test_wire_names_what_opened_an_epoch_only_when_one_did(tmp_path):
+    from ctx.proxy import _Observer
+
+    def record(sub, req_obs):
+        d = tmp_path / sub
+        d.mkdir()
+        _Observer(d, "ws").record(path="/v1/messages", status=200, req_obs=req_obs,
+                                  usage={}, beta_1m_header=False)
+        return json.loads((d / "wire.jsonl").read_text())
+
+    base = {"req_bytes": 10, "messages": 1, "model": "m"}
+    assert "rescue_epoch" not in record("a", dict(base))
+    assert "rescue_epoch" not in record("b", dict(base, rescue_epoch=None))
+    assert record("c", dict(base, rescue_epoch="cold"))["rescue_epoch"] == "cold"
+
+
+def test_proxy_in_break_even_mode_elides_dead_reads_and_says_why(tmp_path):
+    import http.client
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from ctx.proxy import _make_server
+
+    class _Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.server.captured.append(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            resp = json.dumps({"model": MODEL, "usage": {"input_tokens": 9000, "output_tokens": 5}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    up = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+    up.captured = []
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    state = tmp_path / "state"
+    srv = _make_server(0, f"http://127.0.0.1:{up.server_address[1]}", state, "ws", rescue_break_even=True)
+    assert srv.ctx_rescue is not None and srv.ctx_rescue.break_even
+    assert srv.ctx_rescue.threshold_pct == 0.0
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def post(payload: bytes) -> None:
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+        conn.request("POST", "/v1/messages", body=payload,
+                     headers={"Content-Type": "application/json", "Content-Length": str(len(payload))})
+        conn.getresponse().read()
+        conn.close()
+
+    try:
+        msgs: list[dict] = []
+        steps = [[{"role": "user", "content": "fix"}]] + [_bash_turn(f"b{i}") for i in range(4)]
+        for step in steps + [_read_turn("r1", "src/app.py"), _edit_turn("e1", "src/app.py")]:
+            msgs = msgs + step
+            post(_body(msgs))
+        assert all(not _stubbed(c) for c in up.captured[:-1])
+        assert _stubbed(up.captured[-1]) == {"r1"}
+
+        def epochs() -> list[str]:
+            wf = state / "wire.jsonl"
+            if not wf.is_file():
+                return []
+            out = []
+            for line in wf.read_text().splitlines():
+                try:
+                    out.append(json.loads(line).get("rescue_epoch"))
+                except json.JSONDecodeError:
+                    continue
+            return out
+
+        deadline = time.monotonic() + 5
+        while len(epochs()) < 7 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert epochs() == [None] * 6 + ["break_even"]
+    finally:
+        srv.shutdown(); srv.server_close(); up.shutdown(); up.server_close()
+
+
+# ---------------------------------------------------------------- CLI wiring
+def test_proxy_parser_accepts_rescue_break_even():
+    from ctx.cli import _build_parser as build_parser
+
+    ns = build_parser().parse_args(
+        ["proxy", "--port", "1", "--upstream", "u", "--state-dir", "s", "--rescue-break-even"]
+    )
+    assert ns.rescue_break_even is True and ns.rescue_pct == 0.0
+    assert ns.workspace_root is None
+    ns = build_parser().parse_args(["proxy", "--port", "1", "--upstream", "u", "--state-dir", "s",
+                                    "--workspace-root", "/w"])
+    assert ns.rescue_break_even is False and ns.workspace_root == "/w"
+
+
+def test_cmd_proxy_passes_break_even_to_the_server(monkeypatch):
+    from argparse import Namespace
+
+    import ctx.proxy as proxy_mod
+    from ctx.commands.hosts import cmd_proxy
+
+    seen = {}
+    monkeypatch.setattr(proxy_mod, "serve_proxy", lambda *a, **kw: seen.update(kw) or 0)
+    ns = Namespace(port=1, upstream="u", state_dir="s", workspace_id="", rescue_pct=70.0,
+                   rescue_break_even=True, workspace_root="/w")
+    cmd_proxy(ns)
+    assert seen.get("rescue_break_even") is True and seen.get("rescue_pct") == 70.0
+    assert seen.get("workspace_root") == Path("/w")
+    seen.clear()
+    cmd_proxy(Namespace(port=1, upstream="u", state_dir="s", workspace_id="", rescue_pct=0.0))
+    assert seen.get("workspace_root") is None and seen.get("rescue_break_even") is False
+
+
+def test_start_proxy_passes_break_even_to_the_child(tmp_path, monkeypatch):
+    import ctx.wrap as wrap_mod
+
+    argvs = []
+
+    class _P:
+        def __init__(self, argv, **kw):
+            argvs.append(argv)
+
+    monkeypatch.setattr(wrap_mod.subprocess, "Popen", _P)
+    monkeypatch.setattr(wrap_mod, "_wait_for_port", lambda *a: True)
+    wrap_mod._start_proxy(tmp_path, "ctx", 70.0, True)
+    wrap_mod._start_proxy(tmp_path, "ctx", 0.0, True)
+    wrap_mod._start_proxy(tmp_path, "ctx", 70.0, False)
+    be = ["--rescue-break-even", "--workspace-root", str(tmp_path)]
+    assert argvs[0][-5:] == ["--rescue-pct", "70.0", *be]
+    assert "--rescue-pct" not in argvs[1] and argvs[1][-3:] == be
+    assert "--rescue-break-even" not in argvs[2] and "--workspace-root" not in argvs[2]
+
+
+def test_an_explicit_workspace_root_reaches_the_price_table(tmp_path, monkeypatch):
+    """With CTX_PRIVATE_LEDGERS_* the proxy dir is not the `ctx wrap` layout,
+    so the root cannot be inferred; the explicit one is used."""
+    from ctx.proxy import _make_server
+
+    odd = tmp_path / "state" / "ledgers" / "k" / "proxy"
+    srv = _make_server(0, "http://127.0.0.1:1", odd, "ws", rescue_break_even=True,
+                       workspace_root=tmp_path / "repo")
+    try:
+        assert srv.ctx_rescue.workspace_root == tmp_path / "repo"
+    finally:
+        srv.server_close()
+    srv = _make_server(0, "http://127.0.0.1:1", tmp_path / "s2", "ws", rescue_break_even=True)
+    try:
+        assert srv.ctx_rescue.workspace_root is None
+    finally:
+        srv.server_close()
+
+
+def test_a_conversation_keeps_its_key_when_the_client_moves_its_breakpoints():
+    from ctx.rescue import RescueState
+
+    key = RescueState._conversation_key
+    plain = [{"role": "user", "content": "task"}]
+    marked = [{"role": "user", "content": [{"type": "text", "text": "task", "cache_control": {"type": "ephemeral"}}]}]
+    assert key({"model": MODEL}, plain) == key({"model": MODEL}, marked)
+    assert key({"model": MODEL}, plain) != key({"model": "claude-haiku-5-5"}, plain)
+    assert key({"model": MODEL}, plain) != key({"model": MODEL}, [{"role": "user", "content": "other"}])
+
+
+# ----------------------------------------------- what the review turned up
+def _shallow_read_steps() -> list[list[dict]]:
+    steps = [[{"role": "user", "content": "fix app.py"}]] + [_bash_turn(f"b{i}") for i in range(4)]
+    return steps + [_read_turn("r1", "src/app.py"), _edit_turn("e1", "src/app.py")]
+
+
+@pytest.mark.parametrize("gap,fires", [(5.0, True), (150.0, True), (250.0, False)])
+def test_a_cut_only_counts_on_cache_entries_that_are_surely_alive(tmp_path, gap, fires):
+    """An entry lives five minutes from the last request that read it. With a
+    request every 250 s, the entry before the Read was last read 250 s ago:
+    it may be gone (more than 300 - 60 s), so a cut there is priced as a full
+    rewrite, and the epoch waits."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    _replay(rs, _shallow_read_steps(), clock=clock, gap=gap)
+    assert (rs.last_epoch == "break_even") is fires
+
+
+def test_entries_from_before_an_idle_gap_are_not_reused_after_it(tmp_path):
+    """A cold request with nothing to elide rewrites the cache; the next
+    request must not price a cut as if the entries from before the gap were
+    still there."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    steps = _shallow_read_steps()
+    msgs, _ = _replay(rs, steps[:-1], clock=clock)  # up to the Read
+    clock.t += 900  # idle: the next request is cold, and nothing is dead yet
+    msgs = msgs + _bash_turn("after")
+    _, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert n == 0 and rs.last_epoch is None
+    clock.t += 5
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    _, n = rs.maybe_rescue(_body(msgs), 10.0)
+    # Only the cold request's own end is cached, and it lies past the Read: the
+    # cut would rewrite everything, which 900 tokens a request does not repay.
+    assert n == 0 and rs.last_epoch is None
+
+
+def test_break_even_cut_prices_an_uncertain_entry_against_the_epoch():
+    from ctx.rescue import break_even_cut
+
+    tokens = [100] * 30
+    tokens[27] = 1000
+    cumpos = list(range(31))
+    # Entry 26 may have expired: without the epoch the request reads 28 either
+    # way, so the doubt only matters for the cut, which then writes everything.
+    sure = break_even_cut(tokens, cumpos, [28, 26], {27: 900}, ratio=25.0, horizon=10)
+    doubt = break_even_cut(tokens, cumpos, [28, 26], {27: 900}, ratio=25.0, horizon=10, reusable=[28])
+    assert sure is not None and doubt is None
+
+
+def test_an_end_whose_message_changed_is_not_counted_as_cached():
+    from ctx.rescue import _ConvTrack
+
+    msgs = [{"role": "user", "content": "t"}] + _bash_turn("a") + _bash_turn("b")
+    track = _ConvTrack()
+    track.record(msgs[:3], 0.0, None, None)
+    track.record(msgs, 10.0, 3, None)
+    assert track.live(msgs, 20.0, 300.0) == [3, 5]
+    rewound = msgs[:2] + [_tr("a", "different output")] + msgs[3:]
+    assert track.live(rewound, 20.0, 300.0) == [5]
+    assert track.live(msgs, 400.0, 300.0) == []  # both entries expired
+    assert track.live(msgs, 400.0, None) == [3, 5]
+
+
+def test_the_messages_own_ttl_decides_when_the_conversation_goes_cold():
+    from ctx.rescue import _messages_ttl, _request_ttl
+
+    msgs = json.loads(_body([{"role": "user", "content": "t"}], ttl="5m"))["messages"]
+    doc = {"system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}
+    assert _request_ttl(doc, _messages_ttl(msgs)) == 300.0
+    assert _request_ttl(doc, _messages_ttl([{"role": "user", "content": "t"}])) == 3600.0
+    assert _request_ttl({}, None) is None
+    assert _request_ttl({"cache_control": {"type": "ephemeral"}}, None) == 300.0
+
+
+def test_images_count_by_what_they_are_billed_at_not_their_base64():
+    from ctx.rescue import _block_tokens
+
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A" * 1_000_000}}
+    block = {"type": "tool_result", "tool_use_id": "x", "content": [image]}
+    assert 1_500 <= _block_tokens(block) <= 1_800
+    pdf = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "A" * 750_000}}
+    assert 15_000 <= _block_tokens({"type": "tool_result", "tool_use_id": "y", "content": [pdf]}) <= 20_000
+
+
+def test_an_edit_is_credited_with_its_payload_not_its_whole_call():
+    from ctx.rescue import _layout
+
+    small = _tu("s", "Edit", {"file_path": "a.py", "old_string": "x", "new_string": "y"})
+    big = _tu("b", "Write", {"file_path": "a.py", "content": "w" * 4000})
+    lay = _layout([small, big], set(), set())
+    assert lay.tu_at["s"][1] <= 0 < lay.tu_at["b"][1] <= 1000
+
+
+@pytest.mark.parametrize("bad", [
+    {"epochs": 1, "elide_ids": {"t0": 1}, "result_notes_by_id": {"t0": None}},
+    {"epochs": 1, "elide_ids": {"t0": True}},
+    {"epochs": "1", "elide_ids": {"t0": 1}},
+    {"epochs": 1, "elide_ids": {"t0": 0}},
+    {"epochs": 1, "elide_ids": []},
+])
+def test_a_state_file_with_wrong_types_is_quarantined_not_coerced(tmp_path, bad):
+    from ctx.rescue import RescueState
+
+    (tmp_path / "rescue.json").write_text(json.dumps(bad))
+    rs = RescueState(tmp_path, 70.0)
+    assert rs.degraded_reason == "rescue_state_reset"
+    assert rs._elide_ids == {} and rs._result_notes == {}
+    assert (tmp_path / "rescue.json.corrupt").exists()
+
+
+def test_an_older_state_file_is_converted_once_so_its_notice_is_not_repeated(tmp_path, capsys):
+    from ctx.rescue import RescueState
+
+    (tmp_path / "rescue.json").write_text(json.dumps({"epochs": 4, "elide": [0, 1]}))
+    rs = RescueState(tmp_path, 70.0)
+    assert rs.degraded_reason == "rescue_state_legacy_ordinals_ignored"
+    rs.close()
+    saved = json.loads((tmp_path / "rescue.json").read_text())
+    assert saved == {"epochs": 4, "elide_ids": {}, "elide_tool_use_ids": {}}
+    capsys.readouterr()
+    again = RescueState(tmp_path, 70.0)
+    assert again.degraded_reason is None and again._epochs == 4
+    assert "legacy" not in capsys.readouterr().err
+
+
+def test_pruning_frozen_ids_is_named(tmp_path, monkeypatch, capsys):
+    from ctx import rescue
+    from ctx.rescue import RescueState
+
+    monkeypatch.setattr(rescue, "MAX_FROZEN_IDS", 2)
+    rs = RescueState(tmp_path, 70.0)
+    rs._freeze({"a": None, "b": None}, {})
+    assert rs.degraded_reason is None
+    rs._freeze({"c": None}, {})
+    assert rs.degraded_reason == "rescue_frozen_ids_pruned"
+    assert "rescue_frozen_ids_pruned" in capsys.readouterr().err
+
+
+def test_a_proxy_with_no_usage_yet_estimates_fullness_from_the_body(tmp_path):
+    """A resumed session after a proxy restart: no response has reported usage,
+    and the transcript may be past the window, so the request's own size
+    stands in for the window percentage."""
+    from ctx.rescue import RescueState
+
+    msgs = [{"role": "user", "content": "resume"}]
+    for i in range(20):
+        msgs += _bash_turn(f"t{i}", 40_000)  # about 200K tokens
+    body = json.dumps({"model": MODEL, "messages": msgs}).encode()
+    plain = RescueState(tmp_path / "a", 70.0)
+    assert plain.maybe_rescue(body, None)[1] == 0
+    est = RescueState(tmp_path / "b", 70.0, estimate_budget=lambda model: 200_000)
+    out, n = est.maybe_rescue(body, None)
+    assert n == 14 and est.last_epoch == "threshold"
+    small = json.dumps({"model": MODEL, "messages": msgs[:5]}).encode()
+    assert RescueState(tmp_path / "c", 70.0, estimate_budget=lambda m: 200_000).maybe_rescue(small, None)[1] == 0
+    # A measured percentage always wins over the estimate.
+    assert RescueState(tmp_path / "d", 70.0, estimate_budget=lambda m: 200_000).maybe_rescue(body, 10.0)[1] == 0
+
+
+@pytest.mark.parametrize("break_even", [False, True])
+def test_the_estimate_prices_a_screenshot_as_billed_not_by_its_base64(tmp_path, break_even):
+    """One 900 KB base64 screenshot is about 1,600 billed tokens: counted as
+    bytes / 4 it would read as 116% full and open an epoch at 5% real fullness."""
+    from ctx.rescue import RescueState
+
+    shot = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A" * 900_000}}
+    msgs = [{"role": "user", "content": [{"type": "text", "text": "what is wrong here?"}, shot]}]
+    for i in range(10):
+        msgs += _bash_turn(f"t{i}", 3000)
+    msgs[-1]["content"][0]["cache_control"] = {"type": "ephemeral"}
+    body = json.dumps({"model": MODEL, "messages": msgs}).encode()
+    kw = {"break_even": True, "clock": _Clock()} if break_even else {}
+    rs = RescueState(tmp_path, 70.0, estimate_budget=lambda m: 200_000, **kw)
+    out, n = rs.maybe_rescue(body, None)
+    assert n == 0 and rs.last_epoch is None and out == body
+
+
+def test_the_proxy_gives_rescue_a_working_budget_estimate(tmp_path):
+    from ctx.proxy import _make_server
+
+    srv = _make_server(0, "http://127.0.0.1:1", tmp_path, "ws", rescue_pct=70.0)
+    try:
+        assert srv.ctx_rescue._estimate_budget("claude-sonnet-5-5") == 200_000
+    finally:
+        srv.server_close()
+
+
+# ------------------------------------------- fullness is per conversation
+def _subagent_session() -> list[dict]:
+    msgs = [{"role": "user", "content": "subtask: look around"}] + _bash_turn("sbig", 6000)
+    for i in range(25):
+        msgs += _bash_turn(f"s{i}")
+    return msgs
+
+
+@pytest.mark.parametrize("break_even", [False, True])
+def test_one_conversations_fullness_never_opens_anothers_epoch(tmp_path, break_even):
+    """The proxy passes no fullness; each conversation uses its own last
+    response's (note_budget_pct), so a subagent's first request is not
+    rescued because the main session is nearly full, and the main session's
+    next request still is."""
+    from ctx.rescue import RescueState
+
+    kw = {"break_even": True, "clock": _Clock()} if break_even else {}
+    rs = RescueState(tmp_path, 70.0, estimate_budget=lambda model: 200_000, **kw)
+    main = _body(_old_large_session())
+    _, n = rs.maybe_rescue(main, None)  # small body: the estimate is far below 70%
+    assert n == 0 and rs.last_epoch is None
+    rs.note_budget_pct(95.0)  # the main session's response: 95% full
+
+    sub = _body(_subagent_session())
+    out, n = rs.maybe_rescue(sub, None)
+    assert n == 0 and rs.last_epoch is None and not _stubbed(out)
+    rs.note_budget_pct(4.0)  # the subagent's response lands last
+
+    out, n = rs.maybe_rescue(main, None)  # the main session still reads its own 95%
+    assert rs.last_epoch == ("ceiling" if break_even else "threshold")
+    assert "big" in _stubbed(out) and n > 0
+    out, _ = rs.maybe_rescue(sub, None)  # and the subagent keeps its own 4%
+    assert not _stubbed(out) and rs.last_epoch is None
+
+
+def test_note_budget_pct_ignores_junk_and_requests_it_did_not_see(tmp_path):
+    from ctx.rescue import RescueState
+
+    rs = RescueState(tmp_path, 70.0)
+    rs.note_budget_pct(90.0)  # no request on this thread yet: nothing to attach it to
+    assert all(t.pct is None for t in rs._convs.values())
+    rs.maybe_rescue(_body(_old_large_session()), None)
+    for junk in (None, True, float("nan"), -1.0, "90"):
+        rs.note_budget_pct(junk)
+    assert [t.pct for t in rs._convs.values()] == [None]
+    rs.maybe_rescue(b"not json", None)  # a request it could not read clears the thread's key
+    rs.note_budget_pct(90.0)
+    assert [t.pct for t in rs._convs.values()] == [None]
+
+
+def test_the_proxy_feeds_each_conversation_its_own_fullness(tmp_path):
+    """End to end: the upstream reports a nearly full prompt for the main
+    session and a small one for a subagent; the subagent's requests in
+    between never carry stubs, and the main session's next request does."""
+    import http.client
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from ctx.proxy import _make_server
+
+    class _Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.server.captured.append(raw)
+            first = json.loads(raw)["messages"][0]["content"]
+            tokens = 190_000 if "investigate" in json.dumps(first) else 8_000
+            resp = json.dumps({"model": MODEL, "usage": {"input_tokens": tokens, "output_tokens": 5}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    up = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+    up.captured = []
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    srv = _make_server(0, f"http://127.0.0.1:{up.server_address[1]}", tmp_path / "state", "ws",
+                       rescue_pct=70.0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    wire = tmp_path / "state" / "wire.jsonl"
+
+    def post(payload: bytes) -> bytes:
+        before = len(up.captured)
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+        conn.request("POST", "/v1/messages", body=payload,
+                     headers={"Content-Type": "application/json", "Content-Length": str(len(payload))})
+        conn.getresponse().read()
+        conn.close()
+        # The proxy notes the fullness after relaying the response, just before
+        # it writes the wire record: wait for the record, not the response.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if wire.is_file() and len(wire.read_text().splitlines()) > before:
+                break
+            time.sleep(0.01)
+        return up.captured[-1]
+
+    try:
+        main, sub = _body(_old_large_session()), _body(_subagent_session())
+        assert not _stubbed(post(main))  # nothing known yet; the estimate is small
+        assert not _stubbed(post(sub))   # the main session is at 95%, the subagent is not
+        assert "big" in _stubbed(post(main))  # its own 95% opens the epoch
+        assert not _stubbed(post(sub))
+    finally:
+        srv.shutdown(); srv.server_close(); up.shutdown(); up.server_close()
+
+
+# ------------------------------------------- a rewound branch gets its block back
+def _superseded_read_session(tmp_path, clock):
+    from ctx.rescue import RescueState
+
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    steps = [[{"role": "user", "content": "fix app.py"}]]
+    steps += [_bash_turn(f"b{i}") for i in range(4)]
+    steps += [_read_turn("r1", "src/app.py"), _edit_turn("e1", "src/app.py")]
+    msgs, out = _replay(rs, steps, clock=clock)
+    assert _stubbed(out) == {"r1"} and rs._result_evidence == {"r1": "e1"}
+    return rs, msgs
+
+
+def _rewound(msgs: list[dict]) -> list[dict]:
+    """Claude Code's rewind: back to just after the Read, then a new prompt."""
+    return msgs[:-2] + [{"role": "assistant", "content": "ok"},
+                        {"role": "user", "content": "actually, leave app.py alone"}]
+
+
+def test_a_read_frozen_as_superseded_is_live_again_once_the_edit_is_rewound(tmp_path):
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs, msgs = _superseded_read_session(tmp_path, clock)
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(_rewound(msgs)), 10.0)
+    assert n == 0 and "r1" not in _stubbed(out)
+    assert "superseded" not in out.decode()
+    assert rs.last_stats.get("evidence_gone") == 1
+    # the original branch, still holding the edit, keeps its stub byte-for-byte
+    full, _ = rs.maybe_rescue(_body(msgs + _bash_turn("b9")), 10.0)
+    assert _stubbed(full) == {"r1"}
+    # and so does a restarted proxy, which reads the evidence from rescue.json
+    rs.close()
+    saved = json.loads((tmp_path / "rescue.json").read_text())
+    assert saved["result_evidence_by_id"] == {"r1": "e1"}
+    again = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    out, _ = again.maybe_rescue(_body(_rewound(msgs)), 10.0)
+    assert "r1" not in _stubbed(out)
+    full2, _ = again.maybe_rescue(_body(msgs + _bash_turn("b9")), 10.0)
+    assert full2 == full
+
+
+def test_a_resolved_failed_edit_is_live_again_once_its_fix_is_rewound(tmp_path):
+    from ctx.rescue import RescueState
+
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=_Clock())
+    failed = [
+        _tu("f1", "Edit", {"file_path": "src/app.py", "old_string": "nope " * 800, "new_string": "x " * 800}),
+        _tr("f1", "<tool_use_error>String to replace not found in file.</tool_use_error>", is_error=True),
+    ]
+    steps = [[{"role": "user", "content": "fix app.py"}]] + [_bash_turn(f"b{i}") for i in range(4)]
+    steps += [_read_turn("r0", "src/app.py", size=400), failed, _edit_turn("e2", "src/app.py")]
+    msgs, out = _replay(rs, steps)
+    assert {"f1"} <= _stubbed(out)
+    assert rs._result_evidence.get("f1") == "e2" and rs._tool_use_evidence.get("f1") == "e2"
+    rewound = msgs[:-2] + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "stop"}]
+    out, _ = rs.maybe_rescue(_body(rewound), 10.0)
+    assert "f1" not in _stubbed(out)
+
+
+def test_the_evidence_is_the_first_later_call_that_kills_the_block():
+    """A rewind drops a suffix: the first later edit is the last one to go,
+    so the block stays dead exactly as long as that one is present."""
+    from ctx.rescue import plan_epoch_details
+
+    msgs = [{"role": "user", "content": "go"}]
+    msgs += _read_turn("r1", "a.py") + _edit_turn("e1", "a.py") + _edit_turn("e2", "a.py")
+    msgs += _read_turn("r2", "b.py") + _read_turn("r3", "b.py")
+    plan = plan_epoch_details(msgs, keep_recent=10**9)
+    ev = {plan.tool_result_ids[o]: e for o, e in plan.result_evidence.items()}
+    assert ev == {"r1": "e1", "r2": "r3"}
+    # an old large result has no evidence: nothing can make it live again
+    plan = plan_epoch_details([{"role": "user", "content": "go"}] + _bash_turn("big", 6000)
+                              + [m for i in range(8) for m in _bash_turn(f"b{i}")], keep_recent=2)
+    assert plan.elide_tool_results and plan.result_evidence == {}
+
+
+def test_a_state_file_without_evidence_still_elides_its_blocks(tmp_path):
+    """rescue.json written before evidence existed: its blocks stay elided."""
+    from ctx.rescue import RescueState
+
+    (tmp_path / "rescue.json").write_text(json.dumps({
+        "epochs": 1, "elide_ids": {"r1": 1}, "result_notes_by_id": {"r1": "superseded_edit:app.py"},
+    }))
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=_Clock())
+    msgs = [{"role": "user", "content": "fix app.py"}] + _read_turn("r1", "src/app.py")
+    out, n = rs.maybe_rescue(_body(msgs + [{"role": "assistant", "content": "ok"},
+                                           {"role": "user", "content": "go on"}]), 10.0)
+    assert n == 1 and _stubbed(out) == {"r1"}
+
+
+@pytest.mark.parametrize("bad", [{"r1": 5}, {"r1": None}, ["r1"]])
+def test_malformed_evidence_quarantines_the_state_file(tmp_path, bad):
+    from ctx.rescue import RescueState
+
+    with pytest.raises(ValueError):
+        RescueState._parse_text(json.dumps({"epochs": 1, "elide_ids": {"r1": 1},
+                                            "result_evidence_by_id": bad}))
+
+
+# ------------------------------------------- what the mutation review turned up
+def test_an_epoch_freezes_only_the_blocks_its_priced_cut_covers(tmp_path):
+    """A deep dead Read and a shallow one: the shallow one pays, the deep one
+    would rewrite the cached conversation, so only the shallow one goes."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    steps = [[{"role": "user", "content": "work"}], _read_turn("rd", "src/a.py")]
+    steps += [_bash_turn(f"b{i}") for i in range(22)]
+    steps += [_read_turn("rs", "src/b.py"), _edit_turn("ea", "src/a.py"), _edit_turn("eb", "src/b.py")]
+    _, out = _replay(rs, steps, clock=clock)
+    assert rs._elide_ids.keys() == {"rs"} and _stubbed(out) == {"rs"}
+
+
+def test_a_superseded_write_payload_goes_as_soon_as_it_is_dead(tmp_path):
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    write = [_tu("w1", "Write", {"file_path": "src/app.py", "content": "x = 1\n" * 800}),
+             _tr("w1", "File created successfully at: src/app.py")]
+    steps = [[{"role": "user", "content": "write app.py"}]] + [_bash_turn(f"b{i}") for i in range(3)]
+    steps += [write]
+    _, out = _replay(rs, steps, clock=clock)
+    assert _stubbed(out) == set()  # the latest write of the file is live
+    steps += [_edit_turn("e1", "src/app.py")]
+    msgs = [m for st in steps for m in st]
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert rs.last_epoch == "break_even" and "w1" in rs._elide_tool_use_ids
+    assert _stubbed(out) == {"w1"} and "x = 1\nx = 1" not in out.decode()
+
+
+def test_a_deep_superseded_write_payload_goes_when_the_cache_is_cold(tmp_path):
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    write = [_tu("w1", "Write", {"file_path": "src/app.py", "content": "x = 1\n" * 300}),
+             _tr("w1", "File created successfully at: src/app.py")]
+    steps = [[{"role": "user", "content": "write app.py"}], write]
+    steps += [_bash_turn(f"b{i}") for i in range(25)] + [_edit_turn("e1", "src/app.py")]
+    _, out = _replay(rs, steps, clock=clock)
+    assert "w1" not in _stubbed(out)  # deep and warm: kept
+    clock.t += 600
+    msgs = [m for st in steps for m in st] + _bash_turn("later")
+    out, _ = rs.maybe_rescue(_body(msgs), 10.0)
+    assert rs.last_epoch == "cold" and "w1" in _stubbed(out)
+
+
+def _shallow_old_large_session() -> list[list[dict]]:
+    steps = [[{"role": "user", "content": "investigate"}], _bash_turn("big", 20_000)]
+    return steps + [_bash_turn(f"b{i}") for i in range(7)]
+
+
+def test_an_old_large_result_goes_between_the_threshold_and_the_ceiling_when_it_pays(tmp_path):
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    _, out = _replay(rs, _shallow_old_large_session(), pct=60.0, clock=clock)
+    assert "big" not in _stubbed(out)  # below the threshold: a live block stays
+    msgs = [m for st in _shallow_old_large_session() for m in st] + _bash_turn("next")
+    clock.t += 5
+    out, _ = rs.maybe_rescue(_body(msgs), 75.0)
+    assert rs.last_epoch == "break_even" and "big" in _stubbed(out)
+
+
+def test_without_a_threshold_a_shallow_old_large_result_is_never_elided(tmp_path):
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    _, out = _replay(rs, _shallow_old_large_session(), pct=99.0, clock=clock)
+    assert _stubbed(out) == set() and not rs._elide_ids
+
+
+def test_only_reachability_decides_a_cut_over_a_large_prefix_and_a_tiny_tail():
+    """The entry at the cut is cached but 25 positions back: out of the
+    lookback, the cut rewrites the 50K-token prefix; in reach, it pays."""
+    from ctx.rescue import break_even_cut
+
+    tokens = [10_000] * 5 + [10] * 26
+    cumpos = list(range(len(tokens) + 1))
+    args = dict(ratio=12.5, horizon=10)
+    assert break_even_cut(tokens, cumpos, [30, 5], {5: 900}, **args) is None
+    got = break_even_cut(tokens, cumpos, [30, 5], {5: 900}, lookback=1000, **args)
+    assert got is not None and got[1] == 5
+
+
+def test_a_run_of_parallel_tool_calls_is_one_lookback_position():
+    from ctx.rescue import _layout
+
+    msgs = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "two at once"},
+            {"type": "tool_use", "id": "a", "name": "Bash", "input": {"command": "ls"}},
+            {"type": "tool_use", "id": "b", "name": "Bash", "input": {"command": "pwd"}},
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "a", "content": "x"},
+            {"type": "tool_result", "tool_use_id": "b", "content": "y"},
+            {"type": "text", "text": "and then"},
+        ]},
+    ]
+    assert _layout(msgs, (), ()).cumpos == [0, 1, 3, 5]
+
+
+def test_a_frozen_block_is_laid_out_at_its_stub_size(tmp_path):
+    from ctx.rescue import _STUB_TOKENS, _layout
+
+    msgs = [{"role": "user", "content": "go"}] + _read_turn("r1", "a.py", 8000)
+    live = _layout(msgs, (), ())
+    frozen = _layout(msgs, {"r1"}, ())
+    assert live.tokens[2] > 1500 and frozen.tokens[2] == _STUB_TOKENS
+    assert "r1" in live.tr_at and "r1" not in frozen.tr_at
+
+
+def test_a_tool_use_id_that_appears_twice_is_never_frozen(tmp_path):
+    from ctx.rescue import RescueState
+
+    rs = RescueState(tmp_path, 70.0)
+    big = {"file_path": "src/app.py", "content": "y = 2\n" * 400}
+    msgs = [{"role": "user", "content": "go"}]
+    msgs += [_tu("w1", "Write", big), _tr("w1", "ok")] + [_tu("w1", "Write", big), _tr("w2", "ok")]
+    for i in range(8):
+        msgs += _bash_turn(f"b{i}")
+    rs.maybe_rescue(_body(msgs), 80.0)
+    assert "w1" not in rs._elide_tool_use_ids
+
+
+def test_record_forgets_the_entries_an_epoch_invalidated():
+    from ctx.rescue import _ConvTrack
+
+    msgs = [{"role": "user", "content": f"m{i}"} for i in range(40)]
+    track = _ConvTrack()
+    for n in (10, 20, 30):
+        track.record(msgs[:n], float(n), None, None)
+    track.record(msgs[:32], 100.0, 20, 25)  # an epoch changed message 25 on
+    assert track.ends == [10, 20, 32] and track.used[20] == 100.0
+    assert track.live(msgs[:32], 100.0, None) == [10, 20, 32]
+
+
+def test_the_payback_horizon_is_the_turns_so_far_capped_at_fifty(tmp_path, monkeypatch):
+    from ctx import rescue
+    from ctx.rescue import RescueState
+
+    seen = []
+    real = rescue.break_even_cut
+    monkeypatch.setattr(rescue, "break_even_cut", lambda *a, **kw: seen.append(kw["horizon"]) or real(*a, **kw))
+    for turns, want in ((8, 8), (70, 50)):
+        rs = RescueState(tmp_path / str(turns), 70.0, break_even=True, clock=_Clock())
+        steps = [[{"role": "user", "content": "go"}]] + [_bash_turn(f"b{i}") for i in range(turns - 2)]
+        steps += [_read_turn("r1", "src/app.py"), _edit_turn("e1", "src/app.py")]
+        seen.clear()
+        rs.maybe_rescue(_body([m for st in steps for m in st]), 10.0)
+        assert seen == [want]
+
+
+def test_mixed_cache_lifetimes_take_the_longest():
+    from ctx.rescue import _messages_ttl
+
+    msgs = [
+        {"role": "user", "content": [{"type": "text", "text": "a", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]},
+        {"role": "user", "content": [{"type": "text", "text": "b", "cache_control": {"type": "ephemeral"}}]},
+    ]
+    assert _messages_ttl(msgs) == 3600.0
+    assert _messages_ttl(list(reversed(msgs))) == 3600.0

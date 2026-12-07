@@ -314,7 +314,7 @@ def _proxy_child_env(port: int, upstream: str) -> dict[str, str]:
 
 
 def _start_proxy(
-    workspace_root: Path, ctx_exe: str, rescue_pct: float = 0.0
+    workspace_root: Path, ctx_exe: str, rescue_pct: float = 0.0, rescue_break_even: bool = False
 ) -> tuple[subprocess.Popen | None, dict[str, str] | None]:
     """Spawn the Tier-0 observer proxy and return (process, child env).
 
@@ -333,6 +333,10 @@ def _start_proxy(
     ]
     if rescue_pct > 0:
         argv += ["--rescue-pct", str(rescue_pct)]
+    if rescue_break_even:
+        # The repository's pricing override is read from here, whatever the
+        # state dir's layout (CTX_PRIVATE_LEDGERS_* moves it).
+        argv += ["--rescue-break-even", "--workspace-root", str(workspace_root)]
     proc = subprocess.Popen(argv, cwd=workspace_root)
     if not _wait_for_port(port, 5.0):
         _stop_proxy(proc)
@@ -483,6 +487,7 @@ def wrap_claude(
     rescue_pct: float = 0.0,
     orchestrate: bool = False,
     surface: str | None = None,
+    rescue_break_even: bool = False,
 ) -> int:
     """Launch `claude` with harness hooks injected; leave zero residue.
 
@@ -512,7 +517,7 @@ def wrap_claude(
     task_file.close()
     try:
         if use_proxy:
-            proxy_proc, child_env = _start_proxy(workspace_root, exe, rescue_pct)
+            proxy_proc, child_env = _start_proxy(workspace_root, exe, rescue_pct, rescue_break_even)
         child_env = _with_print_bg_wait_ceiling(agent_args, child_env)
         child_env = {**(child_env if child_env is not None else os.environ),
                      "CTX_TASK_CONTEXT_FILE": task_file.name}

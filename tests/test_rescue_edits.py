@@ -436,10 +436,10 @@ def test_resolved_failed_edit_pair_elided_while_unresolved_preserved(tmp_path):
 
 # ----------------------- epoch latching, prefix stability & legacy rescue.json
 def test_rescue_state_prefix_stability_across_growth_and_epochs(tmp_path):
-    """THE Prompt-Cache Law: once an epoch freezes (_elide, _elide_tool_use),
+    """THE Prompt-Cache Law: once an epoch freezes (_elide_ids, _elide_tool_use_ids),
     growing the transcript (even with new edits to previously read files!)
     MUST produce a byte-identical prefix until the next epoch, and already-
-    frozen ordinals NEVER mutate even when a later epoch opens."""
+    frozen blocks NEVER mutate even when a later epoch opens."""
     from ctx.rescue import RescueState
 
     big_read_a = "# file a\n" + ("a = 1\n" * 200)
@@ -465,13 +465,13 @@ def test_rescue_state_prefix_stability_across_growth_and_epochs(tmp_path):
     assert n1 > 0
     out1 = json.loads(out1_bytes)["messages"]
 
-    # Verify rescue.json includes epochs, elide, elide_tool_use
+    # Verify rescue.json includes epochs and the frozen block ids
     saved = json.loads((tmp_path / "rescue.json").read_text(encoding="utf-8"))
     assert saved["epochs"] == 1
-    assert isinstance(saved["elide"], list) and 0 in saved["elide"]
-    assert isinstance(saved["elide_tool_use"], list) and 1 in saved["elide_tool_use"]
-    # Note: u2 (Read b.py, tr_ordinal=2) was frozen at Epoch 1 BEFORE b.py was edited!
-    assert 2 in saved["elide"]
+    assert saved["elide_ids"].get("u0") == 1  # Read a.py, superseded by the edit
+    assert saved["elide_tool_use_ids"].get("u1") == 1  # the bulky Edit payload
+    # Note: u2 (Read b.py) was frozen at Epoch 1 BEFORE b.py was edited!
+    assert saved["elide_ids"].get("u2") == 1
     assert "superseded by later edit to b.py" not in out1[6]["content"][0]["content"]
 
     # Grow transcript with a NEW edit to b.py + new Read of c.py (pressure below threshold)
@@ -503,12 +503,15 @@ def test_rescue_state_prefix_stability_across_growth_and_epochs(tmp_path):
     assert json.loads(out4_bytes) == json.loads(out3_bytes)
 
 
-def test_rescue_state_loads_legacy_rescue_json_without_elide_tool_use(tmp_path):
+def test_rescue_state_ignores_legacy_position_sets_and_says_so(tmp_path, capsys):
+    """An older ctx froze blocks by position, which is not unique to a
+    conversation: those sets are not reapplied (the client still holds every
+    original block), the reason is named, and new epochs freeze by id."""
     from ctx.rescue import RescueState
 
-    # Older rescue.json written before Slice 4 (no "elide_tool_use" key)
     (tmp_path / "rescue.json").write_text(
-        json.dumps({"epochs": 2, "elide": [0]}), encoding="utf-8"
+        json.dumps({"epochs": 2, "elide": [0], "result_notes": {"0": "superseded_read:x.py"}}),
+        encoding="utf-8",
     )
     msgs = [
         {"role": "user", "content": "hi"},
@@ -517,11 +520,19 @@ def test_rescue_state_loads_legacy_rescue_json_without_elide_tool_use(tmp_path):
         _tu("u1", "Bash", {"command": "echo ok"}),
         _tr("u1", "ok"),
     ]
+    body = json.dumps({"messages": msgs}).encode()
     rs = RescueState(tmp_path, threshold_pct=70.0, keep_recent=1, min_block_bytes=1024)
-    out_bytes, n = rs.maybe_rescue(json.dumps({"messages": msgs}).encode(), window_pct=10.0)
-    assert n == 1
+    assert rs.degraded_reason == "rescue_state_legacy_ordinals_ignored"
+    assert "rescue_state_legacy_ordinals_ignored" in capsys.readouterr().err
+    out_bytes, n = rs.maybe_rescue(body, window_pct=10.0)
+    assert n == 0 and out_bytes == body  # position 0 is not stubbed any more
+    out_bytes, n = rs.maybe_rescue(body, window_pct=80.0)
+    assert n == 1 and set(rs._elide_ids) == {"u0"} and rs._epochs == 3
     out = json.loads(out_bytes)["messages"]
     assert "ctx rescue: tool_result elided" in out[2]["content"][0]["content"]
+    assert "superseded" not in out[2]["content"][0]["content"]  # the legacy note is not reused
+    saved = json.loads((tmp_path / "rescue.json").read_text(encoding="utf-8"))
+    assert "elide" not in saved and "result_notes" not in saved
 
 
 def test_private_state_dir_never_leaks_host_path_in_tool_use_or_superseded_stubs(tmp_path, monkeypatch):

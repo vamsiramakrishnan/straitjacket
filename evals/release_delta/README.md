@@ -1,13 +1,17 @@
 # Release-delta runners
 
 Nine model-free runners that compare two ctx-harness source trees on the same
-inputs. They were written to measure v1.2.2 against v1.3.0; the receipt is
+inputs, and one (`timing_rescue_trigger.py`) that compares rescue triggers
+within one tree. They were written to measure v1.2.2 against v1.3.0; the receipt is
 [`release-delta-1.3.0-2026-12-06.md`](../release-delta-1.3.0-2026-12-06.md).
 The unreleased fixes were measured against both releases in
 [`release-delta-unreleased-2026-12-06.md`](../release-delta-unreleased-2026-12-06.md).
+The break-even rescue trigger was measured with `rescue_1m.py` and
+`timing_rescue_trigger.py` in
+[`release-delta-break-even-2026-12-07.md`](../release-delta-break-even-2026-12-07.md).
 No model is called and nothing is billed.
 
-Each runner runs both arms itself. Every arm runs in its own process with its
+Each runner runs both arms itself (`timing_rescue_trigger.py` has one). Every arm runs in its own process with its
 own `PYTHONPATH`, a fresh `CTX_STATE_HOME` and `HOME`, and the builtin engines
 (`CTX_SEARCH_ENGINE=python CTX_MAP_ENGINE=builtin CTX_CODE_ENGINE=ast`).
 Inherited `CTX_*`, `PYTHON*`, `XDG_*` and `GIT_*` variables are dropped first,
@@ -43,13 +47,14 @@ rows as a table. A runner stops if both arguments name the same tree.
 
 | Runner | Question | Kind |
 |---|---|---|
-| `rescue_1m.py` | When does lossless rescue fire on 1M-window models, how many prompt-cache breaks does it cause, and what do they cost? | deterministic |
+| `rescue_1m.py` | When does lossless rescue fire on 1M-window models, how many prompt-cache breaks does it cause, and what do they cost? A second table compares the opt-in break-even trigger with the threshold trigger and with no rescue (HEAD only). | deterministic |
 | `pressure_signals.py` | Which context-pressure signals fire, and what reaches the model, at 100K–950K prompts? | deterministic |
 | `cost_accuracy.py` | How far are the scorecard, usage summary and `ctx gain` dollar figures from a hand computation? | deterministic |
 | `digest_quality.py` | Do planted needles survive the output gate, and how large are digests over a fixed corpus? | deterministic |
 | `timing_hook.py` | PreToolUse and PostToolUse latency, and the hook's import cost | wall clock |
 | `timing_safegit.py` | Per-call cost of the sidecar's git call sites, and of the `ctx.safegit` wrapper itself | wall clock |
 | `timing_rescue_save.py` | Cost of opening a rescue epoch, of a steady rescued request, and of the state save | wall clock |
+| `timing_rescue_trigger.py` | Per-request cost of each rescue trigger (threshold, break-even, dead content only) against parsing the body alone, in ONE tree (`--head-src` only) | wall clock |
 | `timing_jobs.py` | Background-job launch, capture throughput, wait and status | wall clock |
 | `timing_doctor.py` | `ctx --version`, `ctx doctor`, and two cheap verbs | wall clock |
 
@@ -73,7 +78,10 @@ time: they measure wall-clock time, and a concurrent job moves the numbers.
 - Token counts are `bytes // 4`, ctx's own estimator, unless a row says
   otherwise.
 - The rescue and cost runners model usage and prompt caching from the
-  request bodies; they do not read provider billing.
+  request bodies; they do not read provider billing. `rescue_1m.py` prices
+  caching two ways: per message (a change rewrites only the messages from it
+  on), and with the API's 20-position lookback, where each cache entry lives
+  five minutes from the last request that wrote or read it.
 - The cost oracle reads the HEAD tree's price table, so it shows that the
   code applies the table correctly, not that the table matches the
   provider's prices.

@@ -87,6 +87,19 @@ def _context_limit(model: str, beta_1m_header: bool) -> int:
     return _context_window(model, beta_1m_header)[0]
 
 
+def _budget_pct(model: str, usage: dict[str, int], beta_1m_header: bool) -> float | None:
+    """One response's prompt as a percentage of the working budget, the same
+    figure the observer writes as budget_pct; None when usage has no prompt
+    tokens (an error, a truncated stream)."""
+    prompt = sum(
+        v for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+        if isinstance(v := usage.get(k, 0), int) and not isinstance(v, bool)
+    )
+    if prompt <= 0:
+        return None
+    return round(100 * prompt / working_budget_tokens(_context_limit(model, beta_1m_header)), 1)
+
+
 # ------------------------------------------------------------- observation
 #: The tool a host declares when it loads tool schemas on demand instead of
 #: inlining the whole catalogue (Claude Code's `ToolSearch`). Its presence, or
@@ -314,6 +327,8 @@ class _Observer:
             record["store_errors"] = int(req_obs["store_errors"])
         if req_obs.get("archive_errors"):
             record["archive_errors"] = int(req_obs["archive_errors"])
+        if req_obs.get("rescue_epoch"):
+            record["rescue_epoch"] = str(req_obs["rescue_epoch"])
         with (self._dir / "wire.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, sort_keys=True) + "\n")
 
@@ -399,17 +414,22 @@ class _RelayHandler(BaseHTTPRequestHandler):
         server: _ProxyServer = self.server  # type: ignore[assignment]
         rescued = 0
         rescue_stats: dict[str, int] = {}
+        rescue_epoch: str | None = None
+        rescue_ran = False
         if (
             server.ctx_rescue is not None
             and self.command == "POST"
             and self.path.split("?", 1)[0].endswith("/messages")
         ):
             # Tier-1 (opt-in) lossless rescue: deterministic epoch-latched
-            # elision; the default observer never enters this branch.
-            body, rescued = server.ctx_rescue.maybe_rescue(
-                body, server.ctx_observer.last_budget_pct
-            )
+            # elision; the default observer never enters this branch. No
+            # fullness is passed: the observer's last_budget_pct is whichever
+            # conversation answered last, so RescueState uses this
+            # conversation's own (note_budget_pct below), else an estimate.
+            body, rescued = server.ctx_rescue.maybe_rescue(body, None)
             rescue_stats = server.ctx_rescue.last_stats
+            rescue_epoch = getattr(server.ctx_rescue, "last_epoch", None)
+            rescue_ran = True
         resp = conn = None
         reused = False
         connect_ms = ttfb_ms = 0.0
@@ -504,6 +524,15 @@ class _RelayHandler(BaseHTTPRequestHandler):
                 req_obs["store_errors"] = rescue_stats["store_errors"]
             if rescue_stats.get("archive_errors"):
                 req_obs["archive_errors"] = rescue_stats["archive_errors"]
+            if rescue_epoch:
+                req_obs["rescue_epoch"] = rescue_epoch  # what opened an epoch on this request
+            if rescue_ran:
+                # Before record(): once window.json shows this response, the
+                # conversation's next request must already see its fullness.
+                # Neither call raises (bad values are ignored).
+                server.ctx_rescue.note_budget_pct(
+                    _budget_pct(str(req_obs.get("model") or ""), usage, beta_1m)
+                )
             server.ctx_observer.record(
                 path=self.path,
                 status=status,
@@ -667,6 +696,8 @@ def _make_server(
     state_dir: Path,
     workspace_id: str = "",
     rescue_pct: float = 0.0,
+    rescue_break_even: bool = False,
+    workspace_root: Path | None = None,
 ) -> _ProxyServer:
     if "://" not in upstream:
         upstream = "https://" + upstream
@@ -678,10 +709,20 @@ def _make_server(
     server.ctx_ssl = ssl.create_default_context()
     server.ctx_pool = []
     server.ctx_pool_lock = threading.Lock()
-    if rescue_pct and rescue_pct > 0:
+    if (rescue_pct and rescue_pct > 0) or rescue_break_even:
         from ctx.rescue import RescueState
 
-        server.ctx_rescue = RescueState(state_dir, rescue_pct, workspace_id=workspace_id)
+        server.ctx_rescue = RescueState(
+            state_dir, max(rescue_pct or 0.0, 0.0), workspace_id=workspace_id,
+            break_even=rescue_break_even,
+            # The repository whose price override break-even reads; None
+            # leaves RescueState to infer it from the `ctx wrap` state layout.
+            workspace_root=workspace_root,
+            # Until a response reports usage, fullness is estimated from the
+            # body (bytes / 4) against the model's working budget, assuming no
+            # 1M beta header (the smaller window, so the higher percentage).
+            estimate_budget=lambda model: working_budget_tokens(_context_window(model, False)[0]),
+        )
         if server.ctx_rescue.observe_only:
             print(
                 "ctx proxy: another writer holds rescue.lock; rescue DISABLED (observe-only)",
@@ -696,23 +737,43 @@ def serve_proxy(
     state_dir: Path,
     workspace_id: str = "",
     rescue_pct: float = 0.0,
+    rescue_break_even: bool = False,
+    workspace_root: Path | None = None,
 ) -> None:
     """Run the observer proxy in the foreground until SIGINT."""
-    server = _make_server(port, upstream, state_dir, workspace_id, rescue_pct)
+    server = _make_server(
+        port, upstream, state_dir, workspace_id, rescue_pct, rescue_break_even, workspace_root
+    )
     host, bound_port = str(server.server_address[0]), int(server.server_address[1])
     print(f"ctx proxy: listening on {host}:{bound_port} -> {upstream}", file=sys.stderr)
     if server.ctx_rescue is not None and not server.ctx_rescue.observe_only:
         degraded = server.ctx_rescue.degraded_reason
         cap = working_budget_cap()
         budget_label = f"the window, at most {cap:,} tokens" if cap is not None else "the full window"
-        print(
-            f"ctx proxy: Tier-1 rescue ENABLED at {rescue_pct:g}% of the working budget "
-            f"({budget_label}) — "
-            "old large tool_results elide to file-backed stubs (lossless); "
-            "this mode is not byte-exact"
-            + (f" [degraded: {degraded}]" if degraded else ""),
-            file=sys.stderr,
-        )
+        if rescue_break_even:
+            rs = server.ctx_rescue
+            when = (
+                f"old large tool_results from {rescue_pct:g}% of the working budget "
+                f"({budget_label}) when it pays, and regardless from {rs.ceiling_pct:g}%"
+                if rs.threshold_pct > 0 else "old large tool_results never (no --rescue-pct)"
+            )
+            print(
+                "ctx proxy: Tier-1 rescue ENABLED, break-even — an epoch opens only when "
+                "it pays for its cache rebuild, or when the cache has gone cold; dead "
+                f"content (superseded Reads and edits, resolved failed edits) at any fullness, "
+                f"{when}; stubs are file-backed (lossless); this mode is not byte-exact"
+                + (f" [degraded: {degraded}]" if degraded else ""),
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"ctx proxy: Tier-1 rescue ENABLED at {rescue_pct:g}% of the working budget "
+                f"({budget_label}) — "
+                "old large tool_results elide to file-backed stubs (lossless); "
+                "this mode is not byte-exact"
+                + (f" [degraded: {degraded}]" if degraded else ""),
+                file=sys.stderr,
+            )
         if server.ctx_rescue.store_unavailable():
             print(
                 "ctx proxy: rescue degraded: store unavailable, file-backed stubs only (still lossless)",

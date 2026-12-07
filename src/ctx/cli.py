@@ -1544,7 +1544,20 @@ def _build_parser():
         "--rescue-pct", type=float, default=0.0, dest="rescue_pct",
         help="opt-in Tier-1 lossless rescue: at this %% of the working budget "
         "(the window, at most CTX_WORKING_BUDGET_TOKENS, default 200K tokens), "
-        "elide old large tool_results to file-backed stubs (0 = pure observer)",
+        "elide old large tool_results to file-backed stubs (0 = no threshold "
+        "trigger: a pure observer unless --rescue-break-even is given)",
+    )
+    p_proxy.add_argument(
+        "--rescue-break-even", action="store_true", dest="rescue_break_even",
+        help="opt-in: open a rescue epoch only when it pays for its cache rebuild; "
+        "dead content (superseded Reads and edits, resolved failed edits) is elided "
+        "at any fullness, old large results only from --rescue-pct on",
+    )
+    p_proxy.add_argument(
+        "--workspace-root", default=None, dest="workspace_root",
+        help="the repository whose pricing override --rescue-break-even reads "
+        "(`ctx wrap` passes it; otherwise inferred from --state-dir when it is "
+        "the `ctx wrap` layout, else the shipped price table only)",
     )
 
     p_agent = sub.add_parser(

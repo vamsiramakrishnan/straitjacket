@@ -11,6 +11,19 @@ What it measures
     peak/mean prompt, whole-session cache read+write dollars, a 200K control model,
     a sonnet-5-5 + 1M beta header arm, and sensitivity at rescue-pct 25/50/85.
 
+    Every cell is also priced under a second cache accounting, the 20-position
+    lookback (CACHE_LOOKBACK): a request reads the newest still-valid cache entry
+    within 20 positions of its own end, so a change deeper than that rewrites the
+    whole conversation, where the per-message accounting above rewrites only the
+    messages from the change on. A second table (HEAD only, BREAK_EVEN_CELLS) runs
+    the opt-in break-even trigger (RescueState(break_even=True), `--rescue-break-even`)
+    and compares it with HEAD's threshold cells and with no rescue, with and
+    without idle gaps (IDLE_S every IDLE_EVERY requests, past the 5-minute cache
+    lifetime, on a synthetic clock). Each cell also records maybe_rescue's wall
+    time per request (timing rows: indicative, cells run in parallel). Pass
+    --no-break-even for a HEAD tree without the break-even trigger; a break-even
+    cell on such a tree fails loudly.
+
 Real code driven, per tree (each arm in its own subprocess, PYTHONPATH=<arm src>)
     ctx.proxy._Observer.record()   -> window_pct from the previous response's usage
                                       and the tree's own context limit (window.json).
@@ -66,11 +79,17 @@ Arm environment (BASE worker, HEAD worker, price helper)
 Limits
     Synthetic session (tool mix, sizes, 12% failed edits are assumptions), simulated
     usage (cache_read = unchanged message prefix, cache_creation = the rest; no TTL,
-    no partial hits), HEAD's break definition and price table applied to both arms,
+    no partial hits; the lookback accounting adds the 20-position reach and the
+    5-minute lifetime of each entry, counted from the start of the last request that
+    wrote or read it, with one breakpoint at the end of each request and one on the
+    system prompt, which every request reads), HEAD's break definition and price
+    table applied to both arms,
     only cache read+write dollars (output and uncached input excluded). No default
     or recommended --rescue-pct exists: 70 is the value the repo's rescue tests use,
     and the sign of the whole-session cost delta depends on it (see the 25/50/85
-    rows). Quality effects of eliding more or fewer blocks are not measured.
+    rows). Quality effects of eliding more or fewer blocks are not measured: a
+    model may re-read an elided file, which this synthetic session cannot show.
+    The idle-gap schedule is an assumption, not a measured user pattern.
 """
 from __future__ import annotations
 
@@ -117,6 +136,33 @@ MODELS = [
 ]
 RESCUE_PCTS = [70.0, 25.0, 50.0, 85.0]
 PRIMARY_PCT = 70.0
+# HEAD-only cells for the opt-in break-even trigger (RescueState(break_even=True)):
+# (model, beta, pct, mode, gaps). They are compared with HEAD's own threshold cells
+# and with no rescue, in a second table; BASE has no break-even trigger.
+BREAK_EVEN_CELLS = [
+    ("claude-opus-5-5", False, 70.0, "break_even", False),
+    ("claude-sonnet-5-5", False, 70.0, "break_even", False),
+    ("claude-haiku-5-5", False, 70.0, "break_even", False),
+    ("claude-sonnet-5-5", False, 25.0, "break_even", False),
+    ("claude-sonnet-5-5", False, 0.0, "break_even", False),   # dead content only
+    ("claude-sonnet-5-5", False, 70.0, "threshold", True),
+    ("claude-sonnet-5-5", False, 70.0, "break_even", True),
+    ("claude-sonnet-5-5", False, 0.0, "break_even", True),
+]
+# The lookback cache accounting (every cell): the API reads the newest cache entry
+# that is still valid and lies within 20 positions of the request's breakpoint (a
+# run of tool_use blocks is one position, and so is a run of tool_result blocks);
+# entries sit at the ends of earlier requests. An entry is valid for CACHE_TTL_S
+# from the start of the last request that wrote or read it (a read refreshes only
+# the entry read). No entry in reach: only the system prompt is read. Synthetic
+# clock: one request every REQUEST_EVERY_S seconds; in "gaps" cells an IDLE_S pause
+# precedes every IDLE_EVERY-th request, past the 5-minute cache lifetime, so that
+# request writes everything.
+CACHE_LOOKBACK = 20
+CACHE_TTL_S = 300
+REQUEST_EVERY_S = 20
+IDLE_EVERY = 40
+IDLE_S = 600
 CELL_TIMEOUT_S = 1800
 PRICE_TIMEOUT_S = 300
 
@@ -265,10 +311,34 @@ def render_session(structure: list[dict], scale: float, seed: int) -> list[dict]
     return msgs
 
 
-def request_body(model: str, system: str, msgs: list[dict]) -> bytes:
-    # compact JSON, as the real client sends it
+def request_body(model: str, system: str, msgs: list[dict], *, cache_mark: bool = False) -> bytes:
+    # compact JSON, as the real client sends it; with cache_mark, a 5-minute
+    # cache_control marker on the last block, as Claude Code places it (the
+    # break-even trigger reads the cache lifetime from it)
+    if cache_mark and msgs:
+        last = dict(msgs[-1])
+        content = list(last["content"])
+        content[-1] = dict(content[-1], cache_control={"type": "ephemeral"})
+        last["content"] = content
+        msgs = msgs[:-1] + [last]
     return json.dumps({"model": model, "max_tokens": 8192, "system": system, "messages": msgs},
                       ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _positions(m: dict) -> int:
+    """Lookback positions one message takes: one per block, except that a run of
+    tool_use (or tool_result) blocks is one. Elision keeps every block, so the
+    raw message's count holds for the rewritten one too."""
+    content = m.get("content")
+    if not isinstance(content, list):
+        return 1
+    pos, last = 0, None
+    for b in content:
+        t = b.get("type") if isinstance(b, dict) else None
+        if not (t in ("tool_use", "tool_result") and t == last):
+            pos += 1
+        last = t
+    return max(pos, 1)
 
 
 def _msg_bytes(m: dict) -> int:
@@ -297,8 +367,11 @@ def _load_prefix_break(path: str):
     return mod
 
 
-def worker(model: str, beta: bool, pct: float, out_path: str, prefix_break_path: str, turns: int) -> None:
-    """One (model, beta, pct) cell, run inside an arm subprocess (ctx from that arm)."""
+def worker(model: str, beta: bool, pct: float, out_path: str, prefix_break_path: str, turns: int,
+           mode: str = "threshold", gaps: bool = False) -> None:
+    """One (model, beta, pct, mode, gaps) cell, run inside an arm subprocess (ctx from that arm)."""
+    import inspect
+
     import ctx
     from ctx.proxy import _Observer
     from ctx.rescue import RescueState, _is_private_state_dir, _stub_prefix
@@ -309,6 +382,9 @@ def worker(model: str, beta: bool, pct: float, out_path: str, prefix_break_path:
     scale, msgs = calibrate(structure)
     system = _Text(SEED + 2).lines(SYSTEM_BYTES, numbered=False, tag="system")
     msg_bytes = [_msg_bytes(m) for m in msgs]
+    cumpos = [0]
+    for m in msgs:
+        cumpos.append(cumpos[-1] + _positions(m))
 
     # The real `ctx wrap` layout: <workspace>/<LEDGER_DIR_NAME>/proxy, workspace in TMPDIR.
     workspace = Path(tempfile.mkdtemp(prefix="rescue1m-ws-"))
@@ -323,7 +399,21 @@ def worker(model: str, beta: bool, pct: float, out_path: str, prefix_break_path:
             raise RuntimeError("the temp state dir reads as a private ledger dir (a 'ledgers' path "
                                "component); set TMPDIR to a path without one")
         obs = _Observer(state_dir, WORKSPACE_ID)
-        rs = RescueState(state_dir, pct, workspace_id=WORKSPACE_ID)
+        sim_now = [0.0]
+        if mode == "break_even":
+            if "break_even" not in inspect.signature(RescueState).parameters:
+                raise RuntimeError("this tree's RescueState has no break_even option: break-even cells "
+                                   "need a tree that has it (or pass --no-break-even)")
+            rs = RescueState(state_dir, pct, workspace_id=WORKSPACE_ID, break_even=True,
+                             clock=lambda: sim_now[0])
+        elif mode == "threshold":
+            rs = RescueState(state_dir, pct, workspace_id=WORKSPACE_ID)
+        else:
+            raise RuntimeError(f"unknown mode {mode!r}")
+        cache_marks = mode == "break_even" or gaps
+        entries: list[int] = []  # lookback accounting: ends of earlier requests still cached
+        used: dict[int, float] = {}  # each entry's last write or read (synthetic clock)
+        prev_raw_tokens = 0
 
         rows: list[dict] = []
         prev_canon: list[bytes] | None = None
@@ -338,14 +428,19 @@ def worker(model: str, beta: bool, pct: float, out_path: str, prefix_break_path:
             sub = msgs[:n_msgs]
             raw_bytes_msgs = sum(msg_bytes[:n_msgs])
             raw_tokens = (SYSTEM_BYTES + raw_bytes_msgs) // BYTES_PER_TOKEN
-            body = request_body(model, system, sub)
+            body = request_body(model, system, sub, cache_mark=cache_marks)
+            cold = gaps and k > 1 and k % IDLE_EVERY == 0
+            sim_now[0] += REQUEST_EVERY_S + (IDLE_S if cold else 0)
             # The value the tree's own relay handler hands to maybe_rescue:
             # last_budget_pct where the proxy has it, else last_window_pct.
             win_in = getattr(obs, "last_budget_pct", obs.last_window_pct)
             ep0 = rs._epochs
+            t_call = time.perf_counter_ns()
             new_body, n_elided = rs.maybe_rescue(body, win_in)
+            rescue_ns = time.perf_counter_ns() - t_call
             ep1 = rs._epochs
             epoch_opened = ep1 > ep0
+            trigger = (getattr(rs, "last_epoch", None) or "threshold") if epoch_opened else None
             if first_rewritten_roundtrip_break is None and new_body != body:
                 first_rewritten_roundtrip_break = bool(pb.raw_roundtrip_break(body))
             cur_canon = pb.canon_messages(new_body)
@@ -374,6 +469,29 @@ def worker(model: str, beta: bool, pct: float, out_path: str, prefix_break_path:
             organic_bytes = sum(cur_msg_bytes[prev_len:]) if prev_canon is not None else 0
             organic_tokens = organic_bytes // BYTES_PER_TOKEN if prev_canon is not None else prompt_tokens
             forced_tokens = max(0, written_tokens - organic_tokens) if broke else 0
+            # the same request under the lookback accounting (see CACHE_LOOKBACK)
+            now = sim_now[0]
+            if prev_canon is None or cold:
+                entries, used = [], {}
+                read_b, write_b = 0, prompt_tokens
+                ref_read_b, ref_write_b = 0, raw_tokens
+            else:
+                entries = [e for e in entries if e <= diverge and now - used[e] <= CACHE_TTL_S]
+                hit = max((e for e in entries if cumpos[n_msgs] - cumpos[e] <= CACHE_LOOKBACK), default=0)
+                if hit:
+                    used[hit] = now  # a read refreshes the entry it reads
+                read_b = (SYSTEM_BYTES + sum(cur_msg_bytes[:hit])) // BYTES_PER_TOKEN
+                write_b = prompt_tokens - read_b
+                # no rescue: the previous request's end is one turn (3 positions) back
+                ref_read_b, ref_write_b = prev_raw_tokens, raw_tokens - prev_raw_tokens
+            full_rewrite_b = prev_canon is not None and not cold and read_b * BYTES_PER_TOKEN <= SYSTEM_BYTES
+            # in bytes, then tokens: two floored token counts differ by 1 when nothing broke
+            forced_b = 0 if (prev_canon is None or cold) else (
+                max(0, sum(cur_msg_bytes[hit:]) - organic_bytes) // BYTES_PER_TOKEN)
+            entries = entries[max(0, len(entries) - 31):] + [n_msgs]
+            used[n_msgs] = now
+            used = {e: used[e] for e in entries}
+            prev_raw_tokens = raw_tokens
             # real function: pairwise prefix_breaks (identical result to the full-list
             # call because the function compares each request with its predecessor)
             if prev_body is not None:
@@ -399,6 +517,9 @@ def worker(model: str, beta: bool, pct: float, out_path: str, prefix_break_path:
                 "blocks_elided_this_req": n_elided, "broke": broke, "diverge_msg": diverge,
                 "written_tokens": written_tokens, "organic_tokens": organic_tokens,
                 "forced_tokens": forced_tokens, "read_tokens": read_tokens,
+                "read_b": read_b, "write_b": write_b, "forced_b": forced_b, "full_rewrite_b": full_rewrite_b,
+                "ref_read_b": ref_read_b, "ref_write_b": ref_write_b, "cold": cold,
+                "trigger": trigger, "rescue_ns": rescue_ns,
             })
             prev_canon = cur_canon
             prev_body = new_body
@@ -408,13 +529,16 @@ def worker(model: str, beta: bool, pct: float, out_path: str, prefix_break_path:
         blobs = [p for p in elided_dir.glob("*") if p.is_file() and not p.name.startswith(".")] if elided_dir.exists() else []
         result = {
             "ctx_file": ctx.__file__, "ctx_version": ctx.__version__, "stub_prefix": stub_prefix,
-            "model": model, "beta_1m_header": beta, "rescue_pct": pct,
+            "model": model, "beta_1m_header": beta, "rescue_pct": pct, "mode": mode, "gaps": gaps,
             "scale": scale, "turns": turns,
             "context_limit_in_window_json": (context_limit_seen or {}).get("context_limit"),
             "window_known": (context_limit_seen or {}).get("window_known", "n/a (field absent in this tree)"),
             "elided_blob_count": len(blobs),
             "elided_blob_bytes": sum(p.stat().st_size for p in blobs),
-            "rs_elided_tool_results": len(rs._elide), "rs_elided_tool_uses": len(rs._elide_tool_use),
+            # frozen sets: block ids in trees after 1.3.2, positions before
+            "rs_elided_tool_results": len(rs._elide_ids if hasattr(rs, "_elide_ids") else rs._elide),
+            "rs_elided_tool_uses": len(rs._elide_tool_use_ids if hasattr(rs, "_elide_tool_use_ids")
+                                       else rs._elide_tool_use),
             "final_epochs": rs._epochs,
             "degraded_reason": getattr(rs, "degraded_reason", "n/a (attribute absent in this tree)"),
             "raw_roundtrip_break_first_rewritten": first_rewritten_roundtrip_break,
@@ -568,6 +692,15 @@ def summarize(res: dict, price_src: str, home: str) -> dict:
         ref_rows.append({"read_tokens": prev_raw, "written_tokens": w, "forced_tokens": 0})
         prev_raw = r["raw_tokens"]
     ref_price = _price_helper(price_src, home, res["model"], ref_rows)
+    # the lookback accounting (CACHE_LOOKBACK) of the same requests, and of no rescue
+    price_b = _price_helper(price_src, home, res["model"], [
+        {"read_tokens": r["read_b"], "written_tokens": r["write_b"], "forced_tokens": 0} for r in rows])
+    ref_price_b = _price_helper(price_src, home, res["model"], [
+        {"read_tokens": r["ref_read_b"], "written_tokens": r["ref_write_b"], "forced_tokens": 0} for r in rows])
+    triggers: dict[str, int] = {}
+    for r in declared_epochs:
+        triggers[r["trigger"]] = triggers.get(r["trigger"], 0) + 1
+    call_ms = sorted(r["rescue_ns"] / 1e6 for r in rows)
     final = rows[-1]
     peak = max(r["prompt_tokens"] for r in rows)
     # ASSUMED (hard-coded) true window, not read from any catalog: it only feeds the
@@ -575,6 +708,7 @@ def summarize(res: dict, price_src: str, home: str) -> dict:
     assumed_window = 200_000 if res["model"] == "claude-sonnet-4-5" else 1_000_000
     return {
         "model": res["model"], "beta_1m_header": res["beta_1m_header"], "rescue_pct": res["rescue_pct"],
+        "mode": res["mode"], "gaps": res["gaps"],
         "ctx_file": res["ctx_file"], "ctx_version": res["ctx_version"], "stub_prefix": res["stub_prefix"],
         "context_limit_used_by_proxy": res["context_limit_in_window_json"],
         "window_known": res["window_known"],
@@ -616,29 +750,44 @@ def summarize(res: dict, price_src: str, home: str) -> dict:
         "price_cache_read_per_mtok": price["cache_read_per_mtok"],
         "price_long_context": price["long_context"], "price_ctx_file": price["ctx_file"],
         "price_ctx_version": price["ctx_version"],
+        "lookback_total_cache_usd_read_plus_write": price_b["total_cache_usd"],
+        "lookback_no_rescue_reference_cache_usd": ref_price_b["total_cache_usd"],
+        "lookback_cache_write_tokens": sum(r["write_b"] for r in rows),
+        "lookback_cache_read_tokens": sum(r["read_b"] for r in rows),
+        "lookback_forced_cache_write_tokens": sum(r["forced_b"] for r in rows),
+        "lookback_full_rewrite_requests": sum(1 for r in rows if r["full_rewrite_b"]),
+        "cold_requests": sum(1 for r in rows if r["cold"]),
+        "epoch_triggers": triggers,
+        "maybe_rescue_ms_mean": round(sum(call_ms) / len(call_ms), 2),
+        "maybe_rescue_ms_p95": round(call_ms[min(len(call_ms) - 1, (len(call_ms) * 95) // 100)], 2),
+        "maybe_rescue_ms_max": round(call_ms[-1], 2),
         "worker_wall_s": res["wall_s"],
         "epoch_requests": [r["k"] for r in declared_epochs],
         "prompt_tokens_every_30": [[r["k"], r["prompt_tokens"], r["raw_tokens"]] for r in rows if r["k"] % 30 == 0],
     }
 
 
+def _cell_tag(m: str, b: bool, p: float, mode: str, gaps: bool) -> str:
+    return f"{m}-{int(b)}-{p:g}" + ("-be" if mode == "break_even" else "") + ("-gaps" if gaps else "")
+
+
 def run_arm(arm: str, src: str, price_src: str, prefix_break_path: str, arm_dir: Path,
-            workers: int, pcts: list[float], turns: int) -> list[dict]:
+            workers: int, pcts: list[float], turns: int, extra: list[tuple] = ()) -> list[dict]:
     """All cells of one arm. Each cell = fresh worker subprocess, fresh state/HOME."""
     cells_dir = arm_dir / "cells"
     cells_dir.mkdir(parents=True, exist_ok=True)
     homes: list[str] = []
-    cells = [(m, b, p) for (m, b) in MODELS for p in pcts]
+    cells = [(m, b, p, "threshold", False) for (m, b) in MODELS for p in pcts] + list(extra)
 
     def one(cell):
-        m, b, p = cell
+        m, b, p, mode, gaps = cell
         home = tempfile.mkdtemp(prefix="rescue1m-home-")   # fresh HOME/TMPDIR/CTX_STATE_HOME per cell
         homes.append(home)
-        tag = f"{m}-{int(b)}-{p:g}"
+        tag = _cell_tag(m, b, p, mode, gaps)
         raw_path = cells_dir / f"{tag}.raw.json"
         cmd = [sys.executable, "-P", os.path.abspath(__file__), "--worker", "--model", m, "--pct", str(p),
-               "--turns", str(turns), "--wout", str(raw_path), "--prefix-break", prefix_break_path] \
-              + (["--beta"] if b else [])
+               "--turns", str(turns), "--wout", str(raw_path), "--prefix-break", prefix_break_path,
+               "--mode", mode] + (["--beta"] if b else []) + (["--gaps"] if gaps else [])
         _run(f"{arm} worker {tag}", cmd, _arm_env(src, home), CELL_TIMEOUT_S, cwd=home)
         res = json.loads(raw_path.read_text())
         res["ctx_file"] = _rel_under(res["ctx_file"], src, f"{arm} worker {tag}")   # raw file keeps the absolute path
@@ -682,9 +831,10 @@ def _row(name: str, unit: str, b, h) -> dict:
     return {"name": name, "unit": unit, "base": b, "head": h, "change": _fmt_change(b, h)}
 
 
-def build_rows(base: list[dict], head: list[dict], turns: int) -> list[dict]:
+def build_rows(base: list[dict], head: list[dict], turns: int, workers: int = 3) -> list[dict]:
     def idx(cells):
-        return {(c["model"], bool(c["beta_1m_header"]), float(c["rescue_pct"])): c for c in cells}
+        return {(c["model"], bool(c["beta_1m_header"]), float(c["rescue_pct"])): c for c in cells
+                if c.get("mode", "threshold") == "threshold" and not c.get("gaps")}
     B, H = idx(base), idx(head)
     pcts = sorted({k[2] for k in B})
     rows: list[dict] = []
@@ -754,6 +904,19 @@ def build_rows(base: list[dict], head: list[dict], turns: int) -> list[dict]:
             "no_rescue_reference_cache_usd_read_plus_write", 4)
         add(f"No-rescue reference cache read+write cost, {haiku} {tag}", "USD", haiku, False, P,
             "no_rescue_reference_cache_usd_read_plus_write", 4)
+        for m, lbl in ((opus, opus), (sonnet, sonnet), (haiku, f"{haiku} (long-context card)")):
+            add(f"Whole-session cache read+write cost, 20-position lookback, {lbl} {tag}", "USD", m, False, P,
+                "lookback_total_cache_usd_read_plus_write", 4)
+        add(f"No-rescue reference cost, 20-position lookback, {sonnet} {tag}", "USD", sonnet, False, P,
+            "lookback_no_rescue_reference_cache_usd", 4)
+        add(f"Requests that rewrite the whole conversation, 20-position lookback {tag}", "count", opus, False, P,
+            "lookback_full_rewrite_requests")
+        add(f"Forced cache-write tokens, 20-position lookback {tag}", "tokens", opus, False, P,
+            "lookback_forced_cache_write_tokens")
+        add(f"maybe_rescue time per request, mean (timing, {workers} cells in parallel) {tag}", "ms", sonnet, False, P,
+            "maybe_rescue_ms_mean")
+        add(f"maybe_rescue time per request, p95 (timing, {workers} cells in parallel) {tag}", "ms", sonnet, False, P,
+            "maybe_rescue_ms_p95")
         add(f"Total cache-read tokens {tag}", "tokens", opus, False, P, "total_cache_read_tokens")
         add(f"Total cache-write tokens {tag}", "tokens", opus, False, P, "total_cache_write_tokens")
         add(f"Peak prompt size sent to the model {tag}", "tokens", opus, False, P, "peak_prompt_tokens")
@@ -803,6 +966,62 @@ def build_rows(base: list[dict], head: list[dict], turns: int) -> list[dict]:
             "forced_cache_write_usd", 4)
         add(f"Sensitivity: whole-session cache read+write cost, {sonnet} {t}", "USD", sonnet, False, p,
             "total_cache_usd_read_plus_write", 4)
+        add(f"Sensitivity: whole-session cache read+write cost, 20-position lookback, {sonnet} {t}", "USD",
+            sonnet, False, p, "lookback_total_cache_usd_read_plus_write", 4)
+    return rows
+
+
+def build_break_even_rows(head: list[dict]) -> list[dict]:
+    """HEAD only: the break-even trigger against HEAD's threshold trigger at the
+    same --rescue-pct, and against no rescue. Cells that were not run are skipped."""
+    cells = {(c["model"], float(c["rescue_pct"]), c.get("mode", "threshold"), bool(c.get("gaps"))): c
+             for c in head if not c["beta_1m_header"]}
+    rows: list[dict] = []
+
+    def num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+    def add(name, unit, thr, be, ref=None, scale=None):
+        if scale is not None:
+            thr, be, ref = (round(v, scale) if num(v) else v for v in (thr, be, ref))
+        rows.append({"name": name, "unit": unit, "threshold": thr, "break_even": be, "no_rescue": ref,
+                     "change": _fmt_change(thr, be) if num(thr) and num(be) else "n/a"})
+
+    def compare(model, pct, gaps, label):
+        t = cells.get((model, pct, "threshold", gaps))
+        b = cells.get((model, pct, "break_even", gaps))
+        if b is None:
+            return
+        g = lambda c, k: None if c is None else c[k]  # noqa: E731
+        add(f"{label}: epochs", "count", g(t, "epochs"), b["epochs"])
+        add(f"{label}: epochs by trigger", "trigger: count", g(t, "epoch_triggers"), b["epoch_triggers"])
+        add(f"{label}: first epoch request", "request #", g(t, "first_epoch_request"), b["first_epoch_request"])
+        add(f"{label}: blocks elided", "blocks", g(t, "blocks_elided"), b["blocks_elided"])
+        add(f"{label}: prefix-break requests", "count", g(t, "prefix_break_requests"), b["prefix_break_requests"])
+        add(f"{label}: requests that rewrite the whole conversation (lookback)", "count",
+            g(t, "lookback_full_rewrite_requests"), b["lookback_full_rewrite_requests"])
+        add(f"{label}: forced cache-write tokens (lookback)", "tokens",
+            g(t, "lookback_forced_cache_write_tokens"), b["lookback_forced_cache_write_tokens"])
+        add(f"{label}: peak prompt", "tokens", g(t, "peak_prompt_tokens"), b["peak_prompt_tokens"],
+            b["final_raw_prompt_tokens"])
+        add(f"{label}: mean prompt", "tokens", g(t, "mean_prompt_tokens"), b["mean_prompt_tokens"])
+        if not gaps:
+            add(f"{label}: whole-session cache cost, per-message accounting", "USD",
+                g(t, "total_cache_usd_read_plus_write"), b["total_cache_usd_read_plus_write"],
+                b["no_rescue_reference_cache_usd_read_plus_write"], 4)
+        add(f"{label}: whole-session cache cost, 20-position lookback", "USD",
+            g(t, "lookback_total_cache_usd_read_plus_write"), b["lookback_total_cache_usd_read_plus_write"],
+            b["lookback_no_rescue_reference_cache_usd"], 4)
+        add(f"{label}: maybe_rescue time per request, mean (timing)", "ms",
+            g(t, "maybe_rescue_ms_mean"), b["maybe_rescue_ms_mean"])
+        add(f"{label}: maybe_rescue time per request, p95 (timing)", "ms",
+            g(t, "maybe_rescue_ms_p95"), b["maybe_rescue_ms_p95"])
+
+    for model, pct, gaps in sorted({(m, p, g) for (m, p, mode, g) in cells if mode == "break_even"},
+                                   key=lambda x: (x[2], -x[1], x[0])):
+        where = "idle gaps" if gaps else "no idle gaps"
+        what = "dead content only" if pct == 0 else f"--rescue-pct {pct:g}"
+        compare(model, pct, gaps, f"{model}, {what}, {where}")
     return rows
 
 
@@ -856,6 +1075,28 @@ def _print_table(rows: list[dict]) -> None:
         print(f"{r['name']:<{wn}}  {r['unit']:<14} {s(r['base']):>{wb}}  {s(r['head']):>{wh}}  {r['change']}")
 
 
+def _print_break_even_table(rows: list[dict]) -> None:
+    def s(v):
+        if v is None:
+            return "-"
+        if isinstance(v, dict):
+            return ",".join(f"{k}:{n}" for k, n in sorted(v.items())) or "none"
+        if isinstance(v, float):
+            return f"{v:,.4f}"
+        if isinstance(v, int) and not isinstance(v, bool):
+            return f"{v:,}"
+        return str(v)
+    if not rows:
+        return
+    cols = ("threshold", "break_even", "no_rescue")
+    wn = max(len(r["name"]) for r in rows)
+    w = {c: max(len(c), *(len(s(r[c])) for r in rows)) for c in cols}
+    print(f"\n{'name (HEAD only)':<{wn}}  {'unit':<14} " + "  ".join(f"{c:>{w[c]}}" for c in cols) + "  change")
+    for r in rows:
+        print(f"{r['name']:<{wn}}  {r['unit']:<14} " + "  ".join(f"{s(r[c]):>{w[c]}}" for c in cols)
+              + f"  {r['change']}")
+
+
 def _no_abs_paths(obj, where: str = "summary") -> None:
     """summary.json must carry no absolute machine paths."""
     if isinstance(obj, dict):
@@ -880,6 +1121,8 @@ def main() -> None:
                     help="comma-separated rescue percentages (default %(default)s; 70 is the primary)")
     ap.add_argument("--turns", type=int, default=TURNS,
                     help="session length in turns (default %(default)s); other values are for smoke tests only")
+    ap.add_argument("--no-break-even", action="store_true",
+                    help="skip the HEAD-only break-even cells (for a HEAD tree without RescueState(break_even=))")
     # internal worker mode
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--model", help=argparse.SUPPRESS)
@@ -887,13 +1130,15 @@ def main() -> None:
     ap.add_argument("--pct", type=float, help=argparse.SUPPRESS)
     ap.add_argument("--wout", help=argparse.SUPPRESS)
     ap.add_argument("--prefix-break", help=argparse.SUPPRESS)
+    ap.add_argument("--mode", default="threshold", choices=("threshold", "break_even"), help=argparse.SUPPRESS)
+    ap.add_argument("--gaps", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
     if sys.version_info < (3, 11):
         raise SystemExit("rescue_1m needs Python 3.11 or newer (use a 3.11+ interpreter that has ctx's dependencies)")
     if a.turns < 1:
         ap.error("--turns must be >= 1")
     if a.worker:
-        worker(a.model, a.beta, a.pct, a.wout, a.prefix_break, a.turns)
+        worker(a.model, a.beta, a.pct, a.wout, a.prefix_break, a.turns, a.mode, a.gaps)
         return
     if not (a.base_src and a.head_src and a.out_dir):
         ap.error("--base-src, --head-src and --out-dir are required")
@@ -922,8 +1167,10 @@ def main() -> None:
 
     t0 = time.time()
     cells = {}
+    extra = [] if a.no_break_even else list(BREAK_EVEN_CELLS)
     for arm, src in (("base", base_src), ("head", head_src)):
-        cells[arm] = run_arm(arm, src, head_src, prefix_break, out / arm, workers, pcts, a.turns)
+        cells[arm] = run_arm(arm, src, head_src, prefix_break, out / arm, workers, pcts, a.turns,
+                             extra if arm == "head" else [])
         print(f"[{arm}] {len(cells[arm])} cells done in {time.time() - t0:.0f}s", file=sys.stderr)
 
     # ctx files are recorded relative to the arm's src (the absolute under-src check
@@ -946,9 +1193,10 @@ def main() -> None:
     if len(prefixes) != 1:
         raise SystemExit(f"cells used different stub prefixes: {prefixes}")
 
-    rows = build_rows(cells["base"], cells["head"], a.turns)
+    rows = build_rows(cells["base"], cells["head"], a.turns, workers)
+    be_rows = build_break_even_rows(cells["head"])
     summary = {
-        "probe": NAME, "rows": rows,
+        "probe": NAME, "rows": rows, "break_even_rows": be_rows,
         "ctx_files": ctx_files, "ctx_versions": ctx_versions,
         "price_ctx_files": {"head_src": price_files[0]}, "price_ctx_version": price_versions[0],
         "environment": _environment(load_before),
@@ -959,11 +1207,17 @@ def main() -> None:
                    "state_dir_layout": f"<temp workspace>/<LEDGER_DIR_NAME>/{STATE_SUBDIR}",
                    "stub_prefix": prefixes[0], "workspace_id": WORKSPACE_ID,
                    "defaults": {"keep_recent": 6, "min_block_bytes": 1024, "superseded_min_bytes": 512},
+                   "break_even_cells": [{"model": m, "beta_1m_header": b, "rescue_pct": p, "mode": mo, "gaps": g}
+                                        for (m, b, p, mo, g) in extra],
+                   "lookback": {"positions": CACHE_LOOKBACK, "cache_ttl_s": CACHE_TTL_S,
+                                "request_every_s": REQUEST_EVERY_S, "idle_every": IDLE_EVERY, "idle_s": IDLE_S},
+                   "workers": workers,
                    "samples": "n/a (deterministic)", "runtime_s": round(time.time() - t0, 1)},
     }
     _no_abs_paths(summary)
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     _print_table(rows)
+    _print_break_even_table(be_rows)
     print(f"\nctx_files: {ctx_files}  versions: {ctx_versions}\nsummary: {out / 'summary.json'}")
 
 

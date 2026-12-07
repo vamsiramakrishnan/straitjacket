@@ -42,21 +42,103 @@ destruction (the quiet-needle drop), and a per-request latency tax.
   Tier-1 opt-in, so the Tier-0 observer's byte-exact invariant is untouched.
 
 **The mechanism (`ctx.rescue`, v0.10.0; edit-aware supersession added 2026-11-29):**
-when proxy-observed fullness of the working budget (the context window, at
+when a conversation's fullness of the working budget (the context window, at
 most 200K tokens by default; see `CTX_WORKING_BUDGET_TOKENS` in
 [CONFIGURATION.md](CONFIGURATION.md)) crosses the opt-in threshold, one epoch
-freezes a deterministic elision set covering both `tool_result` ordinals (older
+freezes a deterministic elision set covering both `tool_result` blocks (older
 than the most recent 6 and larger than 1 KiB, plus superseded pre-edit `Read`
 results down to 512 B and resolved failed edit errors) and bulky/superseded edit
 `tool_use` inputs (`Write.content`, `Edit`/`MultiEdit`, `replace_file_content`,
 `apply_patch`, `ctx_edit`). From then on, every request (the client keeps
 resending the full original transcript; it is never aware) is rewritten by the
 same pure function to a byte-identical prefix. Further crossings latch further
-epochs; sets only grow; state survives restarts (`rescue.json` persists both
-`elide` and `elide_tool_use`). For explicit cache-reset handoffs,
+epochs; sets only grow, up to the cap below; state survives restarts
+(`rescue.json` persists `elide_ids` and `elide_tool_use_ids`, each block id
+mapped to the epoch that froze it). Fullness is the conversation's own: the
+prompt size its last response reported, or, before its first response, an
+estimate from the request (messages at about 4 characters a token, images and
+documents at what they are billed). A subagent's requests never read the main
+session's fullness, nor the other way round. Through 1.3.3 the proxy used
+whichever conversation had answered last.
+
+Blocks are frozen by id (a `tool_result`'s `tool_use_id`, an edit `tool_use`'s
+`id`), not by position. Through 1.3.3 the sets held positions, which every
+conversation has: a subagent's requests, or the next session in the same
+workspace, had the blocks at those positions elided as well (their own bytes
+were archived, so nothing was lost), under notes planned for other blocks,
+such as "superseded by later edit" on a result nothing superseded. Ids belong
+to one conversation, so a frozen set elides only the blocks it was planned on. An id that appears more than once in a transcript is never
+frozen. A `rescue.json` written by an older version is not reapplied; the proxy
+says `degraded_reason = rescue_state_legacy_ordinals_ignored` once, and the
+client still holds every original block, so nothing is lost. The sets keep at
+most 20,000 ids each, dropping the oldest epochs' ids first (a conversation that
+still holds a dropped id gets that block back verbatim, at the cost of one cache
+rebuild, and the proxy says `rescue_frozen_ids_pruned`). For explicit cache-reset handoffs,
 `compact_transcript_edits(...)` runs one-shot compaction and
 `ctx.checkpoint.create_checkpoint(..., edit_diffs=...)` pins compact diff blobs
 against GC.
+
+**The break-even trigger (opt-in, `--rescue-break-even`).** The threshold
+trigger does nothing until the working budget is T% full, so dead content sits
+in the prompt, re-read on every request, for most of a session: a `Read`
+superseded by a later edit of the same file, the payload of a `Write` or `Edit`
+a later edit superseded, a failed edit and its error once a later edit of that
+file succeeded. Eliding it is not free. The API caches a prompt by prefix, and
+a stub changes the prompt from its block on, so the request that opens the
+epoch writes everything after that block to the cache again. Worse, a request
+reads only a cache entry that ends at most 20 positions before its own end (a
+run of `tool_use` blocks counts as one position, and so does a run of
+`tool_result` blocks). A change deeper than that leaves no entry it can read,
+and the whole conversation is written again.
+
+So `--rescue-break-even` opens an epoch only when it pays. For a cut at message
+c (eliding every candidate block from c on), in units of one cached token read:
+
+    net = H·D − ((P[h0] − P[h] − D)·r + (P[h] − P[h0]))
+
+D is the tokens the epoch removes; H = min(assistant turns so far, 50) is the
+number of later requests credited with reading D fewer tokens; h0 is the
+cache entry the request would read without the epoch, h the one it reads with
+it (the newest entry at or before c and within reach); P[x] is the prompt's
+tokens up to entry x; r is the model's cache write price over its read price,
+from the price table (with 5-minute caching: 25 for Sonnet 5.5 and Opus 5.5,
+12.5 for Haiku 5.5, 50 for Fable 5.2; a 1-hour write costs twice the input
+price, so 40 for Sonnet 5.5). A model the table does not know is charged 50,
+the highest 5-minute ratio. The first term is what the epoch saves
+later; the second is what this request writes instead of reading. Of the cuts
+that pay, the one that pays most is taken, so a deep dead block waits while a
+shallow one goes.
+
+The proxy keeps, for each conversation (its model and first message), the ends
+of its recent requests, where the API holds cache entries, with the time each
+was last written or read. An entry is counted as surely alive for the cut only
+when it is at most its lifetime minus 60 s old, and as possibly alive without
+the epoch up to its lifetime plus 60 s, so doubt never makes an epoch look
+cheaper. The lifetime is 5 minutes, or 1 hour when the request marks `ttl: 1h`.
+
+Dead content is a candidate at any fullness; old large results only from T% on
+(with `--rescue-pct T`), never without a threshold. Two cases skip the cost
+test. When the cache is cold (the conversation's last request started more
+than its lifetime plus 60 s ago, or its requests mark nothing for caching),
+everything is written or billed in full anyway, so every candidate goes. From
+`max(T, min(T + 15, 90))`% full, the threshold plan opens regardless of cost,
+so the window never fills past where the threshold trigger would have rescued
+it. Each epoch's trigger is on its request's `wire.jsonl` record as
+`rescue_epoch`: `break_even`, `cold`, `ceiling`, or `threshold` for the plain
+threshold trigger.
+
+Token counts are estimates: characters / 4, images at 1,600 tokens, documents
+by their decoded size, an edit's payload by its bytes. Both sides of the
+comparison use the same estimate, so its scale cancels.
+
+A block frozen because a later call made it dead remembers that call's id
+(`result_evidence_by_id`, `tool_use_evidence_by_id` in `rescue.json`). It is
+stubbed only while that call is in the transcript. A conversation rewound to
+before the edit (Claude Code's double-Esc) gets the `Read` back verbatim,
+not a stub saying it was superseded by an edit it no longer has. Appending
+never removes a call, so a growing transcript keeps a byte-identical prefix.
+
+<!-- break-even measurements: filled from evals/release-delta-break-even-2026-12-07.md -->
 
 **No shortcuts, by construction:**
 
@@ -110,7 +192,7 @@ against GC.
   is used (`degraded_reason = rescue_state_recovered`); if both are unusable
   the state starts empty and says `rescue_state_reset`; a failed write says
   `rescue_state_save_failed`. Each is printed to stderr and shown on the
-  startup banner. A reset is never silent, because frozen ordinals are what
+  startup banner. A reset is never silent, because the frozen ids are what
   keep earlier stubs byte-stable.
 - *One live writer*: `rescue.lock` is held with `flock` for the proxy's
   lifetime. A second proxy on the same state dir starts observe-only (rescue

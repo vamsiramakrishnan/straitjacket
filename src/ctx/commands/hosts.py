@@ -128,16 +128,33 @@ def cmd_wrap(ns) -> int:
             tail -= width
             continue
         i += 1
+    # --rescue-break-even is scanned first, so a valueless `--rescue-pct
+    # --rescue-break-even` cannot swallow it as the percentage.
+    rescue_break_even = False
+    if "--rescue-break-even" in agent_args:
+        tail = agent_args.index("--") if "--" in agent_args else len(agent_args)
+        i = agent_args.index("--rescue-break-even")
+        if i < tail:
+            del agent_args[i]
+            rescue_break_even = True
+            use_proxy = True  # rescue implies the proxy
     rescue_pct = 0.0
     if "--rescue-pct" in agent_args:
         tail = agent_args.index("--") if "--" in agent_args else len(agent_args)
         i = agent_args.index("--rescue-pct")
-        if i < tail and i + 1 < len(agent_args):
-            try:
-                rescue_pct = float(agent_args[i + 1])
-            except ValueError:
-                rescue_pct = 0.0
-            del agent_args[i : i + 2]
+        if i < tail:
+            # The value must sit before `--` and must not be another flag;
+            # otherwise only the flag goes, and the percentage degrades to 0.
+            has_value = i + 1 < tail and not agent_args[i + 1].startswith("--")
+            if has_value:
+                try:
+                    rescue_pct = float(agent_args[i + 1])
+                except ValueError:
+                    rescue_pct = 0.0
+            else:
+                print("ctx wrap: --rescue-pct has no value; using 0 (no threshold trigger)",
+                      file=sys.stderr)
+            del agent_args[i : i + (2 if has_value else 1)]
             use_proxy = True  # rescue implies the proxy
     if ns.print_config:
         host = "claude" if ns.host in ("setup", "all") else ns.host
@@ -233,6 +250,7 @@ def cmd_wrap(ns) -> int:
         if agent_args:
             return wrapper(
                 ws.root, agent_args, use_proxy=use_proxy, rescue_pct=rescue_pct,
+                rescue_break_even=rescue_break_even,
                 orchestrate=use_orchestrate, surface=surface_mode,
             )
         return guided_setup(ws, hosts=["claude"])
@@ -467,6 +485,8 @@ def cmd_proxy(ns) -> int:
         _Path(ns.state_dir),
         ns.workspace_id,
         rescue_pct=ns.rescue_pct,
+        rescue_break_even=getattr(ns, "rescue_break_even", False),
+        workspace_root=_Path(ns.workspace_root) if getattr(ns, "workspace_root", None) else None,
     )
     return 0
 
