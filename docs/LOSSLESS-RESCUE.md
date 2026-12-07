@@ -116,29 +116,42 @@ later; the second is what this request writes instead of reading. Of the cuts
 that pay, the one that pays most is taken, so a deep dead block waits while a
 shallow one goes.
 
-The proxy keeps, for each conversation (its model and first message), the ends
-of its recent requests, where the API holds cache entries, with the time each
-was last written or read. Each entry also carries a fingerprint of the message
-it ends with (where the breakpoint sits, and whether a prompt is a string or
-one text block, are left out), so transcripts that share a first message, such
-as two subagents given the same prompt, each count only their own entries. An
-epoch forgets every entry past its cut, other transcripts' too: a fork holds
-the blocks it froze at the same positions, and a fingerprint of one message
-cannot tell a fork from a stranger. A transcript with no entry for its
-previous request (never seen, its entries evicted by busy siblings, or
-forgotten that way) is taken to have that request cached, a guess that is
-never recorded as an entry. An entry is counted as surely alive for the cut only
-when it is at most its lifetime minus 60 s old, and as possibly alive without
-the epoch up to its lifetime plus 60 s, so doubt never makes an epoch look
-cheaper. The lifetime is 5 minutes, or 1 hour when the request marks `ttl: 1h`.
+The proxy keeps, for each conversation (its model and first message), the
+cache entries its recent requests left: one at each message a request puts a
+breakpoint on (a top-level `cache_control` puts it on the last message), with
+that breakpoint's lifetime (5 minutes, or 1 hour for `ttl: 1h`) and the time a
+request last wrote or read it. Each entry also carries two fingerprints. One
+is of the message it ends with (where the breakpoint sits, and whether a
+prompt is a string or one text block, are left out), so transcripts that share
+a first message, such as two subagents given the same prompt, each count only
+their own entries. The other is of what the request caches before its
+messages: its tool definitions (those loaded with `defer_loading` aside),
+system prompt, `tool_choice` and thinking setting. A change to any of them
+invalidates every message entry, so an entry written under another counts for
+none. An epoch forgets every entry past its cut, other transcripts' too: a
+fork holds the blocks it froze at the same positions, and a fingerprint of one
+message cannot tell a fork from a stranger. A transcript with no entry for its
+previous request (never seen, its entries evicted by busy siblings, forgotten
+that way, or written under another prefix) is taken to have that request
+cached, a guess that is never recorded as an entry.
+
+Doubt never makes an epoch look cheaper. An entry counts as surely alive for
+the cut only while a request surely wrote or read it within its lifetime minus
+60 s, and as possibly alive without the epoch while one may have within its
+lifetime plus 60 s. A request surely reads an entry only when it is the newest
+within reach and surely alive; one it reads in doubt (say, after a pause on a
+permission prompt) stays in doubt. A request that reads an entry while marking
+another lifetime may have refreshed it under either, so for the cut it counts
+with the shorter, and without the epoch with the longer.
 
 Dead content is a candidate at any fullness; old large results only from T% on
 (with `--rescue-pct T`), never without a threshold. Two cases skip the cost
-test. When the cache is cold (none of this transcript's entries was written or
-read within its lifetime plus 60 s, or its requests cache no message: no
-breakpoint on a message block, nor a top-level `cache_control`, since a
-breakpoint on `system` or `tools` alone caches only those),
-everything is written or billed in full anyway, so every candidate goes. From
+test. When the cache is cold (none of this transcript's entries may still
+live, or its requests cache no message: no breakpoint on a message block, nor a
+top-level `cache_control`, since a breakpoint on `system` or `tools` alone
+caches only those), everything is written or billed in full anyway, so no cut
+costs anything to rebuild: the cut that removes the most goes, if it removes
+anything at all. From
 `max(T, min(T + 15, 90))`% full, the threshold plan opens regardless of cost,
 so the window never fills past where the threshold trigger would have rescued
 it. Each epoch's trigger is on its request's `wire.jsonl` record as
@@ -148,6 +161,13 @@ threshold trigger.
 Token counts are estimates: characters / 4, images at 1,600 tokens, documents
 by their decoded size, an edit's payload by its bytes. Both sides of the
 comparison use the same estimate, so its scale cancels.
+
+The tracker also takes two things on trust. Every request is taken to succeed
+and write the entries its breakpoints ask for, so one that fails and is never
+retried leaves an entry that does not exist. And an entry shorter than the
+API's minimum cacheable prompt (1,024 to 4,096 tokens, by model) is counted
+like any other. Either can misprice a cut by at most one write of what that
+entry would have held.
 
 A block frozen because a later call made it dead remembers that call's id
 (`result_evidence_by_id`, `tool_use_evidence_by_id` in `rescue.json`). It is

@@ -65,6 +65,13 @@ def _body(messages: list[dict], *, ttl: str | None = "5m", model: str = MODEL) -
     return json.dumps({"model": model, "messages": msgs}).encode()
 
 
+def _no_prefix() -> str:
+    """The prefix fingerprint of a _body request: it sends no system prompt or tools."""
+    from ctx.rescue import _prefix_fingerprint
+
+    return _prefix_fingerprint(json.loads(_body([{"role": "user", "content": "t"}])))
+
+
 def _stubbed(out: bytes) -> set[str]:
     """Ids of the blocks a rescued body carries as stubs."""
     ids = set()
@@ -698,30 +705,40 @@ def test_break_even_cut_prices_an_uncertain_entry_against_the_epoch():
     assert sure is not None and doubt is None
 
 
+def _at(*ends: int, ttl: float = 300.0, prefix: str = "p"):
+    """A request's cache view: breakpoints ending at ``ends``."""
+    from ctx.rescue import _CacheView
+
+    return _CacheView(prefix, {e: (ttl, ttl) for e in ends})
+
+
 def test_an_end_whose_message_changed_is_not_counted_as_cached():
     from ctx.rescue import _ConvTrack
 
     msgs = [{"role": "user", "content": "t"}] + _bash_turn("a") + _bash_turn("b")
     track = _ConvTrack()
-    track.record(msgs[:3], 0.0, None, None)
-    track.record(msgs, 10.0, 3, None)
-    assert track.live(msgs, 20.0, 300.0) == [3, 5]
+    track.record(msgs[:3], 0.0, _at(3))
+    track.record(msgs, 10.0, _at(5), maybe=[3], surely=3)
+    assert track.live(msgs, "p", 20.0) == [3, 5]
     rewound = msgs[:2] + [_tr("a", "different output")] + msgs[3:]
-    assert track.live(rewound, 20.0, 300.0) == [5]
-    assert track.live(msgs, 400.0, 300.0) == []  # both entries expired
-    assert track.live(msgs, 400.0, None) == [3, 5]
+    assert track.live(rewound, "p", 20.0) == [5]
+    assert track.live(msgs, "p", 400.0) == []  # both entries expired
+    assert sorted(track.mine(msgs, "p")) == [3, 5]
+    assert track.mine(msgs, "another system prompt") == {}
 
 
 def test_the_messages_own_ttl_decides_when_the_conversation_goes_cold():
-    from ctx.rescue import _messages_ttl, _request_ttl
+    from ctx.rescue import _cache_view
 
     msgs = json.loads(_body([{"role": "user", "content": "t"}], ttl="5m"))["messages"]
     doc = {"system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}
-    assert _request_ttl(doc, _messages_ttl(msgs)) == 300.0
+    assert _cache_view(doc, msgs).ends == {1: (300.0, 300.0)}
     # a breakpoint on system alone caches no message: billed in full, as uncached
-    assert _request_ttl(doc, _messages_ttl([{"role": "user", "content": "t"}])) is None
-    assert _request_ttl({}, None) is None
-    assert _request_ttl({"cache_control": {"type": "ephemeral"}}, None) == 300.0
+    assert _cache_view(doc, [{"role": "user", "content": "t"}]).ttls is None
+    assert _cache_view({}, []).ttls is None
+    # automatic caching's top-level breakpoint caches through the last message
+    auto = _cache_view({"cache_control": {"type": "ephemeral"}}, [{"role": "user", "content": "t"}] * 3)
+    assert auto.ends == {3: (300.0, 300.0)}
 
 
 def test_images_count_by_what_they_are_billed_at_not_their_base64():
@@ -1189,10 +1206,10 @@ def test_record_forgets_the_entries_an_epoch_invalidated():
     msgs = [{"role": "user", "content": f"m{i}"} for i in range(40)]
     track = _ConvTrack()
     for n in (10, 20, 30):
-        track.record(msgs[:n], float(n), None, None)
-    track.record(msgs[:32], 100.0, 20, 25)  # an epoch changed message 25 on
-    assert track.mine(msgs[:32]) == {10: 10.0, 20: 100.0, 32: 100.0}
-    assert track.live(msgs[:32], 100.0, None) == [10, 20, 32]
+        track.record(msgs[:n], float(n), _at(n))
+    track.record(msgs[:32], 100.0, _at(32), maybe=[20], surely=20, cut=25)  # an epoch changed message 25 on
+    assert {e: x.maybe for e, x in track.mine(msgs[:32], "p").items()} == {10: 10.0, 20: 100.0, 32: 100.0}
+    assert track.live(msgs[:32], "p", 100.0) == [10, 20, 32]
 
 
 def test_the_payback_horizon_is_the_turns_so_far_capped_at_fifty(tmp_path, monkeypatch):
@@ -1211,15 +1228,19 @@ def test_the_payback_horizon_is_the_turns_so_far_capped_at_fifty(tmp_path, monke
         assert seen == [want]
 
 
-def test_mixed_cache_lifetimes_take_the_longest():
-    from ctx.rescue import _messages_ttl
+def test_each_breakpoint_keeps_its_own_lifetime():
+    """Mixed lifetimes, as Anthropic's docs recommend them (a long-lived
+    document first, a rolling five-minute breakpoint last): each breakpoint
+    writes its own entry, with its own lifetime."""
+    from ctx.rescue import _breakpoint_ttls, _CacheView
 
     msgs = [
         {"role": "user", "content": [{"type": "text", "text": "a", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]},
         {"role": "user", "content": [{"type": "text", "text": "b", "cache_control": {"type": "ephemeral"}}]},
     ]
-    assert _messages_ttl(msgs) == 3600.0
-    assert _messages_ttl(list(reversed(msgs))) == 3600.0
+    assert _breakpoint_ttls({}, msgs) == {1: (3600.0, 3600.0), 2: (300.0, 300.0)}
+    assert _breakpoint_ttls({}, list(reversed(msgs))) == {1: (300.0, 300.0), 2: (3600.0, 3600.0)}
+    assert _CacheView("p", _breakpoint_ttls({}, msgs)).ttls == (300.0, 3600.0)
 
 
 # ------------------------------------------- second review: rewinds, estimates, cache markers
@@ -1402,7 +1423,7 @@ def test_a_breakpoint_on_the_system_prompt_alone_caches_no_message(tmp_path):
     """Only the system prompt is cached, so every message token is billed at
     the input price on every request: eliding rebuilds nothing, and a deep
     dead Read goes as soon as it is dead, as for a client that caches nothing."""
-    from ctx.rescue import RescueState, _messages_ttl, _request_ttl
+    from ctx.rescue import RescueState, _cache_view
 
     clock = _Clock()
     rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
@@ -1414,19 +1435,19 @@ def test_a_breakpoint_on_the_system_prompt_alone_caches_no_message(tmp_path):
     msgs = msgs + _edit_turn("e1", "src/app.py")
     clock.t += 5
     doc = json.loads(_sys_only_body(msgs))
-    assert _request_ttl(doc, _messages_ttl(msgs)) is None
+    assert _cache_view(doc, msgs).ttls is None
     out, _ = rs.maybe_rescue(_sys_only_body(msgs), None)
     assert rs.last_epoch == "cold" and _stubbed(out) == {"r1"}
 
 
 def test_a_breakpoint_inside_a_tool_results_content_counts_as_message_caching():
-    from ctx.rescue import _messages_ttl
+    from ctx.rescue import _breakpoint_ttls
 
     nested = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [
         {"type": "text", "text": "out", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}]}
-    assert _messages_ttl([{"role": "user", "content": "go"}, nested]) == 3600.0
+    assert _breakpoint_ttls({}, [{"role": "user", "content": "go"}, nested]) == {2: (3600.0, 3600.0)}
     plain = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "out"}]}
-    assert _messages_ttl([plain]) is None
+    assert _breakpoint_ttls({}, [plain]) == {}
 
 
 # ------------------------------------------- third review: shared keys, exact savings, marks
@@ -1445,14 +1466,14 @@ def test_transcripts_that_share_a_key_keep_their_own_cache_entries():
     a = [first] + _turns("a", 12)
     b = [first] + _turns("b", 12)
     track = _ConvTrack()
-    track.record(a[:10], 0.0, None, None)
-    track.record(b[:10], 1.0, None, None)  # the same end, another transcript
-    assert track.live(a, 2.0, None) == [10] and track.live(b, 2.0, None) == [10]
-    track.record(b, 3.0, None, 10)  # an epoch in b changed message 10 on
-    assert track.live(a, 4.0, None) == [10] and track.live(b, 4.0, None) == [10, 12]
-    track.record(b, 5.0, None, 2)  # an epoch in b changed message 2 on
-    assert track.live(a, 6.0, None) == []
-    assert track.live(b, 6.0, None) == [12]
+    track.record(a[:10], 0.0, _at(10))
+    track.record(b[:10], 1.0, _at(10))  # the same end, another transcript
+    assert track.live(a, "p", 2.0) == [10] and track.live(b, "p", 2.0) == [10]
+    track.record(b, 3.0, _at(12), cut=10)  # an epoch in b changed message 10 on
+    assert track.live(a, "p", 4.0) == [10] and track.live(b, "p", 4.0) == [10, 12]
+    track.record(b, 5.0, _at(12), cut=2)  # an epoch in b changed message 2 on
+    assert track.live(a, "p", 6.0) == []
+    assert track.live(b, "p", 6.0) == [12]
 
 
 def test_a_siblings_epoch_does_not_make_a_deep_rewrite_look_free(tmp_path):
@@ -1594,7 +1615,7 @@ def test_a_breakpoint_nested_in_a_result_does_not_hide_the_warm_cache(tmp_path):
     clock.t += 30
     track = next(iter(rs._convs.values()))
     sent = json.loads(_nested_body(msgs))["messages"]
-    assert track.live(sent, clock.t, None)[-1] == len(msgs) - 2
+    assert track.live(sent, _no_prefix(), clock.t)[-1] == len(msgs) - 2
     assert track.pct_for(sent) == 42.0
     _, n = rs.maybe_rescue(_nested_body(msgs), 10.0)
     assert rs.last_epoch is None and n == 0
@@ -1620,7 +1641,7 @@ def test_a_transcript_whose_entries_siblings_evicted_counts_as_unseen(tmp_path, 
     clock.t += 2
     rs.maybe_rescue(_body([first]), 10.0)
     track = next(iter(rs._convs.values()))
-    assert list(track.mine(msgs)) == [1]
+    assert list(track.mine(msgs, _no_prefix())) == [1]
     msgs = msgs + _edit_turn("e1", "src/app.py")
     clock.t += 2
     _, n = rs.maybe_rescue(_body(msgs), 10.0)
@@ -1654,7 +1675,7 @@ def test_an_epoch_forgets_the_entries_of_a_fork_past_its_cut(tmp_path):
     out, _ = rs.maybe_rescue(_body(b), 10.0)
     assert "big" in _stubbed(out)
     track = next(iter(rs._convs.values()))
-    assert list(track.mine(b)) == [len(b)]
+    assert list(track.mine(b, _no_prefix())) == [len(b)]
     b = b + _edit_turn("eb", "src/b.py")
     clock.t += 5
     _, n = rs.maybe_rescue(_body(b), 10.0)
@@ -1674,7 +1695,7 @@ def test_the_guessed_entry_of_an_unseen_transcript_is_never_recorded(tmp_path):
     msgs += _read_turn("r1", "src/app.py", 20000)
     rs.maybe_rescue(_body(msgs), 10.0)
     track = next(iter(rs._convs.values()))
-    assert list(track.mine(msgs)) == [len(msgs)]
+    assert list(track.mine(msgs, _no_prefix())) == [len(msgs)]
     msgs = msgs + _edit_turn("e1", "src/app.py")
     clock.t += 10
     _, n = rs.maybe_rescue(_body(msgs), 10.0)
@@ -1701,3 +1722,233 @@ def test_a_resolved_failed_edit_that_grows_counts_against_the_epoch(tmp_path):
     msgs, out = _replay(rs, steps, clock=rs._clock)
     assert rs.last_epoch is None and not rs._elide_ids and not rs._elide_tool_use_ids
     assert json.loads(out) == json.loads(_body(msgs))
+
+
+# ------------------------------------------- fifth review: doubtful reads, prefixes, lifetimes, cold
+@pytest.mark.parametrize(("gap", "opens"), [(239.0, True), (330.0, False)])
+def test_an_entry_read_in_doubt_is_not_counted_as_surely_alive(tmp_path, gap, opens):
+    """A Write waits on a permission prompt. Past its lifetime minus a minute
+    the entry before it may be gone, so the request after the wait may have
+    rewritten everything. An Edit of the same file then makes the Write's
+    payload dead: cutting there reads that entry only if it surely lives."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs = [{"role": "user", "content": "build the parser"}]
+    rs.maybe_rescue(_body(msgs), 10.0)
+    for i in range(12):
+        clock.t += 8
+        msgs = msgs + _bash_turn(f"b{i}", 16000)
+        rs.maybe_rescue(_body(msgs), 10.0)
+    msgs = msgs + [_tu("w1", "Write", {"file_path": "src/parser.py", "content": "def parse():\n    pass\n" * 800}),
+                   _tr("w1", "File created successfully at: src/parser.py")]
+    clock.t += gap  # the user approves the Write
+    rs.maybe_rescue(_body(msgs), 10.0)
+    assert rs.last_epoch is None
+    msgs = msgs + [_tu("e1", "Edit", {"file_path": "src/parser.py", "old_string": "pass", "new_string": "return 1"}),
+                   _tr("e1", "Edited src/parser.py")]
+    clock.t += 8
+    _, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert ("w1" in rs._elide_tool_use_ids) is opens
+    assert rs.last_epoch == ("break_even" if opens else None) and (n > 0) is opens
+
+
+def _with(body: bytes, **fields) -> bytes:
+    doc = json.loads(body)
+    doc.update(fields)
+    return json.dumps(doc).encode()
+
+
+_TOOLS = [{"name": "Bash", "description": "run", "input_schema": {"type": "object"}}]
+_PREFIX_CHANGES = {
+    "tools": ({"tools": _TOOLS}, {"tools": _TOOLS + [{"name": "mcp__gh__search", "description": "search",
+                                                    "input_schema": {"type": "object"}}]}),
+    "system": ({"system": "you are helpful"}, {"system": "you are helpful (output style: explanatory)"}),
+    "thinking": ({"thinking": {"type": "enabled", "budget_tokens": 4000}},
+                 {"thinking": {"type": "enabled", "budget_tokens": 31999}}),
+    "tool_choice": ({"tools": _TOOLS}, {"tools": _TOOLS, "tool_choice": {"type": "any"}}),
+}
+
+
+@pytest.mark.parametrize("change", sorted(_PREFIX_CHANGES))
+def test_a_changed_prefix_before_the_messages_leaves_no_cache_entry(tmp_path, change):
+    """A changed tool list, system prompt, thinking setting or tool_choice
+    invalidates every message cache entry written before it. The request
+    after the change wrote the whole conversation, so a cut before its end
+    reads nothing."""
+    from ctx.rescue import RescueState
+
+    before, after = _PREFIX_CHANGES[change]
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs = [{"role": "user", "content": "refactor this repo"}]
+    rs.maybe_rescue(_with(_body(msgs), **before), 10.0)
+    for i in range(8):
+        clock.t += 5
+        msgs = msgs + _bash_turn(f"b{i}", 20000)
+        rs.maybe_rescue(_with(_body(msgs), **before), 10.0)
+    msgs = msgs + [
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "src/app.py"}},
+            {"type": "tool_use", "id": "lb", "name": "Bash", "input": {"command": "ls"}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "r1", "content": "# src/app.py\n" + "line = 1\n" * 2222},
+            {"type": "tool_result", "tool_use_id": "lb", "content": "ok"}]},
+    ]
+    clock.t += 5
+    rs.maybe_rescue(_with(_body(msgs), **after), 10.0)
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    clock.t += 5
+    _, n = rs.maybe_rescue(_with(_body(msgs), **after), 10.0)
+    assert rs.last_epoch is None and n == 0 and "r1" not in rs._elide_ids
+
+
+def test_the_prefix_fingerprint_ignores_breakpoints_and_deferred_tools():
+    from ctx.rescue import _prefix_fingerprint
+
+    base = {"model": MODEL, "system": [{"type": "text", "text": "s"}], "tools": _TOOLS,
+            "messages": [{"role": "user", "content": "a"}]}
+    fp = _prefix_fingerprint(base)
+    marked = {**base, "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}]}
+    deferred = {**base, "tools": _TOOLS + [{"name": "late", "defer_loading": True}]}
+    longer = {**base, "messages": base["messages"] * 3, "max_tokens": 10, "stream": True}
+    assert _prefix_fingerprint(marked) == _prefix_fingerprint(deferred) == _prefix_fingerprint(longer) == fp
+    for field, value in (("system", "other"), ("tools", []), ("thinking", {"type": "adaptive"}),
+                         ("tool_choice", {"type": "auto"}), ("mcp_servers", [{"name": "gh"}])):
+        assert _prefix_fingerprint({**base, field: value}) != fp
+
+
+def _first_marked_1h(body: bytes) -> bytes:
+    """A long-lived document first, marked for an hour, beside the rolling
+    five-minute breakpoint on the last block."""
+    doc = json.loads(body)
+    first = doc["messages"][0]
+    if isinstance(first["content"], str):
+        first["content"] = [{"type": "text", "text": first["content"]}]
+    first["content"][0]["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
+    return json.dumps(doc).encode()
+
+
+def test_five_minute_entries_expire_beside_a_one_hour_breakpoint(tmp_path):
+    """After a 400 s pause only the hour-long entry on the first message
+    lives. The request after the pause wrote the rest again, so a cut before
+    its end reads only the first message."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs = [{"role": "user", "content": "summarize the attached spec\n" + "spec " * 20000}]
+    rs.maybe_rescue(_first_marked_1h(_body(msgs)), 10.0)
+    for i in range(6):
+        clock.t += 5
+        msgs = msgs + _bash_turn(f"b{i}", 8000)
+        rs.maybe_rescue(_first_marked_1h(_body(msgs)), 10.0)
+    msgs = msgs + [
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "src/app.py"}},
+            {"type": "tool_use", "id": "lb", "name": "Bash", "input": {"command": "npm test"}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "r1", "content": "# src/app.py\n" + "line = 1\n" * 2222},
+            {"type": "tool_result", "tool_use_id": "lb", "content": "ok " * 50}]},
+    ]
+    clock.t += 400
+    rs.maybe_rescue(_first_marked_1h(_body(msgs)), 10.0)
+    assert rs.last_epoch is None
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    clock.t += 5
+    _, n = rs.maybe_rescue(_first_marked_1h(_body(msgs)), 10.0)
+    assert rs.last_epoch is None and n == 0 and "r1" not in rs._elide_ids
+
+
+def test_entries_written_for_an_hour_outlive_a_five_minute_request(tmp_path):
+    """The client marked an hour until now. Seven minutes on, its first
+    request marked five minutes still reads the hour-long entries: the cache
+    is warm, and a deep dead Read is not worth rewriting it for."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs: list[dict] = []
+    for step in [[{"role": "user", "content": "refactor app.py"}], _read_turn("r1", "src/app.py")]:
+        msgs = msgs + step
+        rs.maybe_rescue(_body(msgs, ttl="1h"), 10.0)
+    for i in range(25):
+        clock.t += 5
+        msgs = msgs + _bash_turn(f"b{i}", 4000)
+        rs.maybe_rescue(_body(msgs, ttl="1h"), 10.0)
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    clock.t += 5
+    rs.maybe_rescue(_body(msgs, ttl="1h"), 10.0)
+    assert rs.last_epoch is None
+    clock.t += 420
+    msgs = msgs + _bash_turn("after")
+    _, n = rs.maybe_rescue(_body(msgs, ttl="5m"), 10.0)
+    assert rs.last_epoch is None and n == 0 and "r1" not in rs._elide_ids
+
+
+def _fixed_typo_session() -> list[dict]:
+    """A failed Edit, then the Edit that fixed it: the failed one is resolved,
+    and its compaction is larger than the edit."""
+    msgs: list[dict] = [{"role": "user", "content": "fix foo"}]
+    msgs += [_tu("e1", "Edit", {"file_path": "/w/foo.py", "old_string": "x = 1", "new_string": "x = 2"}),
+             _tr("e1", "<tool_use_error>String to replace not found in file.</tool_use_error>", is_error=True)]
+    msgs += [_tu("e2", "Edit", {"file_path": "/w/foo.py", "old_string": "x=1", "new_string": "x=2"}),
+             _tr("e2", "Edited /w/foo.py")]
+    msgs += [{"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+             {"role": "user", "content": "thanks"}]
+    return msgs
+
+
+@pytest.mark.parametrize("ttl", ["5m", None])
+def test_a_cold_cache_opens_no_epoch_that_saves_nothing(tmp_path, ttl):
+    """A cold cache makes a cut free to rebuild, not worth making: an epoch
+    whose blocks grow would make every later request bigger."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path / ".ctx-session-reads" / "proxy", 0.0, break_even=True, clock=clock)
+    msgs = _fixed_typo_session()
+    out, n = rs.maybe_rescue(_body(msgs, ttl=ttl), 10.0)
+    assert n == 0 and rs.last_epoch is None
+    clock.t += 400
+    msgs = msgs + [{"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+                   {"role": "user", "content": "more"}]
+    out, n = rs.maybe_rescue(_body(msgs, ttl=ttl), 10.0)
+    assert n == 0 and rs.last_epoch is None and not rs._elide_tool_use_ids
+    assert json.loads(out) == json.loads(_body(msgs, ttl=ttl))
+
+
+def test_a_cold_epoch_takes_the_cut_that_removes_most(tmp_path):
+    """A dead Read early and growing resolved failed edits after it: the cold
+    epoch still opens, at the Read, because the cut there removes most."""
+    from ctx.rescue import RescueState
+
+    steps = [[{"role": "user", "content": "fix app.py"}], _read_turn("r1", "src/app.py", 20000)]
+    steps += [_bash_turn(f"b{i}", 3000) for i in range(5)]
+    for i in range(3):
+        old = f"def handler_{i}(request):\n    return compute(request, flag={i})\n"
+        steps += [[_tu(f"f{i}", "Edit", {"file_path": "src/app.py", "old_string": old,
+                                         "new_string": old.replace("flag", "mode")}),
+                   _tr(f"f{i}", "<tool_use_error>String to replace not found in file.</tool_use_error>",
+                       is_error=True)]]
+    steps += [_edit_turn("e1", "src/app.py")]
+    rs = RescueState(tmp_path / ".ctx-session-reads" / "proxy", 0.0, break_even=True, clock=_Clock())
+    _replay(rs, steps, ttl=None)
+    assert rs.last_epoch == "cold" and "r1" in rs._elide_ids
+
+
+def test_positions_match_the_layouts():
+    from ctx.rescue import _cumpos, _layout
+
+    msgs: list[dict] = [{"role": "user", "content": "go"}]
+    msgs += [{"role": "assistant", "content": [
+        {"type": "text", "text": "two reads"},
+        {"type": "tool_use", "id": "a", "name": "Read", "input": {}},
+        {"type": "tool_use", "id": "b", "name": "Read", "input": {}}]}]
+    msgs += [{"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "a", "content": "x"},
+        {"type": "tool_result", "tool_use_id": "b", "content": "y"},
+        {"type": "text", "text": "and"}]}]
+    msgs += [{"role": "assistant", "content": []}, {"role": "user", "content": ["odd"]}]
+    assert _cumpos(msgs) == _layout(msgs, set(), set()).cumpos == [0, 1, 3, 5, 6, 7]
