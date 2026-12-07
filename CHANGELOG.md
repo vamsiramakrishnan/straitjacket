@@ -6,6 +6,8 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [1.3.3] - 2026-12-06
+
 - **Fix: hardened git program paths found in a second review, read-only fsmonitor gate, and release-delta receipt** (`src/ctx/safegit.py`, `src/ctx/worktree_isolation.py`, `docs/LEARNING-FROM-FREEHAND-AND-FX.md`, `evals/release-delta-unreleased-2026-12-06.md`, `evals/release-delta-unreleased-2026-12-06.json`, `tests/test_safegit.py`):
   - **Hooks defined in config (git 2.54+):** `hook.<event>.enabled=false` becomes a per-hook switch once the repository gives the event's own name a `.command` or `.parallel` (for example `hook.post-index-change.command`). On every git from 2.54, `safegit.command` / `safegit.run` now queries git (`--show-scope --null`) for every configured hook name with `.event`, `.command`, or `.parallel` (including the empty name of a plain `[hook]` section) and disables each by name, returning `Refusal("hooks_unknown")` when git's version cannot be told, when config listing fails, or for `worktree` when repository-local/worktree config has an `includeIf`. `PersistentWorktree.git` now uses `safegit.command` so it enforces both per-name hook disabling and `check_inert_config`.
   - **Signature verifiers (`%G?` in `format.pretty`):** `PRELUDE` now sets `gpg.program`, `gpg.ssh.program`, and `gpg.x509.program` to `/dev/null` alongside `log.showSignature=false`.
