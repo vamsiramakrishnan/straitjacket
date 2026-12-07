@@ -53,7 +53,9 @@ How to run
         git worktree add ../sj-v1.3.0 v1.3.0
         python evals/release_delta/rescue_1m.py \
             --base-src ../sj-v1.2.2/src --head-src ../sj-v1.3.0/src \
-            --out-dir <dir>
+            --out-dir <dir> --no-break-even
+    (v1.3.0 has no break-even trigger; for a HEAD tree that has it, leave out
+    --no-break-even.)
     Launch it with a Python 3.11+ that has ctx's dependencies installed: the arm
     workers and the price helper reuse sys.executable. The parent process is
     stdlib-only and never imports ctx. This runner does not read /proc; the
@@ -62,8 +64,9 @@ How to run
     Writes <out-dir>/rescue_1m/{base,head}/cells/*.json (raw per-request rows and
     per-cell summaries) and <out-dir>/rescue_1m/summary.json (no absolute machine
     paths: ctx files are recorded relative to each arm's src, plus each arm's
-    ctx.__version__). Measured runtime: 207 s on a 4-core VM with --workers 3
-    (3 parallel workers per arm, arms one after the other). --samples is accepted for CLI uniformity and
+    ctx.__version__). Measured runtime on a 4-core VM with --workers 3
+    (3 parallel workers per arm, arms one after the other): 275-305 s for the
+    trees above, 350-420 s for a HEAD tree with the break-even table. --samples is accepted for CLI uniformity and
     ignored (deterministic probe). --turns (default 360) exists for smoke tests only.
 
 Arm environment (BASE worker, HEAD worker, price helper)

@@ -865,6 +865,52 @@ def test_images_count_by_what_they_are_billed_at_not_their_base64():
     assert 15_000 <= _block_tokens({"type": "tool_result", "tool_use_id": "y", "content": [pdf]}) <= 20_000
 
 
+@pytest.mark.parametrize("source", ["base64", "url", "file"])
+def test_an_image_counts_as_a_full_size_one_whatever_its_source(source):
+    """An image is billed by its pixels, whether it comes as base64, by URL or
+    by file id: a URL's few characters are not what it costs. Both counts (a
+    block's, and the prompt estimate's) agree."""
+    from ctx.rescue import _block_tokens, _estimate_prompt_tokens
+
+    src = {
+        "base64": {"type": "base64", "media_type": "image/png", "data": "A" * 400_000},
+        "url": {"type": "url", "url": "https://example.com/screenshot.png"},
+        "file": {"type": "file", "file_id": "file_011CNha8iCJcU1wXNR6q4V8w"},
+    }[source]
+    image = {"type": "image", "source": src}
+    assert 1_500 <= _block_tokens(image) <= 1_800
+    assert 1_500 <= _block_tokens({"type": "tool_result", "tool_use_id": "x", "content": [image]}) <= 1_800
+    doc = {"model": MODEL, "messages": [{"role": "user", "content": [image]}]}
+    assert 1_500 <= _estimate_prompt_tokens(doc, doc["messages"]) <= 1_900
+
+
+def test_documents_count_by_their_text_or_at_least_a_page():
+    """A plain-text document is billed by its text: it counts as the same text
+    in a text block does, not by the base64 rule. A PDF sent by URL or file id,
+    whose length the proxy cannot see, counts at least as a page (an image's
+    1,600 tokens); a base64 one by its length. Both counts agree."""
+    from ctx.rescue import _block_tokens, _estimate_prompt_tokens
+
+    text = "lorem ipsum dolor sit amet " * 4000
+    textdoc = {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": text}}
+    textblk = {"type": "text", "text": text}
+    assert abs(_block_tokens(textdoc) - _block_tokens(textblk)) < 50
+
+    def estimate(block):
+        doc = {"model": MODEL, "messages": [{"role": "user", "content": [block]}]}
+        return _estimate_prompt_tokens(doc, doc["messages"])
+
+    assert abs(estimate(textdoc) - estimate(textblk)) < 50
+    for src in ({"type": "url", "url": "https://example.com/a.pdf"}, {"type": "file", "file_id": "file_011CN"}):
+        pdf = {"type": "document", "source": src, "title": "a.pdf"}
+        assert 1_600 <= _block_tokens(pdf) <= 1_700
+        assert 1_600 <= estimate(pdf) <= 1_800
+    b64 = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "A" * 750_000}}
+    assert 18_000 <= _block_tokens(b64) <= 19_500 and 18_000 <= estimate(b64) <= 19_500
+    b64["context"] = "c" * 40_000  # billed as text beside the document
+    assert 28_000 <= _block_tokens(b64) <= 29_500 and 28_000 <= estimate(b64) <= 29_500
+
+
 def test_an_edit_is_credited_with_its_payload_not_its_whole_call():
     from ctx.rescue import _layout
 
@@ -2770,6 +2816,63 @@ def test_a_dropped_entry_is_in_doubt_until_the_key_is_quiet():
     assert not track.dropped and track.vouched(quiet + 6.0)
 
 
+
+def test_a_breakpoint_on_an_entry_the_proxy_never_saw_or_dropped_surely_lives_only_five_minutes():
+    """A request's hour-long breakpoint lands on an end where the key holds no
+    entry. Where an entry the proxy never saw may sit there (``unseen``), or
+    one it dropped (an end it reached, while it is in doubt), the request may
+    have read that entry, written with five minutes, rather than written one:
+    which lifetime a read keeps is not documented, so it surely lives five
+    minutes, and may live the hour. Elsewhere it is surely written, for the
+    hour."""
+    from ctx.rescue import _ConvTrack
+
+    t = _bash_transcript()
+    hour = _req_view(t[:5], _body(t[:5], ttl="1h"))
+    track = _ConvTrack()
+    track.record(hour, 0.0, unseen={5})
+    assert [(x.lo, x.hi) for x in track.entries.values()] == [(300.0, 3600.0)]
+    track = _ConvTrack()
+    track.record(hour, 0.0)
+    assert [(x.lo, x.hi) for x in track.entries.values()] == [(3600.0, 3600.0)]
+    for top, lo in ((7, 300.0), (3, 3600.0)):
+        track = _ConvTrack(top=top, last=0.0, life=3600.0)
+        track.dropped = True
+        track.record(hour, 10.0)
+        assert track.dropped and [(x.lo, x.hi) for x in track.entries.values()] == [(lo, 3600.0)]
+
+
+def test_a_retry_after_a_restart_does_not_count_on_the_entry_it_may_have_read(tmp_path):
+    """The proxy's first instance relays a session with five-minute
+    breakpoints; it restarts, and the session's last request is sent again
+    with an hour-long breakpoint: it may only have read the five-minute entry
+    there. A Read and an Edit later, after a 400 s pause, that entry may be
+    gone, so a cut just past it (the dead Read) would rewrite the large result
+    below it: no epoch opens."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    m = [{"role": "user", "content": "port the app"}] + _bash_turn("big", 200_000)
+    for i in range(10):
+        m += _bash_turn(f"b{i}", 300)
+    for n in range(1, len(m) + 1, 2):
+        clock.t += 10
+        rs.maybe_rescue(_body(m[:n]), 10.0)
+    rs.close()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += 10
+    rs.maybe_rescue(_body(m, ttl="1h"), 10.0)
+    m += _read_turn("r1", "/w/f.py", 30_000)
+    clock.t += 10
+    rs.maybe_rescue(_body(m, ttl="1h"), 10.0)
+    m += _edit_turn("e1", "/w/f.py")
+    clock.t += 400
+    out, _ = rs.maybe_rescue(_body(m, ttl="1h"), 10.0)
+    assert rs.last_epoch is None and not _stubbed(out)
+    rs.close()
+
+
 def test_evicting_an_entry_that_surely_died_leaves_no_doubt():
     from ctx.rescue import _ConvTrack
 
@@ -4273,6 +4376,87 @@ def test_a_request_another_key_saw_leaves_no_span_and_one_after_it_is_not_fresh(
     assert [(h.end, h.fresh) for h in track.hidden] == [(n, True)]
 
 
+def test_a_key_whose_last_request_another_key_saw_takes_that_keys_live_shared_spans():
+    """``note`` with ``peer_spans``: where only another key saw the previous
+    request, the key takes a copy of each of that key's spans that may still
+    live and that the request shares a prefix with, as it was (its end, its
+    last read, whether it may hold entries from before the proxy started),
+    once however often it is offered; a read under this key refreshes its copy,
+    not the other key's span, whose entries are under another model."""
+    from ctx.rescue import LONGEST_CACHE_TTL_S, _ConvTrack, _Hidden
+
+    m = [{"role": "user", "content": "port the app"}]
+    for i in range(6):
+        m += _bash_turn(f"b{i}", 300)
+    view = _req_view(m)
+    other = _req_view([{"role": "user", "content": "port the other app"}] + _bash_turn("z", 300) * 3)
+    n = len(m)
+    seen = ({(n - 2, view.chain[n - 2]): True},)
+    live = _Hidden(5, list(view.chain[:6]), 100.0, True)
+    dead = _Hidden(7, list(view.chain[:8]), 100.0 - LONGEST_CACHE_TTL_S - 120, True)
+    apart = _Hidden(5, list(other.chain[:6]), 100.0, True)
+    assert apart.shared(view) == 0
+    spans = [live, dead, apart]
+    track = _ConvTrack()
+    track.note(view, 150.0, peers=seen, peer_spans=(spans,))
+    track.note(view, 160.0, peers=seen, peer_spans=(spans,))
+    assert [(h.end, h.last, h.fresh) for h in track.hidden] == [(5, 100.0, True)]
+    assert track.hidden[0] is not live and track.top == 5 and not track.dropped
+    track.hidden[0].last = 170.0
+    assert live.last == 100.0
+
+
+@pytest.mark.parametrize("variant", ["resumed", "restarted", "five_minute"])
+def test_a_plan_step_first_through_a_young_proxy_leaves_the_main_models_old_entries_kept(tmp_path, variant):
+    """A session resumed under the main model (or relayed by the proxy's
+    previous instance: ``restarted``) wrote hour-long entries before the proxy
+    started. The first request the proxy sees is a plan step under another
+    model, after an Edit that makes the early Read dead; the main model's next
+    request comes straight on from it, so notes no span of its own, but it may
+    read the old entries all the same, and keeps them alive for an hour. The
+    plan model's span stands for them: the main model's track takes it and
+    refreshes it as its own requests may read it. An hour after the plan step,
+    a rewind under the main model (or its next turns, ``five_minute``, whose
+    five-minute breakpoints still read the hour-long entries) opens no epoch
+    whose cut would kill them."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    m = [{"role": "user", "content": "Fix the parser. " + "context " * 12000}]
+    m += _read_turn("r1", "/w/p.py", 8100) + _bash_turn("b1", 10) + _bash_turn("b2", 10) + _bash_turn("b3", 10)
+    if variant == "restarted":
+        first = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+        for n in range(1, len(m) + 1, 2):
+            clock.t += 20
+            first.maybe_rescue(_body(m[:n], ttl="1h"), None)
+        assert first.last_epoch is None
+        first.close()
+    t0 = clock.t
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    ttl = "5m" if variant == "five_minute" else "1h"
+    m += _edit_turn("e1", "/w/p.py")
+    m += [{"role": "assistant", "content": "Tests pass."}, {"role": "user", "content": "plan the next step"}]
+    clock.t = t0 + 5
+    rs.maybe_rescue(_body(m, model=_OPUS, ttl=ttl), None)
+    m += [{"role": "assistant", "content": "Plan: refactor."}, {"role": "user", "content": "go ahead"}]
+    clock.t = t0 + 200
+    out, _ = rs.maybe_rescue(_body(m, ttl=ttl), None)
+    assert rs.last_epoch is None and not _stubbed(out)
+    main = RescueState._conversation_key({"model": MODEL}, m)
+    assert [h.end for h in rs._convs[main].hidden] == [13]
+    if variant == "five_minute":
+        for k, t in enumerate((1400, 2600, 3700)):
+            m += _bash_turn(f"x{k}", 10)
+            clock.t = t0 + t
+            out, _ = rs.maybe_rescue(_body(m, ttl=ttl), None)
+            assert rs.last_epoch is None and not _stubbed(out)
+    else:
+        clock.t = t0 + 3700
+        out, _ = rs.maybe_rescue(_body(m[:14] + [{"role": "user", "content": "first add a test"}], ttl=ttl), None)
+        assert rs.last_epoch is None and not _stubbed(out)
+    rs.close()
+
+
 def _handoff(rs, clock, *, plan: bool = True) -> list[dict]:
     """The main model reads a large file and runs twenty commands; a plan step
     goes out under a second model (unless not ``plan``), and the main model
@@ -4855,6 +5039,104 @@ def test_a_dropped_or_doubtful_tracks_bound_holds_at_the_requests_early_breakpoi
         rs._lost_all = clock.t + 3600.0
     assert rs._kept("main", track, view, clock.t, lambda: _cumpos(m)) == 5
 
+
+
+def test_the_previous_request_is_the_newest_the_proxy_saw_of_a_retry_a_side_question_and_a_turn(tmp_path):
+    """``_previous_end``: the newest end, of the request's own (a retry), one
+    a message before it (a side question appended to the transcript) and the
+    turn before, at which a track of the transcript, under any key that shares
+    its first message, saw a request of it; with none seen, one a message
+    before the request's own, which bounds both a turn and a side question."""
+    from ctx.rescue import RescueState, _ConvTrack
+
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=_Clock())
+    m = [{"role": "user", "content": "port the app"}]
+    for i in range(4):
+        m += _bash_turn(f"b{i}", 300)
+    view = _req_view(m)
+    n = len(m)
+    first = rs._first_key(m)
+    track, other, apart = _ConvTrack(first=first), _ConvTrack(first=first), _ConvTrack(first="another")
+    rs._convs.update(main=track, opus=other, helper=apart)
+    assert rs._previous_end(track, view) == n - 1
+    apart.seen[(n, view.chain[n])] = True
+    assert rs._previous_end(track, view) == n - 1
+    track.seen[(n - 2, view.chain[n - 2])] = True
+    assert rs._previous_end(track, view) == n - 2
+    other.seen[(n - 1, view.chain[n - 1])] = True
+    assert rs._previous_end(track, view) == n - 1
+    track.seen[(n, view.chain[n])] = True
+    assert rs._previous_end(track, view) == n
+    track.seen.clear()
+    other.seen.clear()
+    other.seen[(n - 3, view.chain[n - 3])] = True
+    assert rs._previous_end(track, view) == n - 1
+
+
+@pytest.mark.parametrize("how", ["in doubt", "dropped", "too many dropped"])
+def test_a_side_question_bounds_the_cut_at_a_doubtful_tracks_request_before_it(tmp_path, how):
+    """Another model's track, in doubt, saw the transcript's request a message
+    before this one: a side question (the transcript and one more user
+    message). An entry it dropped may end there, the end the side question's
+    breakpoint reaches, so no cut goes before it. Where the proxy dropped
+    that track (or too many to remember), what it saw is gone: the guess is
+    a message before the request, which bounds a side question too."""
+    from ctx.rescue import RescueState, _ConvTrack, _cumpos
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = [{"role": "user", "content": "port the app"}]
+    for i in range(6):
+        m += _bash_turn(f"b{i}", 300)
+    side = m + [{"role": "user", "content": "side question"}]
+    view = _req_view(side)
+    n = len(side)
+    first = rs._first_key(m)
+    track = _ConvTrack(first=first)
+    other = _ConvTrack(first=first, last=clock.t, life=3600.0, top=n - 1)
+    if how == "in doubt":
+        other.dropped = True
+        other.seen[(n - 1, view.chain[n - 1])] = True
+        rs._convs["opus"] = other
+    elif how == "dropped":
+        rs._lose("opus", other, clock.t)
+    else:
+        rs._lost_all = clock.t + 3600.0
+    assert rs._kept("main", track, view, clock.t, lambda: _cumpos(side)) == n - 1
+
+
+@pytest.mark.parametrize("shape", ["retry", "side question"])
+def test_a_request_in_doubt_reads_the_previous_request_the_proxy_saw(tmp_path, shape):
+    """Subagents that share the transcript's model and first message push its
+    entries out of the 32 the key keeps while they may live: the key is in
+    doubt, and the transcript is taken to have its previous request cached.
+    The request is sent again (a retry), or with a side question appended: the
+    previous request the proxy saw ends at its own end, or a message before
+    it, where the entry it reads holds the large result the transcript ends
+    with. Past --rescue-pct an old large result is a candidate, but its cut
+    would rewrite that result too, so it does not pay and no epoch opens."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = [{"role": "user", "content": "port the app"}] + _bash_turn("big", 120_000)
+    for i in range(10):
+        m += _bash_turn(f"b{i}", 300)
+    m += _bash_turn("last", 400_000)
+    for n in range(1, len(m) + 1, 2):
+        clock.t += 10
+        rs.maybe_rescue(_body(m[:n]), 10.0)
+    for i in range(34):
+        clock.t += 0.5
+        rs.maybe_rescue(_body(_sibling(f"s{i}", 1)), 10.0)
+    track = rs._convs[RescueState._conversation_key({"model": MODEL}, m)]
+    assert track.dropped and not track.vouched(clock.t)
+    request = m if shape == "retry" else m + [{"role": "user", "content": "side question"}]
+    clock.t += 5
+    out, _ = rs.maybe_rescue(_body(request), 75.0)
+    assert rs.last_epoch is None and not _stubbed(out)
 
 def test_a_plan_steps_hour_long_entry_outlives_its_tracks_drop(tmp_path):
     """The plan model sent the transcript with the main model's hour-long

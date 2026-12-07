@@ -58,8 +58,8 @@ mapped to the epoch that froze it). Fullness is the conversation's own: the
 prompt size its last response reported, while the request extends the one that
 response answered, or else an estimate of the request as it will be sent
 (messages at about 4 characters a token, frozen blocks at their stub size,
-images and documents at what they are billed, tools marked `defer_loading` left
-out). So a proxy restarted under a resumed session, a model switch or a
+images at about what a full-size one is billed, documents by their size, tools
+marked `defer_loading` left out). So a proxy restarted under a resumed session, a model switch or a
 rewound branch is not taken for fuller than it is. A subagent's requests never read the main
 session's fullness, nor the other way round. Through 1.3.3 the proxy used
 whichever conversation had answered last.
@@ -208,7 +208,10 @@ What the proxy drops or never saw can only make an epoch look dearer:
   request whose breakpoints reach into it (within 20 positions), and such a
   request may refresh it; once no request has reached it for longer than an
   hour plus 60 s, it is gone. A request out of its reach cannot read it, so the
-  span does not keep that request from finding the cache cold. The exception
+  span does not keep that request from finding the cache cold. A model whose
+  previous request the proxy relayed under another model takes on that model's
+  spans that may still live: what they stand for was written before the proxy
+  saw the transcript, under either model. The exception
   is a conversation first seen after the proxy has run longer than an hour,
   whose track it never dropped: none of its requests came by in that time, so
   nothing of it may live. This assumes every request of the conversation goes
@@ -218,8 +221,12 @@ What the proxy drops or never saw can only make an epoch look dearer:
   dropped while it may live (evicted past the 32 a conversation keeps, those
   that surely died going first) puts every transcript of the conversation in
   doubt until no tracked entry may live. A transcript in doubt is taken to
-  have its previous request cached without the epoch. No cut counts on
-  reading that guess, and it is never recorded as an entry.
+  have its previous request cached without the epoch. That is the newest
+  request the proxy saw among three: the same request (a retry), one a
+  message shorter (when this one appends a message, as a side question
+  does), and the turn before. If it saw none of them, the guess is one a
+  message shorter, which bounds both of the latter. No cut counts on reading
+  that guess, and it is never recorded as an entry.
 
 Lifetimes run on a clock that keeps counting while the machine sleeps
 (`CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on macOS), since the API's
@@ -239,7 +246,10 @@ read refreshes an entry under its own lifetime or the reading breakpoint's
 surely lives the shorter of its own and the longest of the breakpoints that
 reach it, unless what it had before lasts longer, and it may live the longest
 of them. So an hour-long breakpoint on the first message keeps only the
-entries it reaches alive for an hour, not the five-minute ones after it.
+entries it reaches alive for an hour, not the five-minute ones after it. A
+breakpoint on an entry the proxy never saw, or one it dropped while in
+doubt, may have read that entry rather than written it, so the entry then
+surely lives only five minutes, whatever the breakpoint asks for.
 
 Dead content is a candidate at any fullness; old large results only from T% on
 (with `--rescue-pct T`), never without a threshold. Two cases skip the cost
@@ -266,9 +276,11 @@ where the threshold trigger alone peaks at 73% (146K). Each epoch's trigger is o
 `rescue_epoch`: `break_even`, `cold`, `ceiling`, or `threshold` for the plain
 threshold trigger.
 
-Token counts are estimates: characters / 4, images at 1,600 tokens, documents
-at one token per 40 base64 characters (at least an image's 1,600, about what
-a PDF page is billed), an edit's payload by its bytes. Both sides of the
+Token counts are estimates: characters / 4, images at 1,600 tokens whatever
+their source, base64 documents at one token per 40 base64 characters (at least
+an image's 1,600, about what a PDF page is billed), a document sent by URL or
+file id at 1,600 (the proxy cannot see its length), a plain-text document by
+its text, an edit's payload by its bytes. Both sides of the
 comparison use the same estimate, so its scale cancels.
 
 The tracker also takes two things on trust. Every request is taken to succeed

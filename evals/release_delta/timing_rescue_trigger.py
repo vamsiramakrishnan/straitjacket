@@ -20,7 +20,8 @@ What it measures
     paired per-request differences against threshold_70.
 
     Why a separate runner: rescue_1m records per-request time too, but with three
-    cells in parallel; this one runs alone, on one core, after waiting for a quiet
+    cells in parallel; this one runs alone, in one worker process (whose blob
+    archiving uses up to 8 threads, as in the proxy), after waiting for a quiet
     machine (1-minute load average at most 1.5, at most 3 minutes, recorded).
 
 How to run

@@ -2043,6 +2043,8 @@ CACHE_LOOKBACK_POSITIONS = 20
 COLD_MARGIN_S = 60.0
 #: The longest lifetime a cache entry can have (a ``"1h"`` breakpoint).
 LONGEST_CACHE_TTL_S = 3600.0
+#: The shortest lifetime a cache entry can have (a five-minute breakpoint).
+SHORTEST_CACHE_TTL_S = 300.0
 
 
 class _GapWatch:
@@ -2135,28 +2137,50 @@ _MAX_SAVINGS_MEMO = 4096
 
 
 #: Characters an image block is counted as: images are billed by their pixels,
-#: about 1,600 tokens for a full-size one, not by the length of their base64.
+#: about 1,600 tokens for a full-size one, not by the length of their base64,
+#: URL or file id.
 _IMAGE_CHARS = 6_400
 #: A base64 document (a PDF) is counted as one character per this many of its
 #: base64 characters: a page is roughly 75 KB of base64 and 1,500-3,000 tokens.
 _DOCUMENT_B64_PER_CHAR = 10
 
 
+def _media_chars(value: dict) -> int | None:
+    """Characters an image or document block is counted as, or None to count
+    it as JSON. An image counts as :data:`_IMAGE_CHARS`, whatever its source.
+    A base64 document (a PDF) counts by its base64 length
+    (:data:`_DOCUMENT_B64_PER_CHAR`), and one sent by URL or file id, whose
+    length the proxy cannot see, as a page; either at least an image's, plus
+    its title and context. A plain-text document, or one of content blocks,
+    counts as JSON: by its text, its blocks."""
+    btype = value.get("type")
+    source = value.get("source")
+    if btype not in ("image", "document") or not isinstance(source, dict):
+        return None
+    if btype == "image":
+        return _IMAGE_CHARS
+    stype, data = source.get("type"), source.get("data")
+    if stype == "base64" and isinstance(data, str):
+        n = max(_IMAGE_CHARS, len(data) // _DOCUMENT_B64_PER_CHAR)
+    elif stype in ("url", "file"):
+        n = _IMAGE_CHARS
+    else:
+        return None
+    return n + sum(len(v) for k in ("title", "context") if isinstance(v := value.get(k), str))
+
+
 def _value_chars(value: Any, depth: int = 0) -> int:
     """Approximate serialized length of a JSON value, without serializing it.
-    Base64 images and documents count by what they are billed at (see
-    :data:`_IMAGE_CHARS`), not by their encoded length."""
+    Images and documents count by what they are billed at
+    (:func:`_media_chars`), not by their encoded length."""
     if isinstance(value, str):
         return len(value)
     if depth > 6:
         return 16
     if isinstance(value, dict):
-        btype = value.get("type")
-        if btype in ("image", "document"):
-            source = value.get("source")
-            data = source.get("data") if isinstance(source, dict) else None
-            if isinstance(data, str):
-                return _IMAGE_CHARS if btype == "image" else max(_IMAGE_CHARS, len(data) // _DOCUMENT_B64_PER_CHAR)
+        media = _media_chars(value)
+        if media is not None:
+            return media
         return 2 + sum(len(str(k)) + 4 + _value_chars(v, depth + 1) for k, v in value.items())
     if isinstance(value, list):
         return 2 + sum(_value_chars(v, depth + 1) + 1 for v in value)
@@ -2187,7 +2211,7 @@ def _block_tokens(block: dict) -> int:
 def _ttl_seconds(cache_control: Any) -> float | None:
     if not isinstance(cache_control, dict):
         return None
-    return 3600.0 if str(cache_control.get("ttl") or "") == "1h" else 300.0
+    return LONGEST_CACHE_TTL_S if str(cache_control.get("ttl") or "") == "1h" else SHORTEST_CACHE_TTL_S
 
 
 def _breakpoint_ttls(doc: dict, messages: list[dict]) -> dict[int, tuple[float, float]]:
@@ -2269,12 +2293,9 @@ def _bare_chars(value: Any, media: list[int] | None, depth: int = 0) -> int:
     if isinstance(value, dict):
         if media is not None:
             _count_media(value, media)
-        btype = value.get("type")
-        if btype in ("image", "document"):
-            source = value.get("source")
-            data = source.get("data") if isinstance(source, dict) else None
-            if isinstance(data, str):
-                return _IMAGE_CHARS if btype == "image" else max(_IMAGE_CHARS, len(data) // _DOCUMENT_B64_PER_CHAR)
+        billed = _media_chars(value)
+        if billed is not None:
+            return billed
         return 2 + sum(
             len(str(k)) + 4 + _bare_chars(v, media, depth + 1) for k, v in value.items() if k != "cache_control"
         )
@@ -2834,6 +2855,7 @@ class _ConvTrack:
         now: float,
         settled: bool = False,
         peers: tuple[dict[tuple[int, int], bool], ...] = (),
+        peer_spans: tuple[list[_Hidden], ...] = (),
     ) -> None:
         """Before pricing a request: a transcript past its first message none
         of whose last requests (the previous one, or a retry) the proxy saw
@@ -2845,17 +2867,30 @@ class _ConvTrack:
         ``seen``), given while the proxy never dropped this key's track: a
         request it relayed under another model (a plan step, a ``/model``
         switch) is one it saw, so it leaves no span, and a span after one is
-        not ``fresh``."""
+        not ``fresh``. Where only another key saw the last requests, the key
+        takes that key's spans (``peer_spans``) that may live: what they
+        stand for (entries from before the proxy started, under any model)
+        this key's requests may read too, and so keep alive."""
         n = len(view.chain) - 1
         self.hidden = [h for h in self.hidden if h.live(now)]
         if n <= 1 or settled:
             return
-        seen = (self.seen, *peers)
-        if any((m, view.chain[m]) in s for s in seen for m in range(max(n - 2, 1), n + 1)):
+        last = range(max(n - 2, 1), n + 1)
+        if any((m, view.chain[m]) in self.seen for m in last):
             return
-        fresh = not any(1 < m <= n and view.chain[m] == ch for s in seen for m, ch in s)
-        self.hidden.append(_Hidden(n, list(view.chain[: n + 1]), now, fresh))
-        self.top = max(self.top, n)
+        if any((m, view.chain[m]) in s for s in peers for m in last):
+            for h in (h for spans in peer_spans for h in spans):
+                if h.live(now) and h.shared(view) > 0 and not any(
+                    x.end == h.end and x.chain == h.chain for x in self.hidden
+                ):
+                    self._add_span(_Hidden(h.end, list(h.chain), h.last, h.fresh))
+            return
+        fresh = not any(1 < m <= n and view.chain[m] == ch for s in (self.seen, *peers) for m, ch in s)
+        self._add_span(_Hidden(n, list(view.chain[: n + 1]), now, fresh))
+
+    def _add_span(self, span: _Hidden) -> None:
+        self.hidden.append(span)
+        self.top = max(self.top, span.end)
         while len(self.hidden) > _MAX_HIDDEN_SPANS:
             # Too many to keep apart: the key as a whole may hold the oldest
             # span's entries, and no transcript's are all tracked.
@@ -2924,6 +2959,7 @@ class _ConvTrack:
         maybe: dict[int, tuple[float, float]] | None = None,
         surely: int | None = None,
         hidden: list[_Hidden] | None = None,
+        unseen: set[int] | frozenset[int] = frozenset(),
     ) -> None:
         """After a request: each entry the request may have read (``maybe``,
         with the longest shortest and longest lifetimes of the breakpoints
@@ -2936,7 +2972,12 @@ class _ConvTrack:
         breakpoint's (which one is not documented) and never shortens it. So
         after a sure read it surely lives the shorter of its own shortest
         lifetime and the reading breakpoints' longest, unless what it had
-        before lasts longer; and it may live the longest of all of them.
+        before lasts longer; and it may live the longest of all of them. An
+        entry a breakpoint sits on that the key does not hold, but that may
+        be one the proxy never saw (``unseen``: the ends of :meth:`hidden_reads`)
+        or one it dropped (at an end it reached, while :attr:`dropped`), may
+        have been read rather than written, so it surely lives only
+        :data:`SHORTEST_CACHE_TTL_S`.
 
         A request with a message breakpoint may have read or written any
         entry within reach, so the key is touched now, and an entry may live
@@ -2967,6 +3008,12 @@ class _ConvTrack:
             key = (e, view.chain[e], view.prefix)
             entry = self.entries.pop(key, None)
             if entry is None:
+                if e in unseen or (self.dropped and e <= self.top):
+                    # A breakpoint on an entry the proxy never saw, or one it
+                    # dropped, may have read it rather than written it: it
+                    # surely lives only as long as the shortest lifetime it
+                    # may have been written with.
+                    lo = min(lo, SHORTEST_CACHE_TTL_S)
                 entry = _Entry(now, now if sure else None, lo, hi, view.media)
             else:
                 entry.maybe = max(entry.maybe, now)
@@ -3713,6 +3760,21 @@ class RescueState:
                 if not keys:
                     del self._lost_by_first[lost[0]]
 
+    def _previous_end(self, track: _ConvTrack, view: _CacheView) -> int:
+        """Where the previous request of the transcript ``view`` describes
+        ended, for the guess that an entry there is cached: the newest end, of
+        the request's own (a retry) and the two before it (a request that
+        appends one message to the transcript, such as a side question; the
+        turn before), at which a track of the transcript (``track``'s, or one
+        that shares its first message) saw a request of it; else the one
+        before the request's own, which bounds both of the latter."""
+        n = len(view.chain) - 1
+        kin = [track, *(o for o in self._convs.values() if o is not track and o.first == track.first)]
+        for m in range(n, max(n - 2, 1) - 1, -1):
+            if any((m, view.chain[m]) in o.seen for o in kin):
+                return m
+        return max(n - 1, 0)
+
     def _kept(self, key: str, track: _ConvTrack, view: _CacheView, now: float, cumpos: Any) -> int:
         """The newest end at which another request of the transcript ``view``
         describes, one that reads under another prefix, may read a live entry
@@ -3734,7 +3796,7 @@ class RescueState:
           read, never stops its cut;
         - one another such key never saw (:class:`_Hidden`), or, if it
           dropped one that may live, one at the transcript's previous request
-          or, if older, the newest end that key reached, or at any of the
+          (:meth:`_previous_end`) or, if older, the newest end that key reached, or at any of the
           request's breakpoints before that (where that end is out of their
           reach, an entry it dropped may still end at one);
         - the same for another key the proxy dropped while one of its entries
@@ -3751,6 +3813,13 @@ class RescueState:
             return 0
         tops = sorted({n, *(b for b in view.ends if 0 < b <= n)})
         ends: set[int] = set()
+        held: list[int] = []
+
+        def previous() -> int:
+            if not held:
+                held.append(self._previous_end(track, view))
+            return held[0]
+
         for other in self._convs.values():
             if other.first != track.first or (other.quiet(now) and not other.hidden_live(now)):
                 continue
@@ -3763,16 +3832,16 @@ class RescueState:
             if other.hidden and (not own or now - self._started <= LONGEST_CACHE_TTL_S + COLD_MARGIN_S):
                 ends |= other.hidden_reads(view, now, cumpos, tops, fresh=own)[0]
             if not own and not other.vouched(now):
-                ends.update(min(n - 2, other.top, b) for b in tops)
+                ends.update(min(previous(), other.top, b) for b in tops)
         if self._lost_all >= now:
-            ends.update(min(n - 2, b) for b in tops)
+            ends.update(min(previous(), b) for b in tops)
         lost = self._lost_by_first.get(track.first)
         if lost:
             for k in [k for k in lost if self._lost[k][1] < now]:
                 self._found(k)
             reach = [self._lost[k][2] for k in lost if k != key]
             if reach:
-                ends.update(min(n - 2, max(reach), b) for b in tops)
+                ends.update(min(previous(), max(reach), b) for b in tops)
         if not ends:
             return 0
         pos = cumpos()
@@ -3839,9 +3908,9 @@ class RescueState:
             alive = sorted({*alive, *hidden})
         if not cold and not track.vouched(now):
             # An entry that may live was dropped: assume the transcript's
-            # previous request is cached, as the request would read it without
+            # previous request (_previous_end) is cached, as the request would read it without
             # the epoch. It is a guess: never surely read, and never recorded.
-            alive = sorted({*alive, max(0, n - 2)})
+            alive = sorted({*alive, self._previous_end(track, view)})
         breakpoints = sorted(view.ends)
         positions: list[list[int]] = []
 
@@ -4021,13 +4090,17 @@ class RescueState:
                             other.doubt()
                     view = _cache_view(doc, messages, self._sent(messages))
                     kept_track = isinstance(self._evicted, set) and key not in self._evicted
+                    kin = (
+                        [o for o in self._convs.values() if o is not track and o.first == track.first]
+                        if kept_track
+                        else []
+                    )
                     track.note(
                         view,
                         now,
                         settled=kept_track and now - self._started > LONGEST_CACHE_TTL_S + COLD_MARGIN_S,
-                        peers=tuple(
-                            o.seen for o in self._convs.values() if o is not track and o.first == track.first
-                        ) if kept_track else (),
+                        peers=tuple(o.seen for o in kin),
+                        peer_spans=tuple(o.hidden for o in kin),
                     )
                     hidden: tuple[set[int], list[_Hidden]] = (set(), [])
                     held: list[list[int]] = []
@@ -4054,7 +4127,7 @@ class RescueState:
                         # transcript that holds them, under any model: the
                         # entries past the cut match none of those.
                         view = _cache_view(doc, messages, self._sent(messages))
-                    track.record(view, now, maybe, surely, hidden=hidden[1])
+                    track.record(view, now, maybe, surely, hidden=hidden[1], unseen=hidden[0])
                 elif window_pct is not None and window_pct >= self.threshold_pct:
                     new_tr, new_tu, new_ev = self._new_ids(self._plan(messages, dead_only=False), *gone)
                     if new_tr or new_tu:
