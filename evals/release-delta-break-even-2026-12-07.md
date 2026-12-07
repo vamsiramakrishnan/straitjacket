@@ -163,8 +163,8 @@ so rewriting costs nothing extra, and the cut that removes the most goes.
 | No rescue | | 0 | $17.90 | $17.90 | | |
 
 Under the per-message accounting, every threshold measured costs less than
-no rescue. Under the lookback accounting, 25 and 50 cost two to three times
-more: each epoch elides blocks deep in the conversation, beyond the 20
+no rescue. Under the lookback accounting, 25 and 50 cost 3.1 and 2.2 times
+as much: each epoch elides blocks deep in the conversation, beyond the 20
 positions the API looks back. Each of the 262 epochs at 25 rewrites nearly
 the whole conversation. The real cost lies between the two accountings, and
 probably nearer the lookback one, which models how the API looks for cache

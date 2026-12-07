@@ -136,37 +136,47 @@ def cmd_wrap(ns) -> int:
             tail -= width
             continue
         i += 1
-    # --rescue-break-even is scanned first, so a valueless `--rescue-pct
-    # --rescue-break-even` cannot swallow it as the percentage.
+    # The rescue flags, in one pass up to the `--`: `--rescue-break-even`,
+    # and `--rescue-pct V` or `--rescue-pct=V`. Every occurrence goes (for a
+    # repeated percentage the last wins, as with `ctx proxy`): passed
+    # through, claude would refuse an option it does not know. The value must
+    # sit before `--` and must not be another flag (a token starting with "-"
+    # counts as one unless it is a number, so neither claude's `-p` nor
+    # `--rescue-break-even` is taken for the percentage); a missing value, or
+    # one that is not a number, degrades to 0, with a warning.
     rescue_break_even = False
-    if "--rescue-break-even" in agent_args:
-        tail = agent_args.index("--") if "--" in agent_args else len(agent_args)
-        i = agent_args.index("--rescue-break-even")
-        if i < tail:
+    rescue_pct = 0.0
+    i = 0
+    tail = agent_args.index("--") if "--" in agent_args else len(agent_args)
+    while i < tail:
+        a = agent_args[i]
+        if a == "--rescue-break-even":
             del agent_args[i]
+            tail -= 1
             rescue_break_even = True
             use_proxy = True  # rescue implies the proxy
-    rescue_pct = 0.0
-    if "--rescue-pct" in agent_args:
-        tail = agent_args.index("--") if "--" in agent_args else len(agent_args)
-        i = agent_args.index("--rescue-pct")
-        if i < tail:
-            # The value must sit before `--` and must not be another flag (a
-            # token starting with "-" counts as one unless it is a number, so
-            # claude's `-p` is never taken for the percentage); otherwise only
-            # the flag goes, and the percentage degrades to 0.
-            nxt = agent_args[i + 1] if i + 1 < tail else None
-            has_value = nxt is not None and not (nxt.startswith("-") and not _is_number(nxt))
-            if has_value:
-                try:
-                    rescue_pct = float(agent_args[i + 1])
-                except ValueError:
-                    rescue_pct = 0.0
+            continue
+        if a == "--rescue-pct" or a.startswith("--rescue-pct="):
+            if a == "--rescue-pct":
+                nxt = agent_args[i + 1] if i + 1 < tail else None
+                has_value = nxt is not None and not (nxt.startswith("-") and not _is_number(nxt))
+                value, width = (nxt, 2) if has_value else (None, 1)
             else:
+                value, width = a.split("=", 1)[1], 1
+            rescue_pct = 0.0
+            if value is None or not value.strip():
                 print("ctx wrap: --rescue-pct has no value; using 0 (no threshold trigger)",
                       file=sys.stderr)
-            del agent_args[i : i + (2 if has_value else 1)]
+            elif not _is_number(value):
+                print(f"ctx wrap: --rescue-pct {value!r} is not a number; using 0 "
+                      "(no threshold trigger)", file=sys.stderr)
+            else:
+                rescue_pct = float(value)
+            del agent_args[i : i + width]
+            tail -= width
             use_proxy = True  # rescue implies the proxy
+            continue
+        i += 1
     if ns.print_config:
         host = "claude" if ns.host in ("setup", "all") else ns.host
         from ctx.mcp_hosts import HOSTS, render_config

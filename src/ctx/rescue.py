@@ -1777,10 +1777,12 @@ def apply_elision(
     across calls, as JSON text, keyed by its id and everything the
     compaction reads (a digest of the input as sent, keys in their order;
     the archive handle; the note; the stub prefix), so an edit frozen for the
-    rest of a session is diffed and redacted once, not on every request. Its
-    output is the same with or without it, and shares nothing with it.
-    Entries whose id is no longer in ``elide_tool_use_ids`` are dropped as it
-    grows."""
+    rest of a session is diffed and redacted once, not on every request. For
+    messages parsed from JSON, as the proxy's are, its output is the same
+    with or without it, and shares nothing with it (a Python caller passing a
+    tuple where JSON has a list would share that list's entry, since both are
+    sent alike). Entries whose id is no longer in ``elide_tool_use_ids`` are
+    dropped as it grows."""
     elided_dir = Path(state_dir) / "elided"
     is_private = _is_private_state_dir(state_dir)
     prefix = _stub_prefix(state_dir)

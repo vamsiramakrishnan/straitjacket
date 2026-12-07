@@ -299,9 +299,10 @@ called):
     146K, and a 2% larger mean.
 - **`--rescue-pct 85` alone** comes within 3% of break-even 70's dollars, with a
   9% larger mean prompt and its first epoch at request 82.
-- **Thresholds of 25 and 50**, with or without break-even, cost two to three
-  times as much as no rescue under the lookback accounting, while the
-  per-message accounting has them saving: keep T at 70 or above.
+- **Thresholds of 25 and 50** cost 3.1 and 2.2 times as much as no rescue
+  under the lookback accounting (break-even with a T of 25, the only low
+  threshold measured with it, 2.8 times), while the per-message accounting
+  has them saving: keep T at 70 or above.
 
 Its effect on answer quality (a model re-reading a file whose `Read` was stubbed)
 is not measured, which is why break-even is opt-in.
