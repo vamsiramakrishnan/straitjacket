@@ -2642,6 +2642,9 @@ class _Entry:
     #: Its shortest and longest possible time to live, in seconds.
     lo: float
     hi: float
+    #: The images and citation-enabled blocks of the request that wrote it, as
+    #: sent (part of its prefix fingerprint; see :meth:`RescueState._kept`).
+    media: tuple[int, int] = (0, 0)
 
 
 @dataclass(slots=True)
@@ -2737,6 +2740,10 @@ class _ConvTrack:
     seen: dict[tuple[int, int], bool] = field(default_factory=dict)
     #: Spans of entries the proxy never saw (:class:`_Hidden`), oldest first.
     hidden: list[_Hidden] = field(default_factory=list)
+    #: The newest end a request under the key reached: no entry it tracked or
+    #: dropped, nor any span it noted, ends past it (see
+    #: :meth:`RescueState._lose`).
+    top: int = 0
     #: An entry was dropped (evicted) while it may still have lived: no
     #: transcript is vouched for until the key is quiet.
     dropped: bool = False
@@ -2796,6 +2803,7 @@ class _ConvTrack:
             return
         fresh = not any(1 < m <= n and view.chain[m] == ch for m, ch in self.seen)
         self.hidden.append(_Hidden(n, list(view.chain[: n + 1]), now, fresh))
+        self.top = max(self.top, n)
         while len(self.hidden) > _MAX_HIDDEN_SPANS:
             # Too many to keep apart: the key as a whole may hold the oldest
             # span's entries, and no transcript's are all tracked.
@@ -2907,7 +2915,7 @@ class _ConvTrack:
             key = (e, view.chain[e], view.prefix)
             entry = self.entries.pop(key, None)
             if entry is None:
-                entry = _Entry(now, now if sure else None, lo, hi)
+                entry = _Entry(now, now if sure else None, lo, hi, view.media)
             else:
                 entry.maybe = max(entry.maybe, now)
                 entry.hi = max(entry.hi, hi)
@@ -2922,6 +2930,7 @@ class _ConvTrack:
         while len(self.entries) > _MAX_TRACKED_ENDS:
             self._drop(self.entries.pop(next(iter(self.entries))), now)
         if n > 0:
+            self.top = max(self.top, n)
             key2 = (n, view.chain[n])
             self.seen.pop(key2, None)
             self.seen[key2] = True
@@ -3002,10 +3011,10 @@ class RescueState:
         self._started = self._clock()
         self._evicted: set[str] | bool = set()
         # Dropped tracks an entry of which may still live, key -> (first
-        # message, the time past which none may), oldest first; by first
-        # message; and, past _MAX_LOST_TRACKS, the time until which any
-        # transcript may hold one (see _kept).
-        self._lost: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        # message, the time past which none may, the newest end one may have),
+        # oldest first; by first message; and, past _MAX_LOST_TRACKS, the time
+        # until which any transcript may hold one (see _kept).
+        self._lost: OrderedDict[str, tuple[str, float, int]] = OrderedDict()
         self._lost_by_first: dict[str, set[str]] = {}
         self._lost_all = float("-inf")
         # model -> working budget in tokens, used to estimate fullness from the
@@ -3573,6 +3582,45 @@ class RescueState:
         raw = f"{doc.get('model') or ''}\0{cls._first_key(messages)}".encode("utf-8", "surrogatepass")
         return hashlib.sha256(raw).hexdigest()[:20]
 
+    def _evict(self, key: str, now: float) -> bool:
+        """Drop one tracked conversation other than ``key``'s to make room:
+        the least recently used one no entry of which may still live, so
+        nothing it knew is lost; else the least recently used one no other
+        tracked key shares the first message of (a helper call or a
+        subagent's, rather than one model's of a transcript another model
+        also sends, which bounds the other's cut: see :meth:`_kept`); else
+        the least recently used. One dropped while an entry of it may live is
+        remembered (:meth:`_lose`), and its key's next track counts what it
+        dropped as never seen. False when there is none to drop. Caller holds
+        _LOCK."""
+        firsts: dict[str, int] = {}
+        for other in self._convs.values():
+            firsts[other.first] = firsts.get(other.first, 0) + 1
+        dead = lone = oldest = None
+        for k, other in self._convs.items():
+            if k == key:
+                continue
+            until = other.until()
+            if until is None or until < now:
+                dead = k
+                break
+            if lone is None and firsts[other.first] == 1:
+                lone = k
+            if oldest is None:
+                oldest = k
+        if dead is not None:
+            del self._convs[dead]
+            return True
+        old = lone if lone is not None else oldest
+        if old is None:
+            return False
+        self._lose(old, self._convs.pop(old), now)
+        if isinstance(self._evicted, set):
+            self._evicted.add(old)
+            if len(self._evicted) > _MAX_EVICTED_KEYS:
+                self._evicted = True
+        return True
+
     def _lose(self, key: str, track: _ConvTrack, now: float) -> None:
         """Remember a dropped track an entry of which may still live, for the
         other keys of its transcript (see :meth:`_kept`). Caller holds
@@ -3580,13 +3628,14 @@ class RescueState:
         until = track.until()
         if until is None or until < now:
             return
+        top = track.top
         old = self._lost.pop(key, None)
         if old is not None:
-            until = max(until, old[1])
-        self._lost[key] = (track.first, until)
+            until, top = max(until, old[1]), max(top, old[2])
+        self._lost[key] = (track.first, until, top)
         self._lost_by_first.setdefault(track.first, set()).add(key)
         if len(self._lost) > _MAX_LOST_TRACKS:
-            for k in [k for k, (_f, t) in self._lost.items() if t < now]:
+            for k in [k for k, (_f, t, _top) in self._lost.items() if t < now]:
                 self._found(k)
         while len(self._lost) > _MAX_LOST_TRACKS:
             k = next(iter(self._lost))
@@ -3616,15 +3665,23 @@ class RescueState:
         the request's breakpoints and its end, which stand for that
         request's. Such an entry may be:
 
-        - a tracked one of the transcript, under any other prefix, that may
-          still live: the request's own key's, or another key's that shares
-          its first message;
+        - a tracked one of the transcript, under any other prefix with the
+          request's images and citation-enabled blocks, that may still live:
+          the request's own key's, or another key's that shares its first
+          message. Under other counts it serves no request that continues
+          the transcript (they only come with its messages, and go with a
+          stub), only a branch without them, which nothing else prices
+          either: so an image's arrival, which leaves the request nothing to
+          read, never stops its cut;
         - one another such key never saw (:class:`_Hidden`), or, if it
-          dropped one that may live, the transcript's previous request;
-        - the previous request too for another key the proxy dropped while
-          one of its entries may live (:meth:`_lose`; tracked again or not),
-          or for any once it has dropped too many to remember (the request's
-          own key counts what it dropped as never seen);
+          dropped one that may live, one at the transcript's previous request
+          or, if older, the newest end that key reached, or at any of the
+          request's breakpoints before that (where that end is out of their
+          reach, an entry it dropped may still end at one);
+        - the same for another key the proxy dropped while one of its entries
+          may live (:meth:`_lose`; tracked again or not), or the previous
+          request for any once it has dropped too many to remember (the
+          request's own key counts what it dropped as never seen);
         - while the proxy has not yet run longer than any entry lives, one it
           never saw, under any key, from before it started: any it may hold
           of the request's own spans that began where the proxy had seen no
@@ -3641,21 +3698,22 @@ class RescueState:
             own = other is track
             ends.update(
                 e for (e, ch, pre), x in other.entries.items()
-                if 0 < e <= n and view.chain[e] == ch and not (own and pre == view.prefix)
-                and now - x.maybe <= x.hi + COLD_MARGIN_S
+                if 0 < e <= n and view.chain[e] == ch and x.media == view.media
+                and not (own and pre == view.prefix) and now - x.maybe <= x.hi + COLD_MARGIN_S
             )
             if other.hidden and (not own or now - self._started <= LONGEST_CACHE_TTL_S + COLD_MARGIN_S):
                 ends |= other.hidden_reads(view, now, cumpos, tops, fresh=own)[0]
             if not own and not other.vouched(now):
-                ends.add(n - 2)
+                ends.update(min(n - 2, other.top, b) for b in tops)
         if self._lost_all >= now:
-            ends.add(n - 2)
+            ends.update(min(n - 2, b) for b in tops)
         lost = self._lost_by_first.get(track.first)
         if lost:
             for k in [k for k in lost if self._lost[k][1] < now]:
                 self._found(k)
-            if any(k != key for k in lost):
-                ends.add(n - 2)
+            reach = [self._lost[k][2] for k in lost if k != key]
+            if reach:
+                ends.update(min(n - 2, max(reach), b) for b in tops)
         if not ends:
             return 0
         pos = cumpos()
@@ -3875,13 +3933,8 @@ class RescueState:
             with _LOCK:
                 track = self._convs.pop(key, None) or _ConvTrack(first=self._first_key(messages))
                 self._convs[key] = track  # most recently used last
-                while len(self._convs) > _MAX_TRACKED_CONVERSATIONS:
-                    old, gone_track = self._convs.popitem(last=False)
-                    self._lose(old, gone_track, self._clock())
-                    if isinstance(self._evicted, set):
-                        self._evicted.add(old)
-                        if len(self._evicted) > _MAX_EVICTED_KEYS:
-                            self._evicted = True
+                while len(self._convs) > _MAX_TRACKED_CONVERSATIONS and self._evict(key, self._clock()):
+                    pass
                 self._tls.key = key
                 self._tls.at = (len(messages), _message_mark(messages[-1]) if messages else "")
                 gone = self._gone(messages)

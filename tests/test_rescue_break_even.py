@@ -3795,19 +3795,25 @@ def _plan_step_session(turns: int = 40) -> list[dict]:
     return m + _edit_turn("e1", "/w/f.py")
 
 
+@pytest.mark.parametrize("image", [False, True])
 @pytest.mark.parametrize("quiet", [False, True])
-def test_a_cold_epoch_under_another_model_waits_for_the_transcripts_warm_cache(tmp_path, quiet):
+def test_a_cold_epoch_under_another_model_waits_for_the_transcripts_warm_cache(tmp_path, quiet, image):
     """A plan step (or ``/model`` and back) sends the transcript under a
     second model, whose own cache is cold. Frozen ids are stubbed under every
     model, so stubbing the early dead Read would make the first model's next
     request rebuild everything after it: while that model may still read its
-    entries, no cut before them opens; once it cannot, the cold epoch does."""
+    entries, no cut before them opens; once it cannot, the cold epoch does.
+    An image early in the transcript changes nothing: both models' requests
+    carry it (a shorter session, whose entries the first model all keeps)."""
     from ctx.rescue import RescueState
 
     clock = _Clock()
     rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
     clock.t += 3700  # up longer than any entry lives: an unseen key is known cold
     m = _plan_step_session()
+    if image:
+        m = _plan_step_session(turns=10)
+        m = m[:1] + _image_turn("s0") + m[1:]
     for n in range(1, len(m) + 1, 2):
         clock.t += 10
         rs.maybe_rescue(_body(m[:n]), 10.0)
@@ -3998,30 +4004,37 @@ def test_another_models_entry_bounds_the_cut_only_where_its_next_request_may_rea
         assert rs.last_epoch is None and not _stubbed(out)
 
 
-@pytest.mark.parametrize("same_first", [True, False])
-def test_another_models_doubt_bounds_the_cut_only_in_its_own_conversation(tmp_path, same_first):
+@pytest.mark.parametrize(
+    ("first", "turns", "epoch"),
+    [("port the app", 20, None), ("port the app", 1, "cold"), ("another task", 20, "cold")],
+)
+def test_another_models_doubt_bounds_the_cut_only_in_its_own_conversation(tmp_path, first, turns, epoch):
     """The main model's track dropped an entry that may still live (more
     sibling transcripts than it keeps entries for), so any transcript of its
     conversation may have its previous request cached: a plan step takes no
-    cut before it. A conversation with another first message says nothing
-    about this one."""
+    cut before it, unless that lies past every request the main model sent
+    (the entry it dropped ends at or before one of them). A conversation with
+    another first message says nothing about this one."""
     from ctx.rescue import RescueState
 
     clock = _Clock()
     rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
     clock.t += 3700
-    first = "port the app" if same_first else "another task"
     for i in range(34):
         clock.t += 1
-        rs.maybe_rescue(_with_marks([{"role": "user", "content": first}, *_bash_turn(f"s{i}", 300)]), 10.0)
+        m = [{"role": "user", "content": first}]
+        for j in range(turns):
+            m += _bash_turn(f"s{i}_{j}", 300)
+        rs.maybe_rescue(_with_marks(m), 10.0)
     (main,) = rs._convs.values()
     assert main.dropped and not main.vouched(clock.t)
+    assert main.top == 1 + 2 * turns
     clock.t += 10
-    out, _ = rs.maybe_rescue(_with_marks(_plan_step_session(turns=12), model=_OPUS), 10.0)
-    if same_first:
-        assert rs.last_epoch is None and not _stubbed(out)
-    else:
-        assert rs.last_epoch == "cold" and _stubbed(out) == {"r1"}
+    plan = _plan_step_session(turns=12)
+    assert len(plan) < main.top or turns == 1  # past the plan step's end: bound at its previous request
+    out, _ = rs.maybe_rescue(_with_marks(plan, model=_OPUS), 10.0)
+    assert rs.last_epoch == epoch
+    assert _stubbed(out) == (set() if epoch is None else {"r1"})
 
 
 @pytest.mark.parametrize("last", ["5m", None])
@@ -4072,20 +4085,23 @@ def _handoff(rs, clock, *, plan: bool = True) -> list[dict]:
     return m + _edit_turn("e1", "/w/f.py")
 
 
-def _side_requests(rs, clock, k: int, gap: float = 0.5) -> None:
-    """``k`` requests of other conversations (subagents, helper calls), each
-    with its own first message."""
+def _side_requests(
+    rs, clock, k: int, gap: float = 0.5, models: tuple[str, ...] = ("claude-haiku-5-5",), tag: str = ""
+) -> None:
+    """``k`` other conversations (subagents, helper calls), each with its own
+    first message, sent under each of ``models`` in turn."""
     for j in range(k):
-        clock.t += gap
-        rs.maybe_rescue(_body([{"role": "user", "content": f"helper {j}"}], model="claude-haiku-5-5"), 1.0)
+        for model in models:
+            clock.t += gap
+            rs.maybe_rescue(_body([{"role": "user", "content": f"helper {tag}{j}"}], model=model), 1.0)
 
 
 @pytest.mark.parametrize(
     "between, plan, epoch",
     [
         ("nothing", True, None),
-        ("62 others", True, None),
-        ("63 others", True, None),  # the plan model's track is dropped
+        ("63 others", True, None),  # they make room first: the plan model's track is kept
+        ("31 pairs, 1 other", True, None),  # when every track shares its transcript, it is dropped
         ("restart", True, None),  # ... or lost with the proxy
         ("64 others", False, "break_even"),  # the main model's own dropped track is priced
         ("restart", False, None),  # the proxy cannot tell which model wrote what it never saw
@@ -4109,9 +4125,12 @@ def test_a_dropped_track_of_another_model_still_bounds_the_cut(tmp_path, between
     clock.t += _SETTLED
     m = _handoff(rs, clock, plan=plan)
     dropped = RescueState._conversation_key({"model": _OPUS if plan else MODEL}, m)
-    if between.endswith("others"):
-        _side_requests(rs, clock, int(between.split()[0]))
-        assert (dropped in rs._convs) == (between == "62 others")
+    if between.endswith(("others", "other")):
+        for part in between.split(", "):
+            k, what = part.split()
+            pair = ("claude-haiku-5-5", MODEL) if what == "pairs" else ("claude-haiku-5-5",)
+            _side_requests(rs, clock, int(k), models=pair, tag=what)
+        assert (dropped in rs._convs) == (between == "63 others" and plan)
     elif between.startswith("restart"):
         rs.close()
         rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
@@ -4397,3 +4416,260 @@ def test_a_frozen_blocks_stub_is_decided_again_for_another_note_or_size(tmp_path
         assert not rs._stubs("r", "r1", block(k), long_, prefix, private)
         assert rs._stubs("r", "r1", block(20_000), short, prefix, private)
         assert not rs._stubs("r", "r1", block(50), short, prefix, private)
+
+
+def _image_turn(tid: str) -> list[dict]:
+    """A browser tool call whose result is an image."""
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBOR" + "A" * 50_000}}
+    return [
+        _tu(tid, "mcp__playwright__browser_take_screenshot", {}),
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": [image]}]},
+    ]
+
+
+@pytest.mark.parametrize(
+    "between, epoch",
+    [("an image", "break_even"), ("a plan step, then an image", "break_even"), ("nothing", None)],
+)
+def test_an_images_arrival_frees_the_cut_from_entries_under_the_old_count(tmp_path, between, epoch):
+    """Adding an image anywhere invalidates every message entry, so the
+    request that brings one reads nothing and an epoch there is free. The
+    entries written before it, the main model's or a plan step's, sit under
+    the old image count: no request that continues the transcript reads them
+    again, so they do not stop the cut. Without the image the dead Read is
+    too deep to pay for while the cache is warm."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = [{"role": "user", "content": "fix the layout"}] + _read_turn("r1", "/w/page.tsx", 40_000)
+    for i in range(10):
+        m += _bash_turn(f"b{i}", 20_000)
+    for n in range(1, len(m) + 1, 2):
+        clock.t += 10
+        rs.maybe_rescue(_body(m[:n]), 10.0)
+    m += _edit_turn("e1", "/w/page.tsx")
+    clock.t += 10
+    rs.maybe_rescue(_body(m), 10.0)
+    assert rs.last_epoch is None  # warm: the deep cut does not pay
+    if "plan step" in between:
+        m += [{"role": "assistant", "content": "plan?"}, {"role": "user", "content": "plan the fix"}]
+        clock.t += 10
+        rs.maybe_rescue(_body(m, model=_OPUS), 10.0)
+        assert rs.last_epoch is None
+    m += _image_turn("s1") if "image" in between else _bash_turn("s1")
+    clock.t += 10
+    out, _ = rs.maybe_rescue(_body(m), 10.0)
+    assert rs.last_epoch == epoch
+    assert _stubbed(out) == ({"r1"} if epoch else set())
+
+
+def test_helper_calls_make_room_before_a_transcripts_tracks(tmp_path):
+    """Past 64 tracked conversations, the proxy drops helper calls and
+    subagents (no other track shares their first message) before either
+    model's track of a transcript sent under two, whose entries bound each
+    other's cut: neither is dropped however many come."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = _handoff(rs, clock)
+    keys = {RescueState._conversation_key({"model": model}, m) for model in (MODEL, _OPUS)}
+    _side_requests(rs, clock, 200)
+    assert keys <= set(rs._convs) and len(rs._convs) == 64
+    assert not keys & set(rs._lost)
+
+
+def test_a_track_nothing_of_which_may_live_makes_room_first_and_leaves_no_doubt(tmp_path, monkeypatch):
+    """A conversation none of whose entries may live any more is dropped
+    before a warm one, though the warm one is the less recently used, and
+    leaves nothing to remember: when it comes back part way, its track is not
+    taken for one that dropped entries it never saw again."""
+    import ctx.rescue as R
+
+    monkeypatch.setattr(R, "_MAX_TRACKED_CONVERSATIONS", 2)
+    clock = _Clock()
+    rs = R.RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    warm = [{"role": "user", "content": "warm task"}] + _bash_turn("w1")
+    done = [{"role": "user", "content": "done task"}] + _bash_turn("d1")
+    rs.maybe_rescue(_body(warm, ttl="1h"), 10.0)
+    clock.t += 10
+    rs.maybe_rescue(_body(done), 10.0)  # five minutes
+    clock.t += 400  # its entries have died; the hour-long ones have not
+    rs.maybe_rescue(_body([{"role": "user", "content": "new task"}]), 10.0)
+    k_warm, k_done = (R.RescueState._conversation_key({"model": MODEL}, x) for x in (warm, done))
+    assert k_warm in rs._convs and k_done not in rs._convs
+    assert k_done not in rs._lost and k_done not in rs._evicted
+    clock.t += 10
+    rs.maybe_rescue(_body(done + _bash_turn("d2") + _bash_turn("d3")), 10.0)
+    assert not rs._convs[k_done].hidden
+
+
+def test_a_dropped_track_that_reached_past_the_request_bounds_it_at_its_previous_request(tmp_path):
+    """The main model's track, whose hour-long entries reach past where the
+    user rewound to (and past a later, shorter request), is dropped. A
+    request under a second model on the rewound branch takes no cut before
+    that branch's previous request, which the main model cached."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = _plan_step_session(turns=12)
+    for n in range(1, len(m) + 1, 2):
+        clock.t += 10
+        rs.maybe_rescue(_body(m[:n], ttl="1h"), 10.0)
+    clock.t += 10
+    rs.maybe_rescue(_body(m[:5], ttl="1h"), 10.0)  # rewound further back, for a moment
+    main = RescueState._conversation_key({"model": MODEL}, m)
+    _side_requests(rs, clock, 64)
+    assert main in rs._lost and rs._lost[main][2] == len(m)
+    branch = m[:-6] + _edit_turn("e2", "/w/f.py")
+    clock.t += 10
+    out, _ = rs.maybe_rescue(_body(branch, model=_OPUS), 10.0)
+    assert rs.last_epoch is None and not _stubbed(out)
+
+
+def test_the_newest_end_any_dropped_track_of_the_transcript_reached_bounds_the_cut(tmp_path):
+    """Two of the transcript's other tracks are dropped: the plan model's,
+    which reached the plan step, and one that only reached its fifth
+    message. The plan model's bounds the cut."""
+    from ctx.rescue import RescueState, _ConvTrack
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = _handoff(rs, clock)
+    _side_requests(rs, clock, 31, models=("claude-haiku-5-5", MODEL), tag="pairs")
+    _side_requests(rs, clock, 1, tag="other")
+    opus = RescueState._conversation_key({"model": _OPUS}, m)
+    assert opus in rs._lost
+    rs._lose("early", _ConvTrack(first=rs._lost[opus][0], last=clock.t, life=300.0, top=5), clock.t)
+    clock.t += 10
+    out, _ = rs.maybe_rescue(_body(m), 10.0)
+    assert rs.last_epoch is None and not _stubbed(out)
+
+
+def test_a_span_counts_toward_the_newest_end_its_key_reached(tmp_path):
+    """A span noted before the request is priced (which may fail) already
+    counts toward the newest end the key reached: a dropped track's bound
+    covers it."""
+    from ctx.rescue import _ConvTrack
+
+    m = _plan_step_session(turns=3)
+    track = _ConvTrack(first="port the app")
+    track.note(_req_view(m), 1000.0)
+    assert track.hidden and track.top == len(m)
+
+
+def test_a_dropped_tracks_bound_reaches_no_further_than_its_requests(tmp_path):
+    """When every tracked conversation shares its transcript with another
+    model's, the plan model's track is dropped after all. Its entries all end
+    at or before the plan step, so a Read made dead long after, out of reach
+    of it, is stubbed as if nothing had been dropped."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = _handoff(rs, clock)[:-2]  # without the Edit of the early Read
+    opus = RescueState._conversation_key({"model": _OPUS}, m)
+    _side_requests(rs, clock, 31, models=("claude-haiku-5-5", MODEL), tag="pairs")
+    _side_requests(rs, clock, 1, tag="other")
+    assert opus not in rs._convs and opus in rs._lost
+    for i in range(12):
+        m += _bash_turn(f"c{i}", 4000)
+        clock.t += 10
+        rs.maybe_rescue(_body(m), 10.0)
+    m += _read_turn("r2", "/w/g.py", 60_000)
+    clock.t += 10
+    rs.maybe_rescue(_body(m), 10.0)
+    m += _edit_turn("e2", "/w/g.py")
+    clock.t += 10
+    out, _ = rs.maybe_rescue(_body(m), 10.0)
+    assert opus in rs._lost  # still remembered: its entries may live
+    assert rs.last_epoch == "break_even" and _stubbed(out) == {"r2"}
+
+
+def _early_hour_mark_session(turns: int = 35) -> list[dict]:
+    """A large Read, an hour-long breakpoint on the message after it, then
+    ``turns`` short commands."""
+    m: list[dict] = [{"role": "user", "content": "port the app"}] + _read_turn("r1", "/w/f.py", 120_000)
+    m += [{"role": "assistant", "content": "read it"}, {"role": "user", "content": "go on"}]
+    for i in range(turns):
+        m += _bash_turn(f"b{i}", 300)
+    return m
+
+
+def _parallel_turn(tag: str, calls: int = 12) -> list[dict]:
+    """One turn of ``calls`` parallel commands, each result followed by a
+    note: two lookback positions apiece."""
+    uses = [{"type": "tool_use", "id": f"{tag}{i}", "name": "Bash", "input": {"command": "ls"}}
+            for i in range(calls)]
+    results: list[dict] = []
+    for i in range(calls):
+        results += [{"type": "tool_result", "tool_use_id": f"{tag}{i}", "content": "ok"},
+                    {"type": "text", "text": f"note {i}"}]
+    return [{"role": "assistant", "content": uses}, {"role": "user", "content": results}]
+
+
+@pytest.mark.parametrize("how", ["dropped", "in doubt", "too many dropped"])
+def test_a_dropped_or_doubtful_tracks_bound_holds_at_the_requests_early_breakpoints(tmp_path, how):
+    """The other model's conversation reached message 31 and was dropped (or
+    is in doubt, or one of too many dropped): an entry it held may end
+    anywhere up to there, or up to the previous request, such as at the
+    hour-long breakpoint on message 5. The request's breakpoints are there
+    and at its end, after a turn of 12 parallel commands with a note on each
+    result, out of reach of 31 and of its previous request: the newest end it may read is 5, so no cut
+    goes before it."""
+    from ctx.rescue import RescueState, _ConvTrack, _cumpos
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = _early_hour_mark_session() + _parallel_turn("p")
+    body = _with_marks(m, at=(4,))
+    view = _req_view(m, body=body)
+    first = rs._first_key(m)
+    track = _ConvTrack(first=first)
+    other = _ConvTrack(first=first, last=clock.t, life=3600.0, top=31)
+    if how == "dropped":
+        rs._lose("opus", other, clock.t)
+    elif how == "in doubt":
+        other.dropped = True
+        rs._convs["opus"] = other
+    else:
+        rs._lost_all = clock.t + 3600.0
+    assert rs._kept("main", track, view, clock.t, lambda: _cumpos(m)) == 5
+
+
+def test_a_plan_steps_hour_long_entry_outlives_its_tracks_drop(tmp_path):
+    """The plan model sent the transcript with the main model's hour-long
+    breakpoint on message 5; its track is dropped. Far past the plan step,
+    the main model's Edit makes the Read before 5 dead: it is not stubbed,
+    since the plan model's entry at 5 may live (and would serve its next
+    plan step)."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = _early_hour_mark_session()
+    for n in range(5, 32, 2):
+        clock.t += 10
+        rs.maybe_rescue(_with_marks(m[:n], at=(4,)), 10.0)
+    clock.t += 10
+    rs.maybe_rescue(_with_marks(m[:31], model=_OPUS, at=(4,)), 10.0)
+    for n in range(33, len(m) + 1, 2):
+        clock.t += 10
+        rs.maybe_rescue(_with_marks(m[:n], at=(4,)), 10.0)
+    _side_requests(rs, clock, 31, models=("claude-haiku-5-5", MODEL), tag="pairs")
+    _side_requests(rs, clock, 1, tag="other")
+    opus = RescueState._conversation_key({"model": _OPUS}, m)
+    assert opus in rs._lost and rs._lost[opus][2] == 31
+    clock.t += 10
+    out, _ = rs.maybe_rescue(_with_marks(m + _edit_turn("e1", "/w/f.py"), at=(4,)), 10.0)
+    assert "r1" not in _stubbed(out)

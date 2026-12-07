@@ -140,7 +140,7 @@ loaded with `defer_loading` aside), system prompt, `tool_choice`, thinking
 setting, effort (`output_config`) and `speed`, and how many images and
 citation-enabled blocks its messages hold as sent (one in a result sent as a
 stub does not count). An entry written under another fingerprint counts for
-none of the request's reads (it still bounds the cut; see below). So stubbing an image rebuilds every message entry written since it
+none of the request's reads (it may still bound the cut; see below). So stubbing an image rebuilds every message entry written since it
 came: only a cold epoch or the ceiling stubs one. That request reads none of
 those entries, and its own are recorded under the prompt as sent, which is
 also the prompt of the entries written before the image came. A stub's text
@@ -163,12 +163,24 @@ breakpoints, no cut before that entry is taken, and the cache is not cold.
 Such an entry may be:
 
 - a tracked entry of the transcript, written under another model or
-  fingerprint, that may still live;
+  fingerprint but with the request's count of images and citation-enabled
+  blocks, that may still live. One written under another count serves no
+  request that continues the transcript (images and citations only come with
+  its messages, and go with a stub), only a branch without them, which
+  nothing else prices either: so the request that brings an image, which
+  reads nothing, takes its cut freely;
 - one another model's conversation never saw (a span), or, if that
-  conversation is in doubt, the transcript's previous request;
-- the transcript's previous request, while another model's conversation the
-  proxy dropped past the 64 it keeps may still hold a live entry (past 4,096
-  such conversations, while any of them may);
+  conversation is in doubt, one at the transcript's previous request, or at
+  the newest request that conversation sent if that is older (no entry it
+  dropped ends past it), or at any of the request's breakpoints before that
+  point (an entry it dropped may end at one, in reach where that point is
+  not);
+- the same, while another model's conversation the proxy dropped may still
+  hold a live entry (past 4,096 such conversations, the transcript's previous
+  request, or a breakpoint before it, while any of them may). Of the 64 conversations it keeps, the proxy
+  drops one nothing of which may live first, then one that shares its first
+  message with no other (a helper call, a subagent), and only then one model's
+  conversation of a transcript another model also sends;
 - anything within reach of where the proxy first saw the transcript part way
   through, until the proxy has run longer than an hour: it cannot tell which
   model wrote the entries it never saw from before it started. A resumed
