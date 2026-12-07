@@ -364,27 +364,31 @@ def test_a_conversation_never_seen_before_is_not_called_cold(tmp_path):
     assert n == 0 and rs.last_epoch is None
 
 
-@pytest.mark.parametrize("evicted", [False, True])
-def test_a_proxy_up_longer_than_any_entry_lives_knows_an_unseen_keys_cache(tmp_path, monkeypatch, evicted):
+@pytest.mark.parametrize(("evicted", "uptime"), [(False, 3700.0), (True, 3700.0), (False, 3650.0)])
+def test_a_proxy_up_longer_than_any_entry_lives_knows_an_unseen_keys_cache(
+        tmp_path, monkeypatch, evicted, uptime):
     """Every request that could have left an entry that still lives came
     through the proxy, and none under this key: its first request seen is
     cold. Not if the proxy dropped the key's track: then it saw requests
-    under the key and no longer knows when."""
+    under the key and no longer knows when. Nor if the proxy has run for
+    less than an hour and a minute: an entry written just before it started
+    may still live."""
     from ctx import rescue
     from ctx.rescue import RescueState
 
     monkeypatch.setattr(rescue, "_MAX_TRACKED_CONVERSATIONS", 2)
     clock = _Clock()
     rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    start = clock.t
     msgs = [m for s in _deep_read_session() for m in s] + _edit_turn("e1", "src/app.py")
     if evicted:
         rs.maybe_rescue(_body(msgs[:1]), 10.0)
         for i in range(2):
             clock.t += 5
             rs.maybe_rescue(_body([{"role": "user", "content": f"other {i}"}]), 10.0)
-    clock.t += 3700
+    clock.t = start + uptime
     _, n = rs.maybe_rescue(_body(msgs), 10.0)
-    if evicted:
+    if evicted or uptime < 3660:
         assert n == 0 and rs.last_epoch is None
     else:
         assert rs.last_epoch == "cold" and "r1" in rs._elide_ids
@@ -755,15 +759,15 @@ def test_a_live_entry_evicted_vouches_for_no_transcript_until_the_key_is_quiet()
     msgs = [{"role": "user", "content": "t"}] + _bash_turn("a") + _bash_turn("b")
     track = _ConvTrack()
     track.record(_view(msgs[:3], 3), 0.0)
-    assert track.vouched(_view(msgs, 5), 10.0) and not track.dropped
+    assert track.vouched(10.0) and not track.dropped
     for i in range(16):
         other = [{"role": "user", "content": f"other {i}"}] + _bash_turn(f"o{i}")
         track.record(_view(other, 1, 3), 1.0 + i)
     assert not track.mine(_view(msgs, 5)) and track.dropped
-    assert not track.vouched(_view(msgs, 5), 20.0)
+    assert not track.vouched(20.0)
     quiet = 16.0 + 300.0 + COLD_MARGIN_S
-    assert not track.vouched(_view(msgs, 5), quiet - 1.0)
-    assert track.vouched(_view(msgs, 5), quiet + 1.0)
+    assert not track.vouched(quiet - 1.0)
+    assert track.vouched(quiet + 1.0)
 
 
 def test_an_end_whose_message_changed_is_not_counted_as_cached():
@@ -2690,14 +2694,14 @@ def test_a_dropped_entry_is_in_doubt_until_the_key_is_quiet():
     track = _ConvTrack()
     track.record(_req_view(t[:3], _body(t[:3], ttl="1h")), 0.0)
     track.record(_req_view(t[:5]), 10.0)
-    assert track.vouched(_req_view(t[:7]), 11.0)
+    assert track.vouched(11.0)
     track.forget(2, 11.0)
     assert track.dropped and not track.mine(_req_view(t[:5]))
     quiet = 10.0 + 3600.0 + COLD_MARGIN_S
-    assert not track.vouched(_req_view(t[:7]), quiet - 1.0)
-    assert track.vouched(_req_view(t[:7]), quiet + 1.0)
+    assert not track.vouched(quiet - 1.0)
+    assert track.vouched(quiet + 1.0)
     track.record(_req_view(t[:7]), quiet + 1.0)
-    assert not track.dropped and track.vouched(_req_view(t[:9]), quiet + 6.0)
+    assert not track.dropped and track.vouched(quiet + 6.0)
 
 
 def test_forgetting_an_entry_that_surely_died_leaves_no_doubt():
@@ -2711,3 +2715,1051 @@ def test_forgetting_an_entry_that_surely_died_leaves_no_doubt():
     assert not track.dropped and list(track.mine(_req_view(t[:5]))) == [3]
 
 
+# ------------------------------------------------------------------ what the tracker drops or never saw
+def _spec_port(commands: int) -> list[dict]:
+    """A long spec pasted in the first prompt, a Read of app.py, some commands,
+    then an Edit of app.py that leaves the Read dead."""
+    m = [{"role": "user", "content": "port app.py per this spec\n" + "spec " * 20000}]
+    m += _read_turn("r1", "/w/app.py", 27000)
+    for i in range(commands):
+        m += _bash_turn(f"b{i}", 300)
+    m += _edit_turn("e1", "/w/app.py")
+    return m
+
+
+_REPLY = [{"role": "assistant", "content": [{"type": "text", "text": "Edited."}]},
+          {"role": "user", "content": "continue"}]
+
+
+def _warm(rs, clock, m: list[dict]) -> None:
+    """Every request before the Edit's caches at its end, five seconds apart."""
+    for j in range(1, len(m) - 1, 2):
+        clock.t += 5
+        rs.maybe_rescue(_body(m[:j]), None)
+        assert rs.last_epoch is None
+
+
+_SIDE = {
+    "caches_nothing": lambda m: _body(m, ttl=None),
+    "caches_the_prompt": lambda m: _marked(m, 0),
+    "caches_the_reads_call": lambda m: _marked(m, 1),
+    "caches_the_prompt_for_an_hour": lambda m: _marked(m, 0, ttl={"type": "ephemeral", "ttl": "1h"}),
+}
+
+
+@pytest.mark.parametrize("side", list(_SIDE))
+def test_a_request_that_caches_nothing_past_the_cut_does_not_cut_past_its_next_requests_reach(tmp_path, side):
+    """The client caches at the end of every request, then sends one right
+    after the Edit that caches no message past the Read: none at all, or only
+    one on the prompt or on the Read's call. That request writes no entry past
+    its last breakpoint; the transcript's next cached request carries the
+    reply, so its breakpoint is two messages past the Edit, and from there the
+    newest entry before the Read (the one under the spec) is beyond the
+    cache's 20-position lookback. Stubbing the Read would have that request
+    rewrite the whole conversation, spec and all, which the Read's tokens do
+    not pay back: no epoch opens, on the side request or on the next."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    m = _spec_port(8)
+    _warm(rs, clock, m)
+    clock.t += 5
+    out, n = rs.maybe_rescue(_SIDE[side](m), None)
+    assert rs.last_epoch is None and n == 0 and _stubbed(out) == set()
+    assert "r1" not in rs._elide_ids
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(m + _REPLY), None)
+    assert rs.last_epoch is None and n == 0 and _stubbed(out) == set()
+    assert json.loads(out) == json.loads(_body(m + _REPLY))
+
+
+def test_the_same_dead_read_goes_when_a_cached_request_can_reach_before_it(tmp_path):
+    """The same Read is elided when the request that pays for the cut can read
+    the entry under the spec: the request at the Edit caching at its own end,
+    or, with two fewer commands, the cached request after the side request."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path / "marked", 0.0, break_even=True, clock=clock)
+    m = _spec_port(8)
+    _warm(rs, clock, m)
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(m), None)
+    assert rs.last_epoch == "break_even" and n == 1 and _stubbed(out) == {"r1"}
+
+    clock = _Clock()
+    rs = RescueState(tmp_path / "shallow", 0.0, break_even=True, clock=clock)
+    m = _spec_port(6)
+    _warm(rs, clock, m)
+    clock.t += 5
+    rs.maybe_rescue(_body(m, ttl=None), None)
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(m + _REPLY), None)
+    assert "r1" in rs._elide_ids and n == 1 and _stubbed(out) == {"r1"}
+
+
+def _read_then_edit() -> list[dict]:
+    """A prompt with some context, a large Read of a.py, then an Edit of
+    a.py that leaves the Read dead two messages back."""
+    m = [{"role": "user", "content": [{"type": "text", "text": "task " + "ctx " * 800}]}]
+    m += _read_turn("r1", "/w/a.py", 40000)
+    m += _edit_turn("e1", "/w/a.py")
+    return m
+
+
+def _cached_read(tmp_path, clock):
+    """The request after the Read caches at its end for five minutes."""
+    from ctx.rescue import RescueState
+
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    m = _read_then_edit()
+    clock.t += 5
+    _, n = rs.maybe_rescue(_body(m[:3]), None)
+    assert rs.last_epoch is None and n == 0
+    return rs, m
+
+
+@pytest.mark.parametrize("ttl,opens", [("5m", True), ("1h", False)])
+def test_the_dead_read_pays_back_at_the_five_minute_write_only(tmp_path, ttl, opens):
+    """The only entry cached ends just after the Read, so once the Read is a
+    stub the request after the Edit finds no entry to read: it writes the
+    whole transcript afresh, the prompt and the Read's call included, instead
+    of reading the entry and writing only the Edit. At the five-minute write
+    price the Read's tokens on the next requests pay that back; at the
+    hour-long price they do not."""
+    clock = _Clock()
+    rs, m = _cached_read(tmp_path, clock)
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(m, ttl=ttl), None)
+    if opens:
+        assert rs.last_epoch == "break_even" and _stubbed(out) == {"r1"}
+    else:
+        assert rs.last_epoch is None and n == 0 and "r1" not in rs._elide_ids
+
+
+def test_a_request_that_caches_no_message_does_not_guess_a_five_minute_write(tmp_path):
+    """The client cached the Read for five minutes, then sends the Edit's
+    request with no cache breakpoint, and then the same messages with an
+    hour-long breakpoint at their end. The request without one reads and
+    writes no cache entry, so rebuilding the cache after the cut falls to
+    the next cached request, whose lifetime nothing tells: here it writes for
+    an hour, and at that price the Read does not pay back. The entry after
+    the Read is alive, so neither request opens an epoch and the Read
+    reaches the API whole."""
+    clock = _Clock()
+    rs, m = _cached_read(tmp_path, clock)
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(m, ttl=None), None)
+    assert rs.last_epoch is None and n == 0 and _stubbed(out) == set()
+    assert "r1" not in rs._elide_ids
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(m, ttl="1h"), None)
+    assert rs.last_epoch is None and n == 0 and _stubbed(out) == set()
+    assert json.loads(out) == json.loads(_body(m, ttl="1h"))
+
+
+@pytest.mark.parametrize("forked", [True, False])
+def test_a_fork_reading_an_evicted_entry_keeps_its_transcript_warm(tmp_path, forked):
+    """Busy siblings with the same prompt evict this transcript's entries.
+    Four minutes on, a fork of the transcript reads one of them through the
+    lookback, which keeps it alive five more minutes. The transcript goes on
+    four minutes after that with an edit that makes its deep Read dead: the
+    API still holds that entry, four messages back, and reads it, so the
+    cache is warm and the Read is not worth rewriting the conversation for.
+    Without the fork nothing under the key was touched for longer than any
+    entry lives: the cache is cold and the Read goes for free."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    first = {"role": "user", "content": "refactor app.py"}
+    steps = [[first], _read_turn("r1", "src/app.py", 8000)]
+    steps += [_bash_turn(f"b{i}", 8000) for i in range(12)]
+    t, _ = _replay(rs, steps, pct=None, clock=clock)
+    t0 = clock.t  # the request that wrote the entry at the end of t
+    t2 = t + _bash_turn("c0", 300)
+    clock.t = t0 + 5
+    rs.maybe_rescue(_body(t2), None)  # reads that entry, writes its own
+    assert rs.last_epoch is None
+    sib = {s: [first] for s in "wxyz"}
+    for r in range(4):
+        for s in "wxyz":
+            sib[s] = sib[s] + [_tu(f"{s}{r}", "Bash", {"command": "ls"}), _tr(f"{s}{r}", "f " * 100)]
+            clock.t += 0.25
+            rs.maybe_rescue(_marked(sib[s], -2, -1), None)
+    if forked:
+        clock.t = t0 + 240
+        rs.maybe_rescue(_body(t + _bash_turn("s0", 300)), None)  # reads the entry at len(t)
+    clock.t = t0 + 480
+    t3 = t2 + _edit_turn("e1", "src/app.py")
+    out, n = rs.maybe_rescue(_body(t3), None)
+    if forked:
+        assert rs.last_epoch is None and n == 0 and "r1" not in rs._elide_ids
+    else:
+        assert rs.last_epoch == "cold" and "r1" in rs._elide_ids and "r1" in _stubbed(out)
+
+
+def _hour_long_phase_then_a_pause(tmp_path, clock, lost: str):
+    """The client reads app.py and runs 25 commands, marking an hour. Then the
+    proxy loses the conversation: it restarts, or 64 subagents with their own
+    prompts push the conversation out of the ones it tracks. Seven minutes
+    after the last hour-long request the client runs one more command, now
+    marking five minutes. Returns the rescue state and the transcript."""
+    from ctx.rescue import RescueState
+
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    msgs: list[dict] = []
+    for step in [[{"role": "user", "content": "refactor app.py"}], _read_turn("r1", "src/app.py")]:
+        msgs = msgs + step
+        clock.t += 1
+        rs.maybe_rescue(_body(msgs, ttl="1h"), None)
+    for i in range(25):
+        clock.t += 5
+        msgs = msgs + _bash_turn(f"b{i}", 4000)
+        rs.maybe_rescue(_body(msgs, ttl="1h"), None)
+    if lost == "restart":
+        rs.close()
+        rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    else:
+        for k in range(64):
+            clock.t += 1
+            rs.maybe_rescue(_body([{"role": "user", "content": f"subagent task {k}"}]), None)
+    clock.t += 420
+    msgs = msgs + _bash_turn("after", 300)
+    rs.maybe_rescue(_body(msgs, ttl="5m"), None)
+    assert rs.last_epoch is None
+    return rs, msgs
+
+
+@pytest.mark.parametrize("lost", ["restart", "evicted"])
+def test_an_hour_long_entry_read_by_an_unseen_request_keeps_the_cache_warm(tmp_path, lost):
+    """The client marked an hour, then, after the proxy lost track of the
+    conversation, sent a five-minute request seven minutes on. That request
+    read the last hour-long entry, which then lives an hour from it, and wrote
+    a five-minute one. Its Edit comes 400 s later: the five-minute entry has
+    expired, but the hour-long one still serves the request, so the cache is
+    warm and the deep dead Read is not worth rewriting 25 commands for."""
+    clock = _Clock()
+    rs, msgs = _hour_long_phase_then_a_pause(tmp_path, clock, lost)
+    clock.t += 400
+    body = _body(msgs + _edit_turn("e1", "src/app.py"), ttl="5m")
+    out, n = rs.maybe_rescue(body, None)
+    assert rs.last_epoch is None and n == 0 and _stubbed(out) == set()
+    assert "r1" not in rs._elide_ids
+    assert json.loads(out) == json.loads(body)
+
+
+@pytest.mark.parametrize("lost", ["restart", "evicted"])
+def test_the_same_dead_read_goes_once_the_hour_that_read_gave_it_has_passed(tmp_path, lost):
+    """The same conversation with the Edit more than an hour after the
+    five-minute request: the hour-long entry it read has expired as well, the
+    cache holds nothing for the conversation, and rebuilding it without the
+    dead Read costs nothing extra."""
+    clock = _Clock()
+    rs, msgs = _hour_long_phase_then_a_pause(tmp_path, clock, lost)
+    clock.t += 3700
+    out, n = rs.maybe_rescue(_body(msgs + _edit_turn("e1", "src/app.py"), ttl="5m"), None)
+    assert rs.last_epoch == "cold" and n == 1 and _stubbed(out) == {"r1"}
+    assert "r1" in rs._elide_ids
+
+
+@pytest.mark.parametrize(("pause", "opens"), [(310.0, False), (200.0, True)])
+def test_an_entry_the_unseen_guess_lands_on_is_not_made_surely_alive(tmp_path, pause, opens):
+    """A burst of 120 subagents given the same long prompt, each marking two
+    breakpoints, overflows what the proxy tracks under that prompt: it drops
+    entries that may still live, so it can no longer tell what any transcript
+    sharing the prompt has cached. This transcript then runs two commands
+    and marks five minutes at message 5; the proxy tracks that entry. Its
+    next request, a Read of a.py, comes 310 s later: the entry at 5 expired
+    at 300 s, so the API read nothing, wrote the whole prompt again, and now
+    holds only the entry at 7. The proxy, unsure of the transcript's cache,
+    assumes the request read its previous one (end 5); that guess must not
+    make the tracked entry, only maybe alive by then, count as surely read.
+    Ten seconds on, an Edit of a.py makes the Read at message 6 dead: a cut
+    at 6 reads nothing in the API and rewrites the whole 20k-token prompt,
+    far more than the Read saves, so no epoch opens. Had the Read come 200 s
+    after the entry at 5 was written, it would have read that entry for real
+    and kept it alive five more minutes; the cut at 6 then reads the prompt
+    from it and pays."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    first = {"role": "user", "content": [{"type": "text", "text": "task " + "ctx " * 20000}]}
+    for k in range(120):
+        sib = [first, _tu(f"s{k}", "Bash", {"command": f"job {k}"}), _tr(f"s{k}", f"out {k}")]
+        rs.maybe_rescue(_marked(sib, -2, -1), None)
+        clock.t += 0.5
+    t = [first] + _bash_turn("b1", 10) + _bash_turn("b2", 10)
+    t0 = clock.t
+    rs.maybe_rescue(_marked(t, -1), None)  # writes the entry at 5
+    assert rs.last_epoch is None
+    t = t + _read_turn("r1", "/w/a.py", 27000)
+    clock.t = t0 + pause
+    rs.maybe_rescue(_marked(t, -1), None)  # reads the entry at 5 only if it still lives
+    assert rs.last_epoch is None
+    t = t + _edit_turn("e1", "/w/a.py")
+    clock.t = t0 + pause + 10
+    out, n = rs.maybe_rescue(_marked(t, -1), None)
+    if opens:
+        assert rs.last_epoch == "break_even" and n > 0
+        assert "r1" in rs._elide_ids and "r1" in _stubbed(out)
+    else:
+        assert rs.last_epoch is None and n == 0 and _stubbed(out) == set()
+        assert "r1" not in rs._elide_ids
+        assert json.loads(out) == json.loads(_marked(t, -1))
+
+
+@pytest.mark.parametrize("pause_ttl", ["1h", "5m"])
+def test_a_forks_epoch_does_not_make_the_transcript_it_forked_from_cold(tmp_path, pause_ttl):
+    """A transcript reads a big file and a small one, then pauses; its request
+    before the pause is marked for an hour. A fork of it edits the big file,
+    which opens an epoch that makes the big Read a stub in the fork. The
+    transcript itself never edited that file, so it goes on sending the Read
+    as it is. Ten minutes later its next request reads the hour-long entry,
+    which keeps it another hour. Almost seven minutes after that it edits the
+    small file: the API still holds that entry, and reads everything up to
+    it, the big Read included, from the cache. The cache is warm and the
+    small Read is not worth rewriting the conversation for. Had the request
+    before the pause been marked for five minutes, nothing the transcript
+    wrote would live by then: the cache is cold and the small Read goes for
+    free."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    steps = [[{"role": "user", "content": "refactor the service"}],
+             _read_turn("r1", "src/a.py", 80000), _read_turn("rx", "src/x.py", 4000),
+             _bash_turn("b0", 300), _bash_turn("b1", 300)]
+    t: list[dict] = []
+    for step in steps:
+        t = t + step
+        clock.t += 5
+        rs.maybe_rescue(_body(t), None)
+    clock.t += 420
+    t = t + _bash_turn("b2", 300)
+    rs.maybe_rescue(_body(t, ttl=pause_ttl), None)  # the request before the pause
+
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(t + _edit_turn("fe", "src/a.py")), None)  # the fork
+    assert rs.last_epoch == "break_even" and _stubbed(out) == {"r1"} and n == 1
+
+    clock.t += 600
+    t = t + _bash_turn("after", 300)
+    out, n = rs.maybe_rescue(_body(t), None)
+    assert rs.last_epoch is None and n == 0 and _stubbed(out) == set()  # the big Read, as it is
+
+    clock.t += 400
+    t = t + _edit_turn("te", "src/x.py")
+    out, n = rs.maybe_rescue(_body(t), None)
+    if pause_ttl == "1h":
+        assert rs.last_epoch is None and n == 0 and "rx" not in rs._elide_ids and _stubbed(out) == set()
+    else:
+        assert rs.last_epoch == "cold" and "rx" in rs._elide_ids and _stubbed(out) == {"rx"}
+
+
+@pytest.mark.parametrize("pause,cold", [(10.0, False), (3700.0, True)])
+def test_a_transcript_whose_track_was_dropped_is_not_cold_after_an_uncached_request(
+        tmp_path, monkeypatch, pause, cold):
+    """The proxy has run for over an hour. A transcript with a long prompt
+    has read a file and run a command, and its request marks its last
+    message for five minutes. Then other conversations (subagents, side
+    calls, each with its own first message) come by, enough that the proxy
+    drops the transcript's track. The transcript edits the file in a request
+    that marks no message, then sends a marked request ten seconds later.
+    The API still holds the entry written eighteen seconds before, four
+    positions back: the request reads everything up to it from the cache.
+    Stubbing the Read would rewrite the long prompt's whole conversation, so
+    no epoch opens. After a pause of over an hour instead, every entry the
+    transcript wrote is gone: the cache is cold and the dead Read goes for
+    free."""
+    from ctx import rescue
+    from ctx.rescue import RescueState
+
+    monkeypatch.setattr(rescue, "_MAX_TRACKED_CONVERSATIONS", 2)
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    clock.t += 3700
+    t = [{"role": "user", "content": "refactor app.py " + "ctx " * 30000}]
+    t = t + _read_turn("r1", "src/app.py", 27000) + _bash_turn("b1", 300)
+    rs.maybe_rescue(_marked(t, -1), None)
+    assert rs.last_epoch is None
+
+    for i in range(3):  # other conversations: the transcript's track is dropped
+        clock.t += 1
+        rs.maybe_rescue(_marked([{"role": "user", "content": f"subagent prompt {i}"}], -1), None)
+
+    clock.t += 5
+    t = t + _edit_turn("e1", "src/app.py")
+    out, n = rs.maybe_rescue(_marked(t), None)  # marks no message
+    assert rs.last_epoch is None and n == 0 and _stubbed(out) == set()
+
+    clock.t += pause
+    t = t + _bash_turn("b2", 300)
+    out, n = rs.maybe_rescue(_marked(t, -1), None)
+    if cold:
+        assert rs.last_epoch == "cold" and "r1" in rs._elide_ids and _stubbed(out) == {"r1"}
+    else:
+        assert rs.last_epoch is None and n == 0 and "r1" not in rs._elide_ids and _stubbed(out) == set()
+
+
+@pytest.mark.parametrize("how", ["restart", "evicted"])
+@pytest.mark.parametrize("pause,cold", [(460, False), (3700, True)])
+def test_an_hour_long_entry_from_before_a_restart_keeps_the_transcript_warm(tmp_path, monkeypatch, how, pause, cold):
+    """The client marks its last block for an hour, then the proxy restarts (or
+    drops the conversation's track) and the client goes on marking for five
+    minutes. Its first request after that reads the hour-long entry and writes
+    a five-minute one. Nearly eight minutes on, an edit makes the deep Read
+    dead: the five-minute entry has expired, but the hour-long one, read eight
+    minutes ago and four messages back, still lives and the API reads it. The
+    cache is warm and the Read is not worth rewriting the conversation for.
+    Only once that entry too has had its hour is the cache cold and the Read
+    free to go."""
+    from ctx import rescue
+    from ctx.rescue import RescueState
+
+    if how == "evicted":
+        monkeypatch.setattr(rescue, "_MAX_TRACKED_CONVERSATIONS", 2)
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    t = [{"role": "user", "content": "refactor app.py\n" + "spec " * 30000}]
+    t = t + _read_turn("r1", "src/app.py", 27000) + _bash_turn("b1")
+    rs.maybe_rescue(_body(t, ttl="1h"), None)  # writes an entry at 5 that lives an hour
+    assert rs.last_epoch is None
+    clock.t += 30
+    if how == "restart":
+        rs.close()
+        rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    else:
+        for i in range(2):
+            clock.t += 1
+            rs.maybe_rescue(_body([{"role": "user", "content": f"other {i}"}]), None)
+    clock.t += 10
+    t = t + _bash_turn("b2")
+    rs.maybe_rescue(_body(t), None)  # reads the entry at 5, writes one at 7 for five minutes
+    assert rs.last_epoch is None
+    clock.t += pause
+    t = t + _edit_turn("e1", "src/app.py")
+    out, n = rs.maybe_rescue(_body(t), None)
+    if cold:
+        assert rs.last_epoch == "cold" and "r1" in rs._elide_ids and _stubbed(out) == {"r1"}
+    else:
+        assert rs.last_epoch is None and n == 0 and "r1" not in rs._elide_ids
+        assert json.loads(out) == json.loads(_body(t))
+
+
+_IMG = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" + "A" * 60000}}]
+
+
+def _screenshot(image: bool) -> list[dict]:
+    return [_tu("s1", "mcp__playwright__browser_take_screenshot", {}), _tr("s1", _IMG if image else "no screenshot")]
+
+
+@pytest.mark.parametrize("image", [False, True])
+def test_a_client_that_caches_nothing_stays_cold_when_a_screenshot_arrives(tmp_path, image):
+    """The client marks no message, so the API caches none of the
+    conversation and bills every request in full, stubs or not. Part way
+    through, a screenshot arrives in a tool result: that changes what any
+    message entry would be keyed on, but there is none to lose. When an Edit
+    later leaves the early Read of the page dead, the Read goes at once, with
+    or without the screenshot, however briefly the proxy has run."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    msgs = [{"role": "user", "content": "build the page"}]
+
+    def send():
+        clock.t += 5
+        return rs.maybe_rescue(_body(msgs, ttl=None), 10.0)
+
+    send()
+    msgs += _read_turn("r1", "/w/page.html", 20000)
+    send()
+    for i in range(20):
+        msgs += _bash_turn(f"b{i}", 300)
+        send()
+    msgs += _screenshot(image)
+    send()
+    for i in range(3):
+        msgs += _bash_turn(f"c{i}", 300)
+        send()
+        assert rs.last_epoch is None
+    msgs += _edit_turn("e1", "/w/page.html")
+    out, n = send()
+    assert rs.last_epoch == "cold" and n == 1 and _stubbed(out) == {"r1"}
+    assert set(rs._elide_ids) == {"r1"}
+
+
+def test_a_client_that_caches_nothing_stays_cold_after_its_screenshot_is_stubbed(tmp_path):
+    """The client marks no message. Its screenshot is stubbed when the
+    budget reaches the ceiling, so every later request sends the stub in the
+    image's place; the API still holds nothing of the conversation. When an
+    Edit later leaves a Read made after the stub dead, the Read goes at once:
+    nothing is cached that its stub would make the API write again."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 20.0, break_even=True, clock=clock)
+    msgs = [{"role": "user", "content": "build the page from this design spec\n" + "spec " * 20000}]
+
+    def send(pct=10.0):
+        clock.t += 5
+        return rs.maybe_rescue(_body(msgs, ttl=None), pct)
+
+    send()
+    for i in range(10):
+        msgs += _bash_turn(f"b{i}", 300)
+        send()
+    msgs += _screenshot(True)
+    send()
+    for i in range(7):
+        msgs += _bash_turn(f"a{i}", 300)
+        send()
+    out, _ = send(40.0)  # at the ceiling: the screenshot goes
+    assert rs.last_epoch is not None and "s1" in rs._elide_ids and "s1" in _stubbed(out)
+    msgs += _read_turn("r9", "/w/page.html", 20000)
+    send()
+    for i in range(12):
+        msgs += _bash_turn(f"q{i}", 300)
+        send()
+        assert rs.last_epoch is None
+    msgs += _edit_turn("e9", "/w/page.html")
+    out, n = send()
+    assert rs.last_epoch == "cold" and n == 2 and _stubbed(out) == {"s1", "r9"}
+    assert "r9" in rs._elide_ids
+
+
+@pytest.mark.parametrize("ttl", ["5m", "1h"])
+def test_a_client_that_caches_is_not_cold_when_the_same_screenshot_arrives(tmp_path, ttl):
+    """The same session, but the client marks its last message on every
+    request. The screenshot's arrival makes the entries written before it
+    unreadable, yet each request since has written a new one, seconds ago,
+    and those still live: the cache is not cold, so whatever the early Read's
+    fate, it is never cut as if nothing were cached."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    msgs = [{"role": "user", "content": "build the page"}]
+
+    def send():
+        clock.t += 5
+        return rs.maybe_rescue(_body(msgs, ttl=ttl), 10.0)
+
+    send()
+    msgs += _read_turn("r1", "/w/page.html", 20000)
+    send()
+    for i in range(20):
+        msgs += _bash_turn(f"b{i}", 300)
+        send()
+    msgs += _screenshot(True)
+    send()
+    for i in range(3):
+        msgs += _bash_turn(f"c{i}", 300)
+        send()
+    msgs += _edit_turn("e1", "/w/page.html")
+    send()
+    assert rs.last_epoch != "cold"
+
+
+def _marked_inside(messages: list[dict], mark: bool = True) -> bytes:
+    """A client that puts its breakpoint inside the last tool_result: on the
+    request that marks it, it sends that result's text as one text block
+    carrying the mark; every other result (this one too, on the next request)
+    goes as the string it is. With ``mark`` False the request carries no
+    breakpoint."""
+    msgs = json.loads(json.dumps(messages))
+    if mark:
+        block = msgs[-1]["content"][-1]
+        block["content"] = [{"type": "text", "text": block["content"], "cache_control": {"type": "ephemeral"}}]
+    return json.dumps({"model": MODEL, "messages": msgs}).encode()
+
+
+def _one_block_session(rs, clock, idle: float) -> list[tuple[str | None, set[str], bool]]:
+    """A long spec and a Read of app.py, marked inside the Read's result; the
+    Edit of app.py (the Read is dead) on a side request that caches nothing;
+    ``idle`` seconds later, a command, marked inside its result. Returns, per
+    request, the epoch, the ids sent as stubs, and whether the body went as
+    it came."""
+    clock.t += 3700  # the proxy has been up for over an hour
+    msgs = [{"role": "user", "content": "port app.py to this spec\n" + "spec " * 20000}]
+    msgs = msgs + _read_turn("r1", "/w/app.py", 27000)
+    got = []
+
+    def send(body: bytes) -> None:
+        out, _ = rs.maybe_rescue(body, None)
+        got.append((rs.last_epoch, _stubbed(out), out == body))
+
+    send(_marked_inside(msgs))
+    clock.t += 10
+    msgs = msgs + _edit_turn("e1", "/w/app.py")
+    send(_marked_inside(msgs, mark=False))
+    clock.t += idle
+    msgs = msgs + _bash_turn("b1")
+    send(_marked_inside(msgs))
+    return got
+
+
+def test_a_result_marked_as_one_text_block_is_the_entry_its_string_reads(tmp_path):
+    """The client marks inside a tool_result by sending its text as one text
+    block that carries the breakpoint, and sends the same result as a string
+    on the next request. The API reads the two the same, so the entry the
+    Read's request wrote at the Read's result is the one later requests
+    reach. Twenty seconds after it was written, the next marked request ends
+    four messages on, well within reach, and the entry lives five minutes:
+    the cache is warm, and the request reads the spec and the Read from it.
+    Stubbing the dead Read now would write all of that again, so no epoch
+    opens and the body goes as it came. Had seven minutes passed instead
+    (the side request read nothing, so nothing kept the entry), the cache is
+    cold, everything is written anyway, and the epoch stubs the dead Read."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path / "warm", 0.0, break_even=True, clock=clock)
+    first, side, warm = _one_block_session(rs, clock, idle=10.0)
+    assert first == (None, set(), True) and side == (None, set(), True)
+    assert warm == (None, set(), True), "a warm transcript was taken as cold and rewritten"
+
+    clock = _Clock()
+    rs = RescueState(tmp_path / "idle", 0.0, break_even=True, clock=clock)
+    first, side, cold = _one_block_session(rs, clock, idle=420.0)
+    assert first == (None, set(), True) and side == (None, set(), True)
+    assert cold == ("cold", {"r1"}, False)
+
+
+def _last_two_users_nested(messages: list[dict], blocks: int) -> bytes:
+    """A client whose tool_result content is a block list (``blocks`` text
+    blocks) and that marks the last block of its last two user messages; in a
+    tool_result the mark sits on the last block of its content."""
+    msgs = json.loads(json.dumps(messages))
+    for m in msgs:
+        for b in m["content"] if isinstance(m["content"], list) else []:
+            if b.get("type") == "tool_result" and isinstance(b.get("content"), str):
+                text = b["content"]
+                cut = len(text) // blocks
+                parts = [text[:cut], text[cut:]] if blocks == 2 else [text]
+                b["content"] = [{"type": "text", "text": p} for p in parts]
+    for i in [i for i, m in enumerate(msgs) if m["role"] == "user"][-2:]:
+        m = msgs[i]
+        if isinstance(m["content"], str):
+            m["content"] = [{"type": "text", "text": m["content"]}]
+        blk = m["content"][-1]
+        target = blk["content"][-1] if blk.get("type") == "tool_result" else blk
+        target["cache_control"] = {"type": "ephemeral"}
+    return json.dumps({"model": MODEL, "messages": msgs}).encode()
+
+
+def _result(messages: list[dict], tid: str) -> dict:
+    return next(
+        b for m in messages if isinstance(m["content"], list) for b in m["content"]
+        if b.get("type") == "tool_result" and b.get("tool_use_id") == tid
+    )
+
+
+def _unmarked(value):
+    """``value`` without its breakpoints, which the cache does not match on."""
+    if isinstance(value, dict):
+        return {k: _unmarked(v) for k, v in value.items() if k != "cache_control"}
+    if isinstance(value, list):
+        return [_unmarked(v) for v in value]
+    return value
+
+
+@pytest.mark.parametrize("blocks", [1, 2])
+def test_a_stub_stays_the_same_when_the_client_moves_a_breakpoint_nested_in_its_result(tmp_path, blocks):
+    """The client marks its last two user messages, and in a tool_result the
+    mark sits inside the content. When the edit kills the Read, the Read's
+    result is the older of the two marked messages, so its breakpoint is
+    nested in the very content the stub replaces. At the next request the
+    client marks newer messages and the Read's result goes unmarked. The
+    request that sent the stub left cache entries ending at the stubbed Read
+    and at the Edit's result; the transcript only grew, and the cache does
+    not match on where breakpoints sit, so every later request must send
+    that prompt again byte for byte (breakpoints aside) to read them; else
+    the cached prefix breaks at the Read and everything after it is written
+    again."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs: list[dict] = []
+    for step in _shallow_read_steps():
+        msgs = msgs + step
+        clock.t += 5
+        out, _ = rs.maybe_rescue(_last_two_users_nested(msgs, blocks), 10.0)
+    sent = json.loads(_last_two_users_nested(msgs, blocks))["messages"]
+    assert "cache_control" in json.dumps(sent[-3]["content"][0]["content"])  # the Read's result is marked
+    assert rs.last_epoch == "break_even" and _stubbed(out) == {"r1"}
+    first = _unmarked(json.loads(out)["messages"])
+    for k in range(2):
+        msgs = msgs + _bash_turn(f"later{k}")
+        clock.t += 5
+        body = _last_two_users_nested(msgs, blocks)
+        assert "cache_control" not in json.dumps(_result(json.loads(body)["messages"], "r1"))  # the mark moved on
+        later, _ = rs.maybe_rescue(body, 10.0)
+        assert rs.last_epoch is None and _stubbed(later) == {"r1"}
+        again = _unmarked(json.loads(later)["messages"])
+        assert _result(again, "r1") == _result(first, "r1")  # the stub as first sent
+        assert again[: len(first)] == first
+
+
+_HOUR = {"type": "ephemeral", "ttl": "1h"}
+
+
+def _pinned(messages: list[dict], pin: bool, null: bool = False) -> bytes:
+    """As _body (a five-minute breakpoint on the last block), and, with ``pin``,
+    an hour-long breakpoint on the text block inside the notes' Read result,
+    kept there on every request, as an SDK marks a result's content. With
+    ``null`` the result block itself says ``"cache_control": null``, as a
+    client that serializes every field of its models sends."""
+    doc = json.loads(_body(messages))
+    if pin:
+        for m in doc["messages"]:
+            for b in m["content"] if isinstance(m["content"], list) else []:
+                if b.get("type") == "tool_result" and b.get("tool_use_id") == "r1":
+                    b["content"] = [{"type": "text", "text": b["content"], "cache_control": dict(_HOUR)}]
+                    if null:
+                        b["cache_control"] = None
+    return json.dumps(doc).encode()
+
+
+def _marks(value) -> list[dict]:
+    """Every breakpoint in ``value``, at any depth."""
+    if isinstance(value, dict):
+        own = [value["cache_control"]] if isinstance(value.get("cache_control"), dict) else []
+        return own + [cc for v in value.values() for cc in _marks(v)]
+    if isinstance(value, list):
+        return [cc for v in value for cc in _marks(v)]
+    return []
+
+
+def _pinned_session(rs, clock, pin: bool, null: bool = False):
+    """A long spec, a Read of notes.md, an Edit of notes.md (the Read is dead
+    and shallow), a Read of app.py, twelve commands, an Edit of app.py (that
+    Read is dead, out of reach of the request's last breakpoint). Returns the
+    epoch at the first Edit and every body sent from there on."""
+    msgs = [{"role": "user", "content": "port app.py to this spec\n" + "spec " * 20000}]
+    msgs = msgs + _read_turn("r1", "/w/notes.md", 9000)
+    sent = []
+
+    def send(m):
+        clock.t += 5
+        out, _ = rs.maybe_rescue(_pinned(m, pin, null), None)
+        sent.append(out)
+
+    send(msgs[:1])
+    send(msgs)
+    sent.clear()
+    msgs = msgs + _edit_turn("e1", "/w/notes.md")
+    send(msgs)
+    first = (rs.last_epoch, _stubbed(sent[-1]))
+    msgs = msgs + _read_turn("r2", "/w/app.py", 20000)
+    send(msgs)
+    for i in range(12):
+        msgs = msgs + _bash_turn(f"b{i}", 300)
+        send(msgs)
+    msgs = msgs + _edit_turn("e2", "/w/app.py")
+    send(msgs)
+    return first, sent
+
+
+@pytest.mark.parametrize("null", [False, True], ids=["plain", "null_mark"])
+def test_a_breakpoint_nested_in_a_stubbed_result_is_still_sent_when_a_cut_counts_on_it(tmp_path, null):
+    """The client keeps an hour-long breakpoint inside the content of its Read
+    of notes.md, and a five-minute one at the end of each request. The Edit of
+    notes.md kills that Read and it goes as a stub at once; the stub replaces
+    the content the breakpoint sat in, so the breakpoint moves onto the
+    result. Every later request then still caches the conversation at the
+    Read's end for an hour, and when the Edit of app.py kills a Read 26
+    positions back, out of reach of the request's last breakpoint, a cut there
+    reads that entry and pays: the epoch opens. Had the stub left the
+    breakpoint behind, no request would have written that entry, and the same
+    cut would rewrite the whole conversation, spec and all. The same client
+    without the hour-long breakpoint keeps the deep Read: the pinned client's
+    epoch rests on that entry alone. A result block that says it has no
+    breakpoint of its own (``"cache_control": null``) still takes the one
+    nested in it."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path / "plain", 0.0, break_even=True, clock=clock)
+    first, sent = _pinned_session(rs, clock, pin=False, null=null)
+    assert first == ("break_even", {"r1"})
+    assert rs.last_epoch is None and _stubbed(sent[-1]) == {"r1"}  # the deep Read stays
+
+    clock = _Clock()
+    rs = RescueState(tmp_path / "pinned", 0.0, break_even=True, clock=clock)
+    first, sent = _pinned_session(rs, clock, pin=True, null=null)
+    assert first == ("break_even", {"r1"})
+    assert rs.last_epoch == "break_even" and _stubbed(sent[-1]) == {"r1", "r2"}
+    # The cut counted on the entry at the notes' Read; every request since the
+    # stub went must have carried the breakpoint that writes and keeps it.
+    for k, out in enumerate(sent):
+        r1 = json.loads(out)["messages"][2]
+        assert _stubbed(json.dumps({"messages": [r1]}).encode()) == {"r1"}
+        assert _HOUR in _marks(r1), f"request {k} after the stub sends no breakpoint at the notes' Read"
+
+
+def _said_bash_turn(tid: str) -> list[dict]:
+    """A command the assistant announces first: its message takes two
+    positions, the text and the call."""
+    turn = _bash_turn(tid)
+    turn[0]["content"].insert(0, {"type": "text", "text": f"Running {tid}."})
+    return turn
+
+
+@pytest.mark.parametrize("how", ["restart", "evicted"])
+@pytest.mark.parametrize(
+    "commands,said,cold", [(2, False, False), (8, False, False), (8, True, True), (12, False, True)]
+)
+def test_entries_the_proxy_never_saw_keep_a_transcript_warm_only_within_reach(
+        tmp_path, monkeypatch, how, commands, said, cold):
+    """The client marks its last block for an hour, then the proxy restarts
+    (or drops the conversation's track) and the client goes on with some
+    commands, marking each request's last block for five minutes. Seven
+    minutes on, an edit makes the deep Read dead. The five-minute entries
+    have expired; the hour-long one, which the proxy never saw, may live.
+    Two or eight commands on it lies within 20 positions and the API reads
+    it: the cache is warm, and the Read is not worth rewriting the
+    conversation for. Twelve commands on, or eight that the assistant each
+    announces in a text block (three positions a command), it lies over 20
+    positions back, out of the request's reach, and nothing the request can
+    read lives: the cache is cold and the Read goes for free."""
+    from ctx import rescue
+    from ctx.rescue import RescueState
+
+    if how == "evicted":
+        monkeypatch.setattr(rescue, "_MAX_TRACKED_CONVERSATIONS", 2)
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    t = [{"role": "user", "content": "refactor app.py\n" + "spec " * 30000}]
+    t = t + _read_turn("r1", "src/app.py", 27000) + _bash_turn("b0")
+    rs.maybe_rescue(_body(t, ttl="1h"), None)  # an entry at 5 that lives an hour
+    assert rs.last_epoch is None
+    clock.t += 30
+    if how == "restart":
+        rs.close()
+        rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    else:
+        for i in range(2):
+            clock.t += 1
+            rs.maybe_rescue(_body([{"role": "user", "content": f"other {i}"}]), None)
+    for i in range(commands):
+        clock.t += 5
+        t = t + (_said_bash_turn if said else _bash_turn)(f"b{i + 1}")
+        rs.maybe_rescue(_body(t), None)
+        assert rs.last_epoch is None
+    clock.t += 420
+    t = t + _edit_turn("e1", "src/app.py")
+    out, n = rs.maybe_rescue(_body(t), None)
+    if cold:
+        assert rs.last_epoch == "cold" and "r1" in rs._elide_ids and _stubbed(out) == {"r1"}
+    else:
+        assert rs.last_epoch is None and n == 0 and "r1" not in rs._elide_ids and _stubbed(out) == set()
+
+
+@pytest.mark.parametrize("pause,cold", [(420.0, False), (3700.0, True)])
+def test_a_span_the_proxy_never_saw_still_counts_once_others_crowd_it_out(tmp_path, pause, cold):
+    """The proxy restarts while the client's last request cached the
+    conversation for an hour. The client's next request is the first the
+    proxy sees of it; then more forks of the same prompt come by than the
+    proxy keeps unseen spans of, each first seen part way through. Seven
+    minutes on, an edit makes the deep Read dead: the hour-long entry from
+    before the restart, a few positions back, still lives and the API reads
+    it, so the Read is not worth rewriting the conversation for. Dropping
+    its span to make room must not forget that. (What the forks may have
+    cached is only the shared prompt, too far back to read.) After an hour
+    and more it is gone, and the cache is cold."""
+    from ctx import rescue
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    head = [{"role": "user", "content": "refactor app.py\n" + "spec " * 30000}]
+    t = head + _read_turn("r1", "src/app.py", 27000)
+    for i in range(12):  # past the reach of the prompt the forks share
+        t = t + _bash_turn(f"b{i}")
+    rs.maybe_rescue(_body(t), None)  # the first request the proxy sees
+    assert rs.last_epoch is None
+    for i in range(rescue._MAX_HIDDEN_SPANS):
+        clock.t += 1
+        rs.maybe_rescue(_body(head + _read_turn(f"f{i}", f"src/f{i}.py", 300) + _bash_turn(f"g{i}")), None)
+        assert rs.last_epoch is None
+    clock.t += pause
+    t = t + _edit_turn("e1", "src/app.py")
+    out, n = rs.maybe_rescue(_body(t), None)
+    if cold:
+        assert rs.last_epoch == "cold" and "r1" in rs._elide_ids and _stubbed(out) == {"r1"}
+    else:
+        assert rs.last_epoch is None and n == 0 and "r1" not in rs._elide_ids and _stubbed(out) == set()
+
+
+def _resumed(tmp_path, clock, commands: int = 1):
+    """A long spec, a Read of app.py and a command: the client's last request
+    caches it for an hour, then the proxy restarts. The client goes on with
+    ``commands`` commands, each request marked for five minutes; the first is
+    the first request the proxy sees."""
+    from ctx.rescue import RescueState
+
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    t = [{"role": "user", "content": "refactor app.py\n" + "spec " * 30000}]
+    t = t + _read_turn("r1", "src/app.py", 27000) + _bash_turn("b0")
+    for i in range(commands):
+        clock.t += 5
+        t = t + _bash_turn(f"b{i + 1}")
+        rs.maybe_rescue(_body(t), None)
+        assert rs.last_epoch is None
+    return rs, t
+
+
+@pytest.mark.parametrize("pause,cold", [(3650.0, False), (3670.0, True)])
+def test_entries_the_proxy_never_saw_may_live_an_hour_and_a_minute_after_a_read(tmp_path, pause, cold):
+    """As above, two commands on: the hour-long entry the proxy never saw lies
+    within reach of every request since the restart, and the proxy cannot
+    tell which of them read it last. So it may live an hour after the last
+    of them, and within a minute of that its fate is uncertain: the cache is
+    not taken for cold. Past that it is."""
+    clock = _Clock()
+    rs, t = _resumed(tmp_path, clock, commands=2)
+    clock.t += pause
+    t = t + _edit_turn("e1", "src/app.py")
+    out, n = rs.maybe_rescue(_body(t), None)
+    if cold:
+        assert rs.last_epoch == "cold" and "r1" in rs._elide_ids and _stubbed(out) == {"r1"}
+    else:
+        assert rs.last_epoch is None and n == 0 and _stubbed(out) == set()
+
+
+def test_requests_that_reach_what_the_proxy_never_saw_keep_it_alive(tmp_path):
+    """The client's last request before the restart caches the conversation
+    for an hour. After it the client sends the same conversation again every
+    four minutes for over an hour (a session left polling), marking five
+    minutes: each request reads the hour-long entry and keeps it alive for
+    another hour. Seven minutes after the last one, an edit makes the deep
+    Read dead: the entry still lives, two messages back, so the cache is warm
+    and the Read is not worth rewriting the conversation for."""
+    clock = _Clock()
+    rs, t = _resumed(tmp_path, clock)
+    for _ in range(17):
+        clock.t += 240
+        rs.maybe_rescue(_body(t), None)
+        assert rs.last_epoch is None
+    clock.t += 420
+    t = t + _edit_turn("e1", "src/app.py")
+    out, n = rs.maybe_rescue(_body(t), None)
+    assert rs.last_epoch is None and n == 0 and "r1" not in rs._elide_ids and _stubbed(out) == set()
+
+
+def test_what_another_transcript_may_hold_unseen_does_not_keep_this_one_warm(tmp_path):
+    """After the restart the proxy first sees one transcript part way through:
+    it may hold hour-long entries the proxy never saw. A second transcript of
+    the same prompt, which the proxy sees from its first message, shares only
+    that prompt with it. Seven minutes after its last request, an edit deep
+    into it (over 20 positions past the prompt) makes its Read dead. Its own
+    entries have expired, and of the first transcript's it could read only
+    the prompt's, out of reach: the cache is cold."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    head = [{"role": "user", "content": "refactor\n" + "spec " * 30000}]
+    a = head + _read_turn("r1", "src/a.py", 27000)
+    for i in range(12):
+        a = a + _bash_turn(f"a{i}")
+    rs.maybe_rescue(_body(a), None)  # first seen part way through
+    b = head + [{"role": "assistant", "content": [{"type": "text", "text": "Which file first?"}]},
+                {"role": "user", "content": "b.py"}]
+    b = b + _read_turn("q1", "src/b.py", 27000)
+    for i in range(12):
+        b = b + _bash_turn(f"c{i}")
+    for j in range(1, len(b) + 1, 2):  # seen from its first message
+        clock.t += 5
+        rs.maybe_rescue(_body(b[:j]), None)
+        assert rs.last_epoch is None
+    clock.t += 420
+    b = b + _edit_turn("e1", "src/b.py")
+    out, _ = rs.maybe_rescue(_body(b), None)
+    assert rs.last_epoch == "cold" and "q1" in rs._elide_ids and _stubbed(out) == {"q1"}
+
+
+def test_an_hour_long_phase_long_past_does_not_keep_later_entries_warm(tmp_path):
+    """The client caches for an hour, goes quiet for longer than that, then
+    comes back caching for five minutes. Seven minutes after its last
+    request, an edit makes the deep Read dead: every entry has expired, the
+    hour-long ones long ago, so the cache is cold."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    t = [{"role": "user", "content": "refactor app.py\n" + "spec " * 30000}]
+    t = t + _read_turn("r1", "src/app.py", 27000) + _bash_turn("b0")
+    for j in range(1, len(t) + 1, 2):
+        clock.t += 5
+        rs.maybe_rescue(_body(t[:j], ttl="1h"), None)
+        assert rs.last_epoch is None
+    clock.t += 3700
+    for i in range(2):
+        clock.t += 5
+        t = t + _bash_turn(f"b{i + 1}")
+        rs.maybe_rescue(_body(t), None)
+        assert rs.last_epoch is None
+    clock.t += 420
+    t = t + _edit_turn("e1", "src/app.py")
+    out, _ = rs.maybe_rescue(_body(t), None)
+    assert rs.last_epoch == "cold" and "r1" in rs._elide_ids and _stubbed(out) == {"r1"}
+
+
+def test_break_even_cut_defers_only_a_cut_that_kills_the_entry_the_request_reads():
+    """A request whose last breakpoint (7) lies before the entry it would
+    read near its end (8) writes nothing past that breakpoint: a cut that
+    kills that entry leaves its rebuild to the next request, whose
+    breakpoints are not known yet, so it is not taken. The same cut is priced
+    for a request with a breakpoint at its end, and a cut past the entry
+    keeps it and is priced as usual."""
+    from ctx.rescue import break_even_cut
+
+    pos = list(range(11))
+    kw = {"ratio": 25.0, "horizon": 10.0}
+    tokens = [100] * 10
+    tokens[5] = 30000
+    assert break_even_cut(tokens, pos, [6, 8], {5: 29000}, anchors=[7], **kw) is None
+    assert break_even_cut(tokens, pos, [6, 8], {5: 29000}, anchors=[7, 10], **kw)[1] == 5
+    tokens = [100] * 10
+    tokens[8] = 30000
+    assert break_even_cut(tokens, pos, [6, 8], {8: 29000}, anchors=[7], **kw)[1] == 8
+
+
+def test_a_stub_reads_the_same_whether_its_result_came_as_a_string_or_one_text_block(tmp_path):
+    """Once the Read is stubbed, the client sends its result as a string in
+    one request and, marking it, as one text block in the next (as an SDK
+    wraps content to put a breakpoint on it). The cache reads both the same,
+    so the stub must not change: a changed stub would rebuild everything
+    after it."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    t = [{"role": "user", "content": "fix a.py"}] + _read_turn("r1", "/w/a.py", 27000)
+    for i in range(3):
+        t = t + _bash_turn(f"b{i}")
+    for j in range(1, len(t) + 1, 2):
+        clock.t += 5
+        rs.maybe_rescue(_body(t[:j]), None)
+    t = t + _edit_turn("e1", "/w/a.py")
+    clock.t += 5
+    first, _ = rs.maybe_rescue(_body(t), None)
+    assert rs.last_epoch == "break_even" and _stubbed(first) == {"r1"}
+
+    def r1(out: bytes) -> dict:
+        block = json.loads(out)["messages"][2]["content"][0]
+        return {k: v for k, v in block.items() if k != "cache_control"}
+
+    t = t + _bash_turn("b9")
+    wrapped = json.loads(json.dumps(t))
+    result = wrapped[2]["content"][0]
+    result["content"] = [{"type": "text", "text": result["content"], "cache_control": {"type": "ephemeral"}}]
+    clock.t += 5
+    again, _ = rs.maybe_rescue(_body(wrapped), None)
+    assert _stubbed(again) == {"r1"} and r1(again) == r1(first)
