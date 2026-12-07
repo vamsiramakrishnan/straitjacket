@@ -140,7 +140,7 @@ loaded with `defer_loading` aside), system prompt, `tool_choice`, thinking
 setting, effort (`output_config`) and `speed`, and how many images and
 citation-enabled blocks its messages hold as sent (one in a result sent as a
 stub does not count). An entry written under another fingerprint counts for
-none. So stubbing an image rebuilds every message entry written since it
+none of the request's reads (it still bounds the cut; see below). So stubbing an image rebuilds every message entry written since it
 came: only a cold epoch or the ceiling stubs one. That request reads none of
 those entries, and its own are recorded under the prompt as sent, which is
 also the prompt of the entries written before the image came. A stub's text
@@ -150,17 +150,32 @@ never changes a stub already sent. A breakpoint nested in a result sent as a
 stub moves onto the stub block, unless that block has one of its own
 (`"cache_control": null` is none), so the entry it asks for is still written.
 
-Frozen ids are stubbed whatever the model, so after an epoch the entries past
-its cut match no request that sends its stubs: not the transcript's own, not
-those of a fork that holds the blocks it froze, and not those of the same
-transcript sent under another model (a plan step, a `/model` switch). They
-still match a branch that sends those blocks as they are, which may still read
-them. Another model's next request, which may come, rebuilds what the cut
-killed of its entries. So while another model may still read an entry of the
-transcript within reach of the request's end or its breakpoints (a tracked
-entry that may live, a span it never saw, or, in doubt, the transcript's
-previous request), no cut before that entry is taken, and the cache is not
-cold. The ceiling takes its plan regardless.
+Frozen ids are stubbed whatever the model or fingerprint, so after an epoch
+the entries past its cut match no request that sends its stubs: not the
+transcript's own, not those of a fork that holds the blocks it froze, and not
+those of the same transcript sent under another model (a plan step, a `/model`
+switch) or another fingerprint (a one-turn change of thinking or
+`tool_choice`). They still match a branch that sends those blocks as they are,
+which may still read them. A request under another model or fingerprint,
+which may come, rebuilds what the cut killed of its entries. So while one may
+still read an entry of the transcript within reach of the request's end or its
+breakpoints, no cut before that entry is taken, and the cache is not cold.
+Such an entry may be:
+
+- a tracked entry of the transcript, written under another model or
+  fingerprint, that may still live;
+- one another model's conversation never saw (a span), or, if that
+  conversation is in doubt, the transcript's previous request;
+- the transcript's previous request, while another model's conversation the
+  proxy dropped past the 64 it keeps may still hold a live entry (past 4,096
+  such conversations, while any of them may);
+- anything within reach of where the proxy first saw the transcript part way
+  through, until the proxy has run longer than an hour: it cannot tell which
+  model wrote the entries it never saw from before it started. A resumed
+  session therefore waits about 20 positions before cutting below that point
+  in the proxy's first hour.
+
+The ceiling takes its plan regardless.
 
 What the proxy drops or never saw can only make an epoch look dearer:
 
@@ -215,7 +230,8 @@ Dead content is a candidate at any fullness; old large results only from T% on
 (with `--rescue-pct T`), never without a threshold. Two cases skip the cost
 test. When the cache is cold (no tracked entry of the conversation may still
 live, no span the proxy never saw lies within reach of the request's
-breakpoints, and no other model may read an entry of the transcript),
+breakpoints, and no request under another model or fingerprint may read an
+entry of the transcript),
 everything is written in full anyway, so no cut costs anything to
 rebuild: the cut that removes the most goes, if it removes anything at all. A
 request that caches no message (no breakpoint on a message block, nor a

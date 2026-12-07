@@ -86,6 +86,11 @@ def _stubbed(out: bytes) -> set[str]:
     return ids
 
 
+#: Seconds after which a proxy has run longer than any cache entry lives: it
+#: has seen every request that may have written one still alive.
+_SETTLED = 3700.0
+
+
 class _Clock:
     def __init__(self) -> None:
         self.t = 1000.0
@@ -1429,11 +1434,13 @@ def test_the_estimate_counts_frozen_blocks_at_their_stub_size(tmp_path, break_ev
     def body(msgs, model=MODEL):
         return json.loads(_body(msgs, model=model)) | {}
 
-    kw = {"break_even": True, "clock": _Clock()} if break_even else {}
+    clock = _Clock()
+    kw = {"break_even": True, "clock": clock} if break_even else {}
     msgs = [{"role": "user", "content": "task"}]
     for i in range(30):
         msgs += _bash_turn(f"a{i}", 16_000)
     rs = RescueState(tmp_path, 60.0, estimate_budget=lambda m: budget, **kw)
+    clock.t += _SETTLED
     out, n = rs.maybe_rescue(_body(msgs), 62.0)
     assert n > 20
     sent = 100 * len(out) / 4 / budget
@@ -2662,6 +2669,7 @@ def test_a_request_that_caches_no_message_opens_no_warm_epoch(tmp_path):
     m += _edit_turn("e1", "/w/app.py")
     clock = _Clock()
     rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
     rs.maybe_rescue(_body(m[:-2]), None)
     assert rs.last_epoch is None
     clock.t += 5
@@ -2825,6 +2833,7 @@ def _cached_read(tmp_path, clock):
     from ctx.rescue import RescueState
 
     rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
     m = _read_then_edit()
     clock.t += 5
     _, n = rs.maybe_rescue(_body(m[:3]), None)
@@ -4039,3 +4048,352 @@ def test_what_another_model_may_hold_unseen_bounds_the_cut(tmp_path, resumed, la
         assert rs.last_epoch is None and not _stubbed(out)
     else:
         assert rs.last_epoch == "cold" and _stubbed(out) == {"r1"}
+
+
+def _handoff(rs, clock, *, plan: bool = True) -> list[dict]:
+    """The main model reads a large file and runs twenty commands; a plan step
+    goes out under a second model (unless not ``plan``), and the main model
+    takes over again. Returns the transcript with the next turn's Edit, which
+    makes the Read dead, not yet sent. Alone, the main model's epoch on it
+    pays: the Read outweighs rebuilding the twenty commands."""
+    m: list[dict] = [{"role": "user", "content": "port the app"}] + _read_turn("r1", "/w/f.py", 120_000)
+    for i in range(20):
+        m += _bash_turn(f"b{i}", 4000)
+    for n in range(1, len(m) + 1, 2):
+        clock.t += 10
+        rs.maybe_rescue(_body(m[:n]), 10.0)
+    m += [{"role": "assistant", "content": "plan?"}, {"role": "user", "content": "plan the port"}]
+    clock.t += 10
+    rs.maybe_rescue(_body(m, model=_OPUS if plan else MODEL), 10.0)
+    m += [{"role": "assistant", "content": "plan: edit f.py"}, {"role": "user", "content": "go"}]
+    clock.t += 20
+    rs.maybe_rescue(_body(m), 10.0)
+    assert rs.last_epoch is None
+    return m + _edit_turn("e1", "/w/f.py")
+
+
+def _side_requests(rs, clock, k: int, gap: float = 0.5) -> None:
+    """``k`` requests of other conversations (subagents, helper calls), each
+    with its own first message."""
+    for j in range(k):
+        clock.t += gap
+        rs.maybe_rescue(_body([{"role": "user", "content": f"helper {j}"}], model="claude-haiku-5-5"), 1.0)
+
+
+@pytest.mark.parametrize(
+    "between, plan, epoch",
+    [
+        ("nothing", True, None),
+        ("62 others", True, None),
+        ("63 others", True, None),  # the plan model's track is dropped
+        ("restart", True, None),  # ... or lost with the proxy
+        ("64 others", False, "break_even"),  # the main model's own dropped track is priced
+        ("restart", False, None),  # the proxy cannot tell which model wrote what it never saw
+        ("restart, 3600 s on", False, None),  # ... for as long as an entry may live
+        ("restart, the prompt again", False, None),  # ... though a new session shares its first message
+        ("restart, 3700 s on", False, "cold"),  # then a conversation it sees part way is known cold
+        ("nothing", False, "break_even"),
+    ],
+)
+def test_a_dropped_track_of_another_model_still_bounds_the_cut(tmp_path, between, plan, epoch):
+    """The Read is worth stubbing for the main model alone, but the plan
+    model's entry after it may still live, and that model's next request would
+    rebuild from the cut. The bound holds after the proxy drops the plan
+    model's track: pushed out of the 64 tracked conversations by side
+    requests, or lost with a restart, before which it was written. The main
+    model's own track, once dropped, prices what it never saw as its own."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = _handoff(rs, clock, plan=plan)
+    dropped = RescueState._conversation_key({"model": _OPUS if plan else MODEL}, m)
+    if between.endswith("others"):
+        _side_requests(rs, clock, int(between.split()[0]))
+        assert (dropped in rs._convs) == (between == "62 others")
+    elif between.startswith("restart"):
+        rs.close()
+        rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+        if between.endswith(" on"):
+            clock.t += float(between.split()[1])
+        if between.endswith("again"):
+            rs.maybe_rescue(_body(m[:1]), 10.0)
+    clock.t += 10
+    out, _ = rs.maybe_rescue(_body(m), 10.0)
+    assert rs.last_epoch == epoch
+    assert _stubbed(out) == ({"r1"} if epoch else set())
+
+
+@pytest.mark.parametrize(
+    "others, since, cold",
+    [(62, 140, False), (63, 140, False), (64, 140, False), (64, 3655, False), (64, 3665, True)],
+)
+def test_a_plan_step_is_not_cold_while_the_main_models_dropped_track_may_be_warm(tmp_path, others, since, cold):
+    """Side requests push the main model's track out of the 64 tracked
+    conversations (with 63, the plan step's own track does) while its
+    hour-long cache of the transcript is warm. A plan step under a second
+    model, whose own cache is cold, takes no cut before it; once none of the
+    main model's entries may live (an hour, plus the 60 s margin, after its
+    last request), the cold epoch opens."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = _plan_step_session()
+    for n in range(1, len(m) + 1, 2):
+        clock.t += 10
+        rs.maybe_rescue(_body(m[:n], ttl="1h"), 10.0)
+        assert rs.last_epoch is None
+    last = clock.t
+    _side_requests(rs, clock, others, gap=2.0)
+    clock.t = last + since
+    out, _ = rs.maybe_rescue(_body(m, model=_OPUS), 10.0)
+    if cold:
+        assert rs.last_epoch == "cold" and _stubbed(out) == {"r1"}
+    else:
+        assert rs.last_epoch is None and not _stubbed(out)
+
+
+def test_dropped_tracks_past_the_limit_put_every_transcript_in_doubt(tmp_path, monkeypatch):
+    """Past _MAX_LOST_TRACKS the oldest dropped track is forgotten, and until
+    its entries could no longer live any transcript may hold them: a plan step
+    takes no cut before the transcript's previous request."""
+    import ctx.rescue as R
+
+    monkeypatch.setattr(R, "_MAX_LOST_TRACKS", 2)
+    clock = _Clock()
+    rs = R.RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = _plan_step_session()
+    for n in range(1, len(m) + 1, 2):
+        clock.t += 10
+        rs.maybe_rescue(_body(m[:n], ttl="1h"), 10.0)
+    _side_requests(rs, clock, 63, gap=2.0)  # the main model's track: dropped
+    clock.t += 10
+    for j in range(3):  # three more: the main model's is forgotten
+        rs.maybe_rescue(_body([{"role": "user", "content": f"busy {j}"}] + _bash_turn(f"x{j}"), ttl="1h"), 1.0)
+        _side_requests(rs, clock, 1)
+    key = R.RescueState._conversation_key({"model": MODEL}, m)
+    assert key not in rs._lost and rs._lost_all >= clock.t
+    out, _ = rs.maybe_rescue(_body(m, model=_OPUS), 10.0)
+    assert rs.last_epoch is None and not _stubbed(out)
+
+
+def _thinking(messages: list[dict], change: str | None) -> bytes:
+    """A request under the usual fingerprint (thinking with a 4000-token
+    budget), or with ``change``: a one-turn bigger budget, or a forced tool."""
+    doc = json.loads(_body(messages)) | {"thinking": {"type": "enabled", "budget_tokens": 4000}}
+    if change == "thinking":
+        doc["thinking"] = {"type": "enabled", "budget_tokens": 31999}
+    elif change == "tool_choice":
+        doc.pop("thinking")
+        doc["tool_choice"] = {"type": "tool", "name": "Bash"}
+    return json.dumps(doc).encode()
+
+
+@pytest.mark.parametrize("change", ["thinking", "tool_choice"])
+@pytest.mark.parametrize("stays", [False, True])
+def test_a_one_turn_fingerprint_change_takes_no_cut_before_the_usual_ones_entries(tmp_path, change, stays):
+    """One request goes out with another thinking budget (a one-turn
+    ``ultrathink``) or a forced tool. It reads none of the entries written
+    under the usual fingerprint, but the next request, back on it, does, and
+    frozen ids are stubbed whatever the fingerprint: so it takes no cut before
+    them. A fingerprint the transcript keeps takes the cut once they can no
+    longer live."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = [{"role": "user", "content": "fix the bug in app.py"}] + _read_turn("r1", "/w/app.py", 24_000)
+    for i in range(12):
+        m += _bash_turn(f"b{i}", 8000)
+    m += _edit_turn("e1", "/w/app.py")
+    for k in range(3):
+        m += _bash_turn(f"c{k}", 3000)
+    for n in range(1, len(m) + 1, 2):
+        clock.t += 10
+        rs.maybe_rescue(_thinking(m[:n], None), None)
+        assert rs.last_epoch is None  # the deep Read does not pay under the warm fingerprint
+    m += [{"role": "assistant", "content": "done"}, {"role": "user", "content": "why?"}]
+    clock.t += 10
+    out, _ = rs.maybe_rescue(_thinking(m, change), None)
+    assert rs.last_epoch is None and not _stubbed(out)
+    if stays:
+        m += [{"role": "assistant", "content": "because"}, {"role": "user", "content": "go on"}]
+        clock.t += 400  # the usual fingerprint's entries have died
+        out, _ = rs.maybe_rescue(_thinking(m, change), None)
+        assert rs.last_epoch is not None and _stubbed(out) == {"r1"}
+
+
+def test_frozen_blocks_are_sized_once_however_many_there_are(tmp_path, monkeypatch):
+    """Every request sizes each frozen block it sends to know its stub: once
+    the frozen blocks outnumber the candidates' memo, an LRU scanned in a
+    cycle would size every one again on every request (difflib for an edit)."""
+    import ctx.rescue as R
+
+    monkeypatch.setattr(R, "_MAX_SAVINGS_MEMO", 4)
+    clock = _Clock()
+    rs = R.RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    m: list[dict] = [{"role": "user", "content": "go"}]
+    for i in range(6):
+        m += _read_turn(f"r{i}", f"/w/f{i}.py") + _edit_turn(f"e{i}", f"/w/f{i}.py")
+    rs._freeze({f"r{i}": f"superseded_edit:/w/f{i}.py" for i in range(6)}, {},
+               {("r", f"r{i}"): f"e{i}" for i in range(6)})
+    sized: list[str] = []
+    real = R._elision_saving
+
+    def counting(kind, block, *a, **k):
+        sized.append(kind)
+        return real(kind, block, *a, **k)
+
+    monkeypatch.setattr(R, "_elision_saving", counting)
+    clock.t += 5
+    first, _ = rs.maybe_rescue(_body(m), 10.0)
+    assert _stubbed(first) == {f"r{i}" for i in range(6)}
+    sized.clear()
+    clock.t += 5
+    again, _ = rs.maybe_rescue(_body(m + _bash_turn("z")), 10.0)
+    assert _stubbed(again) == _stubbed(first) and sized == []
+
+
+def test_another_models_span_bounds_the_cut_whatever_began_it(tmp_path, monkeypatch):
+    """Requests of the main model the proxy never saw (another client sent
+    them) leave a span on its track, though the proxy saw the transcript
+    begin. Once the proxy has dropped too many tracks to tell which it never
+    saw, a plan step under a second model takes no cut before that span."""
+    import ctx.rescue as R
+
+    monkeypatch.setattr(R, "_MAX_EVICTED_KEYS", 0)
+    clock = _Clock()
+    rs = R.RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    _side_requests(rs, clock, 65)
+    assert rs._evicted is True
+    m: list[dict] = [{"role": "user", "content": "port the app"}] + _read_turn("r1", "/w/f.py", 120_000)
+    for i in range(20):
+        m += _bash_turn(f"b{i}", 4000)
+    for n in (1, 3, 5):
+        clock.t += 10
+        rs.maybe_rescue(_body(m[:n]), 10.0)
+    clock.t += 10
+    rs.maybe_rescue(_body(m, ttl=None), 10.0)  # the requests between came by another way
+    (main,) = [t for k, t in rs._convs.items() if t.hidden and k == R.RescueState._conversation_key({"model": MODEL}, m)]
+    assert not main.hidden[-1].fresh
+    clock.t += 10
+    out, _ = rs.maybe_rescue(_body(m + _edit_turn("e1", "/w/f.py"), model=_OPUS), 10.0)
+    assert rs.last_epoch is None and not _stubbed(out)
+
+
+def test_a_track_dropped_twice_keeps_the_longer_of_its_lifetimes(tmp_path):
+    """The main model's track, holding hour-long entries, is dropped; the
+    same conversation key comes back with a new five-minute transcript and is
+    dropped again. The first transcript's entries still live after the second
+    one's have died, so a plan step on it ten minutes on takes no cut."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = _plan_step_session()
+    for n in range(1, len(m) + 1, 2):
+        clock.t += 10
+        rs.maybe_rescue(_body(m[:n], ttl="1h"), 10.0)
+    main = RescueState._conversation_key({"model": MODEL}, m)
+    _side_requests(rs, clock, 64)
+    assert main not in rs._convs and main in rs._lost
+    clock.t += 10
+    rs.maybe_rescue(_body(m[:1]), 10.0)  # the same prompt again, cached for five minutes
+    _side_requests(rs, clock, 64)
+    assert main not in rs._convs
+    clock.t += 600
+    out, _ = rs.maybe_rescue(_body(m, model=_OPUS), 10.0)
+    assert rs.last_epoch is None and not _stubbed(out)
+
+
+def test_dropped_tracks_that_died_make_room_before_any_is_forgotten(tmp_path, monkeypatch):
+    """Past _MAX_LOST_TRACKS, dropped tracks none of whose entries may live go
+    first: forgetting one that may (and so putting every transcript in doubt)
+    is the last resort. Here the dead one makes room, and the main model's
+    own epoch opens as it would with nothing dropped."""
+    import ctx.rescue as R
+
+    monkeypatch.setattr(R, "_MAX_TRACKED_CONVERSATIONS", 2)
+    monkeypatch.setattr(R, "_MAX_LOST_TRACKS", 2)
+    clock = _Clock()
+    rs = R.RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+
+    def other(tag: str, ttl: str) -> None:
+        clock.t += 10
+        rs.maybe_rescue(_body([{"role": "user", "content": f"task {tag}"}] + _bash_turn(tag), ttl=ttl), 1.0)
+
+    m: list[dict] = [{"role": "user", "content": "port the app"}] + _read_turn("r1", "/w/f.py", 120_000)
+    for i in range(20):
+        m += _bash_turn(f"b{i}", 4000)
+    other("a", "1h")
+    other("b", "5m")
+    other("c", "1h")  # drops a
+    clock.t += 10
+    rs.maybe_rescue(_body(m[:1]), 10.0)  # drops b, while it may live
+    clock.t += 400  # b's entries have died
+    other("e", "1h")  # drops c: three dropped, one too many
+    assert rs._lost_all < clock.t and len(rs._lost) == 2
+    for n in range(3, len(m) + 1, 2):
+        clock.t += 10
+        rs.maybe_rescue(_body(m[:n]), 10.0)
+    m += [{"role": "assistant", "content": "plan?"}, {"role": "user", "content": "go"}]
+    m += _edit_turn("e1", "/w/f.py")
+    clock.t += 10
+    out, _ = rs.maybe_rescue(_body(m), 10.0)
+    assert rs.last_epoch == "break_even" and _stubbed(out) == {"r1"}
+
+
+def test_what_a_dropped_track_never_saw_keeps_it_remembered_for_an_hour(tmp_path):
+    """The main model's track is dropped, comes back part way through (what
+    the proxy did not see in between may be cached for an hour) and is dropped
+    again. Ten minutes on, its five-minute entries have died but those it
+    never saw may not have: a plan step takes no cut before them."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = _plan_step_session()
+    for n in range(1, len(m) - 1, 2):
+        clock.t += 10
+        rs.maybe_rescue(_body(m[:n]), 10.0)
+    _side_requests(rs, clock, 64)
+    clock.t += 10
+    rs.maybe_rescue(_body(m[:-2]), 10.0)
+    main = rs._convs[RescueState._conversation_key({"model": MODEL}, m)]
+    assert main.hidden and main.last + main.life < main.hidden[-1].last + 3600
+    _side_requests(rs, clock, 64)
+    clock.t += 600
+    out, _ = rs.maybe_rescue(_body(m, model=_OPUS), 10.0)
+    assert rs.last_epoch is None and not _stubbed(out)
+
+
+def test_a_frozen_blocks_stub_is_decided_again_for_another_note_or_size(tmp_path):
+    """Whether a frozen block goes as a stub depends on its note (a branch
+    that froze it again under a later entry sends that one) and on its size
+    (the stub must be smaller): neither reuses the other's decision."""
+    import ctx.rescue as R
+
+    rs = R.RescueState(tmp_path, 70.0, break_even=True)
+    prefix, private = R._stub_prefix(rs.state_dir), R._is_private_state_dir(rs.state_dir)
+    short, long_ = "superseded_edit:/w/a.py", "superseded_edit:/w/" + "deep/" * 60 + "a.py"
+
+    def block(k: int) -> dict:
+        return _tr("r1", "x" * k)["content"][0]
+
+    k = next(k for k in range(100, 20_000, 25)
+             if R._elision_saving("r", block(k), short, prefix, private) is not None)
+    assert R._elision_saving("r", block(k), long_, prefix, private) is None
+    with R._LOCK:
+        assert rs._stubs("r", "r1", block(k), short, prefix, private)
+        assert not rs._stubs("r", "r1", block(k), long_, prefix, private)
+        assert rs._stubs("r", "r1", block(20_000), short, prefix, private)
+        assert not rs._stubs("r", "r1", block(50), short, prefix, private)
