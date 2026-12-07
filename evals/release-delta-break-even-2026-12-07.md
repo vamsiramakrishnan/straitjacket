@@ -9,11 +9,14 @@ change from positional to id-keyed freezing that ships with it. There are
 two trees:
 
 - **v1.3.2**: the tag, `8bb15f2`.
-- **head**: commit `6ad5e27`, the head of pull request #87. That is
+- **head**: commit `6ad5e27` of pull request #87, where these rows were
+  measured; reruns at its later commits `2d270d6`, `e08eed7`, `51bfe9a`,
+  `fc3438d` and `85dba0e` gave the same structural and dollar rows. That is
   v1.3.3 plus the break-even trigger, id-keyed freezing, per-conversation
   fullness and the fixes from the pull request's review rounds. Its
-  `ctx.__version__` reads `1.3.3`. v1.3.3 changed only version strings from
-  v1.3.2, so the v1.3.2 arm stands for both releases.
+  `ctx.__version__` reads `1.3.3`. v1.3.3 differs from v1.3.2 in `safegit`,
+  worktree isolation and the version string; `rescue.py` and `proxy.py` are
+  the same in both, so the v1.3.2 arm stands for both releases.
 
 Break-even exists only in the head tree, so its rows compare the head tree's
 triggers with each other, not two releases. The v1.3.2 arm shows only that
@@ -92,7 +95,8 @@ cell is priced twice:
   as one position, and so does a run of `tool_result` blocks. An entry lives
   five minutes from the last request that wrote or read it. A change further
   back than 20 positions rewrites the whole conversation except the system
-  prompt, which has its own breakpoint. Requests come every 20 seconds. The
+  prompt, which the accounting takes to be cached on its own, as Claude Code
+  caches it (the session's bodies carry no breakpoint on it). Requests come every 20 seconds. The
   idle-gap cells add a 10-minute pause every 40 requests, which lets every
   entry expire.
 
@@ -100,11 +104,15 @@ Neither accounting counts output or uncached input tokens. Break-even
 decides with the lookback model and the model's write/read price ratio: 25
 for Opus 5.5 and Sonnet 5.5, 12.5 for Haiku 5.5. Its horizon is 50 turns.
 
-Each request carries one five-minute cache breakpoint, on its last block,
-and no system prompt or tools. So the last review round's tracker changes
-(each breakpoint's own lifetime, the fingerprint of the prefix before the
-messages) change none of this session's decisions: a run at the previous
-commit, `2d2bec8`, gave the same structural and dollar rows.
+Each request carries the same 60,000-character system prompt (about 15,000
+tokens), with no breakpoint, and no tools. In the break-even and idle-gap
+cells each request carries one five-minute cache breakpoint, on its last
+block; the other threshold cells and the v1.3.2 arm carry none, which the
+threshold trigger does not read. Nothing before the messages ever changes,
+so the review rounds' tracker changes (each breakpoint's own lifetime, the
+fingerprint of the prefix before the messages, other models' entries)
+change none of this session's decisions: runs at `2d2bec8` and at each of
+the later commits named above gave the same structural and dollar rows.
 
 ### Break-even vs threshold at `--rescue-pct 70`
 

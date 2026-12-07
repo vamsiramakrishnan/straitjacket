@@ -439,13 +439,61 @@ def test_without_a_threshold_break_even_never_elides_live_blocks(tmp_path):
 
 
 def test_an_unpriced_model_is_charged_the_highest_write_read_ratio(tmp_path):
-    from ctx.rescue import UNPRICED_WRITE_READ_RATIO, RescueState
+    """For each lifetime written: at an hour a write costs twice the base
+    input price, so the table's highest ratio is higher there (Fable's 80 to
+    its 50), and an unpriced model writing for an hour is charged that."""
+    import json as _json
+
+    from ctx.rescue import UNPRICED_WRITE_READ_RATIO, UNPRICED_WRITE_READ_RATIO_1H, RescueState
 
     rs = RescueState(tmp_path, 70.0, break_even=True)
     assert rs._write_read_ratio("claude-sonnet-5-5", 300.0, 10_000) == pytest.approx(25.0)
     assert rs._write_read_ratio("claude-sonnet-5-5", 3600.0, 10_000) == pytest.approx(40.0)
+    assert rs._write_read_ratio("claude-fable-5-2", 3600.0, 10_000) == pytest.approx(80.0)
     assert rs._write_read_ratio("mystery-model", 300.0, 10_000) == UNPRICED_WRITE_READ_RATIO
     assert rs._write_read_ratio("", None, 0) == UNPRICED_WRITE_READ_RATIO
+    assert rs._write_read_ratio("mystery-model", 3600.0, 10_000) == UNPRICED_WRITE_READ_RATIO_1H
+    # an override row with no usable cache read price is charged the same
+    (tmp_path / ".ctx-prices.json").write_text(_json.dumps({"models": [{
+        "match": "free-reads", "in": 3.0, "out": 15.0, "cache_write": 3.75, "cache_read": 0.0}]}))
+    rs = RescueState(tmp_path, 70.0, break_even=True, workspace_root=tmp_path)
+    assert rs._write_read_ratio("free-reads", 300.0, 10_000) == UNPRICED_WRITE_READ_RATIO
+    assert rs._write_read_ratio("free-reads", 3600.0, 10_000) == UNPRICED_WRITE_READ_RATIO_1H
+
+
+def test_a_failed_price_lookup_is_charged_the_highest_ratio_for_its_lifetime(tmp_path, monkeypatch):
+    from ctx import pricing
+    from ctx.rescue import UNPRICED_WRITE_READ_RATIO, UNPRICED_WRITE_READ_RATIO_1H, RescueState
+
+    def broken(*a, **k):
+        raise RuntimeError("no table")
+
+    monkeypatch.setattr(pricing, "price_match", broken)
+    rs = RescueState(tmp_path, 70.0, break_even=True)
+    assert rs._write_read_ratio("claude-sonnet-5-5", 300.0, 10_000) == UNPRICED_WRITE_READ_RATIO
+    assert rs._write_read_ratio("claude-opus-5-5", 3600.0, 10_000) == UNPRICED_WRITE_READ_RATIO_1H
+
+
+def test_the_unpriced_ratios_are_the_shipped_tables_highest():
+    """So a table update that adds a dearer write is caught here."""
+    from ctx import pricing
+    from ctx.rescue import UNPRICED_WRITE_READ_RATIO, UNPRICED_WRITE_READ_RATIO_1H
+
+    five, hour = [], []
+    for row in pricing.load_table(None)["models"]:
+        price = pricing._usable_price(row)
+        if price is None:
+            continue
+        cards = [(price.input, price.cache_write, price.cache_read)]
+        if price.long_context is not None:
+            lc = price.long_context
+            cards.append((lc.input, lc.cache_write, lc.cache_read))
+        for base_in, write, read in cards:
+            if read > 0:
+                five.append(write / read)
+                hour.append(2.0 * base_in / read)
+    assert max(five) == pytest.approx(UNPRICED_WRITE_READ_RATIO)
+    assert max(hour) == pytest.approx(UNPRICED_WRITE_READ_RATIO_1H)
 
 
 def test_break_even_epochs_keep_every_sent_prefix_until_their_cut(tmp_path):
@@ -3795,21 +3843,25 @@ def _plan_step_session(turns: int = 40) -> list[dict]:
     return m + _edit_turn("e1", "/w/f.py")
 
 
+@pytest.mark.parametrize("young", [False, True])
 @pytest.mark.parametrize("image", [False, True])
 @pytest.mark.parametrize("quiet", [False, True])
-def test_a_cold_epoch_under_another_model_waits_for_the_transcripts_warm_cache(tmp_path, quiet, image):
+def test_a_cold_epoch_under_another_model_waits_for_the_transcripts_warm_cache(tmp_path, quiet, image, young):
     """A plan step (or ``/model`` and back) sends the transcript under a
     second model, whose own cache is cold. Frozen ids are stubbed under every
     model, so stubbing the early dead Read would make the first model's next
     request rebuild everything after it: while that model may still read its
     entries, no cut before them opens; once it cannot, the cold epoch does.
     An image early in the transcript changes nothing: both models' requests
-    carry it (a shorter session, whose entries the first model all keeps)."""
+    carry it (a shorter session, whose entries the first model all keeps).
+    Nor does the proxy's age: it relayed the transcript from its first
+    message, so the second model holds no entry it never saw."""
     from ctx.rescue import RescueState
 
     clock = _Clock()
     rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
-    clock.t += 3700  # up longer than any entry lives: an unseen key is known cold
+    if not young:
+        clock.t += 3700  # up longer than any entry lives
     m = _plan_step_session()
     if image:
         m = _plan_step_session(turns=10)
@@ -4061,6 +4113,164 @@ def test_what_another_model_may_hold_unseen_bounds_the_cut(tmp_path, resumed, la
         assert rs.last_epoch is None and not _stubbed(out)
     else:
         assert rs.last_epoch == "cold" and _stubbed(out) == {"r1"}
+
+
+@pytest.mark.parametrize("young", [True, False])
+def test_a_plan_step_mid_session_leaves_a_pause_cold(tmp_path, young):
+    """A plan step sends two requests under another model; the main model
+    then takes over again, and an Edit makes the early Read dead, too deep to
+    pay for while the cache is warm. After a pause longer than any entry
+    lives the cache is cold, and the Read goes: the proxy relayed the
+    transcript from its first message, so the requests the plan step sent
+    were seen, and leave the main model no span of entries it never saw.
+    So in the proxy's first hour, which is every `ctx wrap` session's, as
+    later."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    if not young:
+        clock.t += 3700
+    m = [{"role": "user", "content": "port the app"}] + _read_turn("r1", "/w/f.py", 30000)
+    for i in range(30):
+        m += _bash_turn(f"b{i}", 8000)
+    for n in range(1, len(m) + 1, 2):
+        clock.t += 10
+        rs.maybe_rescue(_body(m[:n]), 10.0)
+    for i in range(2):
+        m += _bash_turn(f"p{i}", 300)
+        clock.t += 10
+        rs.maybe_rescue(_body(m, model=_OPUS), 10.0)
+    m += _edit_turn("e1", "/w/f.py")
+    clock.t += 10
+    out, _ = rs.maybe_rescue(_body(m), 10.0)
+    assert rs.last_epoch is None and not _stubbed(out)  # too deep while warm
+    assert not any(t.hidden for t in rs._convs.values())
+    clock.t += 400  # a permission prompt left open: every entry has expired
+    m += _bash_turn("z", 300)
+    out, _ = rs.maybe_rescue(_body(m), 10.0)
+    assert rs.last_epoch == "cold" and _stubbed(out) == {"r1"}
+
+
+@pytest.mark.parametrize("young", [True, False])
+def test_reads_a_plan_mode_model_made_go_cold_after_the_main_models_edits(tmp_path, young):
+    """``opusplan``: the plan model reads the files from the first message on,
+    the main model edits each. While the plan model may still read its
+    entries, no cut before them opens; after a pause, every dead Read goes
+    in one cold epoch, in a young proxy as in an old one."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    if not young:
+        clock.t += 3700
+    m = [{"role": "user", "content": "port the app"}]
+    clock.t += 10
+    rs.maybe_rescue(_body(m, model=_OPUS), 10.0)
+    for i in range(4):
+        m += _read_turn(f"r{i}", f"/w/f{i}.py", 30000)
+        clock.t += 10
+        rs.maybe_rescue(_body(m, model=_OPUS), 10.0)
+    for i in range(4):
+        m += _edit_turn(f"e{i}", f"/w/f{i}.py")
+        clock.t += 10
+        out, _ = rs.maybe_rescue(_body(m), 10.0)
+        assert rs.last_epoch is None and not _stubbed(out)  # the plan model may read them
+    clock.t += 400
+    m += _bash_turn("z", 300)
+    out, _ = rs.maybe_rescue(_body(m), 10.0)
+    assert rs.last_epoch == "cold" and _stubbed(out) == {"r0", "r1", "r2", "r3"}
+
+
+@pytest.mark.parametrize("plan_first", [False, True])
+def test_a_resumed_sessions_unseen_entries_still_bound_another_models_request(tmp_path, plan_first):
+    """A session resumed under a young proxy may hold entries from before it
+    started, under any model, up to where the proxy first saw it. A request
+    under the other model right after, which the proxy saw come straight on
+    from one it relayed, notes no span of its own; the first one's span still
+    keeps its cache from counting as cold after a pause, and its cut from
+    going below where the proxy first saw the transcript."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    first, then = (_OPUS, MODEL) if plan_first else (MODEL, _OPUS)
+    m = _plan_step_session(turns=12)[:-2]
+    clock.t += 10
+    rs.maybe_rescue(_body(m, model=first), 10.0)
+    assert rs.last_epoch is None
+    m += _edit_turn("e1", "/w/f.py")
+    clock.t += 400  # every entry the proxy saw has expired; one it never saw may not have
+    out, _ = rs.maybe_rescue(_body(m, model=then), 10.0)
+    assert rs.last_epoch is None and not _stubbed(out)
+    m += _read_turn("r2", "/w/g.py", 30000) + _edit_turn("e2", "/w/g.py")
+    clock.t += 10
+    rs.maybe_rescue(_body(m, model=then), 10.0)
+    assert "r2" in rs._elide_ids and "r1" not in rs._elide_ids  # a cut past it still goes
+
+
+@pytest.mark.parametrize("settled", [True, False])
+def test_a_dropped_track_notes_its_span_though_another_model_saw_the_request(tmp_path, settled):
+    """The main model's track, holding hour-long entries, is pushed out of the
+    64 tracked conversations while a plan step goes on under another model.
+    When the main model comes back, the plan model saw its previous request,
+    but what the dropped track knew is gone: it notes the span of entries it
+    never saw all the same, so after a pause that outlives the plan step's
+    five-minute entries, but not the main model's, the cache is not cold."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    if settled:
+        clock.t += _SETTLED
+    m = [{"role": "user", "content": "port the app"}] + _read_turn("r1", "/w/f.py", 30000)
+    for i in range(30):
+        m += _bash_turn(f"b{i}", 8000)
+    for n in range(1, len(m) + 1, 2):
+        clock.t += 10
+        rs.maybe_rescue(_body(m[:n], ttl="1h"), 10.0)
+    main = RescueState._conversation_key({"model": MODEL}, m)
+    m += _bash_turn("p0", 300)
+    clock.t += 10
+    rs.maybe_rescue(_body(m, model=_OPUS), 10.0)
+    # pairs of helpers share their first messages, so none is dropped before
+    # the oldest track, the main model's
+    _side_requests(rs, clock, 31, models=("claude-haiku-5-5", MODEL), tag="pairs")
+    clock.t += 0.5
+    rs.maybe_rescue(_body([{"role": "user", "content": "helper pairs0"}], model="claude-fable-5-2"), 1.0)
+    assert main not in rs._convs and main in rs._evicted
+    m += _bash_turn("p1", 300)
+    clock.t += 10
+    rs.maybe_rescue(_body(m, model=_OPUS), 10.0)
+    m += _edit_turn("e1", "/w/f.py")
+    clock.t += 400
+    out, _ = rs.maybe_rescue(_body(m, ttl="1h"), 10.0)
+    assert rs.last_epoch is None and not _stubbed(out)
+    assert [h.end for h in rs._convs[main].hidden] == [len(m)]
+
+
+def test_a_request_another_key_saw_leaves_no_span_and_one_after_it_is_not_fresh():
+    """``note`` with ``peers`` (the requests the transcript's other keys saw):
+    the previous request relayed under another model leaves no span; a span
+    noted where none of the last requests was seen under any key, but an
+    earlier one past the first message was, is not ``fresh`` (the proxy saw
+    the transcript before it, so it holds nothing from before the proxy
+    started); with no such request, it is."""
+    from ctx.rescue import _ConvTrack
+
+    m = [{"role": "user", "content": "port the app"}]
+    for i in range(6):
+        m += _bash_turn(f"b{i}", 300)
+    view = _req_view(m)
+    n = len(m)
+    track = _ConvTrack()
+    track.note(view, 0.0, peers=({(n - 2, view.chain[n - 2]): True},))
+    assert track.hidden == []
+    track.note(view, 0.0, peers=({(5, view.chain[5]): True},))
+    assert [(h.end, h.fresh) for h in track.hidden] == [(n, False)]
+    track = _ConvTrack()
+    track.note(view, 0.0, peers=({(1, view.chain[1]): True},))
+    assert [(h.end, h.fresh) for h in track.hidden] == [(n, True)]
 
 
 def _handoff(rs, clock, *, plan: bool = True) -> list[dict]:

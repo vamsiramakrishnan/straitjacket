@@ -70,8 +70,14 @@ over the run, and even-indexed against odd-indexed samples, which catches
 scatter. The noise floor is the largest difference between the medians of
 those halves, over both splits and both arms. A row reads `faster` or
 `slower` only when the median delta is more than twice that floor;
-otherwise it reads `within noise`. Run them on an idle machine and one at a
-time: they measure wall-clock time, and a concurrent job moves the numbers.
+otherwise it reads `within noise`. `timing_rescue_trigger.py` is the
+exception: it times every request of each replay (a request's first replay is
+not a warm-up the others skip), rotates the order of the four triggers from
+request to request, takes each request's median over the replays, and reports
+the median and p95 over all requests and over the last 60 for each trigger,
+and for the paired per-request differences against `threshold_70`, with no
+noise floor or verdict. Run them on an idle machine and one at a time: they measure
+wall-clock time, and a concurrent job moves the numbers.
 
 ## Limits
 

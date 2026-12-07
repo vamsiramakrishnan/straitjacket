@@ -2094,9 +2094,13 @@ def _cache_clock() -> tuple[Any, Any]:
 #: _cache_clock).
 _CACHE_CLOCK, _CACHE_GAPS = _cache_clock()
 #: Cache write/read price ratio used, at least, for a model the price table
-#: does not match: the highest 5-minute ratio in the table (Fable's), so an
-#: unpriced model opens fewer break-even epochs, not more.
+#: does not match, when its request writes for five minutes: the highest such
+#: ratio in the shipped table (Fable's), so an unpriced model opens fewer
+#: break-even epochs, not more.
 UNPRICED_WRITE_READ_RATIO = 50.0
+#: The same for a request that writes for an hour, at twice the base input
+#: price: the highest such ratio in the shipped table (Fable's again).
+UNPRICED_WRITE_READ_RATIO_1H = 80.0
 #: With ``--rescue-pct T`` and break-even on, the threshold plan opens
 #: regardless of cost once the working budget reaches
 #: ``min(T + BREAK_EVEN_CEILING_POINTS, BREAK_EVEN_CEILING_MAX)`` (never below T).
@@ -2824,20 +2828,32 @@ class _ConvTrack:
         that may live was dropped since the key was last quiet."""
         return self.quiet(now) or not self.dropped
 
-    def note(self, view: _CacheView, now: float, settled: bool = False) -> None:
+    def note(
+        self,
+        view: _CacheView,
+        now: float,
+        settled: bool = False,
+        peers: tuple[dict[tuple[int, int], bool], ...] = (),
+    ) -> None:
         """Before pricing a request: a transcript past its first message none
         of whose last requests (the previous one, or a retry) the proxy saw
         may hold entries it never saw, up to this request's end, as
         long-lived as any (:class:`_Hidden`). Not when ``settled``: the proxy
         has run longer than any entry lives and never dropped the key's
-        track, so every request under the key in that time came by."""
+        track, so every request under the key in that time came by.
+        ``peers`` are the requests the transcript's other keys saw (their
+        ``seen``), given while the proxy never dropped this key's track: a
+        request it relayed under another model (a plan step, a ``/model``
+        switch) is one it saw, so it leaves no span, and a span after one is
+        not ``fresh``."""
         n = len(view.chain) - 1
         self.hidden = [h for h in self.hidden if h.live(now)]
         if n <= 1 or settled:
             return
-        if any((m, view.chain[m]) in self.seen for m in range(max(n - 2, 1), n + 1)):
+        seen = (self.seen, *peers)
+        if any((m, view.chain[m]) in s for s in seen for m in range(max(n - 2, 1), n + 1)):
             return
-        fresh = not any(1 < m <= n and view.chain[m] == ch for m, ch in self.seen)
+        fresh = not any(1 < m <= n and view.chain[m] == ch for s in seen for m, ch in s)
         self.hidden.append(_Hidden(n, list(view.chain[: n + 1]), now, fresh))
         self.top = max(self.top, n)
         while len(self.hidden) > _MAX_HIDDEN_SPANS:
@@ -3572,7 +3588,10 @@ class RescueState:
         """Cache write price over cache read price for ``model``: the table's
         write rate is the 5-minute one, and a 1-hour write costs twice the
         base input price. A model the table does not match, or a price lookup
-        that fails, gets :data:`UNPRICED_WRITE_READ_RATIO` at least."""
+        that fails, gets at least :data:`UNPRICED_WRITE_READ_RATIO`, or
+        :data:`UNPRICED_WRITE_READ_RATIO_1H` for an hour-long write."""
+        hour = ttl is not None and ttl >= 3600
+        floor = UNPRICED_WRITE_READ_RATIO_1H if hour else UNPRICED_WRITE_READ_RATIO
         try:
             if model not in self._prices:
                 from ctx import pricing
@@ -3586,14 +3605,14 @@ class RescueState:
                 base_in, write, read = lc.input, lc.cache_write, lc.cache_read
             else:
                 base_in, write, read = price.input, price.cache_write, price.cache_read
-            if ttl is not None and ttl >= 3600:
+            if hour:
                 write = 2.0 * base_in
             if read <= 0 or write <= 0:
-                return UNPRICED_WRITE_READ_RATIO
+                return floor
             ratio = write / read
-            return ratio if matched else max(ratio, UNPRICED_WRITE_READ_RATIO)
+            return ratio if matched else max(ratio, floor)
         except Exception:  # fail-open: price lookup must never stop rescue
-            return UNPRICED_WRITE_READ_RATIO
+            return floor
 
     @staticmethod
     def _first_key(messages: list[dict]) -> str:
@@ -4001,10 +4020,15 @@ class RescueState:
                         for other in self._convs.values():
                             other.doubt()
                     view = _cache_view(doc, messages, self._sent(messages))
-                    track.note(view, now, settled=(
-                        now - self._started > LONGEST_CACHE_TTL_S + COLD_MARGIN_S
-                        and isinstance(self._evicted, set) and key not in self._evicted
-                    ))
+                    kept_track = isinstance(self._evicted, set) and key not in self._evicted
+                    track.note(
+                        view,
+                        now,
+                        settled=kept_track and now - self._started > LONGEST_CACHE_TTL_S + COLD_MARGIN_S,
+                        peers=tuple(
+                            o.seen for o in self._convs.values() if o is not track and o.first == track.first
+                        ) if kept_track else (),
+                    )
                     hidden: tuple[set[int], list[_Hidden]] = (set(), [])
                     held: list[list[int]] = []
 

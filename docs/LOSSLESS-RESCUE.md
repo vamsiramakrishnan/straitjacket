@@ -113,8 +113,9 @@ it); P[x] is the prompt's
 tokens up to entry x; r is the model's cache write price over its read price,
 from the price table (with 5-minute caching: 25 for Sonnet 5.5 and Opus 5.5,
 12.5 for Haiku 5.5, 50 for Fable 5.2; a 1-hour write costs twice the input
-price, so 40 for Sonnet 5.5). A model the table does not know is charged 50,
-the highest 5-minute ratio. The first term is what the epoch saves
+price, so 40 for Sonnet 5.5). A model the table does not know, or a row
+with no cache read price, is charged at least the table's highest ratio for
+the lifetime written: 50 for five minutes, 80 for an hour (Fable 5.2's). The first term is what the epoch saves
 later; the second is what this request writes instead of reading. Of the cuts
 that pay, the one that pays most is taken, so a deep dead block waits while a
 shallow one goes. A request writes nothing past its last breakpoint: when
@@ -200,8 +201,10 @@ What the proxy drops or never saw can only make an epoch look dearer:
 - **May a transcript hold entries the proxy never saw?** One none of whose
   last requests (the previous one, or a retry) the proxy saw may: it
   restarted, it dropped the conversation's track past the 64 it keeps, or
-  another client sent them. Anything up to where the proxy first saw it may
-  then be cached, for an hour. That span counts as possibly alive for each
+  another client sent them. A request the proxy relayed under another model
+  (a plan step, a `/model` switch) counts as seen, unless the proxy has since
+  dropped this conversation's track. Anything up to where the proxy first saw
+  it may then be cached, for an hour. That span counts as possibly alive for each
   request whose breakpoints reach into it (within 20 positions), and such a
   request may refresh it; once no request has reached it for longer than an
   hour plus 60 s, it is gone. A request out of its reach cannot read it, so the
@@ -254,14 +257,18 @@ opens an epoch only when the cache is cold (for such a request, no span the
 proxy never saw may live at all), or at the ceiling. A client that never
 caches a message is cold from its first message on, or an hour after the
 proxy first saw it part way through. From
-`max(T, min(T + 15, 90))`% full, the threshold plan opens regardless of cost,
-so the window never fills past where the threshold trigger would have rescued
-it. Each epoch's trigger is on its request's `wire.jsonl` record as
+`max(T, min(T + 15, 90))`% full, the threshold plan opens regardless of cost.
+Below that, an old large result goes only when eliding it pays, so the window
+may fill up to 15 points past T (to 90% at most) before the threshold plan
+is forced, plus up to one request's growth, since fullness is the previous
+response's: with T = 70 the receipt's session peaks at 86% (172K tokens),
+where the threshold trigger alone peaks at 73% (146K). Each epoch's trigger is on its request's `wire.jsonl` record as
 `rescue_epoch`: `break_even`, `cold`, `ceiling`, or `threshold` for the plain
 threshold trigger.
 
 Token counts are estimates: characters / 4, images at 1,600 tokens, documents
-by their decoded size, an edit's payload by its bytes. Both sides of the
+at one token per 40 base64 characters (at least an image's 1,600, about what
+a PDF page is billed), an edit's payload by its bytes. Both sides of the
 comparison use the same estimate, so its scale cancels.
 
 The tracker also takes two things on trust. Every request is taken to succeed
