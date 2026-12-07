@@ -9,12 +9,11 @@ change from positional to id-keyed freezing that ships with it. There are
 two trees:
 
 - **v1.3.2**: the tag, `8bb15f2`.
-- **head**: commit `0046232`, the head of pull request #87. That is v1.3.2
-  plus the break-even trigger, id-keyed freezing and per-conversation
-  fullness. Its `ctx.__version__` reads `1.3.2`. v1.3.3 changed only version
-  strings, so its code matches v1.3.2's. The review fixes in `3283f2a` came
-  after this run. A rerun at that commit is in progress, and this receipt
-  will be updated from it.
+- **head**: commit `6ad5e27`, the head of pull request #87. That is
+  v1.3.3 plus the break-even trigger, id-keyed freezing, per-conversation
+  fullness and the fixes from the pull request's review rounds. Its
+  `ctx.__version__` reads `1.3.3`. v1.3.3 changed only version strings from
+  v1.3.2, so the v1.3.2 arm stands for both releases.
 
 Break-even exists only in the head tree, so its rows compare the head tree's
 triggers with each other, not two releases. The v1.3.2 arm shows only that
@@ -53,7 +52,7 @@ python evals/release_delta/timing_rescue_save.py \
   - **Rewrites.** It rewrites the whole conversation 12 times, against 32.
   - **Prompt size.** The peak prompt is larger: 172K tokens against 146K,
     with 53 requests above 150K against none. The mean is 2% larger, and the
-    mean over the first 100 requests is 9% smaller.
+    mean over the first 100 requests is 8% smaller.
   - **Haiku 5.5**, whose cache writes are cheaper relative to reads, saves
     29% (lookback) and 3% (per message).
 - **Threshold 85 gets most of the dollars.** Its lookback cost is
@@ -101,21 +100,27 @@ Neither accounting counts output or uncached input tokens. Break-even
 decides with the lookback model and the model's write/read price ratio: 25
 for Opus 5.5 and Sonnet 5.5, 12.5 for Haiku 5.5. Its horizon is 50 turns.
 
+Each request carries one five-minute cache breakpoint, on its last block,
+and no system prompt or tools. So the last review round's tracker changes
+(each breakpoint's own lifetime, the fingerprint of the prefix before the
+messages) change none of this session's decisions: a run at the previous
+commit, `2d2bec8`, gave the same structural and dollar rows.
+
 ### Break-even vs threshold at `--rescue-pct 70`
 
 | No idle gaps | Threshold 70 | Break-even 70 | No rescue |
 |---|---:|---:|---:|
 | First epoch at request | 69 | 10 | |
-| Epochs (break-even + ceiling) | 32 | 27 (23 + 4) | 0 |
-| Prompt-cache prefix breaks | 32 | 26 | 0 |
+| Epochs (break-even + ceiling) | 32 | 26 (22 + 4) | 0 |
+| Prompt-cache prefix breaks | 32 | 25 | 0 |
 | Requests that rewrite the whole conversation (lookback) | 32 | 12 | 0 |
-| Forced cache-write tokens (lookback) | 3,309,524 | 1,064,379 | 0 |
+| Forced cache-write tokens (lookback) | 3,309,524 | 1,063,744 | 0 |
 | Blocks elided by the end | 366 | 355 | 0 |
 | Peak prompt | 145,813 | 172,414 | 897,401 |
-| Mean prompt, all 360 / first 100 requests | 109,690 / 77,270 | 112,209 / 70,540 | |
+| Mean prompt, all 360 / first 100 requests | 109,690 / 77,270 | 112,305 / 70,887 | |
 | Requests with a prompt above 150K | 0 | 53 | |
 | Cache read + write, Sonnet 5.5, lookback | $14.05 | $8.75 (−37.7%) | $17.90 |
-| … per message | $7.51 | $7.12 (−5.3%) | $17.90 |
+| … per message | $7.51 | $7.12 (−5.2%) | $17.90 |
 | Cache read + write, Opus 5.5, lookback / per message | $28.09 / $15.02 | $17.49 / $14.23 | $35.79 / $35.79 |
 | Cache read + write, Haiku 5.5, lookback / per message | $3.82 / $2.34 | $2.70 / $2.27 | $8.23 / $8.23 |
 
@@ -135,26 +140,26 @@ With idle gaps (Sonnet 5.5, lookback):
 
 | Idle gaps | Threshold 70 | Break-even 70 | No rescue |
 |---|---:|---:|---:|
-| Epochs (break-even + cold + ceiling) | 32 | 32 (22 + 8 + 2) | 0 |
+| Epochs (break-even + cold + ceiling) | 32 | 31 (21 + 8 + 2) | 0 |
 | Requests that rewrite the whole conversation | 31 | 9 | |
-| Forced cache-write tokens | 3,181,077 | 807,527 | |
-| Peak / mean prompt | 145,813 / 109,690 | 175,277 / 111,725 | 897,401 |
+| Forced cache-write tokens | 3,181,077 | 806,892 | |
+| Peak / mean prompt | 145,813 / 109,690 | 175,277 / 111,767 | 897,401 |
 | Cache read + write | $16.27 | $10.24 (−37.1%) | $28.29 |
 
 A cold epoch opens on the first request after a gap: the cache has expired,
-so rewriting costs nothing extra and every candidate goes.
+so rewriting costs nothing extra, and the cut that removes the most goes.
 
 ### Threshold 85, and thresholds below 70
 
 | Sonnet 5.5 | First epoch | Epochs | Lookback | Per message | Mean prompt | Requests above 150K |
 |---|---:|---:|---:|---:|---:|---:|
 | Threshold 25 | 23 | 262 | $55.80 | $12.51 | 86,689 | 0 |
-| Break-even 25 | 10 | 211 (14 + 197 ceiling) | $49.34 | $11.12 | 88,440 | 0 |
+| Break-even 25 | 10 | 211 (14 + 197 ceiling) | $49.42 | $11.14 | 88,219 | 0 |
 | Threshold 50 | 51 | 142 | $39.54 | $9.87 | 95,630 | 0 |
 | Threshold 70 | 69 | 32 | $14.05 | $7.51 | 109,690 | 0 |
-| Break-even 70 | 10 | 27 | $8.75 | $7.12 | 112,209 | 53 |
+| Break-even 70 | 10 | 26 | $8.75 | $7.12 | 112,305 | 53 |
 | Threshold 85 | 82 | 11 | $8.95 | $7.33 | 122,302 | 99 |
-| Break-even, no threshold | 10 | 12 | $15.33 | $15.33 | 344,656 | 283 |
+| Break-even, no threshold | 10 | 11 | $15.34 | $15.34 | 344,978 | 284 |
 | No rescue | | 0 | $17.90 | $17.90 | | |
 
 Under the per-message accounting, every threshold measured costs less than
@@ -166,10 +171,10 @@ probably nearer the lookback one, which models how the API looks for cache
 entries. Until it is measured against real usage, a threshold below 70 is
 not advisable.
 
-Break-even with no threshold elides 68 blocks in 12 epochs, from request
+Break-even with no threshold elides 68 blocks in 11 epochs, from request
 10. Only one of them rewrites the whole conversation. With idle gaps it
-opens 20 epochs (11 break-even, 9 cold) and elides 150 blocks. It costs
-$19.14 against no rescue's $28.29 (−32.4%), and peaks at 561,878 tokens.
+opens 19 epochs (10 break-even, 9 cold) and elides 150 blocks. It costs
+$19.14 against no rescue's $28.29 (−32.3%), and peaks at 561,878 tokens.
 
 ### Id-keyed freezing (v1.3.2 vs head, threshold trigger)
 
@@ -208,5 +213,5 @@ other runs, so their numbers are not skewed by load.
   for that read, and this session cannot show how often that happens. This is
   why `--rescue-break-even` stays opt-in.
 - **`rescue_1m` times each cell with three cells in parallel.** The load
-  average was 3.78 at the end. The dedicated timing runners ran alone. They
+  average was 2.54 at the end. The dedicated timing runners ran alone. They
   are reported under [Wall-clock time](#wall-clock-time).
