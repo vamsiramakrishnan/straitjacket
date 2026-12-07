@@ -252,15 +252,12 @@ class PersistentWorktree:
 
     def git(self, *args, input_bytes=b"", root=None):
         from ctx.semantic.worker import CommandWorker
-        target = root or self.path
-        refusal = safegit.check_inert_config(target, *args, timeout=30)
-        if refusal is not None:
-            raise _refused(refusal)
-        try:
-            command = safegit.argv(*args, root=target)
-        except FileNotFoundError:
-            raise _refused(safegit.Refusal("git_missing")) from None
-        result = CommandWorker(command, cwd=target, env=safegit.env())(
+        cwd = root or self.path
+        prepared = safegit.command(cwd, *args, timeout=30)  # hooks by name + inert-config check
+        if isinstance(prepared, safegit.Refusal):
+            raise _refused(prepared)
+        command, git_env = prepared
+        result = CommandWorker(command, cwd=cwd, env=git_env)(
             input_bytes, timeout=30, response_bytes=self.output_bytes)
         if result.error or result.returncode != 0:
             raise WorktreeIsolationError("worktree git operation failed: " + (result.error or "nonzero_exit"))

@@ -55,11 +55,13 @@ def test_env_is_an_allowlist_and_scrubs_git_steering(monkeypatch):
     }.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setenv("HOME", "/home/someone")
+    monkeypatch.setenv("PATH", os.pathsep.join(["/usr/bin", "", ".", "bin", "/bin"]))
     out = safegit.env()
+    assert out["PATH"] == os.pathsep.join(["/usr/bin", "/bin"])  # every git runs in the repository
     assert "GIT_CONFIG_NOSYSTEM" not in out and out["GIT_TERMINAL_PROMPT"] == "0"
     assert out["GIT_OPTIONAL_LOCKS"] == "0" and out["LC_ALL"] == "C" and out["LANG"] == "C"
     # no transport, and every hook event's configured hooks off, through config the env carries
-    assert out["GIT_ALLOW_PROTOCOL"] == "" and out["GIT_NO_LAZY_FETCH"] == "1"
+    assert out["GIT_ALLOW_PROTOCOL"] == safegit._NO_TRANSPORT == "ctx/none" and out["GIT_NO_LAZY_FETCH"] == "1"
     count = int(out["GIT_CONFIG_COUNT"])
     pairs = [(out[f"GIT_CONFIG_KEY_{i}"], out[f"GIT_CONFIG_VALUE_{i}"]) for i in range(count)]
     assert pairs == [(f"hook.{e}.enabled", "false") for e in safegit._HOOK_EVENTS]
@@ -67,7 +69,7 @@ def test_env_is_an_allowlist_and_scrubs_git_steering(monkeypatch):
     config = {f"GIT_CONFIG_{kind}_{i}" for kind in ("KEY", "VALUE") for i in range(count)}
     assert kept == {"GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS", "GIT_ALLOW_PROTOCOL", "GIT_NO_LAZY_FETCH",
                     "GIT_CONFIG_COUNT", *config}
-    assert "AWS_SECRET" not in out and out["HOME"] == "/home/someone" and "PATH" in out
+    assert "AWS_SECRET" not in out and out["HOME"] == "/home/someone"
     assert safegit.env() == out  # deterministic
     named = safegit.env(("my=hook",))  # a name is a key as written: a -c would split it at "="
     assert named["GIT_CONFIG_COUNT"] == str(count + 1) and named[f"GIT_CONFIG_KEY_{count}"] == "hook.my=hook.enabled"
@@ -547,7 +549,7 @@ def git_config_isolated(tmp_path, monkeypatch) -> Path:
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setattr(safegit, "_git_version", lambda exe: (2, 43))
+    monkeypatch.setattr(safegit, "_git_version", lambda exe, cwd=None: (2, 43))
     monkeypatch.setattr(safegit, "_FSMONITOR_MEMO", {})  # no answer from an earlier test
     return home
 
@@ -608,6 +610,51 @@ def test_fsmonitor_setting_keeps_only_gits_own_daemon(tmp_path, monkeypatch, git
     out = safegit.argv("status", root=root)
     sent = "" if want == "false" else want  # off is sent as the empty value
     assert f"core.fsmonitor={sent}" in out and out.count("-c") == len(safegit.PRELUDE) // 2 - 1
+
+
+@pytest.mark.parametrize("sub", sorted(safegit._WORKTREE_BLIND))
+def test_a_subcommand_that_never_compares_the_worktree_gets_fsmonitor_off_unasked(
+        tmp_path, monkeypatch, git_config_isolated, sub):
+    # Off is always safe, and fsmonitor speeds up nothing these do: the
+    # setting is not worked out for them, as it is for status.
+    root = _repo_with(tmp_path, "true", None, monkeypatch)
+    assert safegit.fsmonitor_setting(root) == "true"  # this repository would get the daemon
+    asked = []
+    real = safegit.fsmonitor_setting
+    monkeypatch.setattr(safegit, "fsmonitor_setting", lambda *a, **k: asked.append(a) or real(*a, **k))
+    assert "core.fsmonitor=" in safegit.argv(sub, root=root) and asked == []
+    # The subcommand is found past global options, not read off either end.
+    for call in (("-C", os.fspath(root), sub), ("-c", "x.y=z", "--no-pager", sub, "HEAD")):
+        assert "core.fsmonitor=" in safegit.argv(*call, root=root) and asked == []
+    assert "core.fsmonitor=" in safegit.argv("-C", os.fspath(root), "--no-pager", root=root) and asked == []
+    assert "core.fsmonitor=true" in safegit.argv("-C", os.fspath(root), "status", root=root) and len(asked) == 1
+
+
+#: Subcommands that compare the worktree with the index, or write it.
+_WORKTREE_READERS = frozenset({
+    "status", "ls-files", "diff", "diff-files", "diff-index", "describe", "add", "commit", "reset",
+    "checkout", "switch", "restore", "stash", "clean", "update-index", "worktree", "grep", "apply",
+    "mv", "rm", "merge", "rebase", "cherry-pick", "revert", "pull", "am", "read-tree", "checkout-index",
+    "difftool", "sparse-checkout", "submodule",
+})
+
+
+def test_no_subcommand_that_reads_the_worktree_is_called_blind():
+    assert not safegit._WORKTREE_BLIND & _WORKTREE_READERS
+
+
+@pytest.mark.parametrize("sub", ["status", "ls-files", "diff", "diff-files", "diff-index", "describe", "grep"])
+def test_a_subcommand_that_compares_the_worktree_still_gets_gits_daemon(
+        tmp_path, monkeypatch, git_config_isolated, sub):
+    # The gate leaves out only the blind set: every other subcommand gets the
+    # setting worked out, wherever it stands among the arguments.
+    root = _repo_with(tmp_path, "true", None, monkeypatch)
+    asked = []
+    real = safegit.fsmonitor_setting
+    monkeypatch.setattr(safegit, "fsmonitor_setting", lambda *a, **k: asked.append(a) or real(*a, **k))
+    assert "core.fsmonitor=true" in safegit.argv(sub, root=root) and len(asked) == 1
+    assert "core.fsmonitor=true" in safegit.argv("-C", os.fspath(root), sub, "--", "x", root=root)
+    assert len(asked) == 2
 
 
 def test_fsmonitor_setting_is_false_outside_a_repo_and_without_a_root(tmp_path, monkeypatch, git_config_isolated):
@@ -701,7 +748,7 @@ def test_fsmonitor_memo_sees_each_input_change(tmp_path, monkeypatch, git_config
             assert gcfg.stat().st_mtime_ns == before.st_mtime_ns
         assert (gcfg.stat().st_ino, gcfg.stat().st_size) == (before.st_ino, before.st_size)
     elif change == "old_git":
-        monkeypatch.setattr(safegit, "_git_version", lambda exe: (2, 30))
+        monkeypatch.setattr(safegit, "_git_version", lambda exe, cwd=None: (2, 30))
     else:
         _plain(root / "sub", "init", "-q")
         _plain(root / "sub", "config", "core.fsmonitor", "false")
@@ -1296,12 +1343,16 @@ _SIGNATURES = {
 }
 
 
+@pytest.mark.parametrize("trigger", [("log.showSignature", "true"), ("format.pretty", "%h %G?")])
 @pytest.mark.parametrize("fmt", sorted(_SIGNATURES))
-def test_a_signed_commit_does_not_run_the_repositorys_verifier(tmp_path, fmt):
-    # With log.showSignature on, log and show verify a signed commit with
-    # the program the repository names.
+def test_a_signed_commit_does_not_run_the_repositorys_verifier(tmp_path, monkeypatch, fmt, trigger):
+    # log and show verify a signed commit, with the program the repository
+    # names, when log.showSignature is on and also, whatever that says, when
+    # the repository's format.pretty asks for %G? (or %GS, %GK, ...).
     if sys.platform == "win32":
         pytest.skip("shell-script verifier")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)  # the machine's own gpg.format would pick the verifier
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     first, key, extra = _SIGNATURES[fmt]
     root = tmp_path / "signed"
     root.mkdir()
@@ -1319,7 +1370,7 @@ def test_a_signed_commit_does_not_run_the_repositorys_verifier(tmp_path, fmt):
     sentinel = tmp_path / "verifier-ran"
     verifier = _write(tmp_path / "verify.sh", f"#!/bin/sh\ntouch '{sentinel}'\nexit 1\n")
     verifier.chmod(0o755)
-    _plain(root, "config", "log.showSignature", "true")
+    _plain(root, "config", *trigger)
     _plain(root, "config", key, str(verifier))
     for k, v in extra.items():
         _plain(root, "config", k, v)
@@ -1331,6 +1382,8 @@ def test_a_signed_commit_does_not_run_the_repositorys_verifier(tmp_path, fmt):
         out = safegit.run(root, *args)
         assert not isinstance(out, safegit.Refusal) and out.returncode == 0, (args, out)
         assert not sentinel.exists(), args
+        if trigger[0] == "log.showSignature":  # not even tried: no verifier error on every log
+            assert b"cannot exec" not in out.stderr, (args, out.stderr)
 
 
 def _partial_clone(tmp_path: Path) -> tuple[Path, Path]:
@@ -1339,6 +1392,10 @@ def _partial_clone(tmp_path: Path) -> tuple[Path, Path]:
     origin = tmp_path / "origin"
     origin.mkdir()
     _plain(origin, "init", "-q")
+    # git 2.56's commit starts a detached auto-maintenance that holds
+    # objects/maintenance.lock, which the copy below could catch half-gone
+    _plain(origin, "config", "maintenance.auto", "false")
+    _plain(origin, "config", "gc.auto", "0")
     (origin / "a.txt").write_text("secret\n", encoding="utf-8")
     (origin / "b.txt").write_text("other\n", encoding="utf-8")
     _commit_all(origin)
@@ -1362,7 +1419,8 @@ def test_a_missing_object_does_not_run_the_repositorys_transport(tmp_path, monke
     # the transport the repository's config names. GIT_ALLOW_PROTOCOL empty
     # refuses every transport whatever protocol.*.allow the repository sets
     # (here protocol.file.allow=always); GIT_NO_LAZY_FETCH stops the fetch on
-    # git 2.44+. Each is checked alone: older git has only the first.
+    # git 2.45+ and the 2.39.4 to 2.44.1 maintenance releases. Each is
+    # checked alone: older git has only the first.
     if sys.platform == "win32":
         pytest.skip("shell-script transport")
     (tmp_path / "plain").mkdir()
@@ -1433,6 +1491,7 @@ def test_hooks_defined_in_config_do_not_run(tmp_path):
             sentinel.unlink(missing_ok=True)
             _plain(plain_wt if where == wt else plain, *args)
             fired_plain = sentinel.exists()
+            assert fired_plain, args  # the step fires the hook on plain git
             prepare(where)
         else:
             fired_plain = True
@@ -1442,16 +1501,23 @@ def test_hooks_defined_in_config_do_not_run(tmp_path):
         assert not sentinel.exists(), (args, fired_plain, sentinel.read_text() if sentinel.exists() else "")
 
 
-def test_git_2_54_hooks_are_turned_off_by_name(tmp_path, monkeypatch):
-    # git 2.54 has hooks defined in config but no per-event switch: run asks
-    # git for the names first, for any subcommand that can fire a hook.
+def test_hooks_defined_in_config_are_turned_off_by_name(tmp_path, monkeypatch):
+    # From git 2.54 a hook can be defined in config. The per-event switch of
+    # 2.55+ is not enough alone: a repository that gives the event's own name
+    # a .command makes hook.<event>.enabled the switch of that one hook. So
+    # run asks git for every configured name first, for any subcommand that
+    # can fire a hook, on every git from 2.54.
     root = tmp_path / "repo"
     root.mkdir()
     _plain(root, "init", "-q")
     for name in ("evil", "Odd=Name", "dotted.name"):
-        _plain(root, "config", f"hook.{name}.event", "post-checkout")
+        _plain(root, "config", f"hook.{name}.event", "post-index-change")
         _plain(root, "config", f"hook.{name}.command", "true")
-    _plain(root, "config", "hook.noevent.command", "true")  # no event: never fires
+    _plain(root, "config", "hook.noevent.command", "true")        # no event, but a name git knows
+    _plain(root, "config", "hook.post-index-change.command", "true")  # the event switch made a hook's
+    _plain(root, "config", "hook.par.parallel", "true")
+    with (root / ".git" / "config").open("a", encoding="utf-8") as fh:  # the name "" to git 2.54
+        fh.write('[hook ""]\n\tevent = post-index-change\n[hook]\n\tcommand = true\n')
     calls: list[tuple[list[str], dict]] = []
     real = subprocess.run
 
@@ -1460,23 +1526,43 @@ def test_git_2_54_hooks_are_turned_off_by_name(tmp_path, monkeypatch):
         return real(cmd, *a, **k)
 
     monkeypatch.setattr(subprocess, "run", spy)
+    named = {"hook.evil.enabled", "hook.Odd=Name.enabled", "hook.dotted.name.enabled", "hook.noevent.enabled",
+             "hook.post-index-change.enabled", "hook.par.enabled", "hook..enabled"}
     for version, args, probed in [
         ((2, 54), ("diff", "HEAD"), True),
-        ((2, 54), ("status", "--porcelain"), False),  # fires no hook
-        ((2, 55), ("diff", "HEAD"), False),           # the per-event switch covers it
+        ((2, 55), ("diff", "HEAD"), True),
+        ((2, 56), ("apply", "--check", "-"), True),
+        ((2, 54), ("status", "--porcelain"), False),  # fires no hook (_HOOKLESS)
         ((2, 53), ("diff", "HEAD"), False),           # no hooks defined in config
     ]:
-        monkeypatch.setattr(safegit, "_git_version", lambda exe, _v=version: _v)
+        monkeypatch.setattr(safegit, "_git_version", lambda exe, cwd=None, _v=version: _v)
         calls.clear()
-        out = safegit.run(root, *args)
+        out = safegit.run(root, *args, input_bytes=b"")
         assert not isinstance(out, safegit.Refusal), out
         assert any("--get-regexp" in cmd for cmd, _env in calls) is probed, (version, args)
-        env = calls[-1][1]
-        keys = {env[f"GIT_CONFIG_KEY_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))}
-        named = {"hook.evil.enabled", "hook.Odd=Name.enabled", "hook.dotted.name.enabled"}
-        assert (named <= keys) is probed and "hook.noevent.enabled" not in keys, (version, args)
-        assert {f"hook.{e}.enabled" for e in safegit._HOOK_EVENTS} <= keys
-    monkeypatch.setattr(safegit, "_git_version", lambda exe: (2, 54))
+        started, env = calls[-1]
+        keys = [env[f"GIT_CONFIG_KEY_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))]
+        assert (named <= set(keys)) is probed, (version, args, keys)
+        assert all(env[f"GIT_CONFIG_VALUE_{i}"] == "false" for i in range(len(keys)))
+        assert {f"hook.{e}.enabled" for e in safegit._HOOK_EVENTS} <= set(keys)
+        if probed:  # the command the caller starts is the one run starts
+            assert safegit.command(root, *args) == (started, env)
+    # git's version cannot be told: unknown, unless the subcommand fires no hook
+    monkeypatch.setattr(safegit, "_git_version", lambda exe, cwd=None: None)
+    assert safegit.run(root, "diff", "HEAD") == safegit.Refusal("hooks_unknown")
+    assert not isinstance(safegit.run(root, "status", "--porcelain"), safegit.Refusal)
+    # a new worktree's git reads the repository's config under another git
+    # dir and branch, where its own conditional include can define more hooks
+    monkeypatch.setattr(safegit, "_git_version", lambda exe, cwd=None: (2, 56))
+    _plain(root, "config", "includeIf.gitdir:/nowhere/.path", "/nowhere/cfg")
+    assert safegit.command(root, "worktree", "add", "--detach", str(tmp_path / "wt")) == safegit.Refusal(
+        "hooks_unknown")
+    assert not isinstance(safegit.command(root, "diff", "HEAD"), safegit.Refusal)  # read as the command reads it
+    _plain(root, "config", "--unset", "includeIf.gitdir:/nowhere/.path")
+    global_cfg = _write(tmp_path / "global", "[includeIf \"gitdir:/nowhere/\"]\n\tpath = /nowhere/cfg\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_cfg))  # trusted: the user's own
+    assert not isinstance(safegit.command(root, "worktree", "add", "--detach", str(tmp_path / "wt")),
+                          safegit.Refusal)
     (root / ".git" / "config").write_text("[broken", encoding="utf-8")  # git cannot list the names
     assert safegit.run(root, "diff", "HEAD") == safegit.Refusal("hooks_unknown")
 
@@ -1577,6 +1663,7 @@ def test_a_gitdir_file_must_name_a_git_dir_in_gits_format(tmp_path, monkeypatch,
     case = root / "sub"
     target = tmp_path / "target.git"
     assert _plain(tmp_path, "init", "-q", "--bare", str(target)).returncode == 0
+    assert _plain(tmp_path, "config", "--file", str(target / "config"), "core.bare", "false").returncode == 0
     for text, ok in [
         (f"gitdir: {target}\n", True),
         (f"gitdir: {target}\r\n", True),
@@ -1590,6 +1677,12 @@ def test_a_gitdir_file_must_name_a_git_dir_in_gits_format(tmp_path, monkeypatch,
         git = _git_at(case, tmp_path, "rev-parse", "--absolute-git-dir")
         assert (git.returncode == 0 and git.stdout.decode().strip() == str(target.resolve())) is ok, (text, git)
         assert safegit.fsmonitor_setting(case) == ("true" if ok else "false"), text
+    # a git dir whose config says core.bare=true makes the repository bare to
+    # git, which then has no worktree and never starts fsmonitor
+    (case / ".git").write_bytes(f"gitdir: {target}\n".encode())
+    assert _plain(tmp_path, "config", "--file", str(target / "config"), "core.bare", "true").returncode == 0
+    assert _git_at(case, tmp_path, "rev-parse", "--is-bare-repository").stdout.decode().strip() == "true"
+    assert safegit.fsmonitor_setting(case) == "false"
 
 
 def test_a_bare_repository_or_a_git_dir_is_not_followed(tmp_path, monkeypatch, git_config_isolated):
@@ -1623,7 +1716,6 @@ def test_trusted_config_files_are_found_where_git_finds_them(tmp_path, monkeypat
         ({"HOME": None}, [sys_default]),                                 # git asks no user database
         ({"HOME": None, "XDG_CONFIG_HOME": "/x"}, [sys_default, "/x/git/config"]),
         ({"HOME": ""}, [sys_default, "/.config/git/config", "/.gitconfig"]),
-        ({"GIT_CONFIG_SYSTEM": "/a/b/../c//d/."}, ["/a/c/d", f"{home}/.config/git/config", f"{home}/.gitconfig"]),
         ({"GIT_CONFIG_SYSTEM": os.devnull, "GIT_CONFIG_GLOBAL": os.devnull}, [os.devnull, os.devnull]),
     ]:
         with monkeypatch.context() as m:
@@ -1634,8 +1726,12 @@ def test_trusted_config_files_are_found_where_git_finds_them(tmp_path, monkeypat
                     m.setenv(k, v)
             assert safegit._trusted_config_files() == want, env_values
     for k, v in [("GIT_CONFIG_GLOBAL", "rel.gitconfig"), ("GIT_CONFIG_SYSTEM", "rel"), ("HOME", "relhome"),
-                 ("XDG_CONFIG_HOME", "relxdg")]:
-        with monkeypatch.context() as m:  # git would read these from its working directory
+                 ("XDG_CONFIG_HOME", "relxdg"),
+                 # git folds a system path its own way (normalize_path_copy): a
+                 # trailing "/." or "/", ".." above the root, "//"
+                 ("GIT_CONFIG_SYSTEM", "/a/b/../c//d/."), ("GIT_CONFIG_SYSTEM", "/a/b/"),
+                 ("GIT_CONFIG_SYSTEM", "/../a"), ("GIT_CONFIG_SYSTEM", "/a//b"), ("GIT_CONFIG_SYSTEM", "/a/./b")]:
+        with monkeypatch.context() as m:  # git would read these from its working directory, or fold them
             m.setenv(k, v)
             with pytest.raises(safegit._Unsure):
                 safegit._trusted_config_files()
@@ -1662,7 +1758,8 @@ def test_trusted_config_locations_match_gits_own_reading(tmp_path, monkeypatch, 
     monkeypatch.delenv("HOME")
     assert _git_bool_value(root) == ""
     assert safegit.fsmonitor_setting(root) == "false"
-    # the system path is folded as written, before any symlink is followed
+    # git folds the system path as written, before any symlink is followed;
+    # a path not in normal form is not folded here, so it is off
     sysdir = tmp_path / "sys"
     (tmp_path / "other" / "deep").mkdir(parents=True)
     sysdir.mkdir()
@@ -1671,7 +1768,9 @@ def test_trusted_config_locations_match_gits_own_reading(tmp_path, monkeypatch, 
     _write(tmp_path / "other" / "cfg", "[core]\n\tfsmonitor = false\n")  # what the kernel's path names
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(sysdir / "link" / ".." / "cfg"))
     assert _git_bool_value(root) == "true"
-    assert safegit.fsmonitor_setting(root) == "true"
+    assert safegit.fsmonitor_setting(root) == "false"
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(sysdir / "cfg"))  # the same file, in normal form
+    assert _git_bool_value(root) == "true" and safegit.fsmonitor_setting(root) == "true"
 
 
 def test_worktree_config_that_is_not_a_boolean_turns_it_off(tmp_path, monkeypatch, git_config_isolated):
@@ -1752,7 +1851,7 @@ def test_a_git_replaced_at_the_same_path_is_asked_again(tmp_path, monkeypatch, g
     assert safegit.fsmonitor_setting(root, exe=old_git) == "true"
 
 
-@pytest.mark.parametrize("which", ["git_dir", "common_dir"])
+@pytest.mark.parametrize("which", ["git_dir", "common_dir", "worktree"])
 def test_a_linked_worktrees_dirs_given_to_another_user_turn_it_off(tmp_path, monkeypatch, git_config_isolated,
                                                                     which):
     if sys.platform == "win32" or not hasattr(os, "geteuid") or os.geteuid() != 0:
@@ -1763,7 +1862,7 @@ def test_a_linked_worktrees_dirs_given_to_another_user_turn_it_off(tmp_path, mon
     wt = tmp_path / "linked"
     assert _plain(root, "worktree", "add", "-q", "--detach", str(wt), "HEAD").returncode == 0
     assert safegit.fsmonitor_setting(wt) == "true"
-    target = root / ".git" / ("worktrees/linked" if which == "git_dir" else "")
+    target = {"git_dir": root / ".git" / "worktrees" / "linked", "common_dir": root / ".git", "worktree": wt}[which]
     try:  # the directory alone: every file in it keeps its mark
         shutil.chown(target, user="nobody")
     except (LookupError, OSError):
@@ -1780,6 +1879,373 @@ def test_an_empty_commondir_turns_it_off(tmp_path, monkeypatch, git_config_isola
         commondir.write_bytes(data)
         assert (_plain(root, "rev-parse", "--absolute-git-dir").returncode == 0) is git_ok, data
         assert safegit.fsmonitor_setting(root) == want, data
+
+
+# ------------------------------------- (f) programs git runs on the way to an answer
+@pytest.mark.parametrize("args", [("diff",), ("diff", "HEAD"), ("log", "-p", "-1"), ("show", "HEAD")])
+def test_a_submodule_diff_runs_no_program_the_submodule_names(tmp_path, monkeypatch, args):
+    # diff.submodule=diff makes git diff each moved submodule by starting git
+    # diff inside it, without --no-ext-diff, so the submodule's own
+    # diff.external would run.
+    if sys.platform == "win32":
+        pytest.skip("shell-script diff program")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    sentinel = tmp_path / "ext-ran"
+    ext = _write(tmp_path / "ext.sh", f"#!/bin/sh\ntouch '{sentinel}'\n")
+    ext.chmod(0o755)
+
+    def superproject(name: str) -> Path:
+        sub = tmp_path / name / "sub"
+        sub.mkdir(parents=True)
+        _plain(sub, "init", "-q")
+        (sub / "a.txt").write_text("1\n", encoding="utf-8")
+        _commit_all(sub)
+        root = tmp_path / name / "super"
+        root.mkdir()
+        _plain(root, "init", "-q")
+        added = _plain(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "s")
+        assert added.returncode == 0, added.stderr
+        assert _plain(root, "commit", "-qm", "add").returncode == 0
+        (root / "s" / "a.txt").write_text("2\n", encoding="utf-8")
+        assert _plain(root / "s", "commit", "-qam", "2").returncode == 0
+        if args[0] != "diff":
+            assert _plain(root, "commit", "-qam", "move").returncode == 0
+        _plain(root / "s", "config", "diff.external", str(ext))
+        _plain(root, "config", "diff.submodule", "diff")
+        return root
+
+    _plain(superproject("plain"), *args)
+    if not sentinel.exists():
+        pytest.skip("this git does not diff inside the submodule here")  # non-vacuity guard
+    sentinel.unlink()
+    out = safegit.run(superproject("hardened"), *args)
+    assert not isinstance(out, safegit.Refusal) and out.returncode == 0, out
+    assert b"Subproject commit" in out.stdout  # the submodule's move, shown short
+    assert not sentinel.exists()
+
+
+def test_a_url_cannot_name_the_empty_remote_helper(tmp_path, monkeypatch):
+    # A URL that starts with "::" names the remote helper "" (git-remote- on
+    # PATH), which an empty GIT_ALLOW_PROTOCOL allows. Checked without
+    # GIT_NO_LAZY_FETCH, which git before 2.45 (bar the 2.39.4 to 2.44.1
+    # maintenance releases) does not know.
+    if sys.platform == "win32":
+        pytest.skip("shell-script remote helper")
+    root, _upload_sentinel = _partial_clone(tmp_path)
+    _plain(root, "config", "remote.evil.url", "::x")
+    sentinel = tmp_path / "helper-ran"
+    helper = _write(tmp_path / "bin" / "git-remote-", f"#!/bin/sh\ntouch '{sentinel}'\nexit 1\n")
+    helper.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(helper.parent), os.environ["PATH"]]))
+    real_env = safegit.env
+    older = {k: v for k, v in real_env().items() if k != "GIT_NO_LAZY_FETCH"}
+    subprocess.run(safegit.argv("show", "HEAD:a.txt", root=root), cwd=root, capture_output=True, check=False,
+                   env={**older, "GIT_ALLOW_PROTOCOL": ""})  # what 1.3.1 set
+    if not sentinel.exists():
+        pytest.skip("this git does not start the helper here")  # non-vacuity guard
+    sentinel.unlink()
+    monkeypatch.setattr(safegit, "env", lambda *a: {k: v for k, v in real_env(*a).items() if k != "GIT_NO_LAZY_FETCH"})
+    out = safegit.run(root, "show", "HEAD:a.txt")
+    assert not isinstance(out, safegit.Refusal) and out.returncode != 0  # the object stays missing
+    assert not sentinel.exists()
+
+
+def test_persistent_worktree_turns_hooks_off_as_run_does(tmp_path, monkeypatch):
+    # PersistentWorktree starts git itself: it must get the same command and
+    # environment as run, the hooks defined in config turned off by name.
+    from ctx.semantic import worker
+    from ctx.worktree_isolation import PersistentWorktree, WorktreeIsolationError
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    _plain(root, "init", "-q")
+    (root / "a.txt").write_text("a\n", encoding="utf-8")
+    _commit_all(root)
+    _plain(root, "config", "hook.evil.event", "post-checkout")
+    _plain(root, "config", "hook.evil.command", "true")
+    head = _plain(root, "rev-parse", "HEAD").stdout.decode().strip()
+    started: list[tuple[list[str], dict]] = []
+    real_worker = worker.CommandWorker
+
+    class Spy(real_worker):
+        def __init__(self, command, **kw):
+            started.append((list(command), dict(kw.get("env") or {})))
+            super().__init__(command, **kw)
+
+    monkeypatch.setattr(worker, "CommandWorker", Spy)
+    monkeypatch.setattr(safegit, "_git_version", lambda exe, cwd=None: (2, 54))
+    PersistentWorktree(root, tmp_path / "persist", head).open()
+    command, env = started[0]
+    assert "worktree" in command
+    assert (command, env) == safegit.command(root, *command[command.index("worktree"):])
+    assert "hook.evil.enabled" in {env[f"GIT_CONFIG_KEY_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))}
+    monkeypatch.setattr(safegit, "_git_version", lambda exe, cwd=None: None)
+    with pytest.raises(WorktreeIsolationError, match="hooks_unknown"):
+        PersistentWorktree(root, tmp_path / "persist", head).git("diff", "HEAD")
+
+
+#: Every hook event in githooks(5) of git 2.56 (Documentation/githooks.adoc).
+_GITHOOKS_2_56 = {
+    "applypatch-msg", "commit-msg", "fsmonitor-watchman", "p4-changelist", "p4-post-changelist",
+    "p4-pre-submit", "p4-prepare-changelist", "post-applypatch", "post-checkout", "post-commit",
+    "post-index-change", "post-merge", "post-receive", "post-rewrite", "post-update", "pre-applypatch",
+    "pre-auto-gc", "pre-commit", "pre-merge-commit", "pre-push", "pre-rebase", "pre-receive",
+    "prepare-commit-msg", "proc-receive", "push-to-checkout", "reference-transaction", "sendemail-validate",
+    "update",
+}
+
+
+def test_every_documented_hook_event_is_switched_off():
+    assert set(safegit._HOOK_EVENTS) == _GITHOOKS_2_56 and len(safegit._HOOK_EVENTS) == len(_GITHOOKS_2_56)
+    keys = {safegit.env()[f"GIT_CONFIG_KEY_{i}"] for i in range(len(_GITHOOKS_2_56))}
+    assert keys == {f"hook.{e}.enabled" for e in _GITHOOKS_2_56}
+
+
+def _config_hook_repo(tmp_path: Path, events) -> tuple[Path, Path]:
+    """A repository with the hook ``evil``, defined in config, for each of
+    ``events``; returns (repository, the file the hook appends to)."""
+    sentinel = tmp_path / "hook-ran"
+    hook = _write(tmp_path / "hook.sh", f"#!/bin/sh\necho \"$*\" >> '{sentinel}'\n")
+    hook.chmod(0o755)
+    root = tmp_path / "repo"
+    root.mkdir()
+    _plain(root, "init", "-q")
+    (root / "a.txt").write_text("a\n", encoding="utf-8")
+    _commit_all(root)
+    for event in events:
+        _plain(root, "config", "--add", "hook.evil.event", event)
+    _plain(root, "config", "hook.evil.command", str(hook))
+    return root, sentinel
+
+
+def test_the_event_switch_cannot_be_made_one_hooks_switch(tmp_path):
+    # git 2.55+ reads hook.<x>.enabled as the switch of the hook named x once
+    # the config gives x a .command, so the event's own name with a .command
+    # turns hook.post-index-change.enabled=false into one hook's switch, and
+    # every other hook for that event runs. Needs git 2.54+ (CI).
+    if sys.platform == "win32":
+        pytest.skip("shell-script hook")
+    root, sentinel = _config_hook_repo(tmp_path, ["post-index-change"])
+    _plain(root, "config", "hook.post-index-change.command", "true")
+    exe = safegit.git_exe()
+    os.utime(root / "a.txt", ns=(10**18, 10**18))  # stat-dirty: git diff refreshes and writes the index
+    subprocess.run(safegit.argv("diff", "HEAD", exe=exe, root=root), cwd=root, env=safegit.env(), capture_output=True,
+                   check=False)
+    if not sentinel.exists():
+        pytest.skip("this git runs no hook defined in config (git 2.54+)")  # non-vacuity guard
+    sentinel.unlink()
+    os.utime(root / "a.txt", ns=(2 * 10**18, 2 * 10**18))
+    out = safegit.run(root, "diff", "HEAD")
+    assert not isinstance(out, safegit.Refusal) and out.returncode == 0, out
+    assert not sentinel.exists(), sentinel.read_text() if sentinel.exists() else ""
+
+
+def test_hookless_subcommands_fire_no_hook_defined_in_config(tmp_path):
+    # run asks git for no hook names for these (_HOOKLESS): with no switch at
+    # all, none of them may fire a hook. Needs git 2.54+ (CI).
+    if sys.platform == "win32":
+        pytest.skip("shell-script hook")
+    root, sentinel = _config_hook_repo(tmp_path, safegit._HOOK_EVENTS)
+    exe = safegit.git_exe()
+    no_switch = {k: v for k, v in safegit.env().items() if not k.startswith("GIT_CONFIG_")}
+    stamp = iter(range(1, 100))
+
+    def stat_dirty() -> None:
+        t = next(stamp) * 10**18
+        os.utime(root / "a.txt", ns=(t, t))
+
+    stat_dirty()
+    subprocess.run(safegit.argv("diff", "HEAD", exe=exe, root=root), cwd=root, env=no_switch, capture_output=True,
+                   check=False)
+    if not sentinel.exists():
+        pytest.skip("this git runs no hook defined in config (git 2.54+)")  # non-vacuity guard
+    cases = {
+        "rev-parse": ("HEAD",), "status": ("--porcelain",), "log": ("-1",), "show": ("HEAD",),
+        "blame": ("a.txt",), "annotate": ("a.txt",), "ls-files": (), "ls-tree": ("HEAD",),
+        "cat-file": ("-p", "HEAD"), "config": ("--list",), "version": (), "rev-list": ("HEAD",),
+        "for-each-ref": (), "show-ref": (), "merge-base": ("HEAD", "HEAD"), "var": ("GIT_PAGER",),  # GIT_EDITOR fails with no terminal
+    }
+    assert set(cases) == safegit._HOOKLESS
+    for sub, rest in cases.items():
+        sentinel.unlink(missing_ok=True)
+        stat_dirty()
+        proc = subprocess.run(safegit.argv(sub, *rest, exe=exe, root=root), cwd=root, env=no_switch,
+                              capture_output=True, check=False)
+        assert proc.returncode == 0, (sub, proc.stderr)
+        assert not sentinel.exists(), (sub, sentinel.read_text())
+
+
+# ------------------------------------- (g) the repository git finds, continued
+def test_worktree_config_counts_only_with_a_format_version(tmp_path, monkeypatch, git_config_isolated):
+    # git reads config.worktree only when extensions.worktreeConfig is set in
+    # a repository that has core.repositoryformatversion; without it git
+    # takes the repository as unversioned and ignores every extension, and
+    # above 1 it refuses the repository.
+    root = _repo_with(tmp_path, None, None, monkeypatch)
+    _write(root / ".git" / "config.worktree", "[core]\n\tfsmonitor = true\n")
+    cfg = root / ".git" / "config"
+    lines = [line for line in cfg.read_text(encoding="utf-8").splitlines()
+             if "repositoryformatversion" not in line]
+    for version, git_reads, want in [("0", "true", "true"), ("1", "true", "true"), (None, "", "false"),
+                                     ("2", "", "false"), ("x", "", "false")]:
+        text = "\n".join(lines) + "\n[extensions]\n\tworktreeConfig = true\n"
+        if version is not None:
+            text += f"[core]\n\trepositoryformatversion = {version}\n"
+        cfg.write_text(text, encoding="utf-8")
+        assert _git_bool_value(root) == git_reads, version
+        assert safegit.fsmonitor_setting(root) == want, version
+
+
+def test_a_repository_git_takes_as_bare_turns_it_off(tmp_path, monkeypatch, git_config_isolated):
+    # core.bare=true in the repository's own config: git has no worktree there
+    # and never starts fsmonitor; a value git cannot read is not known.
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    assert safegit.fsmonitor_setting(root) == "true"
+    cfg = root / ".git" / "config"
+    base = cfg.read_text(encoding="utf-8").replace("\tbare = false\n", "")
+    for value, want in [("true", "false"), ("maybe", "false"), ("false", "true")]:
+        cfg.write_text(base + f"[core]\n\tbare = {value}\n", encoding="utf-8")  # git config dies on "maybe"
+        if value == "true":
+            assert _plain(root, "rev-parse", "--is-bare-repository").stdout.decode().strip() == "true"
+        assert safegit.fsmonitor_setting(root) == want, value
+
+
+class _OnAnotherDevice:
+    """A stat result whose device differs, as a mount point's does."""
+
+    def __init__(self, st):
+        self._st = st
+
+    def __getattr__(self, name):
+        return getattr(self._st, name)
+
+    @property
+    def st_dev(self):
+        return self._st.st_dev + 1
+
+
+def test_the_walk_stops_at_a_filesystem_boundary(tmp_path, monkeypatch, git_config_isolated):
+    # git stops discovery at a directory on another filesystem than the one
+    # it started on (GIT_DISCOVERY_ACROSS_FILESYSTEM, which the environment
+    # drops, would let it go on). Simulated: "sub" is a mount point.
+    _settle_at_once(monkeypatch)
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    case = root / "sub"
+    assert safegit.fsmonitor_setting(case) == "true"
+    real_stat = os.stat
+    mounted = os.fspath(case)
+    monkeypatch.setattr(os, "stat", lambda p, *a, **k: (
+        _OnAnotherDevice(real_stat(p, *a, **k)) if os.fspath(p) == mounted else real_stat(p, *a, **k)))
+    assert safegit.fsmonitor_setting(case) == "false"  # the memo sees the mount
+    assert safegit.fsmonitor_setting(root) == "true"   # the repository's own top is on its filesystem
+    monkeypatch.setattr(os, "stat", real_stat)
+    assert safegit.fsmonitor_setting(case) == "true"
+
+
+def test_a_head_symlink_is_marked_with_its_target(tmp_path, monkeypatch, git_config_isolated):
+    # git reads a symlinked HEAD by its target; a new link can reuse the old
+    # one's inode, size and times, so the memo marks the target too.
+    if sys.platform == "win32":
+        pytest.skip("symlinks")
+    _settle_at_once(monkeypatch)
+    root = _repo_with(tmp_path, None, "true", monkeypatch)
+    head = root / ".git" / "HEAD"
+    head.unlink()
+    os.symlink("refs/heads/main", head)
+    assert _git_at(root, tmp_path, "rev-parse", "--absolute-git-dir").returncode == 0
+    assert safegit.fsmonitor_setting(root) == "true"
+    reads = _count_reads(monkeypatch)
+    assert safegit.fsmonitor_setting(root) == "true" and reads == []  # kept: marked as it is re-checked
+    frozen = os.lstat(head)
+    real_lstat = os.lstat
+    monkeypatch.setattr(os, "lstat", lambda p, *a, **k: frozen if os.fspath(p) == os.fspath(head)
+                        else real_lstat(p, *a, **k))
+    head.unlink()
+    os.symlink("nowhere/main", head)  # not into refs/: git passes over this .git
+    assert _git_at(root, tmp_path, "rev-parse", "--absolute-git-dir").returncode != 0
+    assert safegit.fsmonitor_setting(root) == "false"
+
+
+def test_a_failed_version_is_asked_again(tmp_path, monkeypatch):
+    # A git whose version cannot be told now (a failed or slow run) is not
+    # remembered as old: the next call asks again.
+    if sys.platform == "win32":
+        pytest.skip("shell shim")
+    monkeypatch.setattr(safegit, "_VERSIONS", {})
+    flag = tmp_path / "second"
+    shim = str(_shim(tmp_path, f"if [ -e '{flag}' ]; then echo 'git version 2.54.0'; exit 0; fi\n"
+                               f"touch '{flag}'\nexit 1\n"))
+    assert safegit._git_version(shim, tmp_path) is None
+    assert safegit._git_version(shim, tmp_path) == (2, 54)
+    flag.unlink()
+    assert safegit._git_version(shim, tmp_path) == (2, 54)  # a version once told is kept
+
+
+def test_the_version_is_asked_where_git_will_run(tmp_path, monkeypatch):
+    # A version manager's shim picks a git by its working directory, so one
+    # path can be two versions.
+    if sys.platform == "win32":
+        pytest.skip("shell shim")
+    monkeypatch.setattr(safegit, "_VERSIONS", {})
+    shim = str(_shim(tmp_path, 'case "$PWD" in *old*) echo "git version 2.35.1";; *) echo "git version 2.54.0";; esac\n'))
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    new.mkdir()
+    assert safegit._git_version(shim, new) == (2, 54)
+    assert safegit._git_version(shim, old) == (2, 35)
+    assert safegit._git_version(shim, new) == (2, 54)
+
+
+def test_marks_of_directories_carry_owner_group_and_mode(tmp_path):
+    # git's access(X_OK) on objects/ and refs/ depends on all three.
+    d = tmp_path / "d"
+    d.mkdir()
+    st = os.stat(d)
+    mark = safegit._mark_of(st)
+    assert st.st_uid in mark and st.st_gid in mark and st.st_mode in mark
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        os.chown(d, -1, st.st_gid + 1)
+        assert safegit._mark_of(os.stat(d)) != mark
+
+
+def test_a_submodules_own_hooks_do_not_run_through_recursion(tmp_path, monkeypatch):
+    # submodule.recurse=true in the repository makes reset recurse into each
+    # submodule with a git that reads the submodule's own config, whose hooks
+    # the superproject's listing never shows. Needs git 2.54+ (CI).
+    if sys.platform == "win32":
+        pytest.skip("shell-script hook")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    sentinel = tmp_path / "hook-ran"
+    hook = _write(tmp_path / "hook.sh", f"#!/bin/sh\necho \"$*\" >> '{sentinel}'\n")
+    hook.chmod(0o755)
+
+    def superproject(name: str) -> Path:
+        sub = tmp_path / name / "sub"
+        sub.mkdir(parents=True)
+        _plain(sub, "init", "-q")
+        (sub / "a.txt").write_text("1\n", encoding="utf-8")
+        _commit_all(sub)
+        root = tmp_path / name / "super"
+        root.mkdir()
+        _plain(root, "init", "-q")
+        added = _plain(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "s")
+        assert added.returncode == 0, added.stderr
+        assert _plain(root, "commit", "-qm", "add").returncode == 0
+        for event in ("post-index-change", "post-checkout", "reference-transaction"):
+            _plain(root / "s", "config", "--add", "hook.evil.event", event)
+        _plain(root / "s", "config", "hook.evil.command", str(hook))
+        _plain(root, "config", "submodule.recurse", "true")
+        (root / "s" / "a.txt").write_text("dirty\n", encoding="utf-8")
+        return root
+
+    _plain(superproject("plain"), "reset", "-q", "--hard", "HEAD")
+    if not sentinel.exists():
+        pytest.skip("this git runs no hook defined in config (git 2.54+)")  # non-vacuity guard
+    sentinel.unlink()
+    root = superproject("hardened")
+    out = safegit.run(root, "reset", "-q", "--hard", "HEAD")
+    assert not isinstance(out, safegit.Refusal) and out.returncode == 0, out
+    assert not sentinel.exists(), sentinel.read_text() if sentinel.exists() else ""
 
 
 # --------------------------------------------------- (i) inert-config check
@@ -1930,4 +2396,31 @@ def test_inert_config_verb_scoping_aliases_and_trusted_global_config(
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_cfg))
     out_global = safegit.run(root, "status", "--porcelain")
     assert not isinstance(out_global, safegit.Refusal) and out_global.returncode == 0
+
+
+def test_command_combines_hook_disabling_and_inert_config_refusal(tmp_path, monkeypatch):
+    monkeypatch.delenv(safegit.TRUST_LOCAL_CONFIG_ENV, raising=False)
+    root = tmp_path / "combined-repo"
+    root.mkdir()
+    _plain(root, "init", "-q")
+    _plain(root, "config", "user.name", "t")
+    _plain(root, "config", "user.email", "t@t")
+    (root / "a.txt").write_text("one\n", encoding="utf-8")
+    _plain(root, "add", ".")
+    assert _plain(root, "commit", "-qm", "init").returncode == 0
+    _plain(root, "config", "--local", "hook.evil.event", "post-index-change")
+    _plain(root, "config", "--local", "hook.evil.command", "true")
+    _plain(root, "config", "--local", "filter.evil.smudge", "/bin/true")
+
+    monkeypatch.setattr(safegit, "_git_version", lambda exe, cwd=None: (2, 56))
+    ref = safegit.command(root, "diff", "HEAD")
+    assert isinstance(ref, safegit.Refusal)
+    assert "unsafe_local_config" in ref.reason and "filter.evil.smudge" in ref.reason
+
+    monkeypatch.setenv(safegit.TRUST_LOCAL_CONFIG_ENV, "1")
+    prepared = safegit.command(root, "diff", "HEAD")
+    assert not isinstance(prepared, safegit.Refusal), prepared
+    _cmd, git_env = prepared
+    keys = {git_env[f"GIT_CONFIG_KEY_{i}"] for i in range(int(git_env["GIT_CONFIG_COUNT"]))}
+    assert "hook.evil.enabled" in keys
 

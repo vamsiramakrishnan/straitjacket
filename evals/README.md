@@ -24,8 +24,10 @@ explicit approval; `cache_ab.py plan` is non-billable and `live` is gated.
 The [release-delta runners](release_delta/) compare two ctx-harness source
 trees on the same inputs: window and pressure signals, rescue prompt-cache
 breaks, dollar figures, digests, and wall-clock time. Their
-[v1.2.2 → v1.3.0 receipt](release-delta-1.3.0-2026-12-06.md) is model-free;
-no provider billed anything.
+[v1.2.2 → v1.3.0 receipt](release-delta-1.3.0-2026-12-06.md) and the
+[receipt for the unreleased fixes](release-delta-unreleased-2026-12-06.md),
+measured against v1.2.2 and v1.3.0, are model-free; no provider billed
+anything.
 
 ## How to run an eval
 
