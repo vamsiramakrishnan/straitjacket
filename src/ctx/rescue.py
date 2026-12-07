@@ -45,6 +45,7 @@ bytes: elision moves content out of the prompt, it does not redact it.
 from __future__ import annotations
 
 import bisect
+import copy
 from collections import Counter, OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -255,6 +256,22 @@ def _canonical_json_bytes(obj: Any) -> bytes:
     return json.dumps(
         obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
+
+
+def _same_key_order(a: Any, b: Any) -> bool:
+    """Whether every dict in ``b`` lists its keys in the order of the dict at
+    the same place in ``a``. sha256 of :func:`_canonical_json_bytes` cannot
+    tell orders apart (it sorts keys), and an edit's compaction keeps the
+    order of its input's, so the memo of :func:`apply_elision` checks it."""
+    if isinstance(a, dict):
+        return (
+            isinstance(b, dict)
+            and list(a) == list(b)
+            and all(_same_key_order(v, b[k]) for k, v in a.items())
+        )
+    if isinstance(a, list):
+        return isinstance(b, list) and len(a) == len(b) and all(map(_same_key_order, a, b))
+    return True
 
 
 def _is_rescue_stub(text: Any) -> bool:
@@ -1738,6 +1755,7 @@ def apply_elision(
     tool_use_evidence_by_id: dict[str, str] | None = None,
     result_alternates_by_id: dict[str, Any] | None = None,
     tool_use_alternates_by_id: dict[str, Any] | None = None,
+    compacted: dict[tuple, tuple[dict, bool, bool]] | None = None,
 ) -> tuple[list[dict], int]:
     """Replace the selected tool_result and edit tool_use blocks with stubs,
     persisting each block's verbatim bytes first. Returns
@@ -1764,7 +1782,14 @@ def apply_elision(
 
     A block whose stub would not be smaller than the bytes it replaces is left
     verbatim (a pure function of content, so still deterministic). ``stats``,
-    when given, accumulates ``skipped_not_smaller`` and ``store_errors``."""
+    when given, accumulates ``skipped_not_smaller`` and ``store_errors``.
+
+    ``compacted``, when given, keeps each edit tool_use's compacted input
+    across calls, keyed by its id and everything the compaction reads (the
+    input's sha256, the archive handle, the note, the stub prefix), so an
+    edit frozen for the rest of a session is diffed and redacted once, not on
+    every request. Its output is the same with or without it. Entries whose
+    id is no longer in ``elide_tool_use_ids`` are dropped as it grows."""
     elided_dir = Path(state_dir) / "elided"
     is_private = _is_private_state_dir(state_dir)
     prefix = _stub_prefix(state_dir)
@@ -1773,6 +1798,11 @@ def apply_elision(
     tu_notes = tool_use_notes or {}
     tr_ids = elide_ids or set()
     tu_ids = elide_tool_use_ids or set()
+    if compacted is not None and len(compacted) >= 2 * len(tu_ids) + 64:
+        for key in [k for k in list(compacted) if k[0] not in tu_ids]:
+            compacted.pop(key, None)
+        if len(compacted) >= len(tu_ids) + 32:
+            compacted.clear()
     tr_id_notes = result_notes_by_id or {}
     tu_id_notes = tool_use_notes_by_id or {}
     tr_id_proof = result_evidence_by_id or {}
@@ -1885,25 +1915,35 @@ def apply_elision(
                             elided_dir, sha, "json", raw_bytes, store=store, stats=stats,
                             batch=batch,
                         )
-                        compacted_input, changed = _compact_edit_input(
-                            name,
-                            orig_input,
-                            sha,
-                            prefix,
-                            blob_ref=blob_ref,
-                            private=is_private,
-                            note=tu_note,
+                        memo = (
+                            (tu_id, name, sha, blob_ref, tu_note, prefix, is_private)
+                            if compacted is not None and tu_by_id and not tu_by_ordinal
+                            else None
                         )
-                        if (
-                            changed
-                            and not force_stub
-                            and len(_canonical_json_bytes(compacted_input)) >= len(raw_bytes)
-                        ):
+                        got = compacted.get(memo) if memo is not None else None
+                        if got is not None and not _same_key_order(orig_input, got[0]):
+                            got = None
+                        if got is None:
+                            compacted_input, changed = _compact_edit_input(
+                                name,
+                                orig_input,
+                                sha,
+                                prefix,
+                                blob_ref=blob_ref,
+                                private=is_private,
+                                note=tu_note,
+                            )
+                            smaller = changed and len(_canonical_json_bytes(compacted_input)) < len(raw_bytes)
+                            got = (compacted_input, changed, smaller)
+                            if memo is not None:
+                                compacted[memo] = got
+                        compacted_input, changed, smaller = got
+                        if changed and not force_stub and not smaller:
                             _bump(stats, "skipped_not_smaller")
                             new_content.append(block)
                         elif changed:
                             new_block = dict(block)
-                            new_block["input"] = compacted_input
+                            new_block["input"] = copy.deepcopy(compacted_input) if memo is not None else compacted_input
                             new_content.append(new_block)
                             n_elided += 1
                         else:
@@ -3049,6 +3089,10 @@ class RescueState:
         # request sizes each of its frozen blocks, so these are kept for as
         # long as the id is frozen, apart from the candidates' memo.
         self._stubbed: dict[tuple[str, str, str | None, int], bool] = {}
+        # Each frozen edit's compacted input, kept by apply_elision across
+        # requests (see its ``compacted``); written outside _LOCK, one key at
+        # a time, by whichever request computes it first.
+        self._compacted: dict[tuple, tuple[dict, bool, bool]] = {}
         self._prices: dict[str, tuple[Any, bool]] = {}
         self._price_table: Any = None
         # Explicit, named degradation: a comma-joined list of reasons, never a
@@ -4026,6 +4070,7 @@ class RescueState:
                     result_alternates_by_id=result_alts,
                     tool_use_alternates_by_id=tool_use_alts,
                     stats=stats,
+                    compacted=self._compacted,
                 )
             except OSError as exc:
                 # The verbatim archive could not be written, so nothing may be
