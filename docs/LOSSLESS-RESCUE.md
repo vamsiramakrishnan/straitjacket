@@ -100,9 +100,10 @@ c (eliding every candidate block from c on), in units of one cached token read:
     net = H·D − ((P[h0] − P[h] − D)·r + (P[h] − P[h0]))
 
 D is the tokens the epoch removes, each block sized as the stub or compacted
-edit it would be sent as (a block that would not shrink, such as a MultiEdit
+edit it would be sent as. A block that would not shrink, such as a MultiEdit
 whose entries are each shorter than their diff summary, is no candidate at
-all); H = min(assistant turns so far, 50) is the
+all, except a resolved failed edit: it is elided for what it says, whatever
+its size, so one that grows counts against D. H = min(assistant turns so far, 50) is the
 number of later requests credited with reading D fewer tokens; h0 is the
 cache entry the request would read without the epoch, h the one it reads with
 it (the newest entry at or before c and within reach); P[x] is the prompt's
@@ -120,8 +121,13 @@ of its recent requests, where the API holds cache entries, with the time each
 was last written or read. Each entry also carries a fingerprint of the message
 it ends with (where the breakpoint sits, and whether a prompt is a string or
 one text block, are left out), so transcripts that share a first message, such
-as two subagents given the same prompt, each count only their own entries, and
-an epoch in one forgets only its own. An entry is counted as surely alive for the cut only
+as two subagents given the same prompt, each count only their own entries. An
+epoch forgets every entry past its cut, other transcripts' too: a fork holds
+the blocks it froze at the same positions, and a fingerprint of one message
+cannot tell a fork from a stranger. A transcript with no entry for its
+previous request (never seen, its entries evicted by busy siblings, or
+forgotten that way) is taken to have that request cached, a guess that is
+never recorded as an entry. An entry is counted as surely alive for the cut only
 when it is at most its lifetime minus 60 s old, and as possibly alive without
 the epoch up to its lifetime plus 60 s, so doubt never makes an epoch look
 cheaper. The lifetime is 5 minutes, or 1 hour when the request marks `ttl: 1h`.

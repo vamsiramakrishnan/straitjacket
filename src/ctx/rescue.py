@@ -2307,7 +2307,9 @@ class _ConvTrack:
     An entry is keyed by its end (the request's message count; the API keeps
     the entry there) and a mark of the message it ends with, so transcripts
     that share a key (parallel subagents given the same prompt, a rewound
-    branch) each see only their own entries: :meth:`mine`."""
+    branch) each see only their own entries (:meth:`mine`) and never
+    overwrite each other's; an epoch forgets every entry past its cut
+    (:meth:`record`)."""
 
     #: ``(end, mark)`` -> when a request last wrote or read that entry; least
     #: recently used first.
@@ -2355,11 +2357,17 @@ class _ConvTrack:
         )
 
     def record(self, messages: list[dict], now: float, read: int | None, cut: int | None) -> None:
-        """After a request: the entry it read is fresh again, its own entries
-        past the first message an epoch changed are gone, and its own end is
-        new. Entries of other transcripts that share the key stay: what the
-        epoch froze may not be in them, and an entry wrongly kept alive only
-        makes an epoch there look dearer, never cheaper."""
+        """After a request: the entry it read is fresh again (``read`` must be
+        an entry of :meth:`mine`, never a guess), every entry past the first
+        message an epoch changed is gone, and its own end is new.
+
+        An epoch forgets the entries past its cut of every transcript under
+        the key, not only its own: a fork that shares the prefix holds the
+        frozen blocks at the same positions, so its entries past the cut are
+        stale too, and a mark of the message an entry ends with cannot tell a
+        fork from an unrelated transcript. An unrelated transcript that loses
+        its entries this way is then treated as unseen (its previous request
+        assumed cached), which only makes its epochs look dearer."""
         n = len(messages)
         marks: dict[int, str] = {}
 
@@ -2369,7 +2377,7 @@ class _ConvTrack:
             return marks[e]
 
         if cut is not None:
-            for key in [k for k in self.entries if cut < k[0] <= n and mark(k[0]) == k[1]]:
+            for key in [k for k in self.entries if k[0] > cut]:
                 del self.entries[key]
         for e in (read, n):
             if e and 0 < e <= n:
@@ -2947,21 +2955,25 @@ class RescueState:
     ]:
         """Decide this request's epoch in break-even mode. Returns the ids to
         freeze, their evidence (see _new_ids), the trigger, the first message the
-        epoch changes, and the end whose cache entry the request reads (None
-        when it reads none). ``gone``: see :meth:`_gone`."""
+        epoch changes, and the tracked entry the request reads (None when it
+        reads none, or only the guessed one of an unseen transcript).
+        ``gone``: see :meth:`_gone`.
+
+        Doubt never makes an epoch look cheaper: ``alive``, the entries the
+        request may read without the epoch, counts every entry that may still
+        live, and ``sure``, those a cut may read instead, only those that
+        surely do."""
         n = len(messages)
         mine = track.mine(messages) if ttl is not None else {}
+        # Known: this process tracks the entry the previous request (one
+        # assistant and one user message ago) left, or a later one.
+        known = any(e >= n - 2 for e in mine)
         if ttl is None:
             # The request caches no message (nothing is marked, or only system
             # or tools are): every message token is billed at the input price
             # on every request, and eliding rebuilds nothing. Treated as a
             # cold cache.
             alive = sure = []
-        elif not mine:
-            # A transcript this process has not seen (or no longer tracks):
-            # assume the previous request (one assistant and one user message
-            # ago) is cached.
-            alive = sure = [max(0, n - 2)]
         else:
             # An entry lives ttl after the start of the last request that read
             # or wrote it; within COLD_MARGIN_S of that its fate is uncertain.
@@ -2969,9 +2981,23 @@ class RescueState:
             sure = sorted(
                 e for e, used in mine.items() if now - used <= max(ttl - COLD_MARGIN_S, 0.0)
             )
-        # Cold: none of this transcript's entries was used within its ttl.
-        cold = ttl is None or (bool(mine) and now - max(mine.values()) > ttl + COLD_MARGIN_S)
-        read_now = None if cold else max(alive, default=None)
+            if not known:
+                # A transcript this process has not seen, or whose recent
+                # entries it no longer tracks (evicted, or forgotten by an
+                # epoch in a fork): assume the previous request is cached, as
+                # the request would read it, both without the epoch and for a
+                # cut at or past it. It is a guess, so it is never recorded.
+                guess = max(0, n - 2)
+                alive = sorted({*alive, guess})
+                sure = sorted({*sure, guess})
+        # Cold: none of this transcript's entries, its previous request's
+        # among them, was used within its ttl.
+        cold = ttl is None or (known and now - max(mine.values()) > ttl + COLD_MARGIN_S)
+
+        def real(e: int | None) -> int | None:
+            return e if e in mine else None
+
+        read_now = None if cold else real(max(alive, default=None))
         none: tuple = ({}, {}, {}, None, None, read_now)
         t = self.threshold_pct
         known = window_pct is not None
@@ -3024,12 +3050,13 @@ class RescueState:
 
         if cold or must:
             cut = min(i for i, _k in where.values())
-            return (*pick(where), "cold" if cold else "ceiling", cut, read_at(cut))
+            return (*pick(where), "cold" if cold else "ceiling", cut, real(read_at(cut)))
+        # Every block a cut freezes counts, a resolved failed edit that grows
+        # included, so D is what the epoch really removes.
         savings: dict[int, int] = {}
         for i, k in where.values():
-            if k > 0:
-                savings[i] = savings.get(i, 0) + k
-        if not savings:
+            savings[i] = savings.get(i, 0) + k
+        if not any(k > 0 for k in savings.values()):
             return none
         turns = sum(1 for m in messages if isinstance(m, dict) and m.get("role") == "assistant")
         horizon = min(turns, self.horizon)
@@ -3042,7 +3069,10 @@ class RescueState:
         if got is None:
             return none
         cut = got[1]
-        return (*pick([key for key, (i, _k) in where.items() if i >= cut]), "break_even", cut, read_at(cut))
+        return (
+            *pick([key for key, (i, _k) in where.items() if i >= cut]),
+            "break_even", cut, real(read_at(cut)),
+        )
 
     def maybe_rescue(
         self, body: bytes, window_pct: float | None

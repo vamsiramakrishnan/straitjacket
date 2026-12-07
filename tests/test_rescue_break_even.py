@@ -1436,8 +1436,9 @@ def _turns(tag: str, n: int) -> list[dict]:
 
 def test_transcripts_that_share_a_key_keep_their_own_cache_entries():
     """Two subagents given the same prompt share a conversation key. One's
-    request must neither overwrite the other's entry at the same end nor drop
-    the other's entries when an epoch of its own changes an early message."""
+    request must not overwrite the other's entry at the same end. An epoch
+    forgets every entry past its cut, the other's too: a fork would hold the
+    blocks it froze, and a mark cannot tell a fork from a stranger."""
     from ctx.rescue import _ConvTrack
 
     first = {"role": "user", "content": "same task"}
@@ -1447,10 +1448,11 @@ def test_transcripts_that_share_a_key_keep_their_own_cache_entries():
     track.record(a[:10], 0.0, None, None)
     track.record(b[:10], 1.0, None, None)  # the same end, another transcript
     assert track.live(a, 2.0, None) == [10] and track.live(b, 2.0, None) == [10]
-    track.record(b, 3.0, None, 2)  # an epoch in b changed message 2 on
-    assert track.live(a, 4.0, None) == [10]
-    assert track.live(b, 4.0, None) == [12]
-    assert track.mine(a) == {10: 0.0}
+    track.record(b, 3.0, None, 10)  # an epoch in b changed message 10 on
+    assert track.live(a, 4.0, None) == [10] and track.live(b, 4.0, None) == [10, 12]
+    track.record(b, 5.0, None, 2)  # an epoch in b changed message 2 on
+    assert track.live(a, 6.0, None) == []
+    assert track.live(b, 6.0, None) == [12]
 
 
 def test_a_siblings_epoch_does_not_make_a_deep_rewrite_look_free(tmp_path):
@@ -1596,3 +1598,106 @@ def test_a_breakpoint_nested_in_a_result_does_not_hide_the_warm_cache(tmp_path):
     assert track.pct_for(sent) == 42.0
     _, n = rs.maybe_rescue(_nested_body(msgs), 10.0)
     assert rs.last_epoch is None and n == 0
+
+
+# ------------------------------------------- fourth review: unseen transcripts, forks, net savings
+def test_a_transcript_whose_entries_siblings_evicted_counts_as_unseen(tmp_path, monkeypatch):
+    """Siblings given the same prompt evict this transcript's entries; a new
+    sibling then refreshes the entry at the shared prompt. That entry is
+    this transcript's too, but out of reach: its previous request must still
+    be assumed cached, so its deep dead Read waits."""
+    from ctx import rescue
+    from ctx.rescue import RescueState
+
+    monkeypatch.setattr(rescue, "_MAX_TRACKED_ENDS", 8)
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs, _ = _replay(rs, _deep_read_session(), clock=clock, gap=2.0)
+    first = msgs[0]
+    for k in range(8):
+        clock.t += 2
+        rs.maybe_rescue(_body([first] + _bash_turn(f"s{k}")), 10.0)
+    clock.t += 2
+    rs.maybe_rescue(_body([first]), 10.0)
+    track = next(iter(rs._convs.values()))
+    assert list(track.mine(msgs)) == [1]
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    clock.t += 2
+    _, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert rs.last_epoch is None and n == 0 and "r1" not in rs._elide_ids
+
+
+def test_an_epoch_forgets_the_entries_of_a_fork_past_its_cut(tmp_path):
+    """A fork shares the prefix the epoch froze blocks in, so its entries
+    past the cut are stale; reading one under a cut would price a rewrite of
+    the whole prompt as cheap."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    shared = [{"role": "user", "content": "investigate"}] + _bash_turn("big", 40000)
+    for i in range(40):
+        shared += _bash_turn(f"s{i}", 4000)
+    a = list(shared)
+    rs.maybe_rescue(_body(a), 10.0)
+    b = shared + [{"role": "assistant", "content": "forking"}, {"role": "user", "content": "check the tests"}]
+    for i in range(3):
+        b = b + _bash_turn(f"f{i}", 4000)
+        clock.t += 5
+        rs.maybe_rescue(_body(b), 10.0)
+    a = a + _bash_turn("a1", 4000)
+    clock.t += 5
+    rs.maybe_rescue(_body(a), 90.0)  # past the ceiling: the plan opens from message 2
+    assert rs.last_epoch == "ceiling" and "big" in rs._elide_ids
+    b = b + _read_turn("rb", "src/b.py", 20000)
+    clock.t += 5
+    out, _ = rs.maybe_rescue(_body(b), 10.0)
+    assert "big" in _stubbed(out)
+    track = next(iter(rs._convs.values()))
+    assert list(track.mine(b)) == [len(b)]
+    b = b + _edit_turn("eb", "src/b.py")
+    clock.t += 5
+    _, n = rs.maybe_rescue(_body(b), 10.0)
+    assert rs.last_epoch is None and n > 0 and "rb" not in rs._elide_ids
+
+
+def test_the_guessed_entry_of_an_unseen_transcript_is_never_recorded(tmp_path):
+    """A resumed session's first request assumes its previous request is
+    cached; the next request must not read that guess as a real entry."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs = [{"role": "user", "content": "long resumed task"}]
+    for i in range(40):
+        msgs += _bash_turn(f"b{i}", 8000)
+    msgs += _read_turn("r1", "src/app.py", 20000)
+    rs.maybe_rescue(_body(msgs), 10.0)
+    track = next(iter(rs._convs.values()))
+    assert list(track.mine(msgs)) == [len(msgs)]
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    clock.t += 10
+    _, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert rs.last_epoch is None and n == 0
+
+
+def test_a_resolved_failed_edit_that_grows_counts_against_the_epoch(tmp_path):
+    """Resolved failed edits are elided whatever their size, so each that
+    grows is a loss the epoch must pay for: six of them outweigh the dead
+    Read, and the epoch would make every later request bigger."""
+    from ctx.rescue import RescueState
+
+    steps = [[{"role": "user", "content": "fix app.py"}]]
+    steps += [_bash_turn(f"b{i}", 3000) for i in range(30)]
+    steps += [_read_turn("r1", "src/app.py", 2000)]
+    for i in range(6):
+        old = f"def handler_{i}(request):\n    return compute(request, flag={i})\n"
+        steps += [[_tu(f"f{i}", "Edit", {"file_path": "src/app.py", "old_string": old,
+                                         "new_string": old.replace("flag", "mode")}),
+                   _tr(f"f{i}", "<tool_use_error>String to replace not found in file.</tool_use_error>",
+                       is_error=True)]]
+    steps += [_edit_turn("e1", "src/app.py")]
+    rs = RescueState(tmp_path / ".ctx-session-reads" / "proxy", 70.0, break_even=True, clock=_Clock())
+    msgs, out = _replay(rs, steps, clock=rs._clock)
+    assert rs.last_epoch is None and not rs._elide_ids and not rs._elide_tool_use_ids
+    assert json.loads(out) == json.loads(_body(msgs))
