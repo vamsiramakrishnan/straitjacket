@@ -59,10 +59,14 @@ jobs:
         run: python scripts/check_distribution.py dist/*.whl dist/*.tar.gz
 
   test-pr-testmon:
-    name: full (py3.12, testmon)
+    name: full (py3.12, testmon, ${{ matrix.shard }}/2)
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -88,11 +92,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .testmondata
-          key: testmon-full-py3.12-${{ github.sha }}
+          key: testmon-full-py3.12-s${{ matrix.shard }}-${{ github.sha }}
           restore-keys: |
-            testmon-full-py3.12-
+            testmon-full-py3.12-s${{ matrix.shard }}-
 
-      - name: Run affected acceptance tests (or full suite if global config/cold cache)
+      - name: Run affected acceptance tests (shard ${{ matrix.shard }}/2)
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
@@ -106,12 +110,25 @@ jobs:
           else
             global_changed=1
           fi
+          mapfile -t files < <(python - <<'PY'
+          from pathlib import Path
+          files = sorted(Path("tests").glob("test_*.py"), key=lambda p: (-p.stat().st_size, p.name))
+          buckets = [[], []]
+          sizes = [0, 0]
+          for f in files:
+              i = 0 if sizes[0] <= sizes[1] else 1
+              buckets[i].append(str(f))
+              sizes[i] += f.stat().st_size
+          for f in buckets[int("${{ matrix.shard }}") - 1]:
+              print(f)
+          PY
+          )
           if [ -f .testmondata ] && [ "$global_changed" -eq 0 ]; then
-            echo "Running pytest --testmon against restored .testmondata"
-            python -m pytest --testmon -q
+            echo "Running pytest --testmon against restored .testmondata (shard ${{ matrix.shard }}/2)"
+            python -m pytest --testmon "${files[@]}" -q
           else
-            echo "Running full acceptance suite (global_changed=${global_changed}, db_present=$(test -f .testmondata && echo yes || echo no))"
-            python -m pytest -n auto --dist loadfile -q
+            echo "Running acceptance suite shard ${{ matrix.shard }}/2 (global_changed=${global_changed}, db_present=$(test -f .testmondata && echo yes || echo no))"
+            python -m pytest -n auto --dist loadfile "${files[@]}" -q
           fi
 
   test:
@@ -161,10 +178,14 @@ jobs:
           python -m pytest -n auto --dist loadfile "${files[@]}" -q
 
   seed-testmon:
-    name: seed testmon db (py3.12)
+    name: seed testmon db (py3.12, ${{ matrix.shard }}/2)
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
 
@@ -188,10 +209,24 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .testmondata
-          key: testmon-full-py3.12-${{ github.sha }}
+          key: testmon-full-py3.12-s${{ matrix.shard }}-${{ github.sha }}
 
-      - name: Build .testmondata
-        run: python -m pytest --testmon -q
+      - name: Build .testmondata (shard ${{ matrix.shard }}/2)
+        run: |
+          mapfile -t files < <(python - <<'PY'
+          from pathlib import Path
+          files = sorted(Path("tests").glob("test_*.py"), key=lambda p: (-p.stat().st_size, p.name))
+          buckets = [[], []]
+          sizes = [0, 0]
+          for f in files:
+              i = 0 if sizes[0] <= sizes[1] else 1
+              buckets[i].append(str(f))
+              sizes[i] += f.stat().st_size
+          for f in buckets[int("${{ matrix.shard }}") - 1]:
+              print(f)
+          PY
+          )
+          python -m pytest --testmon "${files[@]}" -q
 
   native:
     name: native hook parity (Rust ↔ Python)
