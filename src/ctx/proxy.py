@@ -529,10 +529,11 @@ class _RelayHandler(BaseHTTPRequestHandler):
             if rescue_ran:
                 # Before record(): once window.json shows this response, the
                 # conversation's next request must already see its fullness.
-                # Neither call raises (bad values are ignored).
+                # None of these calls raises (bad values are ignored).
                 server.ctx_rescue.note_budget_pct(
                     _budget_pct(str(req_obs.get("model") or ""), usage, beta_1m)
                 )
+                server.ctx_rescue.note_cache_write(usage)
             server.ctx_observer.record(
                 path=self.path,
                 status=status,
@@ -720,7 +721,7 @@ def _make_server(
             workspace_root=workspace_root,
             # Until a conversation's first response reports usage, its
             # fullness is estimated from the body (rescue's priced estimate:
-            # messages as laid out, images and documents as billed) against
+            # messages as laid out, images and documents by _media_chars) against
             # the model's working budget, assuming no 1M beta header (the
             # smaller window, so the higher percentage).
             estimate_budget=lambda model: working_budget_tokens(_context_window(model, False)[0]),

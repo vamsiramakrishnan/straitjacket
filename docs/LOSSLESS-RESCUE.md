@@ -84,7 +84,8 @@ against GC.
 **The break-even trigger (opt-in, `--rescue-break-even`).** The threshold
 trigger does nothing until the working budget is T% full, so dead content sits
 in the prompt, re-read on every request, for most of a session: a `Read`
-superseded by a later edit of the same file, the payload of a `Write` or `Edit`
+superseded by a later edit of the same file or a later `Read` of all of it (not
+one with an offset, a limit or a PDF page range), the payload of a `Write` or `Edit`
 a later edit superseded, a failed edit and its error once a later edit of that
 file succeeded. Eliding it is not free. The API caches a prompt by prefix, and
 a stub changes the prompt from its block on, so the request that opens the
@@ -216,10 +217,16 @@ What the proxy drops or never saw can only make an epoch look dearer:
   whose track it never dropped: none of its requests came by in that time, so
   nothing of it may live. This assumes every request of the conversation goes
   through this proxy. Past 16 such spans a conversation's oldest is folded
-  into its tracked time and lifetime, and puts it in doubt.
+  into its tracked time and lifetime, and puts it in doubt. Until a folded
+  span could no longer live, while the proxy is younger than an hour plus
+  60 s, a transcript with no span of its own left is bounded as one in doubt
+  (below), since the folded span may have been its own.
 - **Are all of its tracked entries that may live still held?** An entry
-  dropped while it may live (evicted past the 32 a conversation keeps, those
-  that surely died going first) puts every transcript of the conversation in
+  dropped while it may live (evicted past the 32 a conversation keeps: those
+  that surely died go first, then the least recently used of the request's own
+  fingerprint that it did not read, then the least recently used, so a side
+  question's entries, which the main requests never refresh, are kept while
+  the main ones turn over) puts every transcript of the conversation in
   doubt until no tracked entry may live. A transcript in doubt is taken to
   have its previous request cached without the epoch. That is the newest
   request the proxy saw among three: the same request (a retry), one a
@@ -247,9 +254,18 @@ surely lives the shorter of its own and the longest of the breakpoints that
 reach it, unless what it had before lasts longer, and it may live the longest
 of them. So an hour-long breakpoint on the first message keeps only the
 entries it reaches alive for an hour, not the five-minute ones after it. A
-breakpoint on an entry the proxy never saw, or one it dropped while in
-doubt, may have read that entry rather than written it, so the entry then
-surely lives only five minutes, whatever the breakpoint asks for.
+breakpoint on an entry the proxy never saw may have read that entry rather
+than written it, so the entry then surely lives only five minutes, whatever
+the breakpoint asks for; one on an entry it dropped while it may live, only
+as long as that entry surely did (the proxy remembers 256 such entries whose
+lifetime may be shorter than an hour; past that, or once it folds a span, any
+entry at an end the key reached counts as possibly one). The response settles
+it for the request's last breakpoint: one that reports a cache write
+(`cache_creation_input_tokens`) read no entry there, which would have served
+its whole prompt, so it wrote that one, for the breakpoint's lifetime. So the
+first request of a resumed session, whose new prompt may as well have been a
+retry of one sent before the proxy started, counts as written once its
+response says so.
 
 Dead content is a candidate at any fullness; old large results only from T% on
 (with `--rescue-pct T`), never without a threshold. Two cases skip the cost

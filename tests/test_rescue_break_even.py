@@ -593,6 +593,57 @@ def test_wire_names_what_opened_an_epoch_only_when_one_did(tmp_path):
     assert record("c", dict(base, rescue_epoch="cold"))["rescue_epoch"] == "cold"
 
 
+@pytest.mark.parametrize("created", [40, 0])
+def test_proxy_tells_rescue_whether_a_request_wrote_its_last_entry(tmp_path, created):
+    """The proxy hands each response's usage to rescue: a request first seen
+    part way through a transcript, whose last entry may be one from before
+    the proxy started, counts it as written for its hour once the response
+    reports a cache write, and as possibly read (five minutes) otherwise."""
+    import http.client
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from ctx.proxy import _make_server
+
+    class _Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            usage = {"input_tokens": 3, "output_tokens": 5, "cache_creation_input_tokens": created,
+                     "cache_read_input_tokens": 900}
+            resp = json.dumps({"model": MODEL, "usage": usage}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    up = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    srv = _make_server(0, f"http://127.0.0.1:{up.server_address[1]}", tmp_path / "state", "ws",
+                       rescue_break_even=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        payload = _body(_bash_transcript()[:5], ttl="1h")
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+        conn.request("POST", "/v1/messages", body=payload,
+                     headers={"Content-Type": "application/json", "Content-Length": str(len(payload))})
+        conn.getresponse().read()
+        conn.close()
+        wire = tmp_path / "state" / "wire.jsonl"  # written after the usage reaches rescue
+        deadline = time.monotonic() + 5
+        while not (wire.is_file() and wire.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        (track,) = srv.ctx_rescue._convs.values()
+        (entry,) = track.entries.values()
+        assert (entry.lo, entry.hi) == (3600.0 if created else 300.0, 3600.0)
+    finally:
+        srv.shutdown(); srv.server_close(); up.shutdown(); up.server_close()
+
+
 def test_proxy_in_break_even_mode_elides_dead_reads_and_says_why(tmp_path):
     import http.client
     import threading
@@ -882,6 +933,44 @@ def test_an_image_counts_as_a_full_size_one_whatever_its_source(source):
     assert 1_500 <= _block_tokens({"type": "tool_result", "tool_use_id": "x", "content": [image]}) <= 1_800
     doc = {"model": MODEL, "messages": [{"role": "user", "content": [image]}]}
     assert 1_500 <= _estimate_prompt_tokens(doc, doc["messages"]) <= 1_900
+
+
+@pytest.mark.parametrize("pages", ["text", "document", "images"])
+def test_a_pdf_read_a_page_range_at_a_time_is_not_dead_content(tmp_path, pages):
+    """Claude Code must read a PDF past ten pages a range at a time, and sends
+    the pages as text, a PDF document or one image per page. Pages 21-40 do
+    not supersede pages 1-20: neither the next request nor a cold one after a
+    pause stubs them."""
+    import base64
+
+    from ctx.rescue import RescueState
+
+    def content(first: int) -> object:
+        if pages == "text":
+            return f"--- page {first} ---\n" * 4000
+        data = base64.b64encode(bytes(range(256)) * (1200 if pages == "document" else 150)).decode()
+        if pages == "document":
+            return [{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}}]
+        return [{"type": "text", "text": "PDF pages extracted: 20 page(s) from /w/spec.pdf"}] + [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": data}}
+            for _ in range(20)
+        ]
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    m: list[dict] = [{"role": "user", "content": "summarise sections 1-4 of spec.pdf"}]
+    rs.maybe_rescue(_body(m), None)
+    for tid, first, rng in (("p1", 1, "1-20"), ("p2", 21, "21-40")):
+        clock.t += 8
+        m += [_tu(tid, "Read", {"file_path": "/w/spec.pdf", "pages": rng}), {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": tid, "content": content(first)}]}]
+        out, _ = rs.maybe_rescue(_body(m), None)
+        assert rs.last_epoch is None and not _stubbed(out)
+    clock.t += 400
+    m += [{"role": "assistant", "content": "A summary."}, {"role": "user", "content": "compare section 2 with 7"}]
+    out, _ = rs.maybe_rescue(_body(m), None)
+    assert not _stubbed(out)
+    rs.close()
 
 
 def test_documents_count_by_their_text_or_at_least_a_page():
@@ -2820,26 +2909,215 @@ def test_a_dropped_entry_is_in_doubt_until_the_key_is_quiet():
 def test_a_breakpoint_on_an_entry_the_proxy_never_saw_or_dropped_surely_lives_only_five_minutes():
     """A request's hour-long breakpoint lands on an end where the key holds no
     entry. Where an entry the proxy never saw may sit there (``unseen``), or
-    one it dropped (an end it reached, while it is in doubt), the request may
-    have read that entry, written with five minutes, rather than written one:
-    which lifetime a read keeps is not documented, so it surely lives five
-    minutes, and may live the hour. Elsewhere it is surely written, for the
-    hour."""
+    one it dropped while it may live, written with five minutes (``gone``;
+    while it cannot tell which, an end it reached), the request may have read
+    that entry rather than written one: which lifetime a read keeps is not
+    documented, so it surely lives five minutes, and may live the hour.
+    Elsewhere (an end where it dropped none, as on a rewound branch, or one
+    whose dropped entry was written for an hour or has died) it is surely
+    written, for the hour."""
     from ctx.rescue import _ConvTrack
 
     t = _bash_transcript()
     hour = _req_view(t[:5], _body(t[:5], ttl="1h"))
+    at5 = (5, hour.chain[5], hour.prefix)
     track = _ConvTrack()
     track.record(hour, 0.0, unseen={5})
     assert [(x.lo, x.hi) for x in track.entries.values()] == [(300.0, 3600.0)]
     track = _ConvTrack()
     track.record(hour, 0.0)
     assert [(x.lo, x.hi) for x in track.entries.values()] == [(3600.0, 3600.0)]
-    for top, lo in ((7, 300.0), (3, 3600.0)):
-        track = _ConvTrack(top=top, last=0.0, life=3600.0)
-        track.dropped = True
+    for gone, top, lo in ((None, 7, 300.0), (None, 3, 3600.0), ({}, 7, 3600.0),
+                          ({at5: (300.0, 400.0)}, 7, 300.0), ({at5: (300.0, 5.0)}, 7, 3600.0)):
+        track = _ConvTrack(top=top, last=0.0, life=3600.0, dropped=True, gone=gone)
         track.record(hour, 10.0)
         assert track.dropped and [(x.lo, x.hi) for x in track.entries.values()] == [(lo, 3600.0)]
+        assert not track.gone
+    # A span folded away (past the sixteen a key keeps) may have held an entry
+    # at any end it reached: no longer told apart, as for too many drops.
+    from ctx.rescue import _MAX_HIDDEN_SPANS, _Hidden
+
+    track = _ConvTrack()
+    for _ in range(_MAX_HIDDEN_SPANS + 1):
+        track._add_span(_Hidden(5, list(hour.chain[:6]), 0.0, True))
+    track.hidden.clear()
+    track.record(hour, 10.0)
+    assert track.gone is None and [(x.lo, x.hi) for x in track.entries.values()] == [(300.0, 3600.0)]
+    # What an eviction remembers: an entry that may live and may be
+    # five-minute; not one written for an hour, nor one that has died.
+    track = _ConvTrack()
+    track.record(_req_view(t[:5]), 0.0)
+    track.record(_req_view(t[:3], _body(t[:3], ttl="1h")), 0.0)
+    for key in list(track.entries):
+        track._drop(key, track.entries.pop(key), 100.0)
+    assert track.dropped and list(track.gone) == [at5]
+    track = _ConvTrack()
+    track.record(_req_view(t[:5]), 0.0)
+    track._drop(*track.entries.popitem(), 400.0)
+    assert not track.dropped and track.gone == {}
+
+
+def test_a_rewound_branch_of_a_key_in_doubt_counts_on_its_own_new_entries(tmp_path):
+    """A long session with hour-long breakpoints drops entries that may live
+    (past the 32 a key keeps), so its key is in doubt while it goes on. The
+    user rewinds to an early prompt: every entry on the new branch is new,
+    written for an hour, though at an end the key reached. A dead Read there,
+    after a 420 s permission prompt, is cut where the request reads the
+    entry before it, not taken for one that may have died at five minutes."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    say = lambda a, u: [{"role": "assistant", "content": a}, {"role": "user", "content": u}]
+    m = [{"role": "user", "content": "refactor the parser " + "context " * 15_000}]
+    m += _bash_turn("b0") + say("Step one done.", "now the lexer")
+    for i in range(1, 45):
+        m += _bash_turn(f"b{i}") + (say(f"step {i} done", f"continue {i}") if i % 9 == 0 else [])
+    for k in range(3, len(m) + 1, 2):
+        clock.t += 20
+        rs.maybe_rescue(_body(m[:k], ttl="1h"), None)
+    track = next(iter(rs._convs.values()))
+    assert track.dropped and track.top > 40
+    b = m[:4] + [{"role": "user", "content": "actually, the lexer first"}]
+    for step, wait in ((None, 60), (_read_turn("r1", "/w/lexer.py", 120_000), 15), (_bash_turn("c1"), 10),
+                       (_bash_turn("c2"), 10)):
+        b += step or []
+        clock.t += wait
+        rs.maybe_rescue(_body(b, ttl="1h"), None)
+        assert rs.last_epoch is None
+    b += _edit_turn("e1", "/w/lexer.py")
+    clock.t += 420
+    out, _ = rs.maybe_rescue(_body(b, ttl="1h"), None)
+    assert rs.last_epoch == "break_even" and _stubbed(out) == {"r1"}
+    rs.close()
+
+
+@pytest.mark.parametrize("young", [True, False])
+def test_a_transcripts_fresh_span_folded_away_still_bounds_the_cut(tmp_path, young):
+    """A plan step under another model writes an hour-long entry at message
+    19; the proxy restarts, and the main model's next request is the first it
+    sees, so its span stands for that entry. Seventeen transcripts sharing
+    the first message (parallel ``claude -p`` runs) each leave a span, and the
+    sixteen-span cap folds the transcript's own away: while the proxy is
+    young, the cut stays bounded as for a key in doubt, and the dead Read
+    below the plan step's entry is not stubbed. Once the proxy has run longer
+    than an entry lives, the plan step's has died (another model's requests
+    would have come through it), and the cut is taken."""
+    from ctx.rescue import _MAX_HIDDEN_SPANS, RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    first = {"role": "user", "content": "run the migration task " + "ctx " * 500}
+    say = lambda a, u: [{"role": "assistant", "content": a}, {"role": "user", "content": u}]
+    m = [first] + [x for i in range(4) for x in _bash_turn(f"a{i}", 200)]
+    m += _read_turn("big", "/w/schema.sql", 400_000)
+    m += [x for i in range(4, 7) for x in _bash_turn(f"a{i}", 200)] + say("ok", "plan the rest")
+    for n in range(1, len(m) + 1, 2):
+        clock.t = 1000.0 + 10 * n
+        rs.maybe_rescue(_body(m[:n], ttl="1h", model=_OPUS if n == 19 else MODEL), None)
+    m += say("Plan: x.", "go")
+    clock.t = 1200.0
+    rs.maybe_rescue(_body(m, ttl="1h"), None)
+    rs.close()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    m += _bash_turn("a7", 200)
+    clock.t = 1400.0
+    rs.maybe_rescue(_body(m, ttl="1h"), None)
+    rs.note_cache_write({"cache_creation_input_tokens": 200})
+    for i in range(_MAX_HIDDEN_SPANS + 1):
+        clock.t = 1410.0 + i
+        rs.maybe_rescue(_body([first] + _bash_turn(f"s{i}", 300), ttl="1h"), None)
+    m += _edit_turn("e1", "/w/schema.sql")
+    clock.t = 1450.0 if young else 1200.0 + _SETTLED
+    out, _ = rs.maybe_rescue(_body(m, ttl="1h"), None)
+    assert (rs.last_epoch, _stubbed(out)) == ((None, set()) if young else ("break_even", {"big"}))
+    rs.close()
+
+
+@pytest.mark.parametrize("usage", ["wrote", "read", "failed"])
+def test_a_resumed_sessions_new_prompt_counts_as_written_once_its_response_says_so(tmp_path, usage):
+    """``ctx wrap claude --continue`` with hour-long caching: the proxy is
+    young, and its first request of the resumed session is the user's new
+    prompt, at an end where an entry from before it started may sit, so it
+    is recorded as possibly read: five minutes. Its response reports a cache
+    write, so the entry was written, for the hour, and the dead Read after a
+    420 s permission prompt is cut where the request reads it. A response
+    that wrote nothing (a retry reading the earlier attempt's entry), or
+    none (a failed request), leaves it at five minutes, and the cut waits."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    m = [{"role": "user", "content": "build the feature " + "context " * 12_000}]
+    for i in range(20):
+        m += _bash_turn(f"p{i}", 2000)
+    m += [{"role": "assistant", "content": "Done for today."}, {"role": "user", "content": "now the lexer"}]
+    clock.t += 5
+    rs.maybe_rescue(_body(m, ttl="1h"), None)
+    rs.note_cache_write({"wrote": {"cache_creation_input_tokens": 40, "cache_read_input_tokens": 24_000},
+                         "read": {"cache_creation_input_tokens": 0, "cache_read_input_tokens": 24_040},
+                         "failed": {}}[usage])
+    m += _read_turn("r1", "/w/lexer.py", 120_000)
+    clock.t += 20
+    rs.maybe_rescue(_body(m, ttl="1h"), None)
+    rs.note_cache_write({"cache_creation_input_tokens": 30_000})
+    m += _edit_turn("e1", "/w/lexer.py")
+    clock.t += 420
+    out, _ = rs.maybe_rescue(_body(m, ttl="1h"), None)
+    assert (rs.last_epoch, _stubbed(out)) == (("break_even", {"r1"}) if usage == "wrote" else (None, set()))
+    rs.close()
+
+
+def test_a_response_that_lands_after_a_retry_changes_nothing(tmp_path):
+    """A request first seen part way through a transcript, under an hour-long
+    breakpoint, and its retry under a five-minute one before the first
+    response lands: the retry read the first's entry, which then surely lives
+    only five minutes. The first's response, reporting the write, comes on
+    its own thread last; it no longer speaks for the entry as recorded."""
+    import threading
+
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    m = _bash_transcript()[:5]
+    sent, retried = threading.Event(), threading.Event()
+
+    def first() -> None:
+        rs.maybe_rescue(_body(m, ttl="1h"), None)
+        sent.set()
+        retried.wait(10)
+        rs.note_cache_write({"cache_creation_input_tokens": 50})
+
+    th = threading.Thread(target=first)
+    th.start()
+    assert sent.wait(10)
+    clock.t += 2
+    rs.maybe_rescue(_body(m), None)
+    retried.set()
+    th.join(10)
+    (entry,) = next(iter(rs._convs.values())).entries.values()
+    assert (entry.surely, entry.lo) == (clock.t, 300.0)
+    rs.close()
+
+
+def test_note_cache_write_ignores_junk_and_requests_it_did_not_see(tmp_path):
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    rs.note_cache_write({"cache_creation_input_tokens": 5})  # no request on this thread yet
+    m = _bash_transcript()[:5]  # first seen part way through: its own end may hold an unseen entry
+    for junk in (None, [], {"cache_creation_input_tokens": True}, {"cache_creation_input_tokens": "9"},
+                 {"cache_creation_input_tokens": -3}, {"cache_creation_input_tokens": 5}):
+        clock.t += 1
+        rs.maybe_rescue(_body(m, ttl="1h"), None)
+        rs.note_cache_write(junk)
+        rs.note_cache_write({"cache_creation_input_tokens": 5})  # one note per request
+        (entry,) = next(iter(rs._convs.values())).entries.values()
+        assert entry.lo == (3600.0 if junk == {"cache_creation_input_tokens": 5} else 300.0)
+    rs.close()
 
 
 def test_a_retry_after_a_restart_does_not_count_on_the_entry_it_may_have_read(tmp_path):
@@ -4639,6 +4917,48 @@ def test_a_one_turn_fingerprint_change_takes_no_cut_before_the_usual_ones_entrie
         clock.t += 400  # the usual fingerprint's entries have died
         out, _ = rs.maybe_rescue(_thinking(m, change), None)
         assert rs.last_epoch is not None and _stubbed(out) == {"r1"}
+
+
+def test_a_side_questions_entries_outlast_the_main_sessions_own_in_the_tracker(tmp_path):
+    """Claude Code marks the last two messages, an hour long, with thinking
+    on; a side question (``/btw``) sends the transcript and one more message
+    with ``tool_choice`` none, another fingerprint. The main requests never
+    refresh its entries, so once the tracker holds more than it keeps they
+    were the least recently used and went first, though they live: then
+    nothing bounded the cut, and the dead Read's stub killed the entry the
+    next side question reads. Each request's own fingerprint's entries go
+    first."""
+    from ctx.rescue import _MAX_TRACKED_ENDS, RescueState
+
+    hour = {"type": "ephemeral", "ttl": "1h"}
+
+    def main(m: list[dict]) -> bytes:
+        marks = (-2, -1) if len(m) > 1 else (-1,)
+        return json.dumps(json.loads(_marked(m, *marks, ttl=hour)) | {"tools": _TOOLS}).encode()
+
+    def side(m: list[dict], q: str) -> bytes:
+        doc = json.loads(main(m + [{"role": "user", "content": q}]))
+        return json.dumps(doc | {"tool_choice": {"type": "none"}}).encode()
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    m: list[dict] = [{"role": "user", "content": "implement the LRU cache"}]
+    steps = [_bash_turn(f"x{j}", 1500) for j in range(8)] + [_read_turn("r1", "/w/cache.py", 40_000)]
+    steps += [None, _edit_turn("e1", "/w/cache.py")] + [_bash_turn(f"t{j}", 1500) for j in range(6)] + [None]
+    steps += [_bash_turn(f"z{j}", 1500) for j in range(4)]
+    clock.t += 5
+    rs.maybe_rescue(main(m), None)
+    for step in steps:
+        clock.t += 5
+        out, _ = rs.maybe_rescue(side(m, "btw, is it O(1)?") if step is None else main(m := m + step), None)
+        assert rs.last_epoch is None and not _stubbed(out)
+    track = next(iter(rs._convs.values()))
+    assert len(track.entries) == _MAX_TRACKED_ENDS and track.dropped
+    prefixes = [pre for _e, _c, pre in track.entries]
+    # The first side question's entry on the transcript outlived the main
+    # requests (its other, off the transcript, went at the second's record).
+    assert sorted(e for e, _c, pre in track.entries if prefixes.count(pre) < 16) == [19, 33, 34]
+    rs.close()
 
 
 def test_frozen_blocks_are_sized_once_however_many_there_are(tmp_path, monkeypatch):

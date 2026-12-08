@@ -150,6 +150,28 @@ def test_later_full_read_supersedes_earlier_read_but_partial_read_does_not(tmp_p
     assert stats["superseded_reads_elided"] == 1
 
 
+def test_a_read_of_a_pdf_page_range_is_partial(tmp_path):
+    """Claude Code reads a PDF past ten pages a range at a time: pages 21-40
+    supersede neither pages 1-20 nor an earlier Read of the whole PDF."""
+    from ctx.rescue import _classify_tool, compact_transcript_edits
+
+    assert _classify_tool("Read", {"file_path": "/w/spec.pdf", "pages": "21-40"}) == ("read", False, True)
+    msgs = [
+        {"role": "user", "content": "read spec.pdf and small.pdf"},
+        _tu("u1", "Read", {"file_path": "/w/spec.pdf", "pages": "1-20"}),
+        _tr("u1", "page text\n" * 300),
+        _tu("u2", "Read", {"file_path": "/w/spec.pdf", "pages": "21-40"}),
+        _tr("u2", "more text\n" * 300),
+        _tu("u3", "Read", {"file_path": "/w/small.pdf"}),
+        _tr("u3", "small text\n" * 300),
+        _tu("u4", "Read", {"file_path": "/w/small.pdf", "pages": "2-3"}),
+        _tr("u4", "pages two and three\n" * 100),
+    ]
+    out, stats = compact_transcript_edits(msgs, tmp_path, keep_recent=20, min_block_bytes=1024)
+    assert stats["superseded_reads_elided"] == 0
+    assert out == msgs
+
+
 def test_apply_patch_and_str_replace_editor_correlate_supersession(tmp_path):
     from ctx.rescue import compact_transcript_edits
 

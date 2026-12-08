@@ -6,9 +6,9 @@ within one tree. They were written to measure v1.2.2 against v1.3.0; the receipt
 [`release-delta-1.3.0-2026-12-06.md`](../release-delta-1.3.0-2026-12-06.md).
 The unreleased fixes were measured against both releases in
 [`release-delta-unreleased-2026-12-06.md`](../release-delta-unreleased-2026-12-06.md).
-The break-even rescue trigger was measured with `rescue_1m.py` and
-`timing_rescue_trigger.py` in
-[`release-delta-break-even-2026-12-07.md`](../release-delta-break-even-2026-12-07.md).
+The break-even rescue trigger was measured with `rescue_1m.py` in
+[`release-delta-break-even-2026-12-07.md`](../release-delta-break-even-2026-12-07.md)
+(`timing_rescue_trigger.py`'s rows are to follow).
 No model is called and nothing is billed.
 
 Each runner runs both arms itself (`timing_rescue_trigger.py` has one). Every arm runs in its own process with its

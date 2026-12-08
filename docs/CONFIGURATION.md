@@ -612,7 +612,8 @@ epoch whenever the conversation's working budget is at least T% full and there i
 an old large result or a dead block not yet elided. Fullness is per conversation:
 the prompt size the conversation's own last response reported (before its first
 response, or on a rewound branch, an estimate of the request as it will be sent:
-frozen blocks at stub size, images and documents by their size), so a subagent is never
+frozen blocks at stub size, images at about a full-size image's tokens, documents by
+their size or, sent by URL or file id, as a page), so a subagent is never
 rescued because the main session is full. Keep T at
 70 or above: in the [break-even receipt](../evals/release-delta-break-even-2026-12-07.md)'s
 360-request session, a T of 25 opened an epoch on 262 requests and a T of 50 on 142,

@@ -221,5 +221,5 @@ other runs, so their numbers are not skewed by load.
   for that read, and this session cannot show how often that happens. This is
   why `--rescue-break-even` stays opt-in.
 - **`rescue_1m` times each cell with three cells in parallel.** The load
-  average was 2.54 at the end. The dedicated timing runners ran alone. They
-  are reported under [Wall-clock time](#wall-clock-time).
+  average was 2.54 at the end. The dedicated timing runners are to run alone,
+  reported under [Wall-clock time](#wall-clock-time).
