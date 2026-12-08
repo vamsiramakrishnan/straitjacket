@@ -187,10 +187,12 @@ def test_wrap_claude_propagates_malformed_settings_refusal(
     settings.parent.mkdir(parents=True)
     settings.write_text("{not-json", encoding="utf-8")
     real_which = installer.shutil.which
+    # The patch is shutil's own: git_exe() looks git up through it too, with a
+    # path, unless an earlier test in the process cached the answer.
     monkeypatch.setattr(
         installer.shutil,
         "which",
-        lambda name: sys.executable if name == "ctx" else real_which(name),
+        lambda name, *a, **k: sys.executable if name == "ctx" else real_which(name, *a, **k),
     )
     ns = SimpleNamespace(
         host="claude", agent_args=[], print_config=False,
