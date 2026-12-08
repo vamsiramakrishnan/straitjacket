@@ -834,7 +834,8 @@ def test_an_epoch_whose_stubs_another_request_may_send_stays_frozen(tmp_path, mo
             peer.join(10)
             assert results and results[0][1] == 1
         else:
-            while not rs._holding.get(1):
+            # This request holds epoch 1 too: wait for the other one's hold.
+            while rs._holding.get(1, 0) < 2:
                 threading.Event().wait(0.001)
         apply.peer = peer
         raise OSError(28, "No space left on device")
