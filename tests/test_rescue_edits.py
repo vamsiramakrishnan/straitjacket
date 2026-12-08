@@ -150,6 +150,28 @@ def test_later_full_read_supersedes_earlier_read_but_partial_read_does_not(tmp_p
     assert stats["superseded_reads_elided"] == 1
 
 
+def test_a_read_of_a_pdf_page_range_is_partial(tmp_path):
+    """Claude Code reads a PDF past ten pages a range at a time: pages 21-40
+    supersede neither pages 1-20 nor an earlier Read of the whole PDF."""
+    from ctx.rescue import _classify_tool, compact_transcript_edits
+
+    assert _classify_tool("Read", {"file_path": "/w/spec.pdf", "pages": "21-40"}) == ("read", False, True)
+    msgs = [
+        {"role": "user", "content": "read spec.pdf and small.pdf"},
+        _tu("u1", "Read", {"file_path": "/w/spec.pdf", "pages": "1-20"}),
+        _tr("u1", "page text\n" * 300),
+        _tu("u2", "Read", {"file_path": "/w/spec.pdf", "pages": "21-40"}),
+        _tr("u2", "more text\n" * 300),
+        _tu("u3", "Read", {"file_path": "/w/small.pdf"}),
+        _tr("u3", "small text\n" * 300),
+        _tu("u4", "Read", {"file_path": "/w/small.pdf", "pages": "2-3"}),
+        _tr("u4", "pages two and three\n" * 100),
+    ]
+    out, stats = compact_transcript_edits(msgs, tmp_path, keep_recent=20, min_block_bytes=1024)
+    assert stats["superseded_reads_elided"] == 0
+    assert out == msgs
+
+
 def test_apply_patch_and_str_replace_editor_correlate_supersession(tmp_path):
     from ctx.rescue import compact_transcript_edits
 
@@ -436,10 +458,10 @@ def test_resolved_failed_edit_pair_elided_while_unresolved_preserved(tmp_path):
 
 # ----------------------- epoch latching, prefix stability & legacy rescue.json
 def test_rescue_state_prefix_stability_across_growth_and_epochs(tmp_path):
-    """THE Prompt-Cache Law: once an epoch freezes (_elide, _elide_tool_use),
+    """THE Prompt-Cache Law: once an epoch freezes (_elide_ids, _elide_tool_use_ids),
     growing the transcript (even with new edits to previously read files!)
     MUST produce a byte-identical prefix until the next epoch, and already-
-    frozen ordinals NEVER mutate even when a later epoch opens."""
+    frozen blocks NEVER mutate even when a later epoch opens."""
     from ctx.rescue import RescueState
 
     big_read_a = "# file a\n" + ("a = 1\n" * 200)
@@ -465,13 +487,13 @@ def test_rescue_state_prefix_stability_across_growth_and_epochs(tmp_path):
     assert n1 > 0
     out1 = json.loads(out1_bytes)["messages"]
 
-    # Verify rescue.json includes epochs, elide, elide_tool_use
+    # Verify rescue.json includes epochs and the frozen block ids
     saved = json.loads((tmp_path / "rescue.json").read_text(encoding="utf-8"))
     assert saved["epochs"] == 1
-    assert isinstance(saved["elide"], list) and 0 in saved["elide"]
-    assert isinstance(saved["elide_tool_use"], list) and 1 in saved["elide_tool_use"]
-    # Note: u2 (Read b.py, tr_ordinal=2) was frozen at Epoch 1 BEFORE b.py was edited!
-    assert 2 in saved["elide"]
+    assert saved["elide_ids"].get("u0") == 1  # Read a.py, superseded by the edit
+    assert saved["elide_tool_use_ids"].get("u1") == 1  # the bulky Edit payload
+    # Note: u2 (Read b.py) was frozen at Epoch 1 BEFORE b.py was edited!
+    assert saved["elide_ids"].get("u2") == 1
     assert "superseded by later edit to b.py" not in out1[6]["content"][0]["content"]
 
     # Grow transcript with a NEW edit to b.py + new Read of c.py (pressure below threshold)
@@ -503,12 +525,15 @@ def test_rescue_state_prefix_stability_across_growth_and_epochs(tmp_path):
     assert json.loads(out4_bytes) == json.loads(out3_bytes)
 
 
-def test_rescue_state_loads_legacy_rescue_json_without_elide_tool_use(tmp_path):
+def test_rescue_state_ignores_legacy_position_sets_and_says_so(tmp_path, capsys):
+    """An older ctx froze blocks by position, which is not unique to a
+    conversation: those sets are not reapplied (the client still holds every
+    original block), the reason is named, and new epochs freeze by id."""
     from ctx.rescue import RescueState
 
-    # Older rescue.json written before Slice 4 (no "elide_tool_use" key)
     (tmp_path / "rescue.json").write_text(
-        json.dumps({"epochs": 2, "elide": [0]}), encoding="utf-8"
+        json.dumps({"epochs": 2, "elide": [0], "result_notes": {"0": "superseded_read:x.py"}}),
+        encoding="utf-8",
     )
     msgs = [
         {"role": "user", "content": "hi"},
@@ -517,11 +542,19 @@ def test_rescue_state_loads_legacy_rescue_json_without_elide_tool_use(tmp_path):
         _tu("u1", "Bash", {"command": "echo ok"}),
         _tr("u1", "ok"),
     ]
+    body = json.dumps({"messages": msgs}).encode()
     rs = RescueState(tmp_path, threshold_pct=70.0, keep_recent=1, min_block_bytes=1024)
-    out_bytes, n = rs.maybe_rescue(json.dumps({"messages": msgs}).encode(), window_pct=10.0)
-    assert n == 1
+    assert rs.degraded_reason == "rescue_state_legacy_ordinals_ignored"
+    assert "rescue_state_legacy_ordinals_ignored" in capsys.readouterr().err
+    out_bytes, n = rs.maybe_rescue(body, window_pct=10.0)
+    assert n == 0 and out_bytes == body  # position 0 is not stubbed any more
+    out_bytes, n = rs.maybe_rescue(body, window_pct=80.0)
+    assert n == 1 and set(rs._elide_ids) == {"u0"} and rs._epochs == 3
     out = json.loads(out_bytes)["messages"]
     assert "ctx rescue: tool_result elided" in out[2]["content"][0]["content"]
+    assert "superseded" not in out[2]["content"][0]["content"]  # the legacy note is not reused
+    saved = json.loads((tmp_path / "rescue.json").read_text(encoding="utf-8"))
+    assert "elide" not in saved and "result_notes" not in saved
 
 
 def test_private_state_dir_never_leaks_host_path_in_tool_use_or_superseded_stubs(tmp_path, monkeypatch):
@@ -786,6 +819,240 @@ def test_apply_elision_direct_prefix_stability_with_elide_tool_use(tmp_path):
     out2, n2 = apply_elision(t2, {0}, tmp_path, elide_tool_use={1}, result_notes=notes)
     assert n1 == n2 == 2
     assert json.dumps(out2[: len(out1)]) == json.dumps(out1)
+
+
+def _frozen_edits_session() -> tuple[list[dict], set[str], dict[str, str]]:
+    """Frozen edits of each compaction shape, one with a note, one that
+    compacts to nothing smaller, one sent with a stub in it already."""
+    big_old = _code_block("memo", 30)
+    big_new = big_old.replace("return x + 4", "return x * 4")
+    msgs = [
+        {"role": "user", "content": "task"},
+        _tu("e1", "Edit", {"file_path": "src/a.py", "old_string": big_old, "new_string": big_new}),
+        _tr("e1", "ok"),
+        _tu("w1", "Write", {"file_path": "src/b.py", "content": _code_block("w", 40)}),
+        _tr("w1", "ok"),
+        _tu("m1", "MultiEdit", {"file_path": "src/c.py", "edits": [
+            {"old_string": _code_block("ma", 15), "new_string": _code_block("mb", 15)},
+            {"old_string": "k = 1", "new_string": "k = 2"},
+        ]}),
+        _tr("m1", "ok"),
+        _tu("f1", "Edit", {"file_path": "src/d.py", "old_string": big_old, "new_string": big_new}),
+        _tr("f1", "error: old_string not found", is_error=True),
+        _tu("s1", "Edit", {"file_path": "src/e.py", "old_string": "x = 1", "new_string": "x = 2" * 30}),
+        _tr("s1", "ok"),
+    ]
+    notes = {"w1": "superseded_write:b.py", "f1": "resolved_failed:d.py"}
+    return msgs, {"e1", "w1", "m1", "f1", "s1"}, notes
+
+
+def test_apply_elision_compacts_each_frozen_edit_once_and_sends_the_same_bytes(tmp_path, monkeypatch):
+    """The memo of each frozen edit's compaction changes no byte of the
+    output, as the transcript grows, an edit's note changes, a client sends
+    its keys in another order, or a caller changes what it was given."""
+    import ctx.rescue as R
+
+    calls: list[str] = []
+    compact = R._compact_edit_input
+
+    def counted(name, orig_input, *a, **kw):
+        calls.append(name)
+        return compact(name, orig_input, *a, **kw)
+
+    monkeypatch.setattr(R, "_compact_edit_input", counted)
+    msgs, ids, notes = _frozen_edits_session()
+    memo: dict = {}
+
+    def both(messages, notes_by_id):
+        s_memo: dict = {}
+        s_plain: dict = {}
+        got = R.apply_elision(
+            json.loads(json.dumps(messages)), set(), tmp_path, elide_tool_use_ids=ids,
+            tool_use_notes_by_id=notes_by_id, stats=s_memo, compacted=memo,
+        )
+        n_calls = len(calls)
+        want = R.apply_elision(
+            json.loads(json.dumps(messages)), set(), tmp_path, elide_tool_use_ids=ids,
+            tool_use_notes_by_id=notes_by_id, stats=s_plain,
+        )
+        del calls[n_calls:]
+        assert json.dumps(got[0]) == json.dumps(want[0])
+        assert got[1] == want[1] and s_memo == s_plain
+        return got
+
+    out, n = both(msgs, notes)
+    assert n == 4 and len(calls) == 5  # s1's stub is no smaller: sent verbatim
+    assert out[9]["content"][0] == msgs[9]["content"][0]
+    for k in range(3):
+        msgs = msgs + [_tu(f"b{k}", "Bash", {"command": "pytest -q"}), _tr(f"b{k}", "1 passed")]
+        out, _ = both(msgs, notes)
+        out[1]["content"][0]["input"]["old_string"] = "a caller's own change"
+    assert len(calls) == 5  # diffed and redacted once, for every request since
+    assert len(memo) == 5
+
+    both(msgs, {**notes, "e1": "superseded_edit:a.py"})
+    assert calls == ["Edit", "Write", "MultiEdit", "Edit", "Edit", "Edit"]
+
+    edit = msgs[1]["content"][0]["input"]
+    msgs[1]["content"][0]["input"] = dict(reversed(list(edit.items())))
+    out, _ = both(msgs, notes)
+    assert list(out[1]["content"][0]["input"]) == ["new_string", "old_string", "file_path"]
+    assert len(calls) == 7
+    out, _ = both(msgs, notes)
+    assert len(calls) == 7
+    msgs[1]["content"][0]["input"]["new_string"] += "\n# resent with more"
+    both(msgs, notes)
+    assert len(calls) == 8
+    entry = msgs[5]["content"][0]["input"]["edits"][0]
+    msgs[5]["content"][0]["input"]["edits"][0] = dict(reversed(list(entry.items())))
+    out, _ = both(msgs, notes)
+    assert list(out[5]["content"][0]["input"]["edits"][0]) == ["new_string", "old_string"]
+    assert calls[8:] == ["MultiEdit"]
+
+
+def test_apply_elisions_memo_follows_each_edits_archive_handle(tmp_path):
+    """A frozen edit archived in the store is sent with its ``blob:``
+    handle, one archived only as a file with its path: the memo, kept
+    across both, gives each request what it would compute itself."""
+    from ctx.rescue import apply_elision
+    from ctx.store import Store
+
+    msgs, ids, notes = _frozen_edits_session()
+    memo: dict = {}
+    store = Store("ws_rescue_memo_test", state_root=tmp_path / "store")
+    try:
+        sent = []
+        for s in (None, store, None, store):
+            kw = {"elide_tool_use_ids": ids, "tool_use_notes_by_id": notes, "store": s}
+            got, n = apply_elision(json.loads(json.dumps(msgs)), set(), tmp_path / "state", compacted=memo, **kw)
+            want, m = apply_elision(json.loads(json.dumps(msgs)), set(), tmp_path / "state", **kw)
+            assert json.dumps(got) == json.dumps(want) and n == m
+            sent.append(json.dumps(got[1]))
+        assert sent[0] == sent[2] != sent[1] == sent[3]
+        assert "blob:" in sent[1] and "blob:" not in sent[0]
+    finally:
+        store.close()
+
+
+def _nested(depth: int) -> list:
+    value: list = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_a_deeply_nested_edit_input_keeps_every_stub_sent(tmp_path):
+    """An edit whose input nests 600 deep (deeper than Python code may
+    recurse, not deeper than the request's JSON parse goes) is compacted as
+    any other, with or without the memo, and freezing it takes back no stub
+    already sent."""
+    import ctx.rescue as R
+
+    big = "".join(f"    x{j} = compute({j})\n" for j in range(60))
+    base = [
+        {"role": "user", "content": "work"},
+        _tu("u0", "Read", {"file_path": "src/a.py"}),
+        _tr("u0", "# a\n" + "a = 1\n" * 300),
+        _tu("u1", "Bash", {"command": "pytest"}),
+        _tr("u1", "x" * 1500),
+        _tu("u2", "Bash", {"command": "ls"}),
+        _tr("u2", "ok"),
+    ]
+    later = [
+        _tu("e1", "Edit", {"file_path": "src/b.py", "old_string": big,
+                           "new_string": big.replace("(1", "(9"), "meta": _nested(600)}),
+        _tr("e1", "ok"),
+        _tu("u3", "Bash", {"command": "pytest -x"}),
+        _tr("u3", "y" * 1500),
+        _tu("u4", "Bash", {"command": "ls"}),
+        _tr("u4", "ok"),
+    ]
+    rs = R.RescueState(tmp_path / "state", threshold_pct=70.0, keep_recent=1, min_block_bytes=1024)
+    try:
+        sent = []
+        for msgs, pct in [(base, 75.0), (base + later[:2], 30.0), (base + later, 75.0), (base + later, 30.0)]:
+            out, n = rs.maybe_rescue(json.dumps({"messages": msgs}).encode(), window_pct=pct)
+            sent.append((n, json.loads(out)["messages"]))
+        assert all(R._is_rescue_stub(m[2]["content"][0]["content"]) for _n, m in sent)
+        assert "e1" in rs._elide_tool_use_ids and rs._compacted
+        n3, m3 = sent[2]
+        assert n3 > sent[0][0] and sent[3][0] == n3
+        assert m3[7]["content"][0]["input"]["old_string"] != big
+        assert m3[7]["content"][0]["input"]["meta"] == _nested(600)
+        assert json.dumps(sent[3][1][:8]) == json.dumps(m3[:8])
+    finally:
+        rs.close()
+    msgs = base + later
+    ids = {"e1"}
+    memo: dict = {}
+    want = R.apply_elision(msgs, set(), tmp_path / "plain", elide_tool_use_ids=ids)
+    for _ in range(2):
+        got = R.apply_elision(msgs, set(), tmp_path / "plain", elide_tool_use_ids=ids, compacted=memo)
+        assert json.dumps(got[0]) == json.dumps(want[0]) and got[1] == want[1] == 1
+
+
+def test_apply_elisions_compaction_memo_keeps_only_frozen_ids(tmp_path):
+    """The memo is held to about twice the frozen edits: an id no longer
+    frozen (its conversation done, the proxy's state reset) is dropped."""
+    from ctx.rescue import apply_elision
+
+    big_old = _code_block("bound", 20)
+    msgs = [{"role": "user", "content": "task"}]
+    for i in range(120):
+        new = big_old.replace("return x + 3", f"return x * {i}")
+        msgs += [
+            _tu(f"e{i}", "Edit", {"file_path": f"src/f{i}.py", "old_string": big_old, "new_string": new}),
+            _tr(f"e{i}", "ok"),
+        ]
+    memo: dict = {}
+    for i in range(0, 120, 2):
+        apply_elision(msgs, set(), tmp_path, elide_tool_use_ids={f"e{i}", f"e{i + 1}"}, compacted=memo)
+        assert len(memo) <= 2 * 2 + 64
+    assert {k[0] for k in memo} >= {"e118", "e119"}
+    apply_elision(msgs, set(), tmp_path, elide_tool_use_ids={f"e{i}" for i in range(120)}, compacted=memo)
+    assert len(memo) == 120
+    apply_elision(msgs, set(), tmp_path, elide_tool_use_ids={f"e{i}" for i in range(120)}, compacted=memo)
+    assert len(memo) == 120
+    kept = {k: v for k, v in memo.items() if k[0] in {f"e{i}" for i in range(10)}}
+    apply_elision(msgs, set(), tmp_path, elide_tool_use_ids={f"e{i}" for i in range(10)}, compacted=memo)
+    assert memo.keys() == kept.keys() and all(memo[k] is v for k, v in kept.items())
+
+
+def test_rescue_state_compacts_a_frozen_edit_once_across_requests(tmp_path, monkeypatch):
+    import ctx.rescue as R
+
+    calls: list[str] = []
+    compact = R._compact_edit_input
+
+    def counted(name, orig_input, *a, **kw):
+        calls.append(name)
+        return compact(name, orig_input, *a, **kw)
+
+    monkeypatch.setattr(R, "_compact_edit_input", counted)
+    big_old = _code_block("svc", 35)
+    msgs = [
+        {"role": "user", "content": "work on a"},
+        _tu("u0", "Read", {"file_path": "src/a.py"}),
+        _tr("u0", "# file a\n" + ("a = 1\n" * 200)),
+        _tu("u1", "Edit", {"file_path": "src/a.py", "old_string": big_old,
+                           "new_string": big_old.replace("return x + 3", "return x + 333")}),
+        _tr("u1", "ok"),
+        _tu("u3", "Bash", {"command": "pytest"}),
+        _tr("u3", "x" * 1500),
+    ]
+    rs = R.RescueState(tmp_path, threshold_pct=70.0, keep_recent=1, min_block_bytes=1024)
+    try:
+        out1, n1 = rs.maybe_rescue(json.dumps({"messages": msgs}).encode(), window_pct=75.0)
+        assert n1 > 0 and "u1" in rs._elide_tool_use_ids
+        first = len(calls)
+        for k in range(3):
+            msgs = msgs + [_tu(f"b{k}", "Bash", {"command": "ls"}), _tr(f"b{k}", "ok")]
+            out, n = rs.maybe_rescue(json.dumps({"messages": msgs}).encode(), window_pct=30.0)
+            assert n == n1
+            assert json.loads(out)["messages"][:7] == json.loads(out1)["messages"][:7]
+        assert len(calls) == first
+    finally:
+        rs.close()
 
 
 # ------------------------------------------------ checkpoint.py edit_diffs

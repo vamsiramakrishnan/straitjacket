@@ -236,6 +236,11 @@ def worker_main(a) -> None:
         except Exception:
             pass
 
+    def _frozen(st):
+        # The frozen tool_result set: block ids in trees after 1.3.2, positions before.
+        ids = getattr(st, "_elide_ids", None)
+        return ids if ids is not None else st._elide
+
     def sample(cmd):
         cell, n, seed = cmd["cell"], cmd["n"], cmd["seed"]
         ws = Path(a.root) / cell_key(cell, n)
@@ -296,7 +301,11 @@ def worker_main(a) -> None:
                     # read back: v1.2.2's _save swallows errors, so only the file proves the save happened
                     try:
                         doc = json.loads(st._path.read_text(encoding="utf-8"))
-                        saved_ok = sorted(doc.get("elide", [])) == sorted(st._elide) and len(st._elide) == n
+                        # Trees up to 1.3.2 freeze positions ("elide", _elide); later
+                        # trees freeze block ids ("elide_ids", _elide_ids).
+                        frozen = _frozen(st)
+                        saved = doc.get("elide_ids", doc.get("elide", []))
+                        saved_ok = sorted(saved) == sorted(frozen) and len(frozen) == n
                         # both trees replace rescue.json via a new file, so a real save changes the inode
                         saved_ok = saved_ok and st._path.stat().st_ino != ino0
                     except (OSError, ValueError):
@@ -311,7 +320,7 @@ def worker_main(a) -> None:
                     gc.collect()
                     ns, st2 = tm(lambda: R.RescueState(sd, thr))
                     st = st2   # released in the finally below
-                    out.update(ns=ns, ok=len(st2._elide) == n)
+                    out.update(ns=ns, ok=len(_frozen(st2)) == n)
                 else:
                     raise RuntimeError("unknown cell " + cell)
         finally:

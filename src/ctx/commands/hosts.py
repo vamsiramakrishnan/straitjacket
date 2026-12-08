@@ -49,6 +49,14 @@ def _recover_stale_sessions() -> None:
                 print(line, file=sys.stderr)
 
 
+def _is_number(token: str) -> bool:
+    try:
+        float(token)
+    except ValueError:
+        return False
+    return True
+
+
 def cmd_wrap(ns) -> int:
     """`ctx wrap <host>` — hook the harness into a coding agent. Resolves its
     own workspace, because `--print-config` must work outside one."""
@@ -128,17 +136,47 @@ def cmd_wrap(ns) -> int:
             tail -= width
             continue
         i += 1
+    # The rescue flags, in one pass up to the `--`: `--rescue-break-even`,
+    # and `--rescue-pct V` or `--rescue-pct=V`. Every occurrence goes (for a
+    # repeated percentage the last wins, as with `ctx proxy`): passed
+    # through, claude would refuse an option it does not know. The value must
+    # sit before `--` and must not be another flag (a token starting with "-"
+    # counts as one unless it is a number, so neither claude's `-p` nor
+    # `--rescue-break-even` is taken for the percentage); a missing value, or
+    # one that is not a number, degrades to 0, with a warning.
+    rescue_break_even = False
     rescue_pct = 0.0
-    if "--rescue-pct" in agent_args:
-        tail = agent_args.index("--") if "--" in agent_args else len(agent_args)
-        i = agent_args.index("--rescue-pct")
-        if i < tail and i + 1 < len(agent_args):
-            try:
-                rescue_pct = float(agent_args[i + 1])
-            except ValueError:
-                rescue_pct = 0.0
-            del agent_args[i : i + 2]
+    i = 0
+    tail = agent_args.index("--") if "--" in agent_args else len(agent_args)
+    while i < tail:
+        a = agent_args[i]
+        if a == "--rescue-break-even":
+            del agent_args[i]
+            tail -= 1
+            rescue_break_even = True
             use_proxy = True  # rescue implies the proxy
+            continue
+        if a == "--rescue-pct" or a.startswith("--rescue-pct="):
+            if a == "--rescue-pct":
+                nxt = agent_args[i + 1] if i + 1 < tail else None
+                has_value = nxt is not None and not (nxt.startswith("-") and not _is_number(nxt))
+                value, width = (nxt, 2) if has_value else (None, 1)
+            else:
+                value, width = a.split("=", 1)[1], 1
+            rescue_pct = 0.0
+            if value is None or not value.strip():
+                print("ctx wrap: --rescue-pct has no value; using 0 (no threshold trigger)",
+                      file=sys.stderr)
+            elif not _is_number(value):
+                print(f"ctx wrap: --rescue-pct {value!r} is not a number; using 0 "
+                      "(no threshold trigger)", file=sys.stderr)
+            else:
+                rescue_pct = float(value)
+            del agent_args[i : i + width]
+            tail -= width
+            use_proxy = True  # rescue implies the proxy
+            continue
+        i += 1
     if ns.print_config:
         host = "claude" if ns.host in ("setup", "all") else ns.host
         from ctx.mcp_hosts import HOSTS, render_config
@@ -233,6 +271,7 @@ def cmd_wrap(ns) -> int:
         if agent_args:
             return wrapper(
                 ws.root, agent_args, use_proxy=use_proxy, rescue_pct=rescue_pct,
+                rescue_break_even=rescue_break_even,
                 orchestrate=use_orchestrate, surface=surface_mode,
             )
         return guided_setup(ws, hosts=["claude"])
@@ -467,6 +506,8 @@ def cmd_proxy(ns) -> int:
         _Path(ns.state_dir),
         ns.workspace_id,
         rescue_pct=ns.rescue_pct,
+        rescue_break_even=getattr(ns, "rescue_break_even", False),
+        workspace_root=_Path(ns.workspace_root) if getattr(ns, "workspace_root", None) else None,
     )
     return 0
 

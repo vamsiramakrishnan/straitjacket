@@ -763,6 +763,7 @@ class _FakeRelayResp:
     status = 200
     reason = "OK"
     will_close = False
+    length = 0  # an empty body, framed by its Content-Length
 
     def getheaders(self):
         return []

@@ -260,17 +260,86 @@ def test_wrap_rescue_pct_is_consumed_and_implies_the_proxy(
     assert kwargs["use_proxy"] is True  # rescue implies the proxy
 
 
+@pytest.mark.parametrize("flag", [["--rescue-pct", "lots"], ["--rescue-pct", "70%"],
+                                  ["--rescue-pct=lots"]])
 def test_wrap_rescue_pct_that_is_not_a_number_degrades_to_zero(
-        wrap_ns, fake_hosts, workspace_dir, state_home, monkeypatch):
+        wrap_ns, fake_hosts, workspace_dir, state_home, monkeypatch, capsys, flag):
     from ctx.commands.hosts import cmd_wrap
 
     monkeypatch.chdir(workspace_dir)
-    ns = wrap_ns("claude", ["--rescue-pct", "lots", "--", "-p", "hi"],
-                 workspace=str(workspace_dir))
+    ns = wrap_ns("claude", [*flag, "--", "-p", "hi"], workspace=str(workspace_dir))
     assert cmd_wrap(ns) == 0
-    _, _, kwargs = fake_hosts.calls[-1]
+    _, args, kwargs = fake_hosts.calls[-1]
+    assert args[1] == ["-p", "hi"]
     assert kwargs["rescue_pct"] == 0.0
     assert kwargs["use_proxy"] is True
+    # and says so, rather than running the proxy as a silent observer
+    assert "is not a number; using 0" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("agent_args,claude_args,pct,break_even,proxy", [
+    # consumed before `--`, implies the proxy
+    (["--rescue-break-even", "--", "-p", "hi"], ["-p", "hi"], 0.0, True, True),
+    (["--rescue-pct", "70", "--rescue-break-even", "--", "-p"], ["-p"], 70.0, True, True),
+    (["--rescue-break-even", "--rescue-pct", "70", "--", "-p"], ["-p"], 70.0, True, True),
+    # a valueless --rescue-pct must not swallow the next flag, nor the separator
+    (["--rescue-pct", "--rescue-break-even", "--", "-p"], ["-p"], 0.0, True, True),
+    (["--rescue-pct", "--", "-p"], ["-p"], 0.0, False, True),
+    # nor claude's short flags, while a negative number is still a value
+    (["--rescue-pct", "-p", "fix it"], ["-p", "fix it"], 0.0, False, True),
+    (["--rescue-break-even", "--rescue-pct", "-c"], ["-c"], 0.0, True, True),
+    (["--rescue-pct", "-5", "--", "-p"], ["-p"], -5.0, False, True),
+    # the `=` form, as `ctx proxy` takes it
+    (["--rescue-pct=70", "--", "-p", "hi"], ["-p", "hi"], 70.0, False, True),
+    (["--rescue-pct=", "--rescue-break-even", "--", "-p"], ["-p"], 0.0, True, True),
+    # a repeated flag is consumed too, and the last percentage wins
+    (["--rescue-break-even", "--rescue-break-even", "--", "-p"], ["-p"], 0.0, True, True),
+    (["--rescue-pct", "70", "--rescue-pct", "80", "--", "-p"], ["-p"], 80.0, False, True),
+    (["--rescue-pct=70", "--rescue-break-even", "--rescue-pct", "85", "--rescue-break-even",
+      "--", "-p"], ["-p"], 85.0, True, True),
+    # after `--` both belong to claude, untouched
+    (["--", "-p", "--rescue-break-even"], ["-p", "--rescue-break-even"], 0.0, False, False),
+    (["--", "--rescue-pct", "70"], ["--rescue-pct", "70"], 0.0, False, False),
+    (["--rescue-break-even", "--", "--rescue-pct=70", "--rescue-break-even"],
+     ["--rescue-pct=70", "--rescue-break-even"], 0.0, True, True),
+])
+def test_wrap_scans_the_rescue_flags_before_the_separator_only(
+        wrap_ns, fake_hosts, workspace_dir, state_home, monkeypatch,
+        agent_args, claude_args, pct, break_even, proxy):
+    from ctx.commands.hosts import cmd_wrap
+
+    monkeypatch.chdir(workspace_dir)
+    ns = wrap_ns("claude", agent_args, workspace=str(workspace_dir))
+    assert cmd_wrap(ns) == 0
+    name, args, kwargs = fake_hosts.calls[-1]
+    assert name == "wrap_claude"
+    assert args[1] == claude_args
+    assert kwargs["rescue_pct"] == pct
+    assert kwargs["rescue_break_even"] is break_even
+    assert kwargs["use_proxy"] is proxy
+
+
+def test_wrap_claude_hands_the_rescue_flags_to_the_proxy(tmp_path, monkeypatch):
+    """wrap_claude, with the proxy on, starts it with both rescue settings."""
+    import ctx.wrap as wrap_mod
+
+    seen = []
+
+    def fake_start(root, exe, pct=0.0, break_even=False):
+        seen.append((pct, break_even))
+        raise RuntimeError("stop here: the proxy start is all this test checks")
+
+    monkeypatch.setattr(wrap_mod, "_start_proxy", fake_start)
+    monkeypatch.setattr(wrap_mod.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(wrap_mod, "prepare_claude", lambda root, exe: {})
+    monkeypatch.setattr(wrap_mod, "_install_explorer_agent", lambda root: None)
+    monkeypatch.setattr(wrap_mod, "_remove_explorer_agent", lambda f: None)
+    try:
+        wrap_mod.wrap_claude(tmp_path, ["-p", "hi"], use_proxy=True, rescue_pct=70.0,
+                             rescue_break_even=True)
+    except RuntimeError:
+        pass
+    assert seen == [(70.0, True)]
 
 
 @pytest.mark.parametrize("host,expected,kw", [

@@ -1,6 +1,6 @@
 """Crash safety and single-writer guarantees for lossless rescue state.
 
-Gate: a kill -9 at any point of a save never loses a frozen ordinal (stubs
+Gate: a kill -9 at any point of a save never loses a frozen block id (stubs
 already sent to the model depend on them), a damaged rescue.json is moved
 aside and reported (never a silent reset), and a second live proxy on the same
 state dir is observe-only. Offline: stdlib + pytest, no model, no binaries."""
@@ -99,22 +99,22 @@ def _transcript(n, big=3000):
 
 @pytest.mark.skipif(os.name != "posix", reason="os._exit kill injection is exercised on POSIX")
 @pytest.mark.parametrize("what,nth,when", _KILL_POINTS)
-def test_kill_at_every_save_point_never_loses_a_frozen_ordinal(tmp_path, what, nth, when):
+def test_kill_at_every_save_point_never_loses_a_frozen_block(tmp_path, what, nth, when):
     from ctx.rescue import RescueState
 
     proc = _run_child(tmp_path, what, nth, when)
     assert proc.returncode == 137, (proc.returncode, proc.stdout, proc.stderr)  # the point was reached
 
-    epoch1 = {0, 1, 2}  # 5 results, keep_recent=2
+    epoch1 = {"t0", "t1", "t2"}  # 5 results, keep_recent=2
     # The notes epoch 1 froze, captured from an uninterrupted in-process run.
     ref_dir = tmp_path / "ref"
     ref = RescueState(ref_dir, threshold_pct=70, keep_recent=2, min_block_bytes=1024)
     ref.maybe_rescue(_transcript(5), 80.0)
     epoch1_notes = dict(ref._result_notes)
-    assert epoch1_notes.get(0, "").startswith("superseded_read:")  # fixture really yields a note
+    assert epoch1_notes.get("t0", "").startswith("superseded_read:")  # fixture really yields a note
 
     reloaded = RescueState(tmp_path, threshold_pct=70, keep_recent=2, min_block_bytes=1024)
-    assert reloaded._elide >= epoch1
+    assert set(reloaded._elide_ids) >= epoch1
     assert {o: reloaded._result_notes.get(o) for o in epoch1_notes} == epoch1_notes
     assert reloaded.degraded_reason in (None, "rescue_state_recovered")
     assert not reloaded.observe_only  # the dead child's lock died with it
@@ -138,16 +138,18 @@ def test_save_keeps_previous_generation_as_last_good(tmp_path):
     good = json.loads((tmp_path / "rescue.last_good.json").read_text())
     now = json.loads((tmp_path / "rescue.json").read_text())
     assert good["epochs"] == 1 and now["epochs"] == 2
-    assert good["elide"] == [0, 1, 2] and now["elide"] == [0, 1, 2, 3, 4, 5]
+    assert good["elide_ids"] == {"t0": 1, "t1": 1, "t2": 1}
+    assert now["elide_ids"] == {"t0": 1, "t1": 1, "t2": 1, "t3": 2, "t4": 2, "t5": 2}
+    assert "elide" not in now  # the position sets an older ctx wrote are gone
     assert rs.degraded_reason is None
 
 
 def test_truncated_rescue_json_falls_back_to_last_good_and_is_reported(tmp_path, capsys):
     _two_epochs(tmp_path).close()
-    (tmp_path / "rescue.json").write_text('{"epochs": 2, "elide": [0, 1', encoding="utf-8")
+    (tmp_path / "rescue.json").write_text('{"epochs": 2, "elide_ids": {"t0": 1', encoding="utf-8")
     rs = _state(tmp_path)
     assert rs.degraded_reason == "rescue_state_recovered"
-    assert rs._elide == {0, 1, 2}  # last good generation, not an empty reset
+    assert set(rs._elide_ids) == {"t0", "t1", "t2"}  # last good generation, not an empty reset
     assert (tmp_path / "rescue.json.corrupt").read_text().startswith('{"epochs": 2')
     assert "rescue_state_recovered" in capsys.readouterr().err
 
@@ -158,7 +160,7 @@ def test_both_files_corrupt_is_a_named_reset_not_a_silent_one(tmp_path, capsys):
     (tmp_path / "rescue.last_good.json").write_text("[1, 2", encoding="utf-8")
     rs = _state(tmp_path)
     assert rs.degraded_reason == "rescue_state_reset"
-    assert rs._elide == set() and rs._epochs == 0
+    assert rs._elide_ids == {} and rs._epochs == 0
     assert (tmp_path / "rescue.json.corrupt").is_file()
     assert "rescue_state_reset" in capsys.readouterr().err
 
@@ -175,7 +177,7 @@ def test_missing_current_file_with_backup_recovers(tmp_path):
     (tmp_path / "rescue.json").unlink()
     rs = _state(tmp_path)
     assert rs.degraded_reason == "rescue_state_recovered"
-    assert rs._elide == {0, 1, 2}
+    assert set(rs._elide_ids) == {"t0", "t1", "t2"}
 
 
 def test_fresh_state_dir_is_not_degraded(tmp_path):
@@ -194,7 +196,7 @@ def test_save_failure_is_named_and_memory_stays_authoritative(tmp_path, monkeypa
 
     monkeypatch.setattr(os, "replace", boom)
     out, n = rs.maybe_rescue(_transcript(5), 80.0)
-    assert n == 3 and rs._elide == {0, 1, 2}
+    assert n == 3 and set(rs._elide_ids) == {"t0", "t1", "t2"}
     assert rs.degraded_reason is not None and "rescue_state_save_failed" in rs.degraded_reason
     assert "rescue_state_save_failed" in capsys.readouterr().err
     assert not list(tmp_path.glob("*.tmp"))  # no stray temp file left behind
@@ -217,7 +219,7 @@ def test_second_writer_on_one_state_dir_is_observe_only(tmp_path):
 
     first.close()  # lock released: the next instance becomes the writer
     third = _state(tmp_path)
-    assert not third.observe_only and third._elide == {0, 1, 2}
+    assert not third.observe_only and set(third._elide_ids) == {"t0", "t1", "t2"}
 
 
 def test_observe_only_does_not_quarantine_the_writers_files(tmp_path):
