@@ -393,12 +393,17 @@ def _run_forwarding_signals(argv: list[str], *, cwd: Path, env: dict[str, str]) 
     import signal
     import threading
 
-    proc = subprocess.Popen(argv, cwd=cwd, env=env)
+    proc_holder: list[subprocess.Popen | None] = [None]
+    pending_signals: list[int] = []
     previous: dict[int, object] = {}
 
     def _forward(signum, _frame):  # pragma: no cover - exercised via a subprocess test
+        target = proc_holder[0]
+        if target is None:
+            pending_signals.append(signum)
+            return
         with contextlib.suppress(Exception):
-            proc.send_signal(signum)
+            target.send_signal(signum)
 
     if threading.current_thread() is threading.main_thread():
         for name in ("SIGTERM", "SIGHUP"):
@@ -408,6 +413,12 @@ def _run_forwarding_signals(argv: list[str], *, cwd: Path, env: dict[str, str]) 
             with contextlib.suppress(ValueError, OSError):
                 previous[sig] = signal.signal(sig, _forward)
     try:
+        proc = subprocess.Popen(argv, cwd=cwd, env=env)
+        proc_holder[0] = proc
+        while pending_signals:
+            sig = pending_signals.pop(0)
+            with contextlib.suppress(Exception):
+                proc.send_signal(sig)
         try:
             return proc.wait()
         except BaseException:

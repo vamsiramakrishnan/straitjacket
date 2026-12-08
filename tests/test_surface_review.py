@@ -146,10 +146,11 @@ def test_workspace_files_never_receive_user_scope_definitions(ws, capsys):
 # ================================================================ 3 signals
 _FAKE_SLEEPER = """#!/bin/sh
 if [ "$1" = "--help" ]; then echo "--settings"; exit 0; fi
-echo started > {ready}
 trap 'kill $SLEEPER 2>/dev/null; exit 42' TERM HUP
 sleep 30 &
 SLEEPER=$!
+echo started > {ready}.tmp
+mv {ready}.tmp {ready}
 wait
 """
 
