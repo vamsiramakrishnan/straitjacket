@@ -169,7 +169,8 @@ Such an entry may be:
   blocks, that may still live, or one such entry the proxy dropped from this
   model's conversation while it may live; past the 1,024 it remembers, the
   transcript's previous request, up to the newest end of one it forgot under
-  another fingerprint, until none could live. One written under another count
+  another fingerprint (past 256 fingerprints, under any), until none could
+  live. One written under another count
   serves no request that continues the transcript (images and citations only
   come with its messages, and go with a stub), only a branch without them,
   which nothing else prices either: so the request that brings an image,
@@ -263,14 +264,16 @@ entries it reaches alive for an hour, not the five-minute ones after it. A
 breakpoint on an entry the proxy never saw may have read that entry rather
 than written it, so the entry then surely lives only five minutes, whatever
 the breakpoint asks for; one on an entry it dropped while it may live, only
-as long as that entry surely did. The proxy remembers 1,024 entries per
-conversation dropped while they may live, each until it could no longer live:
-a request under its fingerprint with a breakpoint up to 20 messages after it
-may read it, which keeps it alive as long as its own lifetime or that
-breakpoint's. Past that, any entry up to the newest end of one it forgot
-under the request's fingerprint counts as possibly one until none could live,
-and once it folds a span, any entry at an end the conversation reached. The
-response settles
+as long as that entry surely did, though it may live as long as the dropped
+one could have, or its own lifetime from that read. The proxy remembers 1,024
+entries per conversation dropped while they may live, each until it could no
+longer live: a request under its fingerprint with a breakpoint on it or up to
+20 messages after it may read it, which keeps it alive as long as its own
+lifetime or that breakpoint's. Past that, any entry up to the newest end of
+one it forgot under the request's fingerprint counts as possibly one until
+none could live (past 256 fingerprints, the oldest count under every
+fingerprint), and once it folds a span, any entry at an end the conversation
+reached. The response settles
 it for a request whose last breakpoint is an hour long (and so are the others,
 since lifetimes may not grow towards the end): one that reports an hour-long
 cache write (`usage.cache_creation.ephemeral_1h_input_tokens`) read no entry

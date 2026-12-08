@@ -2135,12 +2135,18 @@ _MAX_FOLDED_SPANS = 4
 #: The most entries a key remembers having dropped while they may live
 #: (:attr:`_ConvTrack.gone`).
 _MAX_GONE = 1024
+#: The most prefixes under which a key remembers having forgotten such entries
+#: (:attr:`_ConvTrack.forgot`); past it the oldest fold into
+#: :data:`_ANY_PREFIX`, which stands for every prefix.
+_MAX_FORGOT_PREFIXES = 256
+_ANY_PREFIX = "*"
 #: Keys whose track was dropped, remembered so a recreated track is not taken
 #: for one the proxy never saw (see _ConvTrack.note).
 _MAX_EVICTED_KEYS = 4096
 #: Dropped tracks an entry of which may still live, remembered for the other
-#: keys of their transcript (see RescueState._kept); past it the oldest folds
-#: into one time until which every transcript is in doubt.
+#: keys of their transcript, and for their own once recreated where they held
+#: an entry under another prefix (see RescueState._kept); past it the oldest
+#: folds into one time until which every transcript is in doubt.
 _MAX_LOST_TRACKS = 4096
 _MAX_SAVINGS_MEMO = 4096
 
@@ -2834,7 +2840,9 @@ class _ConvTrack:
     #: For each prefix under which, since the key was last quiet, it forgot
     #: entries it dropped while they may live (past :data:`_MAX_GONE`), the
     #: newest end of one and the time past which none can live: until then,
-    #: one may sit at any end up to that end.
+    #: one may sit at any end up to that end. Pruned of those that cannot
+    #: live as ``gone`` is; past :data:`_MAX_FORGOT_PREFIXES` the oldest fold
+    #: into :data:`_ANY_PREFIX`, which counts under every prefix.
     forgot: dict[str, tuple[int, float]] = field(default_factory=dict)
     #: The ``fresh`` spans folded away (:meth:`_add_span`) that may live,
     #: oldest first: entries from before the proxy started, under any model,
@@ -3000,13 +3008,29 @@ class _ConvTrack:
             return
         self.dropped = True
         lo = entry.lo if entry.surely is not None else SHORTEST_CACHE_TTL_S
-        self.gone[key] = (lo, dies, entry.media, entry.hi)
+        hi = entry.hi
+        old = self.gone.pop(key, None)
+        if old is not None and now <= old[1]:
+            # Dropped before and still remembered: keep what it knew.
+            lo, dies, hi = min(lo, old[0]), max(dies, old[1]), max(hi, old[3])
+        self.gone[key] = (lo, dies, entry.media, hi)
         if len(self.gone) > _MAX_GONE:
             self.gone = {k: v for k, v in self.gone.items() if v[1] >= now}
+            self.forgot = {p: v for p, v in self.forgot.items() if v[1] >= now}
             while len(self.gone) > _MAX_GONE:
                 k = next(iter(self.gone))
-                was = self.forgot.get(k[2], (0, 0.0))
-                self.forgot[k[2]] = (max(was[0], k[0]), max(was[1], self.gone.pop(k)[1]))
+                self._forget(k[2], k[0], self.gone.pop(k)[1])
+
+    def _forget(self, prefix: str, end: int, dies: float) -> None:
+        """Remember, under ``prefix``, that an entry dropped while it may live
+        ended at ``end`` and cannot live past ``dies`` (:attr:`forgot`)."""
+        was = self.forgot.pop(prefix, (0, 0.0))
+        self.forgot[prefix] = (max(was[0], end), max(was[1], dies))
+        while len(self.forgot) > _MAX_FORGOT_PREFIXES:
+            oldest = next(p for p in self.forgot if p != _ANY_PREFIX)
+            e, d = self.forgot.pop(oldest)
+            was = self.forgot.pop(_ANY_PREFIX, (0, 0.0))
+            self.forgot[_ANY_PREFIX] = (max(was[0], e), max(was[1], d))
 
     def record(
         self,
@@ -3033,11 +3057,13 @@ class _ConvTrack:
         be one the proxy never saw (``unseen``: the ends of :meth:`hidden_reads`)
         or one it dropped while it may live (:attr:`gone`; any end the key
         reached once it folded a span, ``blind``, or up to the newest end of
-        one it forgot under the request's prefix, ``forgot``), may have been read rather
-        than written, so it surely lives only as long as the shortest
-        lifetime it may have been written with: :data:`SHORTEST_CACHE_TTL_S`,
-        or the shortest the dropped one surely had. A dropped one the request
-        may read by lookback lives on (:attr:`gone`).
+        one it forgot under the request's prefix or under any, ``forgot``),
+        may have been read rather than written, so it surely lives only as
+        long as the shortest lifetime it may have been written with:
+        :data:`SHORTEST_CACHE_TTL_S`, or the shortest the dropped one surely
+        had; and a dropped one may live as long as it could have, or its own
+        longest lifetime from this read. A dropped one the request may read
+        by lookback lives on (:attr:`gone`).
 
         A request with a message breakpoint may have read or written any
         entry within reach, so the key is touched now, and an entry may live
@@ -3073,12 +3099,19 @@ class _ConvTrack:
                 # A breakpoint on an entry the proxy never saw, or one it
                 # dropped, may have read it rather than written it: it surely
                 # lives only as long as the shortest lifetime it may have been
-                # written with.
-                forgot = self.forgot.get(view.prefix)
-                if e in unseen or (self.blind and e <= self.top) or (forgot and e <= forgot[0] and now <= forgot[1]):
-                    lo = min(lo, SHORTEST_CACHE_TTL_S)
-                elif (was := self.gone.pop(key, None)) is not None and now <= was[1]:
+                # written with. One it dropped may live as long as it could
+                # have, or its longest lifetime from this read.
+                was = self.gone.pop(key, None)
+                if was is not None and now <= was[1]:
                     lo = min(lo, was[0])
+                    hi = max(hi, was[3], was[1] - COLD_MARGIN_S - now)
+                forgot = [self.forgot.get(p) for p in (view.prefix, _ANY_PREFIX)]
+                if (
+                    e in unseen
+                    or (self.blind and e <= self.top)
+                    or any(f and e <= f[0] and now <= f[1] for f in forgot)
+                ):
+                    lo = min(lo, SHORTEST_CACHE_TTL_S)
                 entry = _Entry(now, now if sure else None, lo, hi, view.media)
             else:
                 entry.maybe = max(entry.maybe, now)
@@ -3850,8 +3883,10 @@ class RescueState:
 
     def _lose(self, key: str, track: _ConvTrack, now: float) -> None:
         """Remember a dropped track an entry of which may still live, for the
-        other keys of its transcript (see :meth:`_kept`). Caller holds
-        _LOCK."""
+        other keys of its transcript, and for its own once recreated where it
+        held an entry under a prefix other than the request's, or under one it
+        cannot name (see :meth:`_kept`): the prefixes it held are remembered
+        with it. Caller holds _LOCK."""
         until = track.until()
         if until is None or until < now:
             return

@@ -66,7 +66,7 @@ How to run
     paths: ctx files are recorded relative to each arm's src, plus each arm's
     ctx.__version__). Measured runtime on a 4-core VM with --workers 3
     (3 parallel workers per arm, arms one after the other): 275-305 s for the
-    trees above, 300-420 s for a HEAD tree with the break-even table. --samples is accepted for CLI uniformity and
+    trees above, 260-420 s for a HEAD tree with the break-even table. --samples is accepted for CLI uniformity and
     ignored (deterministic probe). --turns (default 360) exists for smoke tests only.
 
 Arm environment (BASE worker, HEAD worker, price helper)

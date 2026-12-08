@@ -3049,6 +3049,108 @@ def test_a_dropped_entry_lives_on_while_a_request_may_read_it_by_lookback():
     assert at5 not in track.gone
 
 
+@pytest.mark.parametrize("blind", [False, True])
+def test_a_breakpoint_exactly_on_a_dropped_entry_keeps_what_it_may_live(blind):
+    """An hour-long entry is dropped while it lives. A five-minute request of
+    its prefix with a breakpoint exactly on its end may have read it rather
+    than written it: tracked again, it surely lives only five minutes, but it
+    may live the hour it was written for from this read (a read refreshes it
+    under its own lifetime or the breakpoint's, and never shortens it), also
+    where the key folded a span (any end it reached may hold one it never
+    saw). Dropped again, its record keeps the longer of what each knew."""
+    from ctx.rescue import COLD_MARGIN_S, _ConvTrack, _Entry
+
+    t = _bash_transcript()
+    hour = _req_view(t[:5], _body(t[:5], ttl="1h"))
+    at5 = (5, hour.chain[5], hour.prefix)
+    track = _ConvTrack()
+    track.record(hour, 0.0)
+    track._drop(at5, track.entries.pop(at5), 10.0)
+    assert track.gone[at5] == (3600.0, 3660.0, hour.media, 3600.0)
+    track.blind = blind
+    track.record(_req_view(t[:5]), 250.0)
+    assert at5 not in track.gone
+    entry = track.entries[at5]
+    assert (entry.surely, entry.lo, entry.hi) == (250.0, 300.0, 3600.0)
+    assert 5 in track.live(_req_view(t[:7]), 250.0 + 3600.0)
+    track._drop(at5, track.entries.pop(at5), 700.0)
+    assert track.gone[at5] == (300.0, 250.0 + 3600.0 + COLD_MARGIN_S, hour.media, 3600.0)
+    # A record that may still live is merged, never overwritten by a shorter one.
+    track._drop(at5, _Entry(800.0, 800.0, 300.0, 300.0, hour.media), 900.0)
+    assert track.gone[at5] == (300.0, 250.0 + 3600.0 + COLD_MARGIN_S, hour.media, 3600.0)
+
+
+@pytest.mark.parametrize("offset", [0, 2])
+def test_a_side_questions_dropped_entry_read_at_its_end_still_bounds_the_cut(tmp_path, offset):
+    """A side question (``tool_choice`` none, another fingerprint) on the
+    main transcript writes an hour-long entry at the end of a big Read;
+    thirty-four others sharing its first message push it out of the entries
+    the key keeps. A five-minute side question with its breakpoint exactly on
+    that entry (or two messages after it) may have read it, so it may live
+    the hour. The main session's Edit makes the Read dead: a cut below the
+    entry would kill it, so none is taken."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    say = lambda a, u: [{"role": "assistant", "content": a}, {"role": "user", "content": u}]
+    side = lambda msgs, ttl: json.dumps(json.loads(_body(msgs, ttl=ttl)) | {"tool_choice": {"type": "none"}}).encode()
+    first = {"role": "user", "content": "Shared task prompt. " + "ctx " * 400}
+    t1 = [first] + _read_turn("r1", "/a.py", 40_000)
+    t0 = clock.t
+    rs.maybe_rescue(_body(t1), None)
+    clock.t = t0 + 1
+    rs.maybe_rescue(side(t1, "1h"), None)
+    for i in range(34):
+        clock.t += 1
+        rs.maybe_rescue(side([first] + _bash_turn(f"s{i}"), "5m"), None)
+    track = rs._convs[RescueState._conversation_key({"model": MODEL}, t1)]
+    e = _req_view(t1, side(t1, "1h"))
+    assert (3, e.chain[3], e.prefix) in track.gone and (3, e.chain[3], e.prefix) not in track.entries
+    clock.t = t0 + 100
+    rs.maybe_rescue(side(t1 if offset == 0 else t1 + say("noted", "and?"), "5m"), None)
+    clock.t = t0 + 500
+    out, _ = rs.maybe_rescue(_body(t1 + _edit_turn("e1", "/a.py") + say("hmm", "continue") + say("ok", "go")), None)
+    assert (rs.last_epoch, _stubbed(out)) == (None, set())
+    rs.close()
+
+
+def test_forgotten_dropped_entries_are_pruned_and_bounded_in_prefixes(monkeypatch):
+    """Past the entries a key remembers having dropped, the newest end of
+    those forgotten is kept per prefix until none could live; those that
+    cannot are pruned as dropped ones are, so a client whose prefix changes
+    on every request does not grow them without bound. Past the prefixes
+    kept, the oldest fold into one that counts under every prefix: a
+    breakpoint there under any prefix may have read one (five minutes)."""
+    import ctx.rescue as R
+    from ctx.rescue import _ANY_PREFIX, _ConvTrack, _Entry
+
+    monkeypatch.setattr(R, "_MAX_GONE", 4)
+    monkeypatch.setattr(R, "_MAX_FORGOT_PREFIXES", 3)
+    track = _ConvTrack()
+    for i in range(12):
+        track._drop((i + 1, i, f"p{i}"), _Entry(float(i), float(i), 300.0, 300.0, (0, 0)), float(i))
+    assert track.forgot == {"p6": (7, 366.0), "p7": (8, 367.0), _ANY_PREFIX: (6, 365.0)}
+    # Past their life they are pruned when the next one is forgotten.
+    for i in range(12, 17):
+        track._drop((i + 1, i, f"p{i}"), _Entry(1000.0, 1000.0, 300.0, 300.0, (0, 0)), 1000.0)
+    assert track.forgot == {"p12": (13, 1360.0)}
+    # Folded in, the newest end of any of them counts.
+    track.forgot = {"a": (9, 500.0), "b": (2, 500.0), "c": (3, 600.0)}
+    track._forget("d", 4, 500.0)
+    assert track.forgot == {"c": (3, 600.0), "d": (4, 500.0), _ANY_PREFIX: (9, 500.0)}
+    # A breakpoint at an end up to a forgotten one, under any prefix once
+    # folded, may have read it: an hour-long one surely lives five minutes.
+    t = _bash_transcript()
+    view = _req_view(t[:5], _body(t[:5], ttl="1h"))
+    for forgot, lo in (({_ANY_PREFIX: (9, 2000.0)}, 300.0), ({_ANY_PREFIX: (4, 2000.0)}, 3600.0), ({}, 3600.0)):
+        track = _ConvTrack()
+        track.last, track.life, track.forgot = 1490.0, 3600.0, dict(forgot)  # warm, not quiet
+        track.record(view, 1500.0)
+        assert track.entries[(5, view.chain[5], view.prefix)].lo == lo
+
+
 def test_a_rewound_branch_of_a_key_in_doubt_counts_on_its_own_new_entries(tmp_path):
     """A long session with hour-long breakpoints drops entries that may live
     (past the 32 a key keeps), so its key is in doubt while it goes on. The
@@ -5593,7 +5695,10 @@ def test_a_plan_steps_hour_long_entry_outlives_its_tracks_drop(tmp_path):
 
 @pytest.mark.parametrize(
     "case, keep",
-    [("other", 9), ("forgot", 9), ("own", 0), ("forgot own", 0), ("died", 0), ("forgot died", 0), ("branch", 0)],
+    [
+        ("other", 9), ("forgot", 9), ("own", 0), ("forgot own", 0), ("forgot any", 9),
+        ("died", 0), ("forgot died", 0), ("branch", 0),
+    ],
 )
 def test_an_entry_the_requests_own_key_dropped_under_another_fingerprint_bounds_the_cut(
     tmp_path, monkeypatch, case, keep
@@ -5607,9 +5712,10 @@ def test_an_entry_the_requests_own_key_dropped_under_another_fingerprint_bounds_
     dropped), the newest end of one forgotten does. Not one under the
     request's own fingerprint (that one is priced as possibly read), one that
     has died, or one on another branch, nor forgetting one under the
-    request's own fingerprint."""
+    request's own fingerprint, unless it was folded in with those forgotten
+    under any (past the fingerprints a key keeps them for)."""
     import ctx.rescue as R
-    from ctx.rescue import RescueState, _ConvTrack, _cumpos
+    from ctx.rescue import _ANY_PREFIX, RescueState, _ConvTrack, _cumpos
 
     clock = _Clock()
     rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
@@ -5617,7 +5723,7 @@ def test_an_entry_the_requests_own_key_dropped_under_another_fingerprint_bounds_
     m = [{"role": "user", "content": "build the parser"}] + [x for i in range(8) for x in _bash_turn(f"b{i}")]
     head = m[:8] + [{"role": "user", "content": "start over"}] if case == "branch" else m[:9]
     doc = json.loads(_body(head))
-    if case not in ("own", "forgot own"):
+    if case not in ("own", "forgot own", "forgot any"):
         doc["thinking"] = {"type": "enabled", "budget_tokens": 31999}
     track = _ConvTrack(first=rs._first_key(m))
     rs._convs["main"] = track
@@ -5630,6 +5736,8 @@ def test_an_entry_the_requests_own_key_dropped_under_another_fingerprint_bounds_
     for key in list(track.entries):
         track._drop(key, track.entries.pop(key), t0 + 10)
     assert track.forgot == ({ultra.prefix: (9, t0 + 360.0)} if case.startswith("forgot") else {})
+    if case == "forgot any":
+        track.forgot = {_ANY_PREFIX: track.forgot.pop(ultra.prefix)}
     if case.endswith("died"):
         track.record(_req_view(m[:7]), t0 + 300)  # the key stays warm
         clock.t = t0 + 400
