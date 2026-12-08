@@ -166,19 +166,23 @@ Such an entry may be:
 
 - a tracked entry of the transcript, written under another model or
   fingerprint but with the request's count of images and citation-enabled
-  blocks, that may still live. One written under another count serves no
-  request that continues the transcript (images and citations only come with
-  its messages, and go with a stub), only a branch without them, which
-  nothing else prices either: so the request that brings an image, which
-  reads nothing, takes its cut freely;
+  blocks, that may still live, or one such entry the proxy dropped from this
+  model's conversation while it may live; past the 1,024 it remembers, the
+  transcript's previous request, up to the newest end of one it forgot under
+  another fingerprint, until none could live. One written under another count
+  serves no request that continues the transcript (images and citations only
+  come with its messages, and go with a stub), only a branch without them,
+  which nothing else prices either: so the request that brings an image,
+  which reads nothing, takes its cut freely;
 - one another model's conversation never saw (a span), or, if that
   conversation is in doubt, one at the transcript's previous request, or at
   the newest request that conversation sent if that is older (no entry it
   dropped ends past it), or at any of the request's breakpoints before that
   point (an entry it dropped may end at one, in reach where that point is
   not);
-- the same, while another model's conversation the proxy dropped may still
-  hold a live entry (past 4,096 such conversations, the transcript's previous
+- the same, while a conversation the proxy dropped may still hold a live
+  entry: another model's, or this model's own if it held one under another
+  fingerprint (past 4,096 such conversations, the transcript's previous
   request, or a breakpoint before it, while any of them may). Of the 64 conversations it keeps, the proxy
   drops one nothing of which may live first, then one that shares its first
   message with no other (a helper call, a subagent), and only then one model's
@@ -217,10 +221,12 @@ What the proxy drops or never saw can only make an epoch look dearer:
   whose track it never dropped: none of its requests came by in that time, so
   nothing of it may live. This assumes every request of the conversation goes
   through this proxy. Past 16 such spans a conversation's oldest is folded
-  into its tracked time and lifetime, and puts it in doubt. Until a folded
-  span could no longer live, while the proxy is younger than an hour plus
-  60 s, a transcript with no span of its own left is bounded as one in doubt
-  (below), since the folded span may have been its own.
+  into its tracked time and lifetime, and puts it in doubt. While the proxy
+  is younger than an hour plus 60 s, the last four spans from before it
+  started that were folded away still bound the cut as live ones do; past
+  those four, the transcript's previous
+  request does, up to the newest end a forgotten one reached, until none
+  could live.
 - **Are all of its tracked entries that may live still held?** An entry
   dropped while it may live (evicted past the 32 a conversation keeps: those
   that surely died go first, then the least recently used of the request's own
@@ -257,15 +263,24 @@ entries it reaches alive for an hour, not the five-minute ones after it. A
 breakpoint on an entry the proxy never saw may have read that entry rather
 than written it, so the entry then surely lives only five minutes, whatever
 the breakpoint asks for; one on an entry it dropped while it may live, only
-as long as that entry surely did (the proxy remembers 256 such entries whose
-lifetime may be shorter than an hour; past that, or once it folds a span, any
-entry at an end the key reached counts as possibly one). The response settles
-it for the request's last breakpoint: one that reports a cache write
-(`cache_creation_input_tokens`) read no entry there, which would have served
-its whole prompt, so it wrote that one, for the breakpoint's lifetime. So the
-first request of a resumed session, whose new prompt may as well have been a
-retry of one sent before the proxy started, counts as written once its
-response says so.
+as long as that entry surely did. The proxy remembers 1,024 entries per
+conversation dropped while they may live, each until it could no longer live:
+a request under its fingerprint with a breakpoint up to 20 messages after it
+may read it, which keeps it alive as long as its own lifetime or that
+breakpoint's. Past that, any entry up to the newest end of one it forgot
+under the request's fingerprint counts as possibly one until none could live,
+and once it folds a span, any entry at an end the conversation reached. The
+response settles
+it for a request whose last breakpoint is an hour long (and so are the others,
+since lifetimes may not grow towards the end): one that reports an hour-long
+cache write (`usage.cache_creation.ephemeral_1h_input_tokens`) read no entry
+there, which would have served its whole prompt, so it wrote that one, for the
+hour. So the first request of a resumed session, whose new prompt may as well
+have been a retry of one sent before the proxy started, counts as written once
+its response says so. A five-minute write proves nothing: server tools such as
+web search add one of their own after their results. Nor does a response
+without that breakdown, or one to a request that allows server-side
+`fallbacks`, whose usage may be another model's.
 
 Dead content is a candidate at any fullness; old large results only from T% on
 (with `--rescue-pct T`), never without a threshold. Two cases skip the cost

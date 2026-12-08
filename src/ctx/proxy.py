@@ -64,6 +64,8 @@ _USAGE_KEY_RE = re.compile(
     rb'"(input_tokens|output_tokens|cache_creation_input_tokens|cache_read_input_tokens)"'
     rb"\s*:\s*(\d+)"
 )
+# The hour-long part of a cache write (usage.cache_creation), for rescue.
+_WRITE_1H_RE = re.compile(rb'"ephemeral_1h_input_tokens"\s*:\s*(\d+)')
 
 _DEFAULT_CONTEXT_LIMIT = 200_000
 
@@ -205,12 +207,15 @@ class _UsageScanner:
     def __init__(self) -> None:
         self._tail = b""
         self.usage: dict[str, int] = {}
+        self.written_1h: int | None = None
 
     def feed(self, chunk: bytes) -> None:
         try:
             buf = self._tail + chunk
             for m in _USAGE_KEY_RE.finditer(buf):
                 self.usage[m.group(1).decode("ascii")] = int(m.group(2))
+            for m in _WRITE_1H_RE.finditer(buf):
+                self.written_1h = int(m.group(1))
             self._tail = buf[-2048:]
         except Exception:
             self._tail = b""
@@ -243,12 +248,17 @@ class _Decoder:
             return b""
 
 
-def _usage_from_json(body: bytes) -> dict[str, int]:
+def _usage_from_json(body: bytes) -> tuple[dict[str, int], int | None]:
+    """The usage counters of a JSON response, and the hour-long part of its
+    cache write (``usage.cache_creation.ephemeral_1h_input_tokens``) if given."""
     try:
         u = json.loads(body).get("usage") or {}
-        return {k: u[k] for k in _USAGE_KEYS if isinstance(u.get(k), int)}
+        flat = {k: u[k] for k in _USAGE_KEYS if isinstance(u.get(k), int)}
     except Exception:
-        return {}
+        return {}, None
+    created = u.get("cache_creation")
+    hour = created.get("ephemeral_1h_input_tokens") if isinstance(created, dict) else None
+    return flat, hour if isinstance(hour, int) and not isinstance(hour, bool) else None
 
 
 class _Observer:
@@ -513,7 +523,9 @@ class _RelayHandler(BaseHTTPRequestHandler):
         total_ms = (time.monotonic() - t_start) * 1000
 
         try:
-            usage = scanner.usage if is_sse else _usage_from_json(bytes(accumulated))
+            usage, written_1h = (
+                (scanner.usage, scanner.written_1h) if is_sse else _usage_from_json(bytes(accumulated))
+            )
             beta_1m = "1m" in (self.headers.get("anthropic-beta") or "")
             req_obs = _observe_request(self.path, body)
             if rescued:
@@ -533,7 +545,10 @@ class _RelayHandler(BaseHTTPRequestHandler):
                 server.ctx_rescue.note_budget_pct(
                     _budget_pct(str(req_obs.get("model") or ""), usage, beta_1m)
                 )
-                server.ctx_rescue.note_cache_write(usage)
+                server.ctx_rescue.note_cache_write(
+                    usage if written_1h is None
+                    else {**usage, "cache_creation": {"ephemeral_1h_input_tokens": written_1h}}
+                )
             server.ctx_observer.record(
                 path=self.path,
                 status=status,

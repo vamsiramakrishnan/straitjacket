@@ -593,12 +593,35 @@ def test_wire_names_what_opened_an_epoch_only_when_one_did(tmp_path):
     assert record("c", dict(base, rescue_epoch="cold"))["rescue_epoch"] == "cold"
 
 
-@pytest.mark.parametrize("created", [40, 0])
-def test_proxy_tells_rescue_whether_a_request_wrote_its_last_entry(tmp_path, created):
+@pytest.mark.parametrize(
+    "stream, usage, fallbacks, lo",
+    [
+        (False, {"cache_creation_input_tokens": 40,
+                 "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 40}}, False, 3600.0),
+        (True, {"cache_creation_input_tokens": 40,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 40}}, False, 3600.0),
+        (False, {"cache_creation_input_tokens": 0}, False, 300.0),
+        # A server tool's own five-minute write, after a read at the breakpoint.
+        (False, {"cache_creation_input_tokens": 2000,
+                 "cache_creation": {"ephemeral_5m_input_tokens": 2000, "ephemeral_1h_input_tokens": 0}}, False, 300.0),
+        (True, {"cache_creation_input_tokens": 2000,
+                "cache_creation": {"ephemeral_5m_input_tokens": 2000, "ephemeral_1h_input_tokens": 0}}, False, 300.0),
+        # No breakdown: which lifetime was written is unknown.
+        (False, {"cache_creation_input_tokens": 40}, False, 300.0),
+        # With server-side fallbacks the usage may be another model's.
+        (False, {"cache_creation_input_tokens": 40,
+                 "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 40}}, True, 300.0),
+    ],
+    ids=["json-1h", "sse-1h", "read", "json-server-tool", "sse-server-tool", "no-breakdown", "fallbacks"],
+)
+def test_proxy_tells_rescue_whether_a_request_wrote_its_last_entry(tmp_path, stream, usage, fallbacks, lo):
     """The proxy hands each response's usage to rescue: a request first seen
     part way through a transcript, whose last entry may be one from before
     the proxy started, counts it as written for its hour once the response
-    reports a cache write, and as possibly read (five minutes) otherwise."""
+    reports an hour-long cache write, in a JSON body or a stream, and as
+    possibly read (five minutes) otherwise: no write, a server tool's own
+    five-minute write, a write without its breakdown by lifetime, or a
+    request that allows server-side fallbacks."""
     import http.client
     import threading
     import time
@@ -612,11 +635,24 @@ def test_proxy_tells_rescue_whether_a_request_wrote_its_last_entry(tmp_path, cre
 
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            usage = {"input_tokens": 3, "output_tokens": 5, "cache_creation_input_tokens": created,
-                     "cache_read_input_tokens": 900}
-            resp = json.dumps({"model": MODEL, "usage": usage}).encode()
+            u = {"input_tokens": 3, "output_tokens": 5, "cache_read_input_tokens": 900, **usage}
+            if stream:
+                events = [
+                    ("message_start", {"type": "message_start", "message": {"model": MODEL, "usage": u}}),
+                    ("content_block_start", {"type": "content_block_start", "index": 0,
+                                             "content_block": {"type": "text", "text": ""}}),
+                    ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {
+                        "type": "text_delta", "text": '{"ephemeral_1h_input_tokens": 7}'}}),
+                    ("message_delta", {"type": "message_delta", "usage": {"output_tokens": 9}}),
+                    ("message_stop", {"type": "message_stop"}),
+                ]
+                resp = b"".join(f"event: {n}\ndata: {json.dumps(d)}\n\n".encode() for n, d in events)
+                ctype = "text/event-stream"
+            else:
+                resp = json.dumps({"model": MODEL, "usage": u}).encode()
+                ctype = "application/json"
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(resp)))
             self.end_headers()
             self.wfile.write(resp)
@@ -627,7 +663,12 @@ def test_proxy_tells_rescue_whether_a_request_wrote_its_last_entry(tmp_path, cre
                        rescue_break_even=True)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        payload = _body(_bash_transcript()[:5], ttl="1h")
+        doc = json.loads(_body(_bash_transcript()[:5], ttl="1h"))
+        if stream:
+            doc["stream"] = True
+        if fallbacks:
+            doc["fallbacks"] = "default"
+        payload = json.dumps(doc).encode()
         conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
         conn.request("POST", "/v1/messages", body=payload,
                      headers={"Content-Type": "application/json", "Content-Length": str(len(payload))})
@@ -639,7 +680,10 @@ def test_proxy_tells_rescue_whether_a_request_wrote_its_last_entry(tmp_path, cre
             time.sleep(0.02)
         (track,) = srv.ctx_rescue._convs.values()
         (entry,) = track.entries.values()
-        assert (entry.lo, entry.hi) == (3600.0 if created else 300.0, 3600.0)
+        assert (entry.lo, entry.hi) == (lo, 3600.0)
+        # The observer's record keeps its four counters.
+        rec = json.loads(wire.read_text().splitlines()[-1])
+        assert "cache_creation" not in rec["usage"] and "ephemeral_1h_input_tokens" not in rec["usage"]
     finally:
         srv.shutdown(); srv.server_close(); up.shutdown(); up.server_close()
 
@@ -2927,14 +2971,19 @@ def test_a_breakpoint_on_an_entry_the_proxy_never_saw_or_dropped_surely_lives_on
     track = _ConvTrack()
     track.record(hour, 0.0)
     assert [(x.lo, x.hi) for x in track.entries.values()] == [(3600.0, 3600.0)]
-    for gone, top, lo in ((None, 7, 300.0), (None, 3, 3600.0), ({}, 7, 3600.0),
-                          ({at5: (300.0, 400.0)}, 7, 300.0), ({at5: (300.0, 5.0)}, 7, 3600.0)):
-        track = _ConvTrack(top=top, last=0.0, life=3600.0, dropped=True, gone=gone)
+    md = hour.media
+    for kw, top, lo in (({"blind": True}, 7, 300.0), ({"blind": True}, 3, 3600.0),
+                        ({"forgot": {hour.prefix: (7, 400.0)}}, 7, 300.0), ({"forgot": {hour.prefix: (4, 400.0)}}, 7, 3600.0),
+                        ({"forgot": {hour.prefix: (7, 5.0)}}, 7, 3600.0), ({"forgot": {"another": (7, 400.0)}}, 7, 3600.0),
+                        ({}, 7, 3600.0), ({"gone": {at5: (300.0, 400.0, md, 300.0)}}, 7, 300.0),
+                        ({"gone": {at5: (300.0, 5.0, md, 300.0)}}, 7, 3600.0),
+                        ({"gone": {at5: (3600.0, 400.0, md, 3600.0)}}, 7, 3600.0)):
+        track = _ConvTrack(top=top, last=0.0, life=3600.0, dropped=True, **kw)
         track.record(hour, 10.0)
         assert track.dropped and [(x.lo, x.hi) for x in track.entries.values()] == [(lo, 3600.0)]
         assert not track.gone
     # A span folded away (past the sixteen a key keeps) may have held an entry
-    # at any end it reached: no longer told apart, as for too many drops.
+    # at any end it reached: no longer told apart.
     from ctx.rescue import _MAX_HIDDEN_SPANS, _Hidden
 
     track = _ConvTrack()
@@ -2942,19 +2991,62 @@ def test_a_breakpoint_on_an_entry_the_proxy_never_saw_or_dropped_surely_lives_on
         track._add_span(_Hidden(5, list(hour.chain[:6]), 0.0, True))
     track.hidden.clear()
     track.record(hour, 10.0)
-    assert track.gone is None and [(x.lo, x.hi) for x in track.entries.values()] == [(300.0, 3600.0)]
-    # What an eviction remembers: an entry that may live and may be
-    # five-minute; not one written for an hour, nor one that has died.
+    assert track.blind and [(x.lo, x.hi) for x in track.entries.values()] == [(300.0, 3600.0)]
+    # What an eviction remembers: every entry that may live, with the
+    # shortest lifetime it surely had; not one that has died.
     track = _ConvTrack()
-    track.record(_req_view(t[:5]), 0.0)
+    five = _req_view(t[:5])
+    track.record(five, 0.0)
     track.record(_req_view(t[:3], _body(t[:3], ttl="1h")), 0.0)
     for key in list(track.entries):
         track._drop(key, track.entries.pop(key), 100.0)
-    assert track.dropped and list(track.gone) == [at5]
+    assert track.dropped and {k: v[0] for k, v in track.gone.items()} == {
+        at5: 300.0, (3, hour.chain[3], hour.prefix): 3600.0}
     track = _ConvTrack()
-    track.record(_req_view(t[:5]), 0.0)
+    track.record(five, 0.0)
     track._drop(*track.entries.popitem(), 400.0)
     assert not track.dropped and track.gone == {}
+
+
+def test_a_dropped_entry_lives_on_while_a_request_may_read_it_by_lookback():
+    """Once dropped, an entry is no longer among those a request reads, but a
+    request of its prefix on its chain with a breakpoint within the lookback
+    after it may still read it, and keep it alive: so its record lives on as
+    long as that breakpoint's lifetime. A request under another prefix, on
+    another branch, or with no breakpoint that reaches it changes nothing."""
+    from ctx.rescue import CACHE_LOOKBACK_POSITIONS, _ConvTrack
+
+    t = _bash_transcript()
+    while len(t) < 40:
+        t += _bash_turn(f"x{len(t)}")
+    five = _req_view(t[:5])
+    at5 = (5, five.chain[5], five.prefix)
+    branch = t[:4] + [{"role": "user", "content": "start over"}] + t[5:7]
+    other = json.dumps(json.loads(_body(t[:7])) | {"tool_choice": {"type": "none"}})
+    for later, hi in ((_req_view(t[:7]), 300.0), (_req_view(t[:7], _body(t[:7], ttl="1h")), 3600.0),
+                      (_req_view(t[:7], other), None), (_req_view(branch), None),
+                      (_req_view(t[:7], _body(t[:7], ttl=None)), None),
+                      (_req_view(t[: 5 + CACHE_LOOKBACK_POSITIONS + 2]), None)):
+        track = _ConvTrack()
+        track.record(five, 0.0)
+        track._drop(*track.entries.popitem(), 10.0)
+        assert track.gone[at5][:2] == (300.0, 360.0)
+        track.record(later, 250.0)
+        assert track.gone[at5][1] == (360.0 if hi is None else 250.0 + hi + 60.0)
+    # An hour-long entry read by a five-minute breakpoint may be refreshed
+    # under its own lifetime.
+    track = _ConvTrack()
+    track.record(_req_view(t[:5], _body(t[:5], ttl="1h")), 0.0)
+    track._drop(*track.entries.popitem(), 10.0)
+    track.record(_req_view(t[:7]), 250.0)
+    assert track.gone[at5][1] == 250.0 + 3600.0 + 60.0
+    # Past its life a record goes, and a later read does not bring it back.
+    track = _ConvTrack()
+    track.record(five, 0.0)
+    track._drop(*track.entries.popitem(), 10.0)
+    track.record(_req_view(branch), 300.0)  # the key stays warm
+    track.record(_req_view(t[:7]), 400.0)
+    assert at5 not in track.gone
 
 
 def test_a_rewound_branch_of_a_key_in_doubt_counts_on_its_own_new_entries(tmp_path):
@@ -3024,7 +3116,7 @@ def test_a_transcripts_fresh_span_folded_away_still_bounds_the_cut(tmp_path, you
     m += _bash_turn("a7", 200)
     clock.t = 1400.0
     rs.maybe_rescue(_body(m, ttl="1h"), None)
-    rs.note_cache_write({"cache_creation_input_tokens": 200})
+    rs.note_cache_write({"cache_creation_input_tokens": 200, "cache_creation": {"ephemeral_1h_input_tokens": 200}})
     for i in range(_MAX_HIDDEN_SPANS + 1):
         clock.t = 1410.0 + i
         rs.maybe_rescue(_body([first] + _bash_turn(f"s{i}", 300), ttl="1h"), None)
@@ -3035,16 +3127,18 @@ def test_a_transcripts_fresh_span_folded_away_still_bounds_the_cut(tmp_path, you
     rs.close()
 
 
-@pytest.mark.parametrize("usage", ["wrote", "read", "failed"])
+@pytest.mark.parametrize("usage", ["wrote", "read", "server-tool", "no-breakdown", "failed"])
 def test_a_resumed_sessions_new_prompt_counts_as_written_once_its_response_says_so(tmp_path, usage):
     """``ctx wrap claude --continue`` with hour-long caching: the proxy is
     young, and its first request of the resumed session is the user's new
     prompt, at an end where an entry from before it started may sit, so it
-    is recorded as possibly read: five minutes. Its response reports a cache
-    write, so the entry was written, for the hour, and the dead Read after a
-    420 s permission prompt is cut where the request reads it. A response
-    that wrote nothing (a retry reading the earlier attempt's entry), or
-    none (a failed request), leaves it at five minutes, and the cut waits."""
+    is recorded as possibly read: five minutes. Its response reports an
+    hour-long cache write, so the entry was written, for the hour, and the
+    dead Read after a 420 s permission prompt is cut where the request reads
+    it. A response that wrote nothing (a retry reading the earlier attempt's
+    entry), only a server tool's five-minute write, a write without its
+    breakdown by lifetime, or none (a failed request), leaves it at five
+    minutes, and the cut waits."""
     from ctx.rescue import RescueState
 
     clock = _Clock()
@@ -3055,13 +3149,20 @@ def test_a_resumed_sessions_new_prompt_counts_as_written_once_its_response_says_
     m += [{"role": "assistant", "content": "Done for today."}, {"role": "user", "content": "now the lexer"}]
     clock.t += 5
     rs.maybe_rescue(_body(m, ttl="1h"), None)
-    rs.note_cache_write({"wrote": {"cache_creation_input_tokens": 40, "cache_read_input_tokens": 24_000},
-                         "read": {"cache_creation_input_tokens": 0, "cache_read_input_tokens": 24_040},
-                         "failed": {}}[usage])
+    rs.note_cache_write({
+        "wrote": {"cache_creation_input_tokens": 40, "cache_read_input_tokens": 24_000,
+                  "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 40}},
+        "read": {"cache_creation_input_tokens": 0, "cache_read_input_tokens": 24_040},
+        # A server tool's own five-minute write after the results it adds.
+        "server-tool": {"cache_creation_input_tokens": 900, "cache_read_input_tokens": 24_040,
+                        "cache_creation": {"ephemeral_5m_input_tokens": 900, "ephemeral_1h_input_tokens": 0}},
+        "no-breakdown": {"cache_creation_input_tokens": 40, "cache_read_input_tokens": 24_000},
+        "failed": {},
+    }[usage])
     m += _read_turn("r1", "/w/lexer.py", 120_000)
     clock.t += 20
     rs.maybe_rescue(_body(m, ttl="1h"), None)
-    rs.note_cache_write({"cache_creation_input_tokens": 30_000})
+    rs.note_cache_write({"cache_creation_input_tokens": 30_000, "cache_creation": {"ephemeral_1h_input_tokens": 30_000}})
     m += _edit_turn("e1", "/w/lexer.py")
     clock.t += 420
     out, _ = rs.maybe_rescue(_body(m, ttl="1h"), None)
@@ -3088,7 +3189,7 @@ def test_a_response_that_lands_after_a_retry_changes_nothing(tmp_path):
         rs.maybe_rescue(_body(m, ttl="1h"), None)
         sent.set()
         retried.wait(10)
-        rs.note_cache_write({"cache_creation_input_tokens": 50})
+        rs.note_cache_write({"cache_creation_input_tokens": 50, "cache_creation": {"ephemeral_1h_input_tokens": 50}})
 
     th = threading.Thread(target=first)
     th.start()
@@ -3107,16 +3208,19 @@ def test_note_cache_write_ignores_junk_and_requests_it_did_not_see(tmp_path):
 
     clock = _Clock()
     rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
-    rs.note_cache_write({"cache_creation_input_tokens": 5})  # no request on this thread yet
+    def hour(n: object) -> dict:
+        return {"cache_creation_input_tokens": 5, "cache_creation": {"ephemeral_1h_input_tokens": n}}
+
+    rs.note_cache_write(hour(5))  # no request on this thread yet
     m = _bash_transcript()[:5]  # first seen part way through: its own end may hold an unseen entry
-    for junk in (None, [], {"cache_creation_input_tokens": True}, {"cache_creation_input_tokens": "9"},
-                 {"cache_creation_input_tokens": -3}, {"cache_creation_input_tokens": 5}):
+    for junk in (None, [], {"cache_creation_input_tokens": 5}, {"cache_creation": [5]}, hour(True), hour("9"),
+                 hour(-3), hour(0), hour(5)):
         clock.t += 1
         rs.maybe_rescue(_body(m, ttl="1h"), None)
         rs.note_cache_write(junk)
-        rs.note_cache_write({"cache_creation_input_tokens": 5})  # one note per request
+        rs.note_cache_write(hour(5))  # one note per request
         (entry,) = next(iter(rs._convs.values())).entries.values()
-        assert entry.lo == (3600.0 if junk == {"cache_creation_input_tokens": 5} else 300.0)
+        assert entry.lo == (3600.0 if junk == hour(5) else 300.0)
     rs.close()
 
 
@@ -5485,3 +5589,143 @@ def test_a_plan_steps_hour_long_entry_outlives_its_tracks_drop(tmp_path):
     clock.t += 10
     out, _ = rs.maybe_rescue(_with_marks(m + _edit_turn("e1", "/w/f.py"), at=(4,)), 10.0)
     assert "r1" not in _stubbed(out)
+
+
+@pytest.mark.parametrize(
+    "case, keep",
+    [("other", 9), ("forgot", 9), ("own", 0), ("forgot own", 0), ("died", 0), ("forgot died", 0), ("branch", 0)],
+)
+def test_an_entry_the_requests_own_key_dropped_under_another_fingerprint_bounds_the_cut(
+    tmp_path, monkeypatch, case, keep
+):
+    """A one-turn thinking change (another fingerprint) writes an entry at
+    message 9 of the main transcript; parallel transcripts sharing its first
+    message then fill the key's tracked entries, and it is dropped while it
+    may live. A cut below 9 would kill it, and the main session's next turn
+    under that budget would rebuild it, so it bounds the cut as it did while
+    tracked; once it is forgotten (past the entries a key remembers having
+    dropped), the newest end of one forgotten does. Not one under the
+    request's own fingerprint (that one is priced as possibly read), one that
+    has died, or one on another branch, nor forgetting one under the
+    request's own fingerprint."""
+    import ctx.rescue as R
+    from ctx.rescue import RescueState, _ConvTrack, _cumpos
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = [{"role": "user", "content": "build the parser"}] + [x for i in range(8) for x in _bash_turn(f"b{i}")]
+    head = m[:8] + [{"role": "user", "content": "start over"}] if case == "branch" else m[:9]
+    doc = json.loads(_body(head))
+    if case not in ("own", "forgot own"):
+        doc["thinking"] = {"type": "enabled", "budget_tokens": 31999}
+    track = _ConvTrack(first=rs._first_key(m))
+    rs._convs["main"] = track
+    t0 = clock.t
+    ultra = _req_view(head, json.dumps(doc))
+    track.record(ultra, t0)
+    if case.startswith("forgot"):
+        monkeypatch.setattr(R, "_MAX_GONE", 1)
+        track.record(_req_view(m[:13]), t0 + 1)  # the key reaches 13
+    for key in list(track.entries):
+        track._drop(key, track.entries.pop(key), t0 + 10)
+    assert track.forgot == ({ultra.prefix: (9, t0 + 360.0)} if case.startswith("forgot") else {})
+    if case.endswith("died"):
+        track.record(_req_view(m[:7]), t0 + 300)  # the key stays warm
+        clock.t = t0 + 400
+    else:
+        clock.t = t0 + 20
+    view = _req_view(m)
+    assert rs._kept("main", track, view, clock.t, lambda: _cumpos(m)) == keep
+
+
+@pytest.mark.parametrize("side, twice", [(True, False), (True, True), (False, False)])
+def test_the_requests_own_dropped_track_bounds_the_cut_by_a_side_questions_entry(tmp_path, side, twice):
+    """A proxy past its first hour. The main session reads a big file, and a
+    side question (``/btw``: ``tool_choice`` none, another fingerprint) on
+    its transcript writes an entry at its end; seventy subagents then drop
+    the session's track. The session's Edit makes the Read dead. Its
+    recreated track holds nothing of the side question's, but the dropped
+    one did, and that entry may live: the cut waits, and the next side
+    question still reads it, also once a request of only the first message
+    has brought the track back with nothing of it and it was dropped again.
+    A dropped track that held only the main fingerprint's entries bounds
+    nothing: the cut is taken."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    m = [{"role": "user", "content": "Refactor the parser. " + "ctx " * 300}]
+    m += _bash_turn("b0") + _read_turn("big", "/w/parser.py", 200_000) + _bash_turn("b1") + _bash_turn("b2")
+    for n in range(1, len(m) + 1, 2):
+        clock.t += 5
+        rs.maybe_rescue(_body(m[:n]), None)
+    if side:
+        q = {"role": "user", "content": "btw, what does this parser return?"}
+        clock.t += 5
+        rs.maybe_rescue(json.dumps(json.loads(_marked(m + [q], -2, -1)) | {"tool_choice": {"type": "none"}}).encode(), None)
+    key = RescueState._conversation_key({"model": MODEL}, m)
+    _side_requests(rs, clock, 70, gap=1.0, models=(MODEL,))
+    if twice:
+        clock.t += 1
+        rs.maybe_rescue(_body(m[:1]), None)
+        assert key in rs._convs and not rs._convs[key].hidden
+        _side_requests(rs, clock, 70, gap=1.0, models=(MODEL,), tag="again ")
+    assert key not in rs._convs and key in rs._lost
+    m += _edit_turn("e1", "/w/parser.py")
+    clock.t += 5
+    out, _ = rs.maybe_rescue(_body(m), None)
+    assert (rs.last_epoch, _stubbed(out)) == ((None, set()) if side else ("break_even", {"big"}))
+    rs.close()
+
+
+@pytest.mark.parametrize("more, young", [(0, True), (4, True), (4, False)])
+def test_a_forks_fresh_span_does_not_stand_for_the_transcripts_folded_one(tmp_path, more, young):
+    """As in the test above, a plan step's hour-long entry at message 19 from
+    before the restart, which the transcript's span stands for. A fork of the
+    transcript that diverged at message 5 is first seen after the restart
+    too, and fifteen siblings then fold the transcript's span away, not the
+    fork's: that one stands only for entries up to 5, so the folded span
+    still bounds the cut while the proxy is young. With four more siblings
+    the folded span itself is forgotten (the fork's is still remembered),
+    and the cut is bounded up to the newest end a forgotten one reached,
+    while the proxy is young: once it has run longer than an entry lives,
+    the plan step's entry has died, and the cut is taken."""
+    from ctx.rescue import _MAX_HIDDEN_SPANS, RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    first = {"role": "user", "content": "run the migration task " + "ctx " * 500}
+    say = lambda a, u: [{"role": "assistant", "content": a}, {"role": "user", "content": u}]
+    m = [first] + [x for i in range(4) for x in _bash_turn(f"a{i}", 200)]
+    m += _read_turn("big", "/w/schema.sql", 400_000)
+    m += [x for i in range(4, 7) for x in _bash_turn(f"a{i}", 200)] + say("ok", "plan the rest")
+    for n in range(1, len(m) + 1, 2):
+        clock.t = 1000.0 + 10 * n
+        rs.maybe_rescue(_body(m[:n], ttl="1h", model=_OPUS if n == 19 else MODEL), None)
+    m += say("Plan: x.", "go")
+    clock.t = 1200.0
+    rs.maybe_rescue(_body(m, ttl="1h"), None)
+    fork = m[:5] + say("fork", "try another way") + _bash_turn("f0", 200)
+    for n in range(7, len(fork) + 1, 2):
+        clock.t = 1210.0 + n
+        rs.maybe_rescue(_body(fork[:n], ttl="1h"), None)
+    rs.close()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    m += _bash_turn("a7", 200)
+    clock.t = 1400.0
+    rs.maybe_rescue(_body(m, ttl="1h"), None)
+    clock.t = 1401.0
+    rs.maybe_rescue(_body(fork + _bash_turn("f1", 200), ttl="1h"), None)
+    for i in range(_MAX_HIDDEN_SPANS - 1 + more):
+        clock.t = 1410.0 + i
+        rs.maybe_rescue(_body([first] + _bash_turn(f"s{i}", 300), ttl="1h"), None)
+    track = rs._convs[RescueState._conversation_key({"model": MODEL}, m)]
+    assert [h.end for h in track.folded][:1] == ([len(m)] if not more else [11])
+    assert (track.folded_all or (0, None))[1] == (None if not more else len(m))
+    m += _edit_turn("e1", "/w/schema.sql")
+    clock.t = 1450.0 if young else 1200.0 + _SETTLED
+    out, _ = rs.maybe_rescue(_body(m, ttl="1h"), None)
+    assert (rs.last_epoch, _stubbed(out)) == ((None, set()) if young else ("break_even", {"big"}))
+    rs.close()
