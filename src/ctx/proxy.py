@@ -34,6 +34,7 @@ from urllib.parse import urlsplit
 from ctx.proxywindow import WINDOW_FILENAME, working_budget_cap, working_budget_tokens
 
 _CHUNK = 8192  # relay granularity: small enough to preserve SSE latency
+_MAX_INTERIM = 32  # 1xx responses skipped before a final one, at most
 _OBSERVE_CAP = 8 * 1024 * 1024  # stop accumulating response bytes for observation
 _POOL_MAX = 4  # idle upstream connections kept warm (TLS handshake amortization)
 
@@ -495,6 +496,22 @@ class _Observer:
 
 
 # -------------------------------------------------------------------- relay
+class _FinalResponse(http.client.HTTPResponse):
+    """An upstream response past its interim ones: 103 Early Hints and any
+    other 1xx is skipped as http.client skips 100 Continue, so the relay
+    answers with the final response and never pools a connection with it
+    unread. 101 (a protocol switch, which the relay never asks for) is
+    returned as it came."""
+
+    def _read_status(self) -> tuple[str, int, str]:
+        for _ in range(_MAX_INTERIM):
+            version, status, reason = super()._read_status()
+            if not 100 <= status < 200 or status == 101:
+                return version, status, reason
+            http.client.parse_headers(self.fp)  # the interim response's own headers
+        raise http.client.HTTPException(f"more than {_MAX_INTERIM} interim responses")
+
+
 class _ProxyServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -580,14 +597,22 @@ class _RelayHandler(BaseHTTPRequestHandler):
             return
 
         status = resp.status
+        # A body upstream framed by its Content-Length keeps it (a cut falls
+        # short of it); any other goes on chunked to an HTTP/1.1 client, its
+        # last chunk sent only once upstream's body ended whole, so a cut
+        # fails the client as a direct connection would. An HTTP/1.0 client
+        # gets it close-delimited.
+        unframed = getattr(resp, "length", None) is None
+        chunk_out = unframed and self.request_version not in ("HTTP/0.9", "HTTP/1.0")
         try:
             self.send_response_only(status, resp.reason)
             for name, value in resp.getheaders():
-                if name.lower() in _HOP_BY_HOP:
+                lower = name.lower()
+                if lower in _HOP_BY_HOP or (chunk_out and lower == "content-length"):
                     continue
                 self.send_header(name, value)
-            # The relay is close-delimited toward the client: simplest framing
-            # that stays valid whether upstream sent a length or chunks.
+            if chunk_out:
+                self.send_header("Transfer-Encoding", "chunked")
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
@@ -617,8 +642,11 @@ class _RelayHandler(BaseHTTPRequestHandler):
                     # Short of its Content-Length, it was cut too.
                     upstream_cut = bool(getattr(resp, "length", None))
                     upstream_done = not upstream_cut
+                    if upstream_done and chunk_out:
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
                     break
-                self.wfile.write(chunk)
+                self.wfile.write(b"%x\r\n%b\r\n" % (len(chunk), chunk) if chunk_out else chunk)
                 self.wfile.flush()
                 try:  # observation only — never allowed to break the relay
                     if is_sse:
@@ -630,7 +658,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass  # client went away mid-stream; nothing to salvage
         finally:
-            if upstream_done and not resp.will_close:
+            if upstream_done and not resp.will_close and status >= 200:
                 # ``read1()`` reaching EOF does not perform the response
                 # cleanup that ``read()`` does.  Close its file wrapper before
                 # pooling the HTTPConnection; otherwise a later response
@@ -640,7 +668,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
             else:
                 resp.close()
                 conn.close()
-        if upstream_cut:
+        if upstream_cut and unframed and not chunk_out:
             self._reset_client()
         total_ms = (time.monotonic() - t_start) * 1000
 
@@ -691,11 +719,12 @@ class _RelayHandler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _relay
 
     def _reset_client(self) -> None:
-        """Upstream cut the response short: reset the client's connection,
-        as a direct one would have failed, instead of ending the relayed
-        body as if it were whole. Closed here with a zero linger, the
-        socket is let go when the handler's files close, before
-        socketserver would shut it down cleanly."""
+        """Upstream cut a response relayed close-delimited (to an HTTP/1.0
+        client) short: reset the client's connection, the one way left to
+        fail it, instead of ending the body as if it were whole. Closed here
+        with a zero linger, the socket is let go when the handler's files
+        close, before socketserver would shut it down cleanly (bytes still
+        queued toward the client are lost with it)."""
         try:
             self.connection.setsockopt(
                 socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
@@ -741,6 +770,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
             )
         else:
             conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=600)
+        conn.response_class = _FinalResponse
         return conn, False
 
     def _release(self, server: _ProxyServer, conn: http.client.HTTPConnection) -> None:

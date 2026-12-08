@@ -480,6 +480,172 @@ def test_an_upstream_cut_short_is_recorded_and_fails_the_client(tmp_path, capfd,
     assert "Traceback" not in capfd.readouterr().err
 
 
+#: A long stream: message_start, 200 padded pings, message_delta.
+_LONG_SSE = SSE_EVENTS[0] + b"".join(
+    b'event: ping\ndata: {"type":"ping","pad":"%b"}\n\n' % (b"x" * 4000) for _ in range(200)
+) + SSE_EVENTS[2]
+
+
+class _LongUpstream(BaseHTTPRequestHandler):
+    """Sends _LONG_SSE chunked, then its last chunk (whole) or a hang-up in
+    its place (cut)."""
+
+    protocol_version = "HTTP/1.1"
+    whole = True
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        for i in range(0, len(_LONG_SSE), 16384):
+            part = _LONG_SSE[i : i + 16384]
+            self.wfile.write(b"%x\r\n%b\r\n" % (len(part), part))
+        if self.whole:
+            self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+        if not self.whole:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        self.close_connection = True
+
+
+def _raw_exchange(port: int, body: bytes, version: str, delay: float) -> tuple[bytes, str]:
+    """POST ``body`` over a raw socket, wait ``delay`` seconds before reading
+    the answer, then read until the proxy closes: (bytes, "eof" or "reset")."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    try:
+        s.sendall(
+            f"POST /v1/messages {version}\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n".encode() + body
+        )
+        time.sleep(delay)
+        data = bytearray()
+        try:
+            while chunk := s.recv(65536):
+                data += chunk
+        except ConnectionResetError:
+            return bytes(data), "reset"
+        return bytes(data), "eof"
+    finally:
+        s.close()
+
+
+def _dechunk(raw: bytes) -> tuple[bytes, bool]:
+    """The body of a chunked message, and whether its last chunk came."""
+    out, pos = bytearray(), 0
+    while True:
+        eol = raw.find(b"\r\n", pos)
+        if eol < 0:
+            return bytes(out), False
+        size = int(raw[pos:eol].split(b";")[0], 16)
+        if size == 0:
+            return bytes(out), raw[eol : eol + 4] == b"\r\n\r\n"
+        if len(raw) < eol + 2 + size + 2:
+            return bytes(out + raw[eol + 2 : eol + 2 + size]), False
+        out += raw[eol + 2 : eol + 2 + size]
+        pos = eol + 2 + size + 2
+
+
+@pytest.mark.parametrize(
+    ("version", "whole"), [("HTTP/1.1", True), ("HTTP/1.1", False), ("HTTP/1.0", True), ("HTTP/1.0", False)]
+)
+def test_a_stream_without_a_length_is_relayed_chunked_and_a_cut_one_loses_no_byte(tmp_path, version, whole):
+    """A body upstream did not frame by length goes on chunked to an HTTP/1.1
+    client, its last chunk only if upstream's body ended whole: a cut one
+    fails the client as a direct connection would (undici and Bun read a
+    reset as the end of a close-delimited body), and a client that reads
+    late still gets every byte relayed before the cut. An HTTP/1.0 client
+    gets the body close-delimited, and a reset at a cut."""
+    from ctx.proxy import _make_server
+
+    up = ThreadingHTTPServer(("127.0.0.1", 0), type("_Long", (_LongUpstream,), {"whole": whole}))
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    state = tmp_path / "proxy-state"
+    srv = _make_server(0, f"http://127.0.0.1:{up.server_address[1]}", state, "ws-test")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        body = json.dumps({"model": "claude-sonnet-5", "stream": True,
+                           "messages": [{"role": "user", "content": "go"}]}).encode()
+        delay = 1.0 if version == "HTTP/1.1" else 0.0
+        raw, how = _raw_exchange(srv.server_address[1], body, version, delay)
+        if version == "HTTP/1.0" and not whole:
+            assert how == "reset"
+            return
+        head, _, rest = raw.partition(b"\r\n\r\n")
+        headers = head.lower().split(b"\r\n")
+        assert how == "eof" and headers[0].endswith(b" 200 ok")
+        if version == "HTTP/1.1":
+            assert b"transfer-encoding: chunked" in headers
+            assert not any(h.startswith(b"content-length:") for h in headers)
+            assert _dechunk(rest) == (_LONG_SSE, whole)
+        else:
+            assert b"transfer-encoding: chunked" not in headers and rest == _LONG_SSE
+        rec = _wait_wire(state, 1)[0]
+        assert rec["usage"]["input_tokens"] == 1200
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        up.shutdown()
+        up.server_close()
+
+
+def test_interim_responses_are_skipped_and_the_connection_stays_in_step(tmp_path):
+    """Upstream answers the first request with 103 Early Hints before its 200
+    (a 1xx other than 100, which http.client returns as the response). The
+    relay answers with the 200 and pools the connection with nothing left
+    unread, so each later request gets its own answer."""
+    from ctx.proxy import _make_server
+
+    ls = socket.socket()
+    ls.bind(("127.0.0.1", 0))
+    ls.listen()
+
+    def serve(c: socket.socket) -> None:
+        f = c.makefile("rb")
+        first = True
+        while f.readline():
+            headers = {}
+            while (line := f.readline()) not in (b"\r\n", b""):
+                k, _, v = line.decode().partition(":")
+                headers[k.strip().lower()] = v.strip()
+            tag = json.loads(f.read(int(headers.get("content-length", 0))))["messages"][0]["content"]
+            out = json.dumps({"answer_for": tag, "usage": JSON_USAGE}).encode()
+            if first:
+                c.sendall(b"HTTP/1.1 103 Early Hints\r\nLink: </x>; rel=preload\r\n\r\n")
+                first = False
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                      b"Content-Length: %d\r\n\r\n%b" % (len(out), out))
+        c.close()
+
+    def accept() -> None:
+        while True:
+            try:
+                c, _ = ls.accept()
+            except OSError:
+                return
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    state = tmp_path / "proxy-state"
+    srv = _make_server(0, f"http://127.0.0.1:{ls.getsockname()[1]}", state, "ws-test")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        for tag in ("request-A", "request-B", "request-C"):
+            body = json.dumps({"model": "claude-sonnet-5", "messages": [{"role": "user", "content": tag}]}).encode()
+            status, data = _post(srv.server_address[1], "/v1/messages", body)
+            assert (status, json.loads(data)["answer_for"]) == (200, tag)
+            time.sleep(0.05)  # pooled before the next one asks for a connection
+        assert [r["status"] for r in _wait_wire(state, 3)] == [200, 200, 200]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        ls.close()
+
+
 class _Upstream11(_Upstream):
     protocol_version = "HTTP/1.1"  # keep-alive capable → poolable by the relay
 

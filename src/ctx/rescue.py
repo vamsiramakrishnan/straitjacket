@@ -1517,16 +1517,19 @@ def _stage_blob(elided_dir: Path, path: Path, sha: str, raw_bytes: bytes, tag: s
     return _StagedBlob(tmp, path, sha, st.st_dev, st.st_ino)
 
 
-def _stage_blobs(items: list[tuple[Path, Path, str, bytes]]) -> list[_StagedBlob]:
-    """Stage every blob, concurrently when there are several. Returns them all
-    staged, or removes every temp file this call made and raises the first
-    error. Temp names carry the flushing thread and the blob's index, so
-    concurrent flushes and a sha queued twice (a .txt result and a .json edit
-    input with the same bytes) never share one."""
+def _stage_each(
+    items: list[tuple[Path, Path, str, bytes]],
+) -> tuple[list[_StagedBlob | None], dict[int, OSError]]:
+    """Stage every blob, concurrently when there are several: each staged, or
+    None, with its error by index, when it could not be (an OSError). Any
+    other error removes every temp file this call made and is raised. Temp
+    names carry the flushing thread and the blob's index, so concurrent
+    flushes and a sha queued twice (a .txt result and a .json edit input
+    with the same bytes) never share one."""
     base = f"{os.getpid()}.{threading.get_ident()}"
     staged: list[_StagedBlob | None] = [None] * len(items)
     started = [False] * len(items)
-    errors: list[BaseException] = []
+    errors: dict[int, BaseException] = {}
 
     def stage(i: int) -> None:
         started[i] = True
@@ -1534,7 +1537,7 @@ def _stage_blobs(items: list[tuple[Path, Path, str, bytes]]) -> list[_StagedBlob
         try:
             staged[i] = _stage_blob(elided_dir, path, sha, raw, f"{base}.{i}")
         except BaseException as exc:
-            errors.append(exc)
+            errors[i] = exc
 
     try:
         if len(items) > 1:
@@ -1549,8 +1552,9 @@ def _stage_blobs(items: list[tuple[Path, Path, str, bytes]]) -> list[_StagedBlob
         for i in range(len(items)):
             if not started[i]:
                 stage(i)
-        if errors:
-            raise errors[0]
+        fatal = [errors[i] for i in sorted(errors) if not isinstance(errors[i], OSError)]
+        if fatal:
+            raise fatal[0]
     except BaseException:
         for blob in staged:
             if blob is not None:
@@ -1559,6 +1563,21 @@ def _stage_blobs(items: list[tuple[Path, Path, str, bytes]]) -> list[_StagedBlob
                 except OSError:
                     pass
         raise
+    return staged, {i: exc for i, exc in errors.items() if isinstance(exc, OSError)}
+
+
+def _stage_blobs(items: list[tuple[Path, Path, str, bytes]]) -> list[_StagedBlob]:
+    """Stage every blob (see :func:`_stage_each`). Returns them all staged, or
+    removes every temp file this call made and raises the first error."""
+    staged, errors = _stage_each(items)
+    if errors:
+        for blob in staged:
+            if blob is not None:
+                try:
+                    blob.tmp.unlink()
+                except OSError:
+                    pass
+        raise errors[min(errors)]
     return [blob for blob in staged if blob is not None]
 
 
@@ -1581,25 +1600,52 @@ class _BlobBatch:
     def add_verified(self, elided_dir: Path, path: Path, entry: tuple[_BlobIdentity, str, int]) -> None:
         self._verified[path] = (elided_dir, entry)
 
-    def flush(self) -> None:
+    def flush(self, *, each: bool = False) -> dict[Path, OSError]:
         """Make every queued blob durable. On any error, removes this batch's
         temp files, fsyncs the directory over any renames already made, and
-        re-raises (the caller fails closed)."""
+        re-raises (the caller fails closed). With ``each``, a blob that could
+        not be made durable (an OSError: no space, say) is left out instead,
+        and every other one still is: returns those left out, by path, with
+        their errors (any other error is raised as without ``each``)."""
+        failed: dict[Path, OSError] = {}
         if not self._pending and not self._verified:
-            return
+            return failed
         items = [(edir, path, sha, raw) for path, (edir, sha, raw) in self._pending.items()]
         dirs = {edir for edir, _, _, _ in items} | {edir for edir, _ in self._verified.values()}
         started = time.time_ns()
         for edir in sorted({edir for edir, _, _, _ in items}):
-            edir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        staged = _stage_blobs(items)
+            try:
+                edir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            except OSError as exc:
+                if not each:
+                    raise
+                failed.update((path, exc) for d, path, _, _ in items if d == edir)
+        if each:
+            items = [item for item in items if item[1] not in failed]
+            parts, errors = _stage_each(items)
+            failed.update((items[i][1], exc) for i, exc in errors.items())
+            staged = [blob for blob in parts if blob is not None]
+        else:
+            staged = _stage_blobs(items)
         renamed: list[_StagedBlob] = []
+        done = 0
         try:
             for blob in staged:
-                os.replace(blob.tmp, blob.path)
-                renamed.append(blob)
+                try:
+                    os.replace(blob.tmp, blob.path)
+                except OSError as exc:
+                    if not each:
+                        raise
+                    failed[blob.path] = exc
+                    try:
+                        blob.tmp.unlink()
+                    except OSError:
+                        pass
+                else:
+                    renamed.append(blob)
+                done += 1
         except BaseException:
-            for blob in staged[len(renamed):]:
+            for blob in staged[done:]:
                 try:
                     blob.tmp.unlink()
                 except OSError:
@@ -1624,6 +1670,7 @@ class _BlobBatch:
             _remember_blob(path, entry)
         self._pending.clear()
         self._verified.clear()
+        return failed
 
 
 def _persist_elided_bytes(
@@ -1645,7 +1692,7 @@ def _persist_elided_bytes(
 
     A pre-existing blob is verified against ``sha`` and rewritten when truncated
     or corrupt, so the stub's file-backed address always resolves to the right
-    bytes. File errors propagate (the caller then forwards the body unchanged).
+    bytes. File errors propagate (batched, from the flush: see :func:`apply_elision`).
     A failing ``store`` is not fatal because the file copy is still lossless,
     but it is counted in ``stats['store_errors']`` instead of vanishing."""
     path = elided_dir / f"{sha}.{ext}"
@@ -1747,6 +1794,9 @@ def apply_elision(
     result_alternates_by_id: dict[str, Any] | None = None,
     tool_use_alternates_by_id: dict[str, Any] | None = None,
     compacted: dict[tuple, tuple[str | None, bool, bool]] | None = None,
+    archive_errors: list[OSError] | None = None,
+    stubbed_out: set[tuple[str, str]] | None = None,
+    unarchived_out: set[tuple[str, str]] | None = None,
 ) -> tuple[list[dict], int]:
     """Replace the selected tool_result and edit tool_use blocks with stubs,
     persisting each block's verbatim bytes first. Returns
@@ -1784,7 +1834,17 @@ def apply_elision(
     with or without it, and shares nothing with it (a Python caller passing a
     tuple where JSON has a list would share that list's entry, since both are
     sent alike). Entries whose id is no longer in ``elide_tool_use_ids`` are
-    dropped as it grows."""
+    dropped as it grows.
+
+    An archive file error is raised (the caller then forwards the body
+    unchanged), unless ``archive_errors`` is given: then only the blocks
+    whose bytes could not be archived go as they are, every other block
+    still goes as its stub (one already sent, archived before, stays
+    byte-identical), and the errors are appended to it. ``stubbed_out``,
+    when given, gains ``(kind, id)`` (kind "r" for a tool_result, "u" for a
+    tool_use) for each block selected by id that goes as its stub, and
+    ``unarchived_out`` for each that goes as it is because its bytes could
+    not be archived."""
     elided_dir = Path(state_dir) / "elided"
     is_private = _is_private_state_dir(state_dir)
     prefix = _stub_prefix(state_dir)
@@ -1817,6 +1877,9 @@ def apply_elision(
     # Blobs this call must archive: written and fsynced together, below,
     # before any stub leaves this function.
     batch = _BlobBatch()
+    # Each stub put in: its blob, where it sits, the block it replaces, and
+    # its kind and id (empty when selected by ordinal alone).
+    placed: list[tuple[Path, list, int, dict, str, str]] = []
     if elide or tu_set or tr_ids or tu_ids:
         _tighten_elided_dir(elided_dir, stats)
     for msg in messages:
@@ -1875,6 +1938,8 @@ def apply_elision(
                                 mark = _nested_mark(block.get("content"))
                                 if mark is not None:
                                     new_block["cache_control"] = mark
+                            placed.append((elided_dir / f"{sha}.txt", new_content, len(new_content), block,
+                                           "r", tr_id if by_id else ""))
                             new_content.append(new_block)
                             n_elided += 1
                 else:
@@ -1942,6 +2007,8 @@ def apply_elision(
                         elif changed:
                             new_block = dict(block)
                             new_block["input"] = compacted_input
+                            placed.append((elided_dir / f"{sha}.json", new_content, len(new_content), block,
+                                           "u", tu_id if tu_by_id else ""))
                             new_content.append(new_block)
                             n_elided += 1
                         else:
@@ -1956,7 +2023,20 @@ def apply_elision(
         new_msg = dict(msg)
         new_msg["content"] = new_content
         out_msgs.append(new_msg)
-    batch.flush()  # raises like a direct write: the caller fails closed
+    if archive_errors is None:
+        batch.flush()  # raises like a direct write: the caller fails closed
+        failed: dict[Path, OSError] = {}
+    else:
+        failed = batch.flush(each=True)
+        archive_errors.extend(failed.values())
+    for path, content, i, block, kind, tid in placed:
+        if path in failed:
+            content[i] = block  # its bytes are not archived: it goes as it is
+            n_elided -= 1
+            if tid and unarchived_out is not None:
+                unarchived_out.add((kind, tid))
+        elif tid and stubbed_out is not None:
+            stubbed_out.add((kind, tid))
     return out_msgs, n_elided
 
 
@@ -3401,13 +3481,15 @@ class RescueState:
         uses it, so one conversation's fullness never triggers another's
         epoch (a subagent's, say, while the main session is nearly full), as
         long as it extends that request (a branch rewound to before it is
-        estimated afresh)."""
+        estimated afresh). Nor does a request that went out as it came in
+        place of its stubs (its archive could not be written): its fullness
+        is not that of the stubs the next one goes with."""
         if pct is None or isinstance(pct, bool) or not isinstance(pct, (int, float)):
             return
         if not math.isfinite(pct) or pct < 0:
             return
         key = getattr(self._tls, "key", None)
-        if key is None:
+        if key is None or getattr(self._tls, "at", None) is None:
             return
         with _LOCK:
             track = self._convs.get(key)
@@ -3897,12 +3979,13 @@ class RescueState:
 
     def _unfreeze(self, epoch: int, undo: list[tuple] | None) -> bool:
         """Undo ``epoch`` when the request that opened it could not write its
-        archive and no stub of it can have been sent: no request has gone out
-        with a frozen view that holds it, none is in flight with one, and no
-        later epoch was opened. A later request then prices it again at its
-        own transcript, bounded by the entries it may kill (a frozen epoch's
-        stubs go out with the next request that archives, unpriced). True if
-        undone. Caller holds _LOCK."""
+        archive and no stub of it can have been sent: no request whose
+        transcript holds one of its ids has gone out with its stubs, none is
+        in flight with them, and no later epoch was opened (requests of other
+        conversations, or holding no frozen id, do not count). A later request
+        then prices it again at its own transcript, bounded by the entries it
+        may kill (a frozen epoch's stubs go out with the next request that
+        archives, unpriced). True if undone. Caller holds _LOCK."""
         if (
             undo is None
             or epoch != self._epochs
@@ -3925,17 +4008,17 @@ class RescueState:
         self._save()
         return True
 
-    def _let_go(self, held: int, sent: bool) -> None:
-        """A request holding the frozen view of ``held`` epochs is done with it:
-        it went out with its stubs (``sent``), or as it came. Caller holds
-        _LOCK."""
+    def _let_go(self, held: int, sent: int) -> None:
+        """A request whose transcript holds frozen ids of epochs up to
+        ``held`` (the newest of them) is done with its frozen view: it went
+        out with stubs of epochs up to ``sent`` (the newest of those it sent;
+        0 for none). Caller holds _LOCK."""
         left = self._holding[held] - 1
         if left:
             self._holding[held] = left
         else:
             del self._holding[held]
-        if sent:
-            self._sent_through = max(self._sent_through, held)
+        self._sent_through = max(self._sent_through, sent)
 
     def _write_read_ratio(self, model: str, ttl: float | None, prompt_tokens: int) -> float:
         """Cache write price over cache read price for ``model``: the table's
@@ -4407,20 +4490,33 @@ class RescueState:
         post = sent_prefix(keys)
         return (*pick(keys), "cold" if cold else "break_even", cut, ({}, None) if post else reads(cut), post)
 
-    def _record_sent(self, pending: tuple, doc: dict, messages: list[dict], planned: bool) -> None:
+    def _record_sent(
+        self,
+        pending: tuple,
+        doc: dict,
+        messages: list[dict],
+        planned: bool,
+        sent_as: set[tuple[str, str]] | None = None,
+    ) -> None:
         """Record a request with what it was sent as: the plan's view when its
-        body went out as planned, else (the archive could not be written, or
-        nothing was elided after all) the body as it came, which reads and
-        writes the entries of what it sends, not of the plan. An epoch it
-        opened is undone if none of its stubs can have been sent
-        (:meth:`_unfreeze`); else it stays frozen: its stubs go with the next
-        request whose archive is written, and that one's view (its writes
-        under the stubs) is recorded then."""
+        body went out as planned; with only the stubs ``sent_as`` names when
+        some blocks' archives could not be written (those went as they are);
+        else (no archive could be written, or nothing was elided after all)
+        the body as it came. It reads and writes the entries of what it
+        sends, not of the plan. An epoch it opened is undone if none of its
+        stubs can have been sent (:meth:`_unfreeze`); else it stays frozen:
+        its stubs go with the next request whose archive is written, and that
+        one's view (its writes under the stubs) is recorded then."""
         key, track, view, now, maybe, surely, spans, unseen, cumpos = pending
         with _LOCK:
             track.inflight -= 1
             if not planned:
-                sent = _cache_view(doc, messages, None)
+                base = self._sent(messages) if sent_as else None
+
+                def only(kind: str, tid: str, block: dict) -> tuple | None:
+                    return base(kind, tid, block) if base is not None and (kind, tid) in sent_as else None
+
+                sent = _cache_view(doc, messages, only if base is not None else None)
                 if sent.prefix != view.prefix or sent.chain != view.chain or sent.ends != view.ends:
                     unseen, spans = track.hidden_reads(sent, now, cumpos) if track.hidden else (set(), [])
                     if track.folded:
@@ -4482,10 +4578,14 @@ class RescueState:
         # it goes out with is known (see _record_sent).
         pending: tuple | None = None
         planned = False
-        # The epoch this request opened, with its undo, and the epochs count
-        # of the frozen view it holds (break-even: see _unfreeze).
+        # The epoch this request opened, with its undo, and the newest epoch
+        # whose stubs the frozen view it holds can put in its body
+        # (break-even: see _unfreeze).
         opened: tuple[int, list[tuple] | None] | None = None
         took: int | None = None
+        # The ids it went out with as stubs when only some of the plan's
+        # could be (an archive write failed), else None.
+        sent_as: set[tuple[str, str]] | None = None
         doc: Any = None
         messages: Any = None
         try:
@@ -4579,9 +4679,19 @@ class RescueState:
                         self._tls.epoch = "threshold"
                 (elide_ids, elide_tool_use_ids, result_notes, tool_use_notes,
                  result_evidence, tool_use_evidence, result_alts, tool_use_alts) = self._frozen_view
-                if self.break_even:
-                    took = self._epochs
-                    self._holding[took] = self._holding.get(took, 0) + 1
+                if self.break_even and (elide_ids or elide_tool_use_ids):
+                    # The newest epoch whose stubs this request can carry:
+                    # an epoch's stubs go only with a transcript that holds
+                    # one of its ids (another conversation's request, or one
+                    # that holds no frozen id, carries none of them).
+                    present = _tool_use_ids_in(messages)
+                    took = max(
+                        (frozen.get(tid, 0) for frozen in (self._elide_ids, self._elide_tool_use_ids)
+                         for tid in present),
+                        default=0,
+                    ) or None
+                    if took is not None:
+                        self._holding[took] = self._holding.get(took, 0) + 1
             if not elide_ids and not elide_tool_use_ids:
                 planned = True  # nothing frozen: the plan sends the body as it is
                 return body, 0
@@ -4596,44 +4706,106 @@ class RescueState:
                 except Exception:
                     active_store = None
                     stats["store_errors"] += 1  # file-backed stubs only; disclosed on the wire
-            try:
-                new_messages, n = apply_elision(
+            # Blocks whose bytes could not be archived go as they are; the
+            # ids that go as stubs, and those that could not (see apply_elision).
+            errors: list[OSError] = []
+            sent_ids: set[tuple[str, str]] = set()
+            unarchived: set[tuple[str, str]] = set()
+
+            def elide(view: tuple) -> tuple[list[dict], int]:
+                (v_tr, v_tu, v_rn, v_tn, v_re, v_te, v_ra, v_ta) = view
+                return apply_elision(
                     messages,
                     set(),
                     self.state_dir,
                     store=active_store,
-                    elide_ids=elide_ids,
-                    elide_tool_use_ids=elide_tool_use_ids,
-                    result_notes_by_id=result_notes,
-                    tool_use_notes_by_id=tool_use_notes,
-                    result_evidence_by_id=result_evidence,
-                    tool_use_evidence_by_id=tool_use_evidence,
-                    result_alternates_by_id=result_alts,
-                    tool_use_alternates_by_id=tool_use_alts,
+                    elide_ids=v_tr,
+                    elide_tool_use_ids=v_tu,
+                    result_notes_by_id=v_rn,
+                    tool_use_notes_by_id=v_tn,
+                    result_evidence_by_id=v_re,
+                    tool_use_evidence_by_id=v_te,
+                    result_alternates_by_id=v_ra,
+                    tool_use_alternates_by_id=v_ta,
                     stats=stats,
                     compacted=self._compacted,
+                    archive_errors=errors,
+                    stubbed_out=sent_ids,
+                    unarchived_out=unarchived,
                 )
-            except OSError as exc:
-                # The verbatim archive could not be written, so nothing may be
-                # elided: fail closed (forward the body unchanged) but say so.
-                _bump(stats, "archive_errors")
-                self._degrade(
-                    "rescue_archive_write_failed",
-                    f"{errno.errorcode.get(exc.errno or 0, 'OSError')}: {exc.strerror or exc}",
-                )
-                if took is not None:
+
+            whole = False
+            before: tuple | None = None
+            counted = dict(stats)
+            try:
+                new_messages, n = elide((elide_ids, elide_tool_use_ids, result_notes, tool_use_notes,
+                                         result_evidence, tool_use_evidence, result_alts, tool_use_alts))
+                if errors and took is not None and opened is not None:
                     with _LOCK:
-                        self._let_go(took, sent=False)
-                        took = None
-                        if opened is not None and self._unfreeze(*opened):
-                            self._tls.epoch = None  # no epoch was opened after all
-                return body, 0
+                        # The epoch this request opened goes all or nothing:
+                        # if one of its blocks could not be archived and it
+                        # can be undone, the request goes with the view
+                        # before it (its other stubs taken back), and a
+                        # later request prices it again.
+                        tables = {"r": self._elide_ids, "u": self._elide_tool_use_ids}
+                        if any(tables[k].get(t, 0) == opened[0] for k, t in unarchived):
+                            self._let_go(took, max(
+                                (e for k, t in sent_ids if (e := tables[k].get(t, 0)) != opened[0]), default=0
+                            ))
+                            took = None
+                            if self._unfreeze(*opened):
+                                opened = None
+                                self._tls.epoch = None  # no epoch was opened after all
+                                before = self._frozen_view
+                                present = _tool_use_ids_in(messages)
+                                took = max(
+                                    (frozen.get(tid, 0) for frozen in (self._elide_ids, self._elide_tool_use_ids)
+                                     for tid in present),
+                                    default=0,
+                                ) or None
+                                if took is not None:
+                                    self._holding[took] = self._holding.get(took, 0) + 1
+                            elif any(tables[k].get(t, 0) == opened[0] for k, t in sent_ids):
+                                # Some of its stubs go out: it stays frozen.
+                                self._sent_through = max(self._sent_through, opened[0])
+                    if before is not None:
+                        sent_ids.clear()
+                        unarchived.clear()
+                        stats.clear()
+                        stats.update(counted)  # counted once, for the body that goes
+                        new_messages, n = elide(before)
+            except OSError as exc:
+                errors.append(exc)  # none could be archived: the body goes as it came
+                new_messages, n, whole = messages, 0, True
+                sent_ids.clear()
             finally:
                 if owned_store is not None:
                     try:
                         owned_store.close()
                     except Exception:
                         pass
+            if errors:
+                # Lossless first: a block whose verbatim bytes could not be
+                # archived is never stubbed. Said once per request.
+                _bump(stats, "archive_errors")
+                exc = errors[0]
+                self._degrade(
+                    "rescue_archive_write_failed",
+                    f"{errno.errorcode.get(exc.errno or 0, 'OSError')}: {exc.strerror or exc}",
+                )
+                # What its response reports is the fullness of blocks sent as
+                # they came, not of the stubs this conversation's requests go
+                # with: none is recorded (see note_budget_pct).
+                self._tls.at = None
+            if took is not None or (whole and opened is not None):
+                with _LOCK:
+                    if took is not None:
+                        # The newest epoch whose stubs it went out with.
+                        tables = {"r": self._elide_ids, "u": self._elide_tool_use_ids}
+                        self._let_go(took, max((tables[k].get(t, 0) for k, t in sent_ids), default=0))
+                        took = None
+                    if whole and opened is not None and self._unfreeze(*opened):
+                        self._tls.epoch = None  # no epoch was opened after all
             if stats.get("elided_dir_loose"):
                 self._degrade(
                     "elided_dir_permissions",
@@ -4642,20 +4814,20 @@ class RescueState:
             if n == 0:
                 return body, 0
             out = json.dumps({**doc, "messages": new_messages}, ensure_ascii=False).encode("utf-8")
-            planned = True
-            if took is not None:
-                with _LOCK:
-                    self._let_go(took, sent=True)
-                    took = None
+            if errors:
+                sent_as = sent_ids  # neither the plan's view nor the body as it came
+            else:
+                planned = True
             return out, n
         except Exception:
+            self._tls.at = None  # sent as it came (see the archive failure above)
             return body, 0
         finally:
             if took is not None:
                 with _LOCK:
-                    self._let_go(took, sent=False)
+                    self._let_go(took, 0)
             if pending is not None:
                 try:
-                    self._record_sent(pending, doc, messages, planned)
+                    self._record_sent(pending, doc, messages, planned, sent_as)
                 except Exception:  # fail-open: tracking must never stop the request
                     pass

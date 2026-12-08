@@ -395,16 +395,22 @@ is not measured, which is why break-even is opt-in.
   is lost, but the `blob:` handle was not minted).
 - *Archive first, verified*: a pre-existing `elided/<sha>.<ext>` is size- and
   hash-checked against its name and rewritten if it is truncated or corrupt,
-  so a stub's address always resolves to the right bytes. If the archive
-  cannot be written, nothing is elided for that request, and the failure is
+  so a stub's address always resolves to the right bytes. A block whose
+  archive cannot be written goes as it is on that request, and the failure is
   named: `degraded_reason = rescue_archive_write_failed` (one stderr line) plus
-  an `archive_errors` count on that request's `wire.jsonl` row. Break-even
-  tracks that request as it was sent, its blocks as they are, and takes the
-  transcript as one it saw. An epoch that request opened is undone when none
-  of its stubs can have gone out (no request has been sent, or is in flight,
-  with them, and no later epoch was opened), so the next request prices it
-  again at its own transcript; otherwise it stays frozen, and its stubs go
-  with the next request whose archive is written. Each blob's
+  an `archive_errors` count on that request's `wire.jsonl` row. Every other
+  block still goes as its stub, so the stubs earlier requests sent (archived
+  then) stay byte-identical and the request reads the cache its conversation
+  wrote. Break-even tracks that request as it was sent, each block as it
+  went, and takes the transcript as one it saw, and an epoch that request
+  opened goes all or nothing: when one of its blocks cannot be archived, it is
+  undone if none of its stubs can have gone out (no request whose transcript
+  holds one of its ids has been sent with its stubs, or is in flight, and no
+  later epoch was opened), and the request goes with only the stubs from
+  before it (its blocks that were archived go as they are too), so the next
+  request prices it again at its own transcript; otherwise it stays frozen,
+  the request sends the stubs it could archive, and the rest go with the
+  next request whose archive is written. Each blob's
   data is fsynced before its rename (up to 8 at a time, when an epoch archives
   several), and then `elided/` gets one best-effort fsync (POSIX only; an
   error there is ignored) before that request's stubs are sent. A blob found

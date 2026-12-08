@@ -351,6 +351,182 @@ def test_a_request_whose_archive_cannot_be_written_is_tracked_as_it_was_sent(tmp
     assert (len(msgs), after.chain[len(msgs)], after.prefix) in track.entries
 
 
+def test_a_block_whose_archive_cannot_be_written_alone_goes_as_it_is(tmp_path, monkeypatch):
+    """With ``archive_errors``, apply_elision leaves only the blocks whose
+    bytes could not be archived as they are, still stubs the others, and
+    names the ids it stubbed; without it, it raises as before."""
+    import hashlib
+    import os
+
+    from ctx.rescue import apply_elision
+
+    msgs = [{"role": "user", "content": "go"}, *_read_turn("a", "src/a.py"), *_read_turn("b", "src/b.py", 5000)]
+    bad = hashlib.sha256(msgs[2]["content"][0]["content"].encode()).hexdigest()
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).name.startswith(bad):
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError):
+        apply_elision(msgs, set(), tmp_path, elide_ids={"a", "b"})
+    errors: list[OSError] = []
+    stubbed: set[tuple[str, str]] = set()
+    out, n = apply_elision(msgs, set(), tmp_path, elide_ids={"a", "b"}, archive_errors=errors, stubbed_out=stubbed)
+    assert n == 1 and stubbed == {("r", "b")} and len(errors) == 1 and errors[0].errno == 28
+    assert out[2] == msgs[2] and "ctx rescue" in out[4]["content"][0]["content"]
+    assert not list((tmp_path / "elided").glob(".*.tmp"))  # no temp file left behind
+
+
+def test_an_archive_failure_keeps_the_stubs_already_sent(tmp_path, monkeypatch):
+    """The disk fills after an epoch was sent. The next epoch's request cannot
+    archive its block: that block goes as it is, but the earlier epoch's
+    stubs (archived) still go, so the request's prefix is the one the last
+    request wrote, and it reads that entry instead of rebuilding the whole
+    conversation. Its epoch is undone (none of its stubs went), the tracker
+    records the request as sent, and the disk back, the epoch is priced
+    again."""
+    import os
+
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    steps = [[{"role": "user", "content": "fix app.py"}], *(_bash_turn(f"b{i}") for i in range(4))]
+    msgs, _ = _replay(rs, [*steps, _read_turn("r1", "src/app.py")], clock=clock)
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert n == 1 and _stubbed(out) == {"r1"} and rs._epochs == 1
+    for step in (_bash_turn("b5"), _read_turn("r2", "src/app.py", 5000)):
+        msgs = msgs + step
+        clock.t += 5
+        rs.maybe_rescue(_body(msgs), 10.0)
+    before = len(msgs)
+    msgs = msgs + _edit_turn("e2", "src/app.py")
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).parent.name == "elided":
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", boom)
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert n == 1 and _stubbed(out) == {"r1"} and rs.last_epoch is None
+    assert rs.last_stats["archive_errors"] == 1
+    assert set(rs._elide_ids) == {"r1"} and rs._epochs == 1  # undone
+    (track,) = rs._convs.values()
+    sent = _req_view(msgs, rs=rs)  # r1 as a stub, r2 as it is
+    end = len(msgs)
+    assert (end, sent.chain[end], sent.prefix) in track.entries
+    assert track.entries[(before, sent.chain[before], sent.prefix)].surely == clock.t
+
+    monkeypatch.setattr(os, "replace", real_replace)
+    msgs = msgs + _bash_turn("b9")
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert n == 2 and _stubbed(out) == {"r1", "r2"} and rs.last_epoch == "break_even"
+
+
+def _two_dead_reads(rs, clock):
+    """A transcript whose next request (returned) makes two Reads dead at
+    once, and the sha of the first one's bytes."""
+    import hashlib
+
+    steps = [[{"role": "user", "content": "fix app.py and lib.py"}], *(_bash_turn(f"b{i}") for i in range(4))]
+    steps += [_read_turn("r2", "src/app.py", 5000), _read_turn("r3", "src/lib.py", 6000)]
+    msgs, _ = _replay(rs, steps, clock=clock)
+    msgs = msgs + _edit_turn("e2", "src/app.py") + _edit_turn("e3", "src/lib.py")
+    (r2,) = (b for m in msgs if isinstance(m["content"], list) for b in m["content"] if b.get("tool_use_id") == "r2")
+    return msgs, hashlib.sha256(r2["content"].encode()).hexdigest()
+
+
+def test_the_epoch_a_request_opens_goes_all_or_nothing(tmp_path, monkeypatch):
+    """One of the two blocks of the epoch a request opens cannot be archived:
+    the other is not sent as a stub either, and the epoch is undone, so no
+    request goes out with part of it (each later one would break the cache
+    again as the rest arrived); the disk back, the next request prices it
+    again and sends both."""
+    import os
+
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs, bad = _two_dead_reads(rs, clock)
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).name.startswith(bad):
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", boom)
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert out == _body(msgs) and n == 0 and rs.last_epoch is None
+    assert not rs._elide_ids and rs._epochs == 0 and not rs._holding
+    assert rs.last_stats["archive_errors"] == 1
+    monkeypatch.setattr(os, "replace", real_replace)
+    msgs = msgs + _bash_turn("b9")
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert _stubbed(out) == {"r2", "r3"} and rs.last_epoch == "break_even"
+
+
+def test_an_epoch_another_request_holds_keeps_the_stubs_its_request_sent(tmp_path, monkeypatch):
+    """The same, while another request holding the epoch's ids is in flight:
+    the epoch cannot be undone, so its request sends the stub it could
+    archive, and counts as having sent the epoch."""
+    import os
+    import threading
+
+    import ctx.rescue as R
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs, bad = _two_dead_reads(rs, clock)
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).name.startswith(bad):
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    real = R.apply_elision
+    opener = threading.current_thread()
+    entered, go, results = threading.Event(), threading.Event(), []
+    hook = {"peer": True}
+
+    def apply(*args, **kwargs):
+        if threading.current_thread() is not opener:
+            entered.set()
+            go.wait(10)
+            return real(*args, **kwargs)
+        if hook.pop("peer", False):
+            peer = threading.Thread(target=lambda: results.append(rs.maybe_rescue(_body(msgs), 10.0)))
+            peer.start()
+            assert entered.wait(10)
+            apply.peer = peer
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(R, "apply_elision", apply)
+    monkeypatch.setattr(os, "replace", boom)
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert n == 1 and _stubbed(out) == {"r3"} and rs.last_epoch == "break_even"
+    assert {"r2", "r3"} <= set(rs._elide_ids) and rs._epochs == 1 and rs._sent_through == 1
+    monkeypatch.setattr(os, "replace", real_replace)
+    go.set()
+    apply.peer.join(10)
+    assert _stubbed(results[0][0]) == {"r2", "r3"} and not rs._holding
+
+
 @pytest.mark.parametrize("other", ["sent", "in_flight"])
 def test_an_epoch_whose_stubs_another_request_may_send_stays_frozen(tmp_path, monkeypatch, other):
     """The request that opened an epoch cannot write its archive, but another
@@ -399,6 +575,154 @@ def test_an_epoch_whose_stubs_another_request_may_send_stays_frozen(tmp_path, mo
     assert not rs._holding
 
 
+@pytest.mark.parametrize("peer", ["other_conversation", "no_frozen_id"])
+@pytest.mark.parametrize("other", ["sent", "in_flight"])
+def test_an_epoch_is_undone_though_requests_that_cannot_carry_its_stubs_took_the_view(
+    tmp_path, monkeypatch, peer, other
+):
+    """Only a request whose transcript holds one of the epoch's ids can go
+    out with its stubs. Another conversation's request, which goes with its
+    own older stub, or one holding no frozen id (a title call), sent or still
+    in flight while the epoch's archive fails, leaves the epoch to be undone,
+    and the next request prices it again."""
+    import threading
+
+    import ctx.rescue as R
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    # Conversation B's dead Read q1 is frozen (and archived) first.
+    b_steps = [[{"role": "user", "content": "fix lib.py"}], *(_bash_turn(f"qb{i}") for i in range(4))]
+    b_msgs, _ = _replay(rs, [*b_steps, _read_turn("q1", "src/lib.py")], clock=clock)
+    b_msgs = b_msgs + _edit_turn("qe", "src/lib.py")
+    clock.t += 5
+    _, n = rs.maybe_rescue(_body(b_msgs), 10.0)
+    assert n == 1 and rs._epochs == 1
+    steps = [[{"role": "user", "content": "fix app.py"}], *(_bash_turn(f"b{i}") for i in range(4))]
+    msgs, _ = _replay(rs, [*steps, _read_turn("r1", "src/app.py")], clock=clock)
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    peer_msgs = b_msgs + _bash_turn("qb9") if peer == "other_conversation" else [
+        {"role": "user", "content": "Write a title for this conversation."}
+    ]
+    real = R.apply_elision
+    opener = threading.current_thread()
+    hook = {"fail": True}
+    entered, go, results = threading.Event(), threading.Event(), []
+
+    def apply(*args, **kwargs):
+        if threading.current_thread() is not opener:
+            entered.set()
+            if other == "in_flight":
+                go.wait(10)
+            return real(*args, **kwargs)
+        if not hook.pop("fail", False):
+            return real(*args, **kwargs)
+        peer_thread = threading.Thread(target=lambda: results.append(rs.maybe_rescue(_body(peer_msgs), 10.0)))
+        peer_thread.start()
+        if other == "sent":
+            peer_thread.join(10)
+            assert results
+        else:
+            assert entered.wait(10)
+        apply.peer = peer_thread
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(R, "apply_elision", apply)
+    clock.t += 5
+    _, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert n == 0 and rs.last_epoch is None
+    assert "r1" not in rs._elide_ids and "q1" in rs._elide_ids and rs._epochs == 1  # undone
+    go.set()
+    apply.peer.join(10)
+    out, n = results[0]
+    assert (n, _stubbed(out)) == ((1, {"q1"}) if peer == "other_conversation" else (0, set()))
+    assert not rs._holding
+    # The disk recovered: the next request prices the epoch again.
+    msgs = msgs + _bash_turn("b9")
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert n == 1 and _stubbed(out) == {"r1"} and rs.last_epoch == "break_even"
+
+
+def test_a_pruning_epoch_whose_archive_fails_stays_frozen(tmp_path, monkeypatch):
+    """An epoch that dropped older ids to stay under the cap keeps no record
+    of them to put back: when its archive cannot be written it stays frozen,
+    the dropped ids still dropped."""
+    import ctx.rescue as R
+    from ctx.rescue import RescueState
+
+    monkeypatch.setattr(R, "MAX_FROZEN_IDS", 1)
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    steps = [[{"role": "user", "content": "fix app.py"}], *(_bash_turn(f"b{i}") for i in range(4))]
+    msgs, _ = _replay(rs, [*steps, _read_turn("r1", "src/app.py")], clock=clock)
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert n == 1 and _stubbed(out) == {"r1"} and rs._epochs == 1
+    msgs = msgs + _read_turn("r2", "src/app.py")
+    clock.t += 5
+    rs.maybe_rescue(_body(msgs), 10.0)
+    msgs = msgs + _edit_turn("e2", "src/app.py")
+
+    def boom(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(R, "apply_elision", boom)
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert out == _body(msgs) and n == 0
+    assert rs._epochs == 2 and set(rs._elide_ids) == {"r2"} and rs.last_epoch == "break_even"
+
+
+def test_a_response_to_a_request_whose_archive_failed_sets_no_fullness(tmp_path, monkeypatch):
+    """A request whose archive cannot be written goes out with that block as
+    it came, so its response's fullness is not that of the stubs the
+    conversation's next request goes with: it is not recorded, and the next
+    request (the disk back) is not taken to be at the ceiling."""
+    import os
+
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    steps = [[{"role": "user", "content": "fix app.py"}]]
+    steps += [_bash_turn(f"b{i}", size=3000) for i in range(8)]
+    steps += [_read_turn("r1", "src/app.py")]
+    msgs, _ = _replay(rs, steps, clock=clock)
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    clock.t += 5
+    rs.maybe_rescue(_body(msgs), None)
+    rs.note_budget_pct(20.0)
+    assert set(rs._elide_ids) == {"r1"}
+    msgs = msgs + _read_turn("r2", "src/app.py", size=5000)  # other bytes: a new archive
+    clock.t += 5
+    rs.maybe_rescue(_body(msgs), None)
+    rs.note_budget_pct(21.0)
+    msgs = msgs + _edit_turn("e2", "src/app.py")
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).parent.name == "elided":
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", boom)
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), None)
+    assert n == 1 and _stubbed(out) == {"r1"}  # r2 as it came
+    rs.note_budget_pct(90.0)  # past the ceiling
+    (track,) = rs._convs.values()
+    monkeypatch.setattr(os, "replace", real_replace)
+    msgs = msgs + _bash_turn("b9")
+    assert track.pct_for(msgs) == 21.0  # the last measured with its stubs
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), None)
+    assert rs.last_epoch != "ceiling"
+    assert _stubbed(out) <= {"r1", "r2"} and not any(t.startswith("b") for t in rs._elide_ids)
+
+
 def test_an_undone_epoch_puts_back_what_it_froze_over():
     """Undoing an epoch restores the frozen sets as the epoch before left
     them, the later entry an id frozen before gained included."""
@@ -425,6 +749,10 @@ def test_an_undone_epoch_puts_back_what_it_froze_over():
     assert not rs._unfreeze(1, None) and not rs._unfreeze(3, undo)
     rs._sent_through = 2
     assert not rs._unfreeze(2, undo)
+    # Nor one that pruned older ids (it kept none of them to put back).
+    rs._sent_through = 0
+    kept = state(rs)
+    assert not rs._unfreeze(2, None) and state(rs) == kept
 
 
 def test_a_track_whose_request_is_in_flight_is_never_dropped_to_make_room(tmp_path, monkeypatch):

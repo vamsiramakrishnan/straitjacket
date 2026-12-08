@@ -630,8 +630,12 @@ trigger is on the `wire.jsonl` record of the request that opened it, as
 `rescue_epoch`; a request the relay drops (no upstream response, or the client gone
 before the headers) has no record, so its trigger is not written (the epoch itself is counted in `rescue.json`'s
 `epochs`). A response the upstream cuts short is recorded with the usage relayed before
-the cut, and the client's connection is reset, as a direct one would fail, rather than
-ended as if the response were whole. See [Lossless rescue](LOSSLESS-RESCUE.md).
+the cut, and the client sees it fail, as a direct one would, rather than end as if it
+were whole: a body framed by its `Content-Length` stays so (a cut falls short of it),
+and any other goes to an HTTP/1.1 client chunked, its last chunk sent only once the
+upstream's body ended whole (an HTTP/1.0 client gets it close-delimited, and its
+connection is reset at a cut). Interim `1xx` responses (`103 Early Hints`) are skipped
+like `100 Continue`. See [Lossless rescue](LOSSLESS-RESCUE.md).
 
 Tier-1 rescue keeps the full bytes of every elided block under
 `<state_dir>/elided/`. A newly created directory is `0700` and newly written blobs are
