@@ -159,8 +159,9 @@ def ws_env(tmp_path_factory):
     subprocess.run(["git", "commit", "-qm", "init"], cwd=ws, check=True, env=env)
 
     def ctx(*args, stdin: bytes | None = None) -> str:
-        p = subprocess.run([sys.executable, "-P", "-m", "ctx", "--workspace", str(ws), *args],
-                           cwd=ws, env=env, input=stdin, capture_output=True, timeout=120)
+        from _cli_harness import run_ctx_inproc
+
+        p = run_ctx_inproc(["--workspace", str(ws), *args], cwd=ws, env=env, stdin_bytes=stdin, text=False)
         return p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")
 
     first = ctx("run", "--", "cat", "app.py")
@@ -387,11 +388,12 @@ def _leaky_catalog(root):
 
 def test_skill_verb_output_is_redacted(ws_env, tmp_path):
     """SKILL.md text is file content: search, load and list pass the pipeline."""
+    from _cli_harness import run_ctx_inproc
+
     env = {**ws_env["env"], "CTX_CATALOG_HOME": str(_leaky_catalog(tmp_path))}
     for args in (["skill", "search", "deploy", "helper"], ["skill", "search", "deploy", "--json"],
                  ["skill", "load", "leaky"], ["skill", "load", "leaky", "--json"], ["skill", "list"]):
-        p = subprocess.run([sys.executable, "-P", "-m", "ctx", "--workspace", str(ws_env["ws"]), *args],
-                           cwd=ws_env["ws"], env=env, capture_output=True, timeout=120)
+        p = run_ctx_inproc(["--workspace", str(ws_env["ws"]), *args], cwd=ws_env["ws"], env=env, text=False)
         out = p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")
         assert "leaky" in out, (args, out[:800])
         assert not _leaks(out), (args, _leaks(out), out[:1500])

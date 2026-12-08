@@ -33,7 +33,7 @@ Changelog = "https://github.com/vamsiramakrishnan/straitjacket/blob/main/CHANGEL
 ctx = "ctx.cli:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "jsonschema>=4"]
+dev = ["pytest>=8", "pytest-xdist>=3.6", "pytest-testmon>=2.1", "jsonschema>=4"]
 map = ["grimp>=3.15", "networkx>=3.4"]
 fast = ["orjson>=3"]
 # Pillow decodes images for dHash comparison and enriches formats whose

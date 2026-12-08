@@ -51,8 +51,9 @@ def test_the_hook_runs_the_command_itself(command, tmp_path):
 
 
 def _ctx(*args, cwd, env):
-    return subprocess.run([sys.executable, "-m", "ctx", *args], cwd=cwd, env=env,
-                          capture_output=True, text=True, timeout=60)
+    from _cli_harness import run_ctx_inproc
+
+    return run_ctx_inproc(args, cwd=cwd, env=env, text=True)
 
 
 def test_why_head_was_retired_repo_paths_ignore_the_shells_cwd(tmp_path):

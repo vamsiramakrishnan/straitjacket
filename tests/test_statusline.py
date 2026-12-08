@@ -17,12 +17,15 @@ SRC = Path(__file__).resolve().parent.parent / "src"
 def _run(host, payload, extra=None):
     import os
 
+    from _cli_harness import run_ctx_inproc
+
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(SRC)
-    argv = [sys.executable, "-m", "ctx", "statusline", host] + (extra or [])
-    proc = subprocess.run(
-        argv, input=json.dumps(payload).encode() if payload is not None else b"",
-        capture_output=True, env=env, timeout=30,
+    argv = ["statusline", host] + (extra or [])
+    proc = run_ctx_inproc(
+        argv,
+        env=env,
+        stdin_bytes=json.dumps(payload).encode() if payload is not None else b"",
+        text=False,
     )
     return proc.stdout.decode().strip(), proc.returncode
 
@@ -85,14 +88,16 @@ def test_codex_rollout_missing_file_is_empty():
 
 
 def test_cli_fail_open_on_garbage_stdin():
+    from _cli_harness import run_ctx_inproc
+
     out, rc = _run("claude-code", None, extra=[])
     assert rc == 0                   # never errors into the host prompt
     # garbage handled: empty or minimal, but exit 0
-    proc = subprocess.run(
-        [sys.executable, "-m", "ctx", "statusline", "claude-code"],
-        input=b"not json{{", capture_output=True,
-        env={"PYTHONPATH": str(SRC), "PATH": __import__("os").environ.get("PATH", "")},
-        timeout=30,
+    proc = run_ctx_inproc(
+        ["statusline", "claude-code"],
+        stdin_bytes=b"not json{{",
+        env={"PATH": __import__("os").environ.get("PATH", "")},
+        text=False,
     )
     assert proc.returncode == 0
     assert proc.stdout.decode().strip() == ""

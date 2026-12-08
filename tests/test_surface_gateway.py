@@ -248,14 +248,15 @@ def test_serve_loop_over_stdio(ws):
                                "arguments": {"family": "remote-source-control"}}}),
         json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
     ]) + "\n"
-    proc = subprocess.run(
-        [sys.executable, "-m", "ctx", "surface", "gateway", "--workspace", str(ws)],
-        input=payload.encode(),
-        env={"PYTHONPATH": str(Path(__file__).resolve().parent.parent / "src"),
-             "PATH": __import__("os").environ.get("PATH", ""),
+    from _cli_harness import run_ctx_inproc
+
+    proc = run_ctx_inproc(
+        ["surface", "gateway", "--workspace", str(ws)],
+        stdin_bytes=payload.encode(),
+        env={"PATH": __import__("os").environ.get("PATH", ""),
              # the isolated test HOME: discovery must never see the real one
              "HOME": __import__("os").environ["HOME"]},
-        capture_output=True, timeout=40,
+        text=False,
     )
     msgs = [json.loads(l) for l in proc.stdout.decode().splitlines() if l.strip()]
     # initialize reply advertises listChanged
