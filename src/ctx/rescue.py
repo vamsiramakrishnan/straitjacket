@@ -3443,6 +3443,9 @@ class RescueState:
         # (each one loaded may have been): see _unfreeze.
         self._holding: dict[int, int] = {}
         self._sent_through = 0
+        # Each epoch whose opener went with none of its stubs, with its undo,
+        # until it is undone (see _settle_undos) or may have gone out.
+        self._undo_wanted: dict[int, list[tuple] | None] = {}
         # Each epoch this process opened none of whose stubs any request has
         # gone out with yet, with the entry it gave each ("r"|"u", id) it
         # froze (0 for its first, k for its k-th later one): the stubs of
@@ -3491,6 +3494,12 @@ class RescueState:
         an archive write failed); the first two are zero when idle."""
         stats = getattr(self._tls, "stats", None)
         return dict(stats) if stats else {"skipped_not_smaller": 0, "store_errors": 0}
+
+    @property
+    def last_model(self) -> str:
+        """The model named by the body of this thread's latest
+        ``maybe_rescue`` call ("" when it named none or did not parse)."""
+        return getattr(self._tls, "model", "")
 
     @property
     def last_epoch(self) -> str | None:
@@ -4013,14 +4022,16 @@ class RescueState:
         return undo
 
     def _unfreeze(self, epoch: int, undo: list[tuple] | None) -> bool:
-        """Undo ``epoch`` when the request that opened it could not write its
-        archive and no stub of it can have been sent: no request whose
-        transcript holds one of its ids has gone out with its stubs, none is
-        in flight with them, and no later epoch was opened (requests of other
-        conversations, or holding no frozen id, do not count). A later request
-        then prices it again at its own transcript, bounded by the entries it
-        may kill (a frozen epoch's stubs go out with the next request that
-        archives, unpriced). True if undone. Caller holds _LOCK."""
+        """Undo ``epoch``, which the request that opened it went without (one
+        of its blocks, or of an older unsent epoch's, could not be archived),
+        if it is the newest epoch of any conversation (see
+        :meth:`_settle_undos`) and no stub of it can have been sent: no request
+        whose transcript holds one of its ids has gone out with its stubs, and
+        none is in flight with them (requests of other conversations, or
+        holding no frozen id, do not count). A later request then prices it
+        again at its own transcript, bounded by the entries it may kill (a
+        frozen epoch's stubs go out with the next request that archives,
+        unpriced). True if undone. Caller holds _LOCK."""
         if (
             undo is None
             or epoch != self._epochs
@@ -4043,6 +4054,21 @@ class RescueState:
         self._snapshot()
         self._save()
         return True
+
+    def _settle_undos(self) -> None:
+        """Undo the wanted epochs, newest first, while the newest epoch is one
+        of them and :meth:`_unfreeze` allows it: one whose undo was refused
+        because a later epoch was open, or a request held it, is undone at
+        the end of the request that undoes that later epoch or lets go of
+        the last hold on it, whichever conversation's it is. One a request
+        may have gone out with is no longer wanted. Caller holds _LOCK."""
+        for epoch in [e for e in self._undo_wanted if e <= self._sent_through]:
+            del self._undo_wanted[epoch]
+        while self._epochs in self._undo_wanted:
+            epoch = self._epochs
+            if not self._unfreeze(epoch, self._undo_wanted[epoch]):
+                break
+            del self._undo_wanted[epoch]
 
     def _unsent_used(self, view: tuple, messages: list[dict]) -> list[tuple[int, str, str]]:
         """Each (epoch, "r"|"u", id) such that no request has gone out with
@@ -4648,6 +4674,7 @@ class RescueState:
         self._tls.key = None
         self._tls.at = None
         self._tls.wrote = None
+        self._tls.model = ""
         if self.observe_only:
             return body, 0
         # What the break-even tracker records of this request, once the body
@@ -4669,6 +4696,7 @@ class RescueState:
             messages = doc.get("messages")
             if not isinstance(messages, list):
                 return body, 0
+            self._tls.model = str(doc.get("model") or "")
             key = self._conversation_key(doc, messages)
             with _LOCK:
                 track = self._convs.pop(key, None) or _ConvTrack(first=self._first_key(messages))
@@ -4903,10 +4931,15 @@ class RescueState:
                         tables = {"r": self._elide_ids, "u": self._elide_tool_use_ids}
                         self._let_go(took, max((tables[k].get(t, 0) for k, t in sent_ids), default=0))
                         took = None
-                    if (whole or narrowed) and opened is not None and self._unfreeze(*opened):
-                        # None of its stubs went with this request: once the
-                        # requests that held it took them out too, or went
-                        # without them, it is undone after all.
+                    if (whole or narrowed) and opened is not None:
+                        # None of its stubs went with this request: it is
+                        # undone after all once no stub of it can have gone
+                        # out and every later epoch is undone, here or at the
+                        # end of the request that lets go of the last hold on
+                        # it or undoes the epoch after it.
+                        self._undo_wanted[opened[0]] = opened[1]
+                    self._settle_undos()
+                    if opened is not None and self._epochs < opened[0]:
                         self._tls.epoch = None  # no epoch was opened after all
             if stats.get("elided_dir_loose"):
                 self._degrade(
@@ -4928,6 +4961,7 @@ class RescueState:
             if took is not None:
                 with _LOCK:
                     self._let_go(took, 0)
+                    self._settle_undos()
             if pending is not None:
                 try:
                     self._record_sent(pending, doc, messages, planned, sent_as)

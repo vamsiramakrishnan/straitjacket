@@ -649,6 +649,46 @@ class _RelayHandler(BaseHTTPRequestHandler):
         scanner = _UsageScanner()
         accumulated = bytearray()
         upstream_done = upstream_cut = False
+        beta_1m = "1m" in (self.headers.get("anthropic-beta") or "")
+        noted = False
+
+        def observe(chunk: bytes) -> None:
+            try:  # observation only — never allowed to break the relay
+                if is_sse:
+                    scanner.feed(decoder.feed(chunk))
+                elif len(accumulated) < _OBSERVE_CAP:
+                    accumulated.extend(decoder.feed(chunk))
+            except Exception:
+                pass
+
+        def note() -> None:
+            # The response's fullness and cache writes, noted on its
+            # conversation before the client can see the response end, so
+            # that the conversation's next request, sent as soon as it has
+            # this one, sees them. None of these calls raises (bad values
+            # are ignored).
+            nonlocal noted
+            if noted or not rescue_ran:
+                return
+            noted = True
+            try:
+                if is_sse:
+                    scanner.finish()
+                usage, written_1h, prompt = (
+                    (scanner.usage, scanner.written_1h, scanner.prompt)
+                    if is_sse
+                    else _usage_from_json(bytes(accumulated))
+                )
+                server.ctx_rescue.note_budget_pct(
+                    _budget_pct(server.ctx_rescue.last_model, usage, beta_1m, prompt)
+                )
+                server.ctx_rescue.note_cache_write(
+                    usage if written_1h is None
+                    else {**usage, "cache_creation": {"ephemeral_1h_input_tokens": written_1h}}
+                )
+            except Exception:  # noqa: BLE001, S110  # fail-open: noting fullness must never break the relay
+                pass
+
         try:
             # Unbuffered relay: read whatever bytes are available (read1 does
             # not wait to fill the window) and write+flush immediately, so
@@ -670,18 +710,21 @@ class _RelayHandler(BaseHTTPRequestHandler):
                     upstream_cut = bool(getattr(resp, "length", None))
                     upstream_done = not upstream_cut
                     if upstream_done and chunk_out:
+                        note()  # before the last chunk ends the body
                         self.wfile.write(b"0\r\n\r\n")
                         self.wfile.flush()
                     break
+                if getattr(resp, "length", None) == 0:
+                    # The rest of a body its Content-Length frames: the
+                    # client has the response once this is written.
+                    observe(chunk)
+                    note()
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                    continue
                 self.wfile.write(b"%x\r\n%b\r\n" % (len(chunk), chunk) if chunk_out else chunk)
                 self.wfile.flush()
-                try:  # observation only — never allowed to break the relay
-                    if is_sse:
-                        scanner.feed(decoder.feed(chunk))
-                    elif len(accumulated) < _OBSERVE_CAP:
-                        accumulated += decoder.feed(chunk)
-                except Exception:
-                    pass
+                observe(chunk)
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass  # client went away mid-stream; nothing to salvage
         finally:
@@ -701,15 +744,19 @@ class _RelayHandler(BaseHTTPRequestHandler):
             self._reset_client()
         total_ms = (time.monotonic() - t_start) * 1000
 
+        # A response cut short, or relayed close-delimited (it ends when the
+        # connection closes, after this), is noted here, before record():
+        # once window.json shows a response, its conversation's next request
+        # sees its fullness.
+        note()
         try:
             if is_sse:
                 scanner.finish()
-            usage, written_1h, prompt = (
+            usage, _, prompt = (
                 (scanner.usage, scanner.written_1h, scanner.prompt)
                 if is_sse
                 else _usage_from_json(bytes(accumulated))
             )
-            beta_1m = "1m" in (self.headers.get("anthropic-beta") or "")
             req_obs = _observe_request(self.path, body)
             if rescued:
                 req_obs["rescued"] = rescued  # elided blocks, disclosed on the wire
@@ -721,17 +768,6 @@ class _RelayHandler(BaseHTTPRequestHandler):
                 req_obs["archive_errors"] = rescue_stats["archive_errors"]
             if rescue_epoch:
                 req_obs["rescue_epoch"] = rescue_epoch  # what opened an epoch on this request
-            if rescue_ran:
-                # Before record(): once window.json shows this response, the
-                # conversation's next request must already see its fullness.
-                # None of these calls raises (bad values are ignored).
-                server.ctx_rescue.note_budget_pct(
-                    _budget_pct(str(req_obs.get("model") or ""), usage, beta_1m, prompt)
-                )
-                server.ctx_rescue.note_cache_write(
-                    usage if written_1h is None
-                    else {**usage, "cache_creation": {"ephemeral_1h_input_tokens": written_1h}}
-                )
             server.ctx_observer.record(
                 path=self.path,
                 status=status,

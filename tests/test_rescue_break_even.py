@@ -599,6 +599,187 @@ def test_an_epoch_every_request_holding_it_took_out_is_undone_by_its_opener(tmp_
     assert _stubbed(out) == {"r2", "r3"} and rs.last_epoch == "break_even" and rs._epochs == 1
 
 
+
+@pytest.mark.parametrize("raised", [OSError(5, "Input/output error"), RuntimeError("bug")])
+def test_an_epoch_held_when_its_opener_goes_is_undone_when_the_holder_lets_go(tmp_path, monkeypatch, raised):
+    """The other request of the transcript holds the epoch through the whole
+    of its opener's request, which cannot archive r2 and goes with none of
+    its stubs; then the holder goes as it came (its archive raised, or
+    anything else did): once it lets go, no stub of the epoch can have gone
+    out, and the epoch is undone there; a later request prices it again."""
+    import os
+    import threading
+
+    import ctx.rescue as R
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs, bad = _two_dead_reads(rs, clock)
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).name.startswith(bad):
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    real = R.apply_elision
+    opener = threading.current_thread()
+    entered, go = threading.Event(), threading.Event()
+    results = []
+
+    def apply(*args, **kwargs):
+        if threading.current_thread() is not opener:
+            entered.set()  # it holds the epoch
+            assert go.wait(10)
+            raise raised
+        if not hasattr(apply, "peer"):
+            apply.peer = threading.Thread(target=lambda: results.append(rs.maybe_rescue(_body(msgs), 10.0)))
+            apply.peer.start()
+            assert entered.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(R, "apply_elision", apply)
+    monkeypatch.setattr(os, "replace", boom)
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert out == _body(msgs) and n == 0
+    assert rs._epochs == 1 and rs._holding  # held: not undone yet
+    go.set()
+    apply.peer.join(10)
+    assert results[0][1] == 0 and not rs._holding and rs._sent_through == 0
+    assert rs._epochs == 0 and not ({"r2", "r3"} & set(rs._elide_ids)) and not rs._unsent
+    monkeypatch.setattr(R, "apply_elision", real)
+    monkeypatch.setattr(os, "replace", real_replace)
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert _stubbed(out) == {"r2", "r3"} and rs.last_epoch == "break_even" and rs._epochs == 1
+
+
+def _dead_reads_of(rs, clock, p: str) -> list[dict]:
+    """Conversation ``p``'s transcript whose next request makes its two Reads
+    dead at once (as _two_dead_reads, with ids and paths of its own)."""
+    steps = [[{"role": "user", "content": f"fix app_{p}.py and lib_{p}.py"}], *(_bash_turn(f"{p}b{i}") for i in range(4))]
+    steps += [_read_turn(f"{p}r2", f"src/app_{p}.py", 5000), _read_turn(f"{p}r3", f"src/lib_{p}.py", 6000)]
+    msgs, _ = _replay(rs, steps, clock=clock)
+    return msgs + _edit_turn(f"{p}e2", f"src/app_{p}.py") + _edit_turn(f"{p}e3", f"src/lib_{p}.py")
+
+
+@pytest.mark.parametrize("finals", [("m", "q1"), ("q1", "m")])
+def test_epochs_three_conversations_open_in_one_outage_are_all_undone(tmp_path, monkeypatch, finals):
+    """Three conversations open epochs 1, 2 and 3 while nothing can be
+    archived. Only the newest epoch can be undone, so each opener's undo is
+    refused but the last's; whichever order the other two then go in, the
+    epoch of the first is undone once the second's is, and the disk back,
+    each is priced again at its own transcript."""
+    import errno
+    import os
+    import threading
+
+    import ctx.rescue as R
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    names = ("m", "q1", "q2")
+    msgs = {p: _dead_reads_of(rs, clock, p) for p in names}
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).parent.name == "elided":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_replace(src, dst)
+
+    real = R.apply_elision
+    ev = {(p, k): threading.Event() for p in names for k in ("in1", "go1", "in2", "go2")}
+    calls = dict.fromkeys(names, 0)
+
+    def apply(*args, **kwargs):
+        p = threading.current_thread().name
+        calls[p] += 1
+        if calls[p] <= 2:
+            ev[(p, f"in{calls[p]}")].set()
+            assert ev[(p, f"go{calls[p]}")].wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(R, "apply_elision", apply)
+    monkeypatch.setattr(os, "replace", boom)
+    clock.t += 5
+    res, threads = {}, {}
+    for p in names:  # each opens its epoch and holds it
+        threads[p] = threading.Thread(name=p, target=lambda p=p: res.__setitem__(p, rs.maybe_rescue(_body(msgs[p]), 10.0)))
+        threads[p].start()
+        assert ev[(p, "in1")].wait(10)
+    assert rs._epochs == 3
+    for p in names:  # each tries its undo, in the order they opened
+        ev[(p, "go1")].set()
+        assert ev[(p, "in2")].wait(10)
+    assert rs._epochs == 2  # only the newest could go
+    for p in ("q2", *finals):
+        ev[(p, "go2")].set()
+        threads[p].join(10)
+    assert all(res[p][1] == 0 for p in names)
+    assert rs._epochs == 0 and not rs._elide_ids and not rs._unsent and not rs._holding
+    monkeypatch.setattr(R, "apply_elision", real)
+    monkeypatch.setattr(os, "replace", real_replace)
+    for p in names:
+        clock.t += 5
+        out, _ = rs.maybe_rescue(_body(msgs[p]), 10.0)
+        assert _stubbed(out) == {f"{p}r2", f"{p}r3"} and rs.last_epoch == "break_even"
+    assert rs._epochs == 3
+
+
+def test_an_epoch_whose_later_epoch_went_out_is_no_longer_undone(tmp_path, monkeypatch):
+    """Conversation m opens epoch 1, which it cannot archive; meanwhile q1
+    opens epoch 2 and goes out with its stubs. Epoch 1 was not the newest
+    when m went, and now every epoch up to one a request went out with may
+    have gone out: it is no longer undone, and goes out, unpriced, with m's
+    next request that archives it."""
+    import errno
+    import os
+    import threading
+
+    import ctx.rescue as R
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs = {p: _dead_reads_of(rs, clock, p) for p in ("m", "q1")}
+    real_replace = os.replace
+    outage = {"on": True}
+
+    def boom(src, dst):
+        if outage["on"] and threading.current_thread().name == "m" and Path(dst).parent.name == "elided":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_replace(src, dst)
+
+    real = R.apply_elision
+    entered, go = threading.Event(), threading.Event()
+    res = []
+
+    def apply(*args, **kwargs):
+        if threading.current_thread().name == "m" and not entered.is_set():
+            entered.set()  # epoch 1 is open
+            assert go.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(R, "apply_elision", apply)
+    monkeypatch.setattr(os, "replace", boom)
+    clock.t += 5
+    m = threading.Thread(name="m", target=lambda: res.append(rs.maybe_rescue(_body(msgs["m"]), 10.0)))
+    m.start()
+    assert entered.wait(10)
+    out, _ = rs.maybe_rescue(_body(msgs["q1"]), 10.0)
+    assert _stubbed(out) == {"q1r2", "q1r3"} and rs._epochs == 2 and rs._sent_through == 2
+    go.set()
+    m.join(10)
+    assert res[0][1] == 0 and rs._epochs == 2 and {"mr2", "mr3"} <= set(rs._elide_ids)
+    assert not rs._undo_wanted and not rs._holding
+    outage["on"] = False
+    clock.t += 5
+    out, _ = rs.maybe_rescue(_body(msgs["m"]), 10.0)
+    assert _stubbed(out) == {"mr2", "mr3"} and rs.last_epoch is None
+
 def _ten_bash_results() -> tuple[list[dict], str]:
     """A transcript whose four oldest Bash results (m0..m3) a threshold epoch
     elides, and the sha of m1's bytes."""
@@ -2327,8 +2508,9 @@ def test_the_proxy_feeds_each_conversation_its_own_fullness(tmp_path):
                      headers={"Content-Type": "application/json", "Content-Length": str(len(payload))})
         conn.getresponse().read()
         conn.close()
-        # The proxy notes the fullness after relaying the response, just before
-        # it writes the wire record: wait for the record, not the response.
+        # The proxy notes the fullness before the response ends (see the
+        # next test); waiting for the wire record as well keeps this one
+        # about whose fullness each request reads.
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             if wire.is_file() and len(wire.read_text().splitlines()) > before:
@@ -2345,6 +2527,99 @@ def test_the_proxy_feeds_each_conversation_its_own_fullness(tmp_path):
     finally:
         srv.shutdown(); srv.server_close(); up.shutdown(); up.server_close()
 
+
+
+@pytest.mark.parametrize("framing", ["sse", "json", "sse_http10", "json_window"])
+def test_the_next_request_sent_as_the_response_ends_sees_its_fullness(tmp_path, monkeypatch, framing):
+    """The proxy notes a response's fullness before the client has the end
+    of it (a stream's last chunk, the last bytes of a body framed by its
+    Content-Length, or, to an HTTP/1.0 client, before the connection that
+    ends it closes), not after the observation that follows: the main
+    session's next request, sent the moment the response ended, opens the
+    epoch its 95% calls for, however long the proxy then takes. Fullness is
+    of the request's own model's window: with the working budget at the
+    whole window, 190K tokens fill a fifth of Sonnet's, and nothing opens."""
+    import http.client
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import ctx.proxy as P
+
+    class _Upstream(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.server.captured.append(raw)
+            usage = {"input_tokens": 190_000, "output_tokens": 5}
+            if framing.startswith("json"):
+                # Long enough to come in several reads, its usage last.
+                text = [{"type": "text", "text": "x" * 50_000}]
+                resp = json.dumps({"model": MODEL, "content": text, "usage": usage}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+            events = [
+                {"type": "message_start", "message": {"model": MODEL, "usage": usage}},
+                {"type": "message_delta", "usage": {"output_tokens": 5}},
+                {"type": "message_stop"},
+            ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for ev in events:
+                data = f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode()
+                self.wfile.write(b"%x\r\n%b\r\n" % (len(data), data))
+            self.wfile.write(b"0\r\n\r\n")
+
+    real_observe = P._observe_request
+
+    def slow_observe(*args, **kwargs):
+        time.sleep(1.0)  # what the proxy does after the response
+        return real_observe(*args, **kwargs)
+
+    real_release = P._RelayHandler._release
+
+    def slow_release(self, *args, **kwargs):
+        time.sleep(1.0)  # pooling the upstream connection, after the relay
+        return real_release(self, *args, **kwargs)
+
+    monkeypatch.setattr(P, "_observe_request", slow_observe)
+    monkeypatch.setattr(P._RelayHandler, "_release", slow_release)
+    if framing == "json_window":
+        monkeypatch.setenv("CTX_WORKING_BUDGET_TOKENS", "window")
+    up = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+    up.captured = []
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    srv = P._make_server(0, f"http://127.0.0.1:{up.server_address[1]}", tmp_path / "state", "ws",
+                         rescue_pct=70.0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def post(payload: bytes) -> bytes:
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+        if framing == "sse_http10":
+            conn._http_vsn, conn._http_vsn_str = 10, "HTTP/1.0"
+        conn.request("POST", "/v1/messages", body=payload,
+                     headers={"Content-Type": "application/json", "Content-Length": str(len(payload))})
+        conn.getresponse().read()
+        conn.close()
+        return up.captured[-1]
+
+    try:
+        main = _body(_old_large_session())
+        assert not _stubbed(post(main))  # nothing known yet; the estimate is small
+        stubbed = _stubbed(post(main))  # sent the moment the first ended
+        assert ("big" in stubbed) is (framing != "json_window")
+    finally:
+        srv.shutdown(); srv.server_close(); up.shutdown(); up.server_close()
 
 # ------------------------------------------- a rewound branch gets its block back
 def _superseded_read_session(tmp_path, clock):

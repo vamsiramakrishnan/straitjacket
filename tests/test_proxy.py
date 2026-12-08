@@ -599,9 +599,10 @@ def test_a_stream_without_a_length_is_relayed_chunked_and_a_cut_one_loses_no_byt
 def _listener() -> socket.socket:
     """A listening socket for a raw upstream whose accept loop runs in a
     thread. The loop wakes every 0.2 s: a thread blocked in accept() keeps a
-    closed socket listening (on Linux close() does not wake it), and the
-    upstream would answer the connections of later tests for the rest of
-    the session; awake, it finds the socket closed and ends."""
+    closed socket listening (on Linux close() does not wake it) until one more
+    connection comes, which the upstream then answers, a later test's, for as
+    long as that connection stays open; awake, it finds the socket closed and
+    ends."""
     ls = socket.socket()
     ls.bind(("127.0.0.1", 0))
     ls.listen()

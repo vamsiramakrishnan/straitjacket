@@ -61,7 +61,9 @@ while the request extends the one that response answered, or else an estimate
 of the request as it will be sent (messages at about 4 characters a token, frozen blocks at their stub size,
 images at about what a full-size one is billed, documents by their size, tools
 marked `defer_loading` left out). So a proxy restarted under a resumed session, a model switch or a
-rewound branch is not taken for fuller than it is. A subagent's requests never read the main
+rewound branch is not taken for fuller than it is. The proxy notes a response's fullness
+before the client has the end of it, so a request sent the moment the last one
+ended reads it. A subagent's requests never read the main
 session's fullness, nor the other way round. Through 1.3.3 the proxy used
 whichever conversation had answered last.
 
@@ -421,12 +423,15 @@ is not measured, which is why break-even is opt-in.
   stubs earlier requests sent (archived then) stay byte-identical and the
   request reads the cache its conversation wrote. Break-even tracks that request as it was
   sent, each block as it went, and takes the transcript as one it saw; an
-  epoch that request opened and could not archive is undone if none of its
-  stubs can have gone out (no request whose transcript holds one of its ids
-  has been sent with its stubs, or is in flight without having taken them
-  out as above, and no later epoch was opened; while another request holds
-  it, the request that opened it tries again before it goes), so the next
-  request prices it again at its own transcript, and otherwise stays frozen. Each blob's
+  epoch that request opened and went without (one of its blocks, or of an
+  older epoch not gone out, could not be archived) is undone as soon as none
+  of its stubs can have gone out (no request whose transcript holds one of
+  its ids has been sent with its stubs, or is in flight without having
+  taken them out as above) and every later epoch, of any conversation, is
+  undone: when that request goes, or when the request that lets go of the
+  last hold on it, or that undoes the epoch after it, goes. The next request
+  then prices it again at its own transcript; one a request may have gone
+  out with stays frozen. Each blob's
   data is fsynced before its rename (up to 8 at a time, when an epoch archives
   several), and then `elided/` gets one best-effort fsync (POSIX only; an
   error there is ignored) before that request's stubs are sent. A blob found
