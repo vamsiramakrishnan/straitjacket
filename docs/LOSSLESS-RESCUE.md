@@ -167,9 +167,9 @@ Such an entry may be:
 - a tracked entry of the transcript, written under another model or
   fingerprint but with the request's count of images and citation-enabled
   blocks, that may still live, or one such entry the proxy dropped from this
-  model's conversation while it may live; past the 1,024 it remembers, the
-  transcript's previous request, up to the newest end of one it forgot under
-  another fingerprint (past 256 fingerprints, under any), until none could
+  model's conversation while it may live; past the 1,024 it remembers, any
+  end up to the newest of one it forgot under another fingerprint (past 256
+  fingerprints, under any), the request's own included, until none could
   live. One written under another count
   serves no request that continues the transcript (images and citations only
   come with its messages, and go with a stub), only a branch without them,
@@ -183,8 +183,11 @@ Such an entry may be:
   not);
 - the same, while a conversation the proxy dropped may still hold a live
   entry: another model's, or this model's own if it held one under another
-  fingerprint (past 4,096 such conversations, the transcript's previous
-  request, or a breakpoint before it, while any of them may). Of the 64 conversations it keeps, the proxy
+  fingerprint; but at any end up to the newest request it sent, the request's
+  own included, for the guess does not know its requests and it may have sent
+  this very one (a retry under another model). Past 4,096 such conversations,
+  the transcript's previous request, or a breakpoint before it, while any of
+  them may. Of the 64 conversations it keeps, the proxy
   drops one nothing of which may live first, then one that shares its first
   message with no other (a helper call, a subagent), and only then one model's
   conversation of a transcript another model also sends;
@@ -192,7 +195,12 @@ Such an entry may be:
   through, until the proxy has run longer than an hour: it cannot tell which
   model wrote the entries it never saw from before it started. A resumed
   session therefore waits about 20 positions before cutting below that point
-  in the proxy's first hour.
+  in the proxy's first hour. Past that hour, another model's from before it
+  started have died, and one lives only where a request through the proxy
+  read it since, which keeps it alive: so it still bounds the cut of a request
+  under another fingerprint while a request under a fingerprint other than the
+  request's may have read it within the last hour plus 60 s (past 16
+  fingerprints, any).
 
 The ceiling takes its plan regardless.
 
@@ -222,12 +230,13 @@ What the proxy drops or never saw can only make an epoch look dearer:
   whose track it never dropped: none of its requests came by in that time, so
   nothing of it may live. This assumes every request of the conversation goes
   through this proxy. Past 16 such spans a conversation's oldest is folded
-  into its tracked time and lifetime, and puts it in doubt. While the proxy
-  is younger than an hour plus 60 s, the last four spans from before it
-  started that were folded away still bound the cut as live ones do; past
-  those four, the transcript's previous
-  request does, up to the newest end a forgotten one reached, until none
-  could live.
+  into its tracked time and lifetime, and puts it in doubt. The last four
+  spans from before it started that were folded away still bound the cut as
+  live ones do, and a request that may read one keeps it alive as it would a
+  live one. Past those four, any end up to the newest a forgotten one reached
+  does, the request's own included: while the proxy is younger than an hour
+  plus 60 s, until none could live, and then while a request under another
+  fingerprint may have read one.
 - **Are all of its tracked entries that may live still held?** An entry
   dropped while it may live (evicted past the 32 a conversation keeps: those
   that surely died go first, then the least recently used of the request's own
@@ -239,8 +248,10 @@ What the proxy drops or never saw can only make an epoch look dearer:
   request the proxy saw among three: the same request (a retry), one a
   message shorter (when this one appends a message, as a side question
   does), and the turn before. If it saw none of them, the guess is one a
-  message shorter, which bounds both of the latter. No cut counts on reading
-  that guess, and it is never recorded as an entry.
+  message shorter, which bounds both of the latter, or, once the conversation
+  has forgotten a request it saw (past the 256 it remembers), the request's
+  own, which bounds all three. No cut counts on reading that guess, and it is
+  never recorded as an entry.
 
 Lifetimes run on a clock that keeps counting while the machine sleeps
 (`CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on macOS), since the API's
@@ -263,17 +274,19 @@ of them. So an hour-long breakpoint on the first message keeps only the
 entries it reaches alive for an hour, not the five-minute ones after it. A
 breakpoint on an entry the proxy never saw may have read that entry rather
 than written it, so the entry then surely lives only five minutes, whatever
-the breakpoint asks for; one on an entry it dropped while it may live, only
-as long as that entry surely did, though it may live as long as the dropped
-one could have, or its own lifetime from that read. The proxy remembers 1,024
+the breakpoint asks for, though it may live an hour (it may have been written
+for one, and the read keep it that long); one on an entry it dropped while it
+may live, only as long as that entry surely did, though it may live as long as
+the dropped one could have, or its own lifetime from that read. The proxy remembers 1,024
 entries per conversation dropped while they may live, each until it could no
 longer live: a request under its fingerprint with a breakpoint on it or up to
 20 messages after it may read it, which keeps it alive as long as its own
 lifetime or that breakpoint's. Past that, any entry up to the newest end of
 one it forgot under the request's fingerprint counts as possibly one until
 none could live (past 256 fingerprints, the oldest count under every
-fingerprint), and once it folds a span, any entry at an end the conversation
-reached. The response settles
+fingerprint), and a request under that fingerprint with a breakpoint up to
+20 messages after that end keeps them alive an hour from then; once it folds
+a span, any entry at an end the conversation reached. The response settles
 it for a request whose last breakpoint is an hour long (and so are the others,
 since lifetimes may not grow towards the end): one that reports an hour-long
 cache write (`usage.cache_creation.ephemeral_1h_input_tokens`) read no entry
@@ -384,7 +397,10 @@ is not measured, which is why break-even is opt-in.
   so a stub's address always resolves to the right bytes. If the archive
   cannot be written, nothing is elided for that request, and the failure is
   named: `degraded_reason = rescue_archive_write_failed` (one stderr line) plus
-  an `archive_errors` count on that request's `wire.jsonl` row. Each blob's
+  an `archive_errors` count on that request's `wire.jsonl` row. Break-even
+  tracks that request as it was sent, its blocks as they are; an epoch it
+  opened stays frozen, and its stubs go with the next request whose archive
+  is written. Each blob's
   data is fsynced before its rename (up to 8 at a time, when an epoch archives
   several), and then `elided/` gets one best-effort fsync (POSIX only; an
   error there is ignored) before that request's stubs are sent. A blob found

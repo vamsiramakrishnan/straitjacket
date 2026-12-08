@@ -2122,7 +2122,8 @@ _MAX_TRACKED_CONVERSATIONS = 64
 _MAX_TRACKED_ENDS = 32
 #: Requests remembered per key, to tell a transcript whose last requests the
 #: proxy never saw (see _ConvTrack.note); one forgotten only makes its
-#: transcript's epochs dearer.
+#: transcript's epochs dearer (and the guess of its previous request the
+#: request's own: see RescueState._previous_end).
 _MAX_SEEN_REQUESTS = 256
 #: Spans of entries the proxy never saw (_Hidden) kept per key; past it the
 #: oldest is folded into the key's last touch and lifetime, and the key's
@@ -2140,6 +2141,9 @@ _MAX_GONE = 1024
 #: :data:`_ANY_PREFIX`, which stands for every prefix.
 _MAX_FORGOT_PREFIXES = 256
 _ANY_PREFIX = "*"
+#: The prefixes a span from before the proxy started remembers having been
+#: read under (:attr:`_Hidden.readers`); past it, any.
+_MAX_SPAN_READERS = 16
 #: Keys whose track was dropped, remembered so a recreated track is not taken
 #: for one the proxy never saw (see _ConvTrack.note).
 _MAX_EVICTED_KEYS = 4096
@@ -2724,6 +2728,26 @@ class _Entry:
     media: tuple[int, int] = (0, 0)
 
 
+def _note_reader(readers: dict[str, float], prefix: str, now: float) -> None:
+    """Note in ``readers`` that a request under ``prefix`` may have read an
+    entry now; past :data:`_MAX_SPAN_READERS` prefixes that may still keep
+    one alive, every prefix may (:data:`_ANY_PREFIX`)."""
+    readers.pop(prefix, None)
+    readers[prefix] = now
+    if len(readers) > _MAX_SPAN_READERS:
+        for p in [p for p, t in readers.items() if now - t > LONGEST_CACHE_TTL_S + COLD_MARGIN_S]:
+            del readers[p]
+        if len(readers) > _MAX_SPAN_READERS:
+            readers.clear()
+            readers[_ANY_PREFIX] = now
+
+
+def _read_by_other(readers: dict[str, float], prefix: str, now: float) -> bool:
+    """Whether a request under a prefix other than ``prefix`` may have read
+    an entry that may still live."""
+    return any(p != prefix and now - t <= LONGEST_CACHE_TTL_S + COLD_MARGIN_S for p, t in readers.items())
+
+
 @dataclass(slots=True)
 class _Hidden:
     """Cache entries the proxy never saw may sit at any end up to ``end`` of
@@ -2739,10 +2763,20 @@ class _Hidden:
     chain: list[int]
     last: float
     fresh: bool = False
+    #: The prefixes requests through the proxy that may have read one were
+    #: sent under, each with the last such time: past the proxy's first hour
+    #: the entries of another model from before it started have died, and
+    #: only those a read kept alive may live.
+    readers: dict[str, float] = field(default_factory=dict)
 
     def live(self, now: float) -> bool:
         """Whether an entry of the span may still live."""
         return now - self.last <= LONGEST_CACHE_TTL_S + COLD_MARGIN_S
+
+    def read(self, prefix: str, now: float) -> None:
+        """A request sent under ``prefix`` may have read one now."""
+        self.last = max(self.last, now)
+        _note_reader(self.readers, prefix, now)
 
     def shared(self, view: _CacheView) -> int:
         """The last end at which the transcript ``view`` describes may read
@@ -2815,6 +2849,8 @@ class _ConvTrack:
     life: float = 0.0
     #: The requests seen, ``(end, chain id)``; least recently seen first.
     seen: dict[tuple[int, int], bool] = field(default_factory=dict)
+    #: Past :data:`_MAX_SEEN_REQUESTS` the oldest seen request was forgotten.
+    seen_lost: bool = False
     #: Spans of entries the proxy never saw (:class:`_Hidden`), oldest first.
     hidden: list[_Hidden] = field(default_factory=list)
     #: The newest end a request under the key reached: no entry it tracked or
@@ -2852,6 +2888,9 @@ class _ConvTrack:
     #: entry may sit at any end up to that end.
     folded: list[_Hidden] = field(default_factory=list)
     folded_all: tuple[float, int] | None = None
+    #: The prefixes under which those folded into ``folded_all`` may have
+    #: been read (see :attr:`_Hidden.readers`).
+    folded_readers: dict[str, float] = field(default_factory=dict)
 
     def pct_for(self, messages: list[dict]) -> float | None:
         """``pct``, if ``messages`` still holds the request it was measured on
@@ -2947,6 +2986,8 @@ class _ConvTrack:
                     gone = self.folded.pop(0)
                     was = self.folded_all or (gone.last, gone.end)
                     self.folded_all = (max(was[0], gone.last), max(was[1], gone.end))
+                    for p, t in gone.readers.items():
+                        _note_reader(self.folded_readers, p, max(t, self.folded_readers.get(p, t)))
             self.life = LONGEST_CACHE_TTL_S
             self.dropped = True
             self.blind = True
@@ -2954,6 +2995,15 @@ class _ConvTrack:
     def hidden_live(self, now: float) -> bool:
         """Whether any span of entries the proxy never saw may still live."""
         return any(h.live(now) for h in self.hidden)
+
+    def folded_live(self, now: float) -> bool:
+        """Whether an entry of a span forgotten in ``folded_all`` may still
+        live: one may live an hour past the newest ``last`` of those, or past
+        a request that may have read one since."""
+        if self.folded_all is None:
+            return False
+        times = [self.folded_all[0], *self.folded_readers.values()]
+        return any(now - t <= LONGEST_CACHE_TTL_S + COLD_MARGIN_S for t in times)
 
     def until(self) -> float | None:
         """The time past which no entry under the key may live, tracked
@@ -3081,7 +3131,7 @@ class _ConvTrack:
             self.last = now
             self.life = max(self.life, max(hi for _, hi in view.ends.values()))
         for h in hidden or ():
-            h.last = max(h.last, now)
+            h.read(view.prefix, now)
         readers: dict[int, list[tuple[float, float]]] = {}
         for e, ttl in (maybe or {}).items():
             readers.setdefault(e, []).append(ttl)
@@ -3111,7 +3161,9 @@ class _ConvTrack:
                     or (self.blind and e <= self.top)
                     or any(f and e <= f[0] and now <= f[1] for f in forgot)
                 ):
-                    lo = min(lo, SHORTEST_CACHE_TTL_S)
+                    # It may also have been written for longer, and a read
+                    # may keep it that long.
+                    lo, hi = min(lo, SHORTEST_CACHE_TTL_S), max(hi, LONGEST_CACHE_TTL_S)
                 entry = _Entry(now, now if sure else None, lo, hi, view.media)
             else:
                 entry.maybe = max(entry.maybe, now)
@@ -3134,6 +3186,18 @@ class _ConvTrack:
                     if his:
                         hi = max(hi, *his)
                         self.gone[key] = (lo, max(dies, now + hi + COLD_MARGIN_S), media, hi)
+        if view.ends and (self.forgot or self.folded_all is not None):
+            # So does one it forgot, or forgot it folded away, that this
+            # request may read: it may sit at any end up to the newest, and
+            # its lifetime is not known.
+            reach = min(view.ends) - CACHE_LOOKBACK_POSITIONS
+            until = now + LONGEST_CACHE_TTL_S + COLD_MARGIN_S
+            for p in (view.prefix, _ANY_PREFIX):
+                f = self.forgot.get(p)
+                if f is not None and now <= f[1] and reach <= f[0]:
+                    self.forgot[p] = (f[0], max(f[1], until))
+            if self.folded_all is not None and reach <= self.folded_all[1] and self.folded_live(now):
+                _note_reader(self.folded_readers, view.prefix, now)
         if len(self.entries) > _MAX_TRACKED_ENDS:
             for key in [k for k, x in self.entries.items() if now - x.maybe > x.hi + COLD_MARGIN_S]:
                 del self.entries[key]
@@ -3156,6 +3220,7 @@ class _ConvTrack:
             self.seen[key2] = True
             while len(self.seen) > _MAX_SEEN_REQUESTS:
                 del self.seen[next(iter(self.seen))]
+                self.seen_lost = True
 
 
 class RescueState:
@@ -3931,13 +3996,15 @@ class RescueState:
         appends one message to the transcript, such as a side question; the
         turn before), at which a track of the transcript (``track``'s, or one
         that shares its first message) saw a request of it; else the one
-        before the request's own, which bounds both of the latter."""
+        before the request's own, which bounds both of the latter, or, once
+        such a track forgot a request it saw, the request's own, which bounds
+        all three: a forgotten request only makes the guess dearer."""
         n = len(view.chain) - 1
         kin = [track, *(o for o in self._convs.values() if o is not track and o.first == track.first)]
         for m in range(n, max(n - 2, 1) - 1, -1):
             if any((m, view.chain[m]) in o.seen for o in kin):
                 return m
-        return max(n - 1, 0)
+        return n if any(o.seen_lost for o in kin) else max(n - 1, 0)
 
     def _kept(self, key: str, track: _ConvTrack, view: _CacheView, now: float, cumpos: Any) -> int:
         """The newest end at which another request of the transcript ``view``
@@ -3963,23 +4030,27 @@ class RescueState:
           dropped one that may live, one at the transcript's previous request
           (:meth:`_previous_end`) or, if older, the newest end that key reached, or at any of the
           request's breakpoints before that (where that end is out of their
-          reach, an entry it dropped may still end at one); the same for the
-          request's own key once it forgot an entry it dropped under another
-          prefix that may live, up to the newest end of one
-          (:attr:`_ConvTrack.forgot`);
-        - the same for another key the proxy dropped while one of its entries
-          may live (:meth:`_lose`; tracked again or not), or for the
-          request's own key if the dropped track may have held one under
-          another prefix, or the previous request for any once it has
-          dropped too many to remember;
-        - while the proxy has not yet run longer than any entry lives, one it
-          never saw, under any key, from before it started: any it may hold
-          of the request's own spans that began where the proxy had seen no
-          request of the transcript past its first message (it cannot tell
-          which model wrote them), those folded away while one may live
-          (:attr:`_ConvTrack.folded`) included, and, past the few it
-          remembers, the previous request up to the newest end such a
-          forgotten span reached."""
+          reach, an entry it dropped may still end at one); for the request's
+          own key once it forgot an entry it dropped under another prefix
+          that may live, one at any end up to the newest of one
+          (:attr:`_ConvTrack.forgot`), the request's own included;
+        - one another key the proxy dropped while one of its entries may live
+          may hold (:meth:`_lose`; tracked again or not), or the request's own
+          key if the dropped track may have held one under another prefix: at
+          any end up to the newest it reached, the request's own included (the
+          guess knows none of its requests, and it may have sent this one); or
+          at the previous request for any once it has dropped too many to
+          remember;
+        - one the request's own key never saw, under any key, from before the
+          proxy started: any it may hold of the request's own spans that began
+          where the proxy had seen no request of the transcript past its first
+          message (it cannot tell which model wrote them), those folded away
+          while one may live (:attr:`_ConvTrack.folded`) included, and, past
+          the few it remembers, any end up to the newest such a forgotten span
+          reached; while the proxy has not yet run longer than any entry
+          lives, and then only where a request under another prefix may have
+          read one since (:attr:`_Hidden.readers`), as the read keeps it
+          alive."""
         n = len(view.chain) - 1
         if n <= 0:
             return 0
@@ -4012,23 +4083,29 @@ class RescueState:
             young = now - self._started <= LONGEST_CACHE_TTL_S + COLD_MARGIN_S
             if not own and other.hidden:
                 ends |= other.hidden_reads(view, now, cumpos, tops)[0]
-            elif own and young and (other.hidden or other.folded):
+            elif own and (other.hidden or other.folded):
                 # The request's own spans from before the proxy started stand
-                # for entries under any model, those folded away too.
-                spans = [*other.hidden, *other.folded]
-                ends |= other.hidden_reads(view, now, cumpos, tops, fresh=True, spans=spans)[0]
+                # for entries under any model, those folded away too; past
+                # its first hour, only for those a request under another
+                # prefix read since, which the read keeps alive.
+                spans = [h for h in (*other.hidden, *other.folded) if young or _read_by_other(h.readers, view.prefix, now)]
+                if spans:
+                    ends |= other.hidden_reads(view, now, cumpos, tops, fresh=True, spans=spans)[0]
             if not own and not other.vouched(now):
                 ends.update(min(previous(), other.top, b) for b in tops)
             elif own:
                 # What the key forgot it dropped under another prefix, and
-                # the spans from before the proxy started it forgot it folded.
+                # the spans from before the proxy started it forgot it folded:
+                # one may sit at any end up to the newest, this request's own
+                # included (it may be a retry of the one that wrote it).
                 top = max((e for pre, (e, dies) in other.forgot.items() if pre != view.prefix and now <= dies), default=0)
-                if young and other.folded_all is not None and (
-                    now - other.folded_all[0] <= LONGEST_CACHE_TTL_S + COLD_MARGIN_S
+                if other.folded_all is not None and (
+                    (young and now - other.folded_all[0] <= LONGEST_CACHE_TTL_S + COLD_MARGIN_S)
+                    or _read_by_other(other.folded_readers, view.prefix, now)
                 ):
                     top = max(top, other.folded_all[1])
                 if top:
-                    ends.update(min(previous(), top, b) for b in tops)
+                    ends.update(min(top, b) for b in tops)
         if self._lost_all >= now:
             ends.update(min(previous(), b) for b in tops)
         lost = self._lost_by_first.get(track.first)
@@ -4042,7 +4119,10 @@ class RescueState:
                 if k != key or (p := self._lost[k][3]) is None or p - {view.prefix}
             ]
             if reach:
-                ends.update(min(previous(), max(reach), b) for b in tops)
+                # The dropped track's requests are not in the guess
+                # (:meth:`_previous_end`): one may have been this one (a
+                # retry under another model) or gone past it.
+                ends.update(min(max(reach), b) for b in tops)
         if not ends:
             return 0
         pos = cumpos()
@@ -4239,6 +4319,59 @@ class RescueState:
         post = sent_prefix(keys)
         return (*pick(keys), "cold" if cold else "break_even", cut, ({}, None) if post else reads(cut), post)
 
+    def _record_sent(self, pending: tuple, doc: dict, messages: list[dict], planned: bool) -> None:
+        """Record a request with what it was sent as: the plan's view when its
+        body went out as planned, else (the archive could not be written, or
+        nothing was elided after all) the body as it came, which reads and
+        writes the entries of what it sends, not of the plan. The epoch stays
+        frozen: its stubs go with the next request whose archive is written,
+        and that one's view (its writes under the stubs) is recorded then."""
+        key, track, view, now, maybe, surely, spans, unseen, cumpos = pending
+        with _LOCK:
+            if not planned:
+                sent = _cache_view(doc, messages, None)
+                if sent.prefix != view.prefix or sent.chain != view.chain or sent.ends != view.ends:
+                    unseen, spans = track.hidden_reads(sent, now, cumpos) if track.hidden else (set(), [])
+                    if track.folded:
+                        spans = [*spans, *track.hidden_reads(sent, now, cumpos, spans=track.folded)[1]]
+                    maybe, surely = self._reads_as_sent(track, sent, now, unseen, cumpos)
+                    view = sent
+            track.record(view, now, maybe, surely, hidden=spans, unseen=unseen)
+            if view.ends and "fallbacks" not in doc:
+                # (With server-side fallbacks the response's usage may be
+                # another model's: see note_cache_write.)
+                last = max(view.ends)
+                self._tls.wrote = (key, (last, view.chain[last], view.prefix), now, view.ends[last][0])
+
+    def _reads_as_sent(
+        self, track: _ConvTrack, view: _CacheView, now: float, unseen: set[int], cumpos: Any
+    ) -> tuple[dict[int, tuple[float, float]], int | None]:
+        """The tracked entries a request sent as ``view`` may read, and the
+        one it surely reads, as :meth:`_break_even_epoch` finds them for a
+        request it opens no epoch for (its ``reads``): within reach of a
+        breakpoint, the newest of the entries that may live, those it never
+        saw (``unseen``) and, in doubt, the previous request's guess."""
+        if not view.ends:
+            return {}, None
+        mine = track.mine(view)
+        alive = {e for e, x in mine.items() if now - x.maybe <= x.hi + COLD_MARGIN_S} | set(unseen)
+        sure = {
+            e for e, x in mine.items()
+            if x.surely is not None and now - x.surely <= max(x.lo - COLD_MARGIN_S, 0.0)
+        }
+        if not track.vouched(now):
+            alive.add(self._previous_end(track, view))
+        pos = cumpos()
+        within: dict[int, tuple[float, float]] = {}
+        for e in alive:
+            by = [t for b, t in view.ends.items() if e <= b and pos[b] - pos[e] <= CACHE_LOOKBACK_POSITIONS]
+            if by:
+                within[e] = (max(lo for lo, _ in by), max(hi for _, hi in by))
+        if not within:
+            return {}, None
+        top = max(within)
+        return {e: t for e, t in within.items() if e in mine}, top if top in mine and top in sure else None
+
     def maybe_rescue(
         self, body: bytes, window_pct: float | None
     ) -> tuple[bytes, int]:
@@ -4254,6 +4387,12 @@ class RescueState:
         self._tls.wrote = None
         if self.observe_only:
             return body, 0
+        # What the break-even tracker records of this request, once the body
+        # it goes out with is known (see _record_sent).
+        pending: tuple | None = None
+        planned = False
+        doc: Any = None
+        messages: Any = None
         try:
             doc = json.loads(body)
             messages = doc.get("messages")
@@ -4314,6 +4453,9 @@ class RescueState:
 
                     if track.hidden:
                         hidden = track.hidden_reads(view, now, cumpos)
+                    # A span folded away that the request may read lives on
+                    # as one kept apart does.
+                    folds = track.hidden_reads(view, now, cumpos, spans=track.folded)[1] if track.folded else []
                     keep = self._kept(key, track, view, now, cumpos)
                     new_tr, new_tu, new_ev, trigger, cut, (maybe, surely), _post = self._break_even_epoch(
                         doc, messages, window_pct, track, now, view, gone, hidden[0], keep
@@ -4329,12 +4471,7 @@ class RescueState:
                         # transcript that holds them, under any model: the
                         # entries past the cut match none of those.
                         view = _cache_view(doc, messages, self._sent(messages))
-                    track.record(view, now, maybe, surely, hidden=hidden[1], unseen=hidden[0])
-                    if view.ends and "fallbacks" not in doc:
-                        # (With server-side fallbacks the response's usage may
-                        # be another model's: see note_cache_write.)
-                        last = max(view.ends)
-                        self._tls.wrote = (key, (last, view.chain[last], view.prefix), now, view.ends[last][0])
+                    pending = (key, track, view, now, maybe, surely, [*hidden[1], *folds], hidden[0], cumpos)
                 elif window_pct is not None and window_pct >= self.threshold_pct:
                     new_tr, new_tu, new_ev = self._new_ids(self._plan(messages, dead_only=False), *gone)
                     if new_tr or new_tu:
@@ -4343,6 +4480,7 @@ class RescueState:
                 (elide_ids, elide_tool_use_ids, result_notes, tool_use_notes,
                  result_evidence, tool_use_evidence, result_alts, tool_use_alts) = self._frozen_view
             if not elide_ids and not elide_tool_use_ids:
+                planned = True  # nothing frozen: the plan sends the body as it is
                 return body, 0
             active_store = self.store
             owned_store = None
@@ -4394,7 +4532,14 @@ class RescueState:
                 )
             if n == 0:
                 return body, 0
-            doc["messages"] = new_messages
-            return json.dumps(doc, ensure_ascii=False).encode("utf-8"), n
+            out = json.dumps({**doc, "messages": new_messages}, ensure_ascii=False).encode("utf-8")
+            planned = True
+            return out, n
         except Exception:
             return body, 0
+        finally:
+            if pending is not None:
+                try:
+                    self._record_sent(pending, doc, messages, planned)
+                except Exception:  # fail-open: tracking must never stop the request
+                    pass

@@ -18,7 +18,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
-import re
+import socket
 import ssl
 import sys
 import threading
@@ -59,13 +59,40 @@ _USAGE_KEYS = (
     "cache_creation_input_tokens",
     "cache_read_input_tokens",
 )
-# Loose scan for usage counters in relayed SSE text — observing, not parsing.
-_USAGE_KEY_RE = re.compile(
-    rb'"(input_tokens|output_tokens|cache_creation_input_tokens|cache_read_input_tokens)"'
-    rb"\s*:\s*(\d+)"
-)
-# The hour-long part of a cache write (usage.cache_creation), for rescue.
-_WRITE_1H_RE = re.compile(rb'"ephemeral_1h_input_tokens"\s*:\s*(\d+)')
+_PROMPT_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+# Sampling iterations that are not the request's model answering it: the
+# advisor tool's sub-inference and a compaction summary.
+_SIDE_ITERATIONS = frozenset({"advisor_message", "compaction"})
+# An SSE line longer than this carries no usage (those are small): it is
+# dropped rather than buffered whole.
+_MAX_SSE_LINE = 1 << 20
+
+
+def _int(v: Any) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def _usage_parts(u: dict) -> tuple[dict[str, int], int | None, int | None]:
+    """A response's top-level usage counters, the hour-long part of its cache
+    write (``cache_creation.ephemeral_1h_input_tokens``) if given, and, when
+    ``usage.iterations`` itemizes its sampling iterations, the prompt of the
+    last one that sent the conversation (a ``fallback_message`` one too).
+    Top-level counters sum over those (each re-sends the growing
+    conversation: the advisor tool, a server tool's loop), so only that one
+    gives the prompt's size; the advisor's own and a compaction's are not the
+    conversation's."""
+    flat = {k: v for k in _USAGE_KEYS if (v := _int(u.get(k))) is not None}
+    created = u.get("cache_creation")
+    hour = _int(created.get("ephemeral_1h_input_tokens")) if isinstance(created, dict) else None
+    prompt = None
+    iterations = u.get("iterations")
+    if isinstance(iterations, list):
+        for it in reversed(iterations):
+            if isinstance(it, dict) and it.get("type") not in _SIDE_ITERATIONS:
+                prompt = sum(_int(it.get(k)) or 0 for k in _PROMPT_KEYS) or None
+                break
+    return flat, hour, prompt
+
 
 _DEFAULT_CONTEXT_LIMIT = 200_000
 
@@ -89,14 +116,15 @@ def _context_limit(model: str, beta_1m_header: bool) -> int:
     return _context_window(model, beta_1m_header)[0]
 
 
-def _budget_pct(model: str, usage: dict[str, int], beta_1m_header: bool) -> float | None:
-    """One response's prompt as a percentage of the working budget, the same
-    figure the observer writes as budget_pct; None when usage has no prompt
-    tokens (an error, a truncated stream)."""
-    prompt = sum(
-        v for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
-        if isinstance(v := usage.get(k, 0), int) and not isinstance(v, bool)
-    )
+def _budget_pct(
+    model: str, usage: dict[str, int], beta_1m_header: bool, prompt: int | None = None
+) -> float | None:
+    """One response's prompt (``prompt``, its last sampling iteration's when
+    the response itemizes them, else the top-level counters') as a percentage
+    of the working budget, the same figure the observer writes as budget_pct;
+    None when usage has no prompt tokens (an error, a truncated stream)."""
+    if not prompt:
+        prompt = sum(_int(usage.get(k, 0)) or 0 for k in _PROMPT_KEYS)
     if prompt <= 0:
         return None
     return round(100 * prompt / working_budget_tokens(_context_limit(model, beta_1m_header)), 1)
@@ -200,25 +228,52 @@ def _observe_request(path: str, body: bytes) -> dict:
 
 
 class _UsageScanner:
-    """Incremental usage-counter scan over relayed SSE chunks. A small tail
-    is carried so fragments split across chunk boundaries still match;
-    later occurrences win (message_delta carries the final output_tokens)."""
+    """Incremental usage read from relayed SSE chunks: each complete ``data:``
+    line whose event carries a usage object (``message_start``'s
+    ``message.usage``, ``message_delta``'s ``usage``) is parsed, a partial
+    line carried to the next chunk; later events win (message_delta carries
+    the final counts). Only the top-level usage counts (see
+    :func:`_usage_parts`): ``usage.iterations`` holds the advisor's and each
+    sampling iteration's own counters."""
 
     def __init__(self) -> None:
-        self._tail = b""
+        self._line = b""
         self.usage: dict[str, int] = {}
         self.written_1h: int | None = None
+        self.prompt: int | None = None
 
     def feed(self, chunk: bytes) -> None:
         try:
-            buf = self._tail + chunk
-            for m in _USAGE_KEY_RE.finditer(buf):
-                self.usage[m.group(1).decode("ascii")] = int(m.group(2))
-            for m in _WRITE_1H_RE.finditer(buf):
-                self.written_1h = int(m.group(1))
-            self._tail = buf[-2048:]
+            lines = (self._line + chunk).split(b"\n")
+            self._line = lines.pop()
+            if len(self._line) > _MAX_SSE_LINE:
+                # One that long carries no usage, and what is left of it
+                # parses as no event.
+                self._line = b""
+            for line in lines:
+                if line.startswith(b"data:") and b'"usage"' in line:
+                    self._event(line[5:])
         except Exception:
-            self._tail = b""
+            self._line = b""
+
+    def _event(self, data: bytes) -> None:
+        try:
+            ev = json.loads(data)
+        except ValueError:
+            return
+        if not isinstance(ev, dict):
+            return
+        u = ev.get("usage")
+        if not isinstance(u, dict) and isinstance(ev.get("message"), dict):
+            u = ev["message"].get("usage")
+        if not isinstance(u, dict):
+            return
+        flat, hour, prompt = _usage_parts(u)
+        self.usage.update(flat)
+        if hour is not None:
+            self.written_1h = hour
+        if prompt is not None:
+            self.prompt = prompt
 
 
 class _Decoder:
@@ -248,17 +303,13 @@ class _Decoder:
             return b""
 
 
-def _usage_from_json(body: bytes) -> tuple[dict[str, int], int | None]:
-    """The usage counters of a JSON response, and the hour-long part of its
-    cache write (``usage.cache_creation.ephemeral_1h_input_tokens``) if given."""
+def _usage_from_json(body: bytes) -> tuple[dict[str, int], int | None, int | None]:
+    """The usage of a JSON response (see :func:`_usage_parts`)."""
     try:
-        u = json.loads(body).get("usage") or {}
-        flat = {k: u[k] for k in _USAGE_KEYS if isinstance(u.get(k), int)}
+        u = json.loads(body).get("usage")
     except Exception:
-        return {}, None
-    created = u.get("cache_creation")
-    hour = created.get("ephemeral_1h_input_tokens") if isinstance(created, dict) else None
-    return flat, hour if isinstance(hour, int) and not isinstance(hour, bool) else None
+        return {}, None, None
+    return _usage_parts(u) if isinstance(u, dict) else ({}, None, None)
 
 
 class _Observer:
@@ -290,7 +341,10 @@ class _Observer:
         beta_1m_header: bool,
         ms: dict[str, float] | None = None,
         reused_conn: bool = False,
+        prompt: int | None = None,
     ) -> None:
+        """``prompt``: the response's last sampling iteration's prompt, when
+        it itemizes them (see :func:`_usage_parts`)."""
         try:
             with self._lock:
                 self._requests += 1
@@ -299,7 +353,7 @@ class _Observer:
                 self._cum["cache_creation"] += usage.get("cache_creation_input_tokens", 0)
                 self._cum["output"] += usage.get("output_tokens", 0)
                 self._append_wire(seq, path, status, req_obs, usage, ms, reused_conn)
-                self._write_window(req_obs, usage, beta_1m_header)
+                self._write_window(req_obs, usage, beta_1m_header, prompt)
         except Exception:
             pass
 
@@ -343,10 +397,10 @@ class _Observer:
             fh.write(json.dumps(record, sort_keys=True) + "\n")
 
     def _write_window(
-        self, req_obs: dict, usage: dict[str, int], beta_1m_header: bool
+        self, req_obs: dict, usage: dict[str, int], beta_1m_header: bool, prompt: int | None = None
     ) -> None:
         model = str(req_obs.get("model") or "")
-        last_input = (
+        last_input = prompt or (
             usage.get("input_tokens", 0)
             + usage.get("cache_read_input_tokens", 0)
             + usage.get("cache_creation_input_tokens", 0)
@@ -392,6 +446,11 @@ class _Observer:
 class _ProxyServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    # socketserver listens with a backlog of 5. Every relayed request opens a
+    # new connection (the proxy answers with Connection: close), so a burst of
+    # parallel subagents or `claude -p` runs overflowed it and had connections
+    # reset (13-25 of 60 concurrent requests in the review's repro).
+    request_queue_size = socket.SOMAXCONN
     # Dynamic server slots, always set by _make_server before serving —
     # typed Any because their None defaults never survive construction.
     ctx_upstream: Any = None  # urlsplit result
@@ -523,8 +582,10 @@ class _RelayHandler(BaseHTTPRequestHandler):
         total_ms = (time.monotonic() - t_start) * 1000
 
         try:
-            usage, written_1h = (
-                (scanner.usage, scanner.written_1h) if is_sse else _usage_from_json(bytes(accumulated))
+            usage, written_1h, prompt = (
+                (scanner.usage, scanner.written_1h, scanner.prompt)
+                if is_sse
+                else _usage_from_json(bytes(accumulated))
             )
             beta_1m = "1m" in (self.headers.get("anthropic-beta") or "")
             req_obs = _observe_request(self.path, body)
@@ -543,7 +604,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
                 # conversation's next request must already see its fullness.
                 # None of these calls raises (bad values are ignored).
                 server.ctx_rescue.note_budget_pct(
-                    _budget_pct(str(req_obs.get("model") or ""), usage, beta_1m)
+                    _budget_pct(str(req_obs.get("model") or ""), usage, beta_1m, prompt)
                 )
                 server.ctx_rescue.note_cache_write(
                     usage if written_1h is None
@@ -557,6 +618,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
                 beta_1m_header=beta_1m,
                 ms={"connect": connect_ms, "ttfb": ttfb_ms, "total": total_ms},
                 reused_conn=reused,
+                prompt=prompt,
             )
         except Exception:
             pass

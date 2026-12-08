@@ -287,6 +287,89 @@ def test_a_superseded_read_is_elided_as_soon_as_it_is_dead(tmp_path):
     assert rs._elide_ids.keys() == {"r1"}
 
 
+def test_a_request_whose_archive_cannot_be_written_is_tracked_as_it_was_sent(tmp_path, monkeypatch):
+    """The epoch's request goes out unchanged when its archive cannot be
+    written (fail closed): it reads and writes the entries of its blocks as
+    they are, which the tracker records, not the stubs it planned, which no
+    request wrote. The epoch stays frozen, and its stubs go with the next
+    request whose archive is written."""
+    import os
+
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    steps = [[{"role": "user", "content": "fix app.py"}]]
+    steps += [_bash_turn(f"b{i}") for i in range(4)]
+    steps += [_read_turn("r1", "src/app.py")]
+    msgs, _ = _replay(rs, steps, clock=clock)
+    before = len(msgs)
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    body = _body(msgs)
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).parent.name == "elided":
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", boom)
+    clock.t += 5
+    out, n = rs.maybe_rescue(body, 10.0)
+    assert out == body and n == 0 and rs.last_epoch == "break_even"
+    assert "r1" in rs._elide_ids  # the epoch stays frozen
+    (track,) = rs._convs.values()
+    sent, planned = _req_view(msgs), _req_view(msgs, rs=rs)
+    end = len(msgs)
+    assert planned.chain[end] != sent.chain[end]
+    # Its write is under what it sent; nothing is under the stubs.
+    assert (end, sent.chain[end], sent.prefix) in track.entries
+    assert not any(k[1] == planned.chain[k[0]] and k[0] > 0 and k[1] != sent.chain[k[0]] for k in track.entries)
+    assert (end, sent.chain[end]) in track.seen and (end, planned.chain[end]) not in track.seen
+    # It read the previous request's entry, which surely lives again.
+    assert track.entries[(before, sent.chain[before], sent.prefix)].surely == clock.t
+
+    monkeypatch.setattr(os, "replace", real_replace)  # the disk recovered
+    msgs = msgs + _bash_turn("b9")
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert n == 1 and _stubbed(out) == {"r1"}
+    after = _req_view(msgs, rs=rs)
+    assert (len(msgs), after.chain[len(msgs)], after.prefix) in track.entries
+
+
+def test_a_retry_whose_original_request_was_forgotten_is_guessed_at_its_own_end(tmp_path):
+    """In doubt, a transcript's previous request is guessed among three
+    (a retry's own, a side question's, the turn before), else one a message
+    shorter. Once its key forgot a request it saw, a retry may be one of
+    those: the guess is the request's own end, so forgetting only makes an
+    epoch dearer."""
+    from ctx.rescue import _MAX_SEEN_REQUESTS, RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    first = {"role": "user", "content": "shared task"}
+    t = [first, *_turns("t", 6)]
+    rs.maybe_rescue(_body(t), 10.0)
+    (track,) = rs._convs.values()
+    view = _req_view(t)
+    n = len(t)
+    assert rs._previous_end(track, view) == n  # its own request was seen
+    for i in range(_MAX_SEEN_REQUESTS - 1):
+        s = [first, {"role": "assistant", "content": f"sib {i}"}, {"role": "user", "content": f"go {i}"}]
+        clock.t += 1
+        rs.maybe_rescue(_body(s), 10.0)
+    assert (n, view.chain[n]) in track.seen and not track.seen_lost
+    more = t + [{"role": "user", "content": "more"}]
+    assert rs._previous_end(track, _req_view(more)) == n  # a side question's: the request it extends
+    clock.t += 1
+    rs.maybe_rescue(_body([first, {"role": "assistant", "content": "sib x"}, {"role": "user", "content": "go x"}]), 10.0)
+    assert (n, view.chain[n]) not in track.seen
+    assert rs._previous_end(track, view) == n  # a retry of the forgotten request
+    assert track.seen_lost
+    assert rs._previous_end(track, _req_view(more)) == n + 1  # its own, not one a message shorter
+
+
 def _deep_read_session() -> list[list[dict]]:
     steps = [[{"role": "user", "content": "refactor app.py"}], _read_turn("r1", "src/app.py")]
     steps += [_bash_turn(f"b{i}") for i in range(25)]
@@ -784,6 +867,28 @@ def test_cmd_proxy_passes_break_even_to_the_server(monkeypatch):
     seen.clear()
     cmd_proxy(Namespace(port=1, upstream="u", state_dir="s", workspace_id="", rescue_pct=0.0))
     assert seen.get("workspace_root") is None and seen.get("rescue_break_even") is False
+
+
+def test_the_proxy_queues_a_burst_of_connections_it_has_not_yet_accepted(tmp_path):
+    """Every relayed request opens its own connection, so parallel subagents
+    or `claude -p` runs arrive as a burst. socketserver's default backlog of 5
+    reset or stalled the rest; connections the proxy has not accepted yet are
+    now queued (64 here, to a server not yet serving)."""
+    import socket
+
+    from ctx.proxy import _make_server
+
+    server = _make_server(0, "http://127.0.0.1:9", tmp_path)
+    conns = []
+    try:
+        assert server.request_queue_size >= 128
+        for _ in range(64):
+            conns.append(socket.create_connection(server.server_address[:2], timeout=2))
+    finally:
+        for c in conns:
+            c.close()
+        server.server_close()
+    assert len(conns) == 64
 
 
 def test_start_proxy_passes_break_even_to_the_child(tmp_path, monkeypatch):
@@ -5837,3 +5942,452 @@ def test_a_forks_fresh_span_does_not_stand_for_the_transcripts_folded_one(tmp_pa
     out, _ = rs.maybe_rescue(_body(m, ttl="1h"), None)
     assert (rs.last_epoch, _stubbed(out)) == ((None, set()) if young else ("break_even", {"big"}))
     rs.close()
+
+
+@pytest.mark.parametrize("evict", [True, False])
+def test_a_retry_under_another_model_of_a_dropped_tracks_request_keeps_its_entry(tmp_path, evict):
+    """Opus reads two files and edits one in a single turn. Its request, after
+    a 250 s pause that leaves the entry before it in doubt, takes no cut and
+    writes a five-minute entry at its end with the dead Read sent whole.
+    Sixty-four subagents then drop Opus's track. The very same request under
+    Sonnet (a fallback retry, or a tool asking both models) takes no cut
+    either: the dropped track may have sent it, so its entry at the
+    request's own end may live, and Opus's next turn would rebuild from the
+    cut. The same with Opus's track kept, which saw the request."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    clock.t += _SETTLED
+    first = {"role": "user", "content": "task: " + "context " * 6000}
+    turn = [
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "/w/f.py"}},
+            {"type": "tool_use", "id": "g1", "name": "Read", "input": {"file_path": "/w/g.py"}},
+            {"type": "tool_use", "id": "e1", "name": "Edit",
+             "input": {"file_path": "/w/f.py", "old_string": "a = 1", "new_string": "a = 2"}},
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "r1", "content": "# /w/f.py\n" + "a = 1\n" * 1500},
+            {"type": "tool_result", "tool_use_id": "g1", "content": "# /w/g.py\n" + "def g(): pass\n" * 8000},
+            {"type": "tool_result", "tool_use_id": "e1", "content": "The file /w/f.py has been updated."},
+        ]},
+    ]
+    rs.maybe_rescue(_body([first], model=_OPUS), None)
+    clock.t += 250
+    out, _ = rs.maybe_rescue(_body([first, *turn], model=_OPUS), None)
+    assert (rs.last_epoch, _stubbed(out)) == (None, set())
+    opus = RescueState._conversation_key({"model": _OPUS}, [first])
+    if evict:
+        _side_requests(rs, clock, 64, gap=0.1)
+        assert opus not in rs._convs and opus in rs._lost
+    clock.t += 5
+    out, _ = rs.maybe_rescue(_body([first, *turn]), None)
+    assert (rs.last_epoch, _stubbed(out)) == (None, set())
+    rs.close()
+
+
+def _with_budget(messages: list[dict], budget: int) -> str:
+    doc = json.loads(_body(messages, ttl="1h"))
+    doc["thinking"] = {"type": "enabled", "budget_tokens": budget}
+    return json.dumps(doc)
+
+
+@pytest.mark.parametrize("how", ["resumed", "evicted"])
+def test_an_old_entry_kept_alive_by_reads_bounds_another_fingerprints_cut_past_the_first_hour(tmp_path, how):
+    """A session resumed through a new proxy: its first prompt's hour-long
+    request reads the entry the previous session left at its end, which
+    lives an hour from then; the proxy never saw it, and only the
+    transcript's span stands for it. The main line goes on past the proxy's
+    first hour. The user then rewinds to that prompt and resubmits it with
+    "ultrathink" (another fingerprint of the same key), and the turn edits a
+    file read before the old entry: no cut below it, though the proxy is
+    past its first hour, for the next turn under the first budget would read
+    it. The same in a proxy that has run for hours, where subagents dropped
+    the main track before that prompt, and its recreated track's span
+    stands for the entry the read kept alive."""
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    if how == "evicted":
+        clock.t += 20_000.0
+    start = clock.t
+    say = lambda a, u: [{"role": "assistant", "content": a}, {"role": "user", "content": u}]
+    m = [{"role": "user", "content": "Main task. " + "ctx " * 400}]
+    m += _read_turn("r1", "/w/big.py", 60_000) + _bash_turn("b1") + say("done", "prompt 1")
+    if how == "evicted":
+        rs.maybe_rescue(_with_budget(m, 4000).encode(), None)
+        _side_requests(rs, clock, 64, gap=0.5)
+        assert RescueState._conversation_key({"model": MODEL}, m) in rs._lost
+    m += say("answer 1", "prompt 2")
+    clock.t = start + 300
+    rs.maybe_rescue(_with_budget(m, 4000).encode(), None)
+    x = list(m)
+    for t in range(500, 3701, 200):
+        clock.t = start + t
+        x += _bash_turn(f"m{t}")
+        rs.maybe_rescue(_with_budget(x, 4000).encode(), None)
+        assert rs.last_epoch is None
+    b = m[:8] + [{"role": "user", "content": "ultrathink: prompt 2, reworded"}]
+    clock.t = start + 3800
+    rs.maybe_rescue(_with_budget(b, 32_000).encode(), None)
+    b += _edit_turn("e9", "/w/big.py")
+    clock.t = start + 3810
+    out, _ = rs.maybe_rescue(_with_budget(b, 32_000).encode(), None)
+    assert (rs.last_epoch, _stubbed(out)) == (None, set())
+    rs.close()
+
+
+@pytest.mark.parametrize("young", [True, False])
+@pytest.mark.parametrize("readers", ["another", "own", "none", "another, long ago", "many"])
+@pytest.mark.parametrize("where", ["span", "folded", "folded away"])
+def test_a_spans_readers_decide_whether_it_bounds_another_fingerprints_cut_past_the_first_hour(
+    tmp_path, young, readers, where
+):
+    """A fresh span of the request's own key (entries from before the proxy
+    started) stands for entries under any model while the proxy is young.
+    Past its first hour, another model's have died, and one lives only where
+    a request through the proxy read it since: it bounds the cut of a request
+    under another fingerprint if one under another read it within the hour
+    (past sixteen prefixes, any did), never for one read only under the
+    request's own. The same for a span folded away, and for one forgotten
+    past those."""
+    from ctx.rescue import (
+        _MAX_SPAN_READERS,
+        RescueState,
+        _ConvTrack,
+        _cumpos,
+        _Hidden,
+        _note_reader,
+    )
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    clock.t += 100.0 if young else _SETTLED + 2000
+    now = clock.t
+    m = [{"role": "user", "content": "build the parser"}] + [x for i in range(8) for x in _bash_turn(f"b{i}")]
+    view = _req_view(m[:9])
+    other = json.loads(_body(m[:9]))
+    other["thinking"] = {"type": "enabled", "budget_tokens": 31999}
+    other = _req_view(m[:9], json.dumps(other)).prefix
+    span = _Hidden(7, list(view.chain[:8]), now - 50, True)
+    when = now - 3700 if readers.endswith("long ago") else now - 50
+    for p in {"another": [other], "own": [view.prefix], "none": [], "another, long ago": [other],
+              "many": [f"p{i}" for i in range(_MAX_SPAN_READERS + 1)]}[readers]:
+        _note_reader(span.readers, p, when)
+    if readers == "many":
+        _note_reader(span.readers, view.prefix, when)
+        assert set(span.readers) == {"*", view.prefix}
+    track = _ConvTrack(first=rs._first_key(m))
+    if where == "span":
+        track.hidden = [span]
+    elif where == "folded":
+        track.folded = [span]
+    else:
+        # Forgotten, one may sit at any end up to the newest, the request's
+        # own included (a retry of the one that wrote it).
+        track.folded_all = (span.last, 9)
+        track.folded_readers = dict(span.readers)
+    track.last = now - 50
+    rs._convs["main"] = track
+    bounded = young or readers in ("another", "many")
+    keep = 9 if where == "folded away" else 7
+    assert rs._kept("main", track, view, now, lambda: _cumpos(m[:9])) == (keep if bounded else 0)
+
+
+def test_a_read_notes_its_prefix_on_the_spans_and_forgotten_ends_it_may_reach():
+    """A request's reads keep alive what the proxy never saw or forgot that
+    they may reach: each span it may read notes the request's prefix, and so
+    do the spans a key forgot it folded away while one may live; a forgotten
+    dropped entry under its prefix, or under any, lives an hour from the
+    read, as its lifetime is not known. A breakpoint exactly on such an end
+    may have read an entry written for an hour: it may live that long."""
+    from ctx.rescue import _ANY_PREFIX, _ConvTrack, _Hidden
+
+    t = _bash_transcript()
+    view = _req_view(t[:9], _body(t[:9], ttl="1h"))
+    track = _ConvTrack()
+    track.last, track.life = 1490.0, 3600.0
+    span = _Hidden(7, list(view.chain[:8]), 1000.0, True)
+    track.hidden = [span]
+    track.folded_all = (1000.0, 5)
+    track.forgot = {view.prefix: (7, 2000.0), "other": (7, 2000.0), _ANY_PREFIX: (3, 2000.0)}
+    track.record(view, 1500.0, hidden=[span])
+    assert span.readers == {view.prefix: 1500.0} and span.last == 1500.0
+    assert track.folded_readers == {view.prefix: 1500.0}
+    assert track.forgot == {view.prefix: (7, 5160.0), "other": (7, 2000.0), _ANY_PREFIX: (3, 5160.0)}
+    # Out of reach (more than 20 positions past the newest), nothing moves.
+    far = _req_view(t[:31], _body(t[:31], ttl="1h"))
+    track.forgot = {far.prefix: (7, 2000.0)}
+    track.folded_readers = {}
+    track.record(far, 1600.0)
+    assert track.forgot == {far.prefix: (7, 2000.0)} and track.folded_readers == {}
+    # Folded away or forgotten past the hour one could live, a read keeps
+    # nothing alive; one a read since kept alive, it does.
+    track.folded_all, track.folded_readers = (1600.0 - 3700.0, 5), {}
+    track.forgot = {view.prefix: (7, 1500.0)}
+    track.record(view, 1600.0)
+    assert track.folded_readers == {} and track.forgot == {view.prefix: (7, 1500.0)}
+    track.folded_readers = {"other": 1590.0}
+    track.record(view, 1610.0)
+    assert track.folded_readers == {"other": 1590.0, view.prefix: 1610.0}
+    # A five-minute breakpoint exactly on a forgotten end: it surely lives
+    # five minutes, and may live an hour.
+    five = _req_view(t[:7], _body(t[:7]))
+    for forgot, hi in (({five.prefix: (9, 3000.0)}, 3600.0), ({}, 300.0)):
+        track = _ConvTrack()
+        track.last, track.life, track.forgot = 1490.0, 3600.0, dict(forgot)
+        track.record(five, 1500.0)
+        entry = track.entries[(7, five.chain[7], five.prefix)]
+        assert (entry.lo, entry.hi) == (300.0, hi)
+
+
+def test_span_readers_make_room_for_new_ones_and_follow_spans_folded_away(monkeypatch):
+    """Past sixteen prefixes that may still keep an entry alive, a span counts
+    as read under any; those whose read can no longer keep one alive make
+    room first. A span folded away and then forgotten hands its readers to
+    the key's forgotten ones."""
+    import ctx.rescue as R
+    from ctx.rescue import (
+        _ANY_PREFIX,
+        _MAX_SPAN_READERS,
+        _ConvTrack,
+        _Hidden,
+        _note_reader,
+    )
+
+    readers: dict[str, float] = {}
+    for i in range(_MAX_SPAN_READERS):
+        _note_reader(readers, f"old{i}", 0.0)
+    _note_reader(readers, "new", 5000.0)
+    assert readers == {"new": 5000.0}
+    for i in range(_MAX_SPAN_READERS):
+        _note_reader(readers, f"p{i}", 5001.0)
+    assert readers == {_ANY_PREFIX: 5001.0}
+    monkeypatch.setattr(R, "_MAX_HIDDEN_SPANS", 1)
+    monkeypatch.setattr(R, "_MAX_FOLDED_SPANS", 0)
+    track = _ConvTrack()
+    a, b = _Hidden(5, [0] * 6, 100.0, True, {"p": 90.0}), _Hidden(7, [0] * 8, 200.0, True)
+    track._add_span(a)
+    track._add_span(b)
+    assert track.hidden == [b] and track.folded == []
+    assert (track.folded_all, track.folded_readers) == ((100.0, 5), {"p": 90.0})
+
+
+def test_a_request_that_may_read_a_span_folded_away_notes_its_prefix(tmp_path):
+    """Seventeen transcripts sharing the main one's first message fold its
+    span (entries from before the proxy started) away. The main session's
+    next request may read it: it notes its prefix and time there as on a
+    span kept apart, so that a request under another fingerprint past the
+    proxy's first hour still counts what the read kept alive."""
+    from ctx.rescue import _MAX_HIDDEN_SPANS, RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 0.0, break_even=True, clock=clock)
+    first = {"role": "user", "content": "run the migration task " + "ctx " * 500}
+    m = [first] + [x for i in range(4) for x in _bash_turn(f"a{i}", 200)]
+    clock.t += 100
+    rs.maybe_rescue(_body(m, ttl="1h"), None)
+    for i in range(_MAX_HIDDEN_SPANS):
+        clock.t += 1
+        rs.maybe_rescue(_body([first] + _bash_turn(f"s{i}", 300), ttl="1h"), None)
+    track = rs._convs[RescueState._conversation_key({"model": MODEL}, m)]
+    assert [h.end for h in track.folded] == [len(m)]
+    clock.t += 5
+    m += _bash_turn("a4", 200)
+    rs.maybe_rescue(_body(m, ttl="1h"), None)
+    assert track.folded[0].readers == {_req_view(m).prefix: clock.t} and track.folded[0].last == clock.t
+    rs.close()
+
+
+def _advisor_usage(top_1h: int, advisor_1h: int) -> dict:
+    """Usage as the advisor tool reports it: top-level counters sum the
+    executor's iterations (each re-sends the growing conversation), and
+    ``iterations`` itemizes those and the advisor's own sub-inference."""
+    return {
+        "input_tokens": 9_000, "cache_read_input_tokens": 100_000, "cache_creation_input_tokens": 4_000,
+        "output_tokens": 700,
+        "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": top_1h},
+        "iterations": [
+            {"type": "message", "input_tokens": 3_000, "cache_read_input_tokens": 30_000,
+             "cache_creation_input_tokens": 4_000, "output_tokens": 100,
+             "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": top_1h}},
+            {"type": "advisor_message", "model": "claude-opus-5-5", "input_tokens": 40_000,
+             "cache_read_input_tokens": 0, "cache_creation_input_tokens": advisor_1h, "output_tokens": 500,
+             "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": advisor_1h}},
+            {"type": "message", "input_tokens": 6_000, "cache_read_input_tokens": 70_000,
+             "cache_creation_input_tokens": 0, "output_tokens": 100,
+             "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}},
+        ],
+    }
+
+
+@pytest.mark.parametrize("top_1h, advisor_1h", [(4_000, 0), (0, 3_000)])
+@pytest.mark.parametrize("cut", [None, "after_advisor"])
+def test_the_proxy_reads_a_responses_own_usage_not_its_iterations(top_1h, advisor_1h, cut):
+    """A response that ran the advisor tool (or a server tool's loop) sums its
+    executor iterations' counters at the top level and itemizes each in
+    ``usage.iterations``, the advisor's own included. The hour-long write
+    rescue goes by is the top-level one, in a JSON body or a stream fed in
+    small chunks, the stream cut short too; and the prompt's size is the last
+    executor iteration's (76,000 tokens here), not the sum, nor the
+    advisor's."""
+    from ctx.proxy import _budget_pct, _usage_from_json, _UsageScanner
+
+    u = _advisor_usage(top_1h, advisor_1h)
+    start = dict(u, output_tokens=1)
+    del start["iterations"]
+    events = [
+        ("message_start", {"type": "message_start", "message": {"model": MODEL, "usage": start}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {
+            "type": "text_delta", "text": 'quoting "usage": {"input_tokens": 5}'}}),
+        ("message_delta", {"type": "message_delta", "usage": {"output_tokens": 600, "iterations": u["iterations"][:2]}}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                           "usage": {"output_tokens": 700, "iterations": u["iterations"]}}),
+    ]
+    if cut:
+        events = events[:3]
+    stream = b"".join(f"event: {n}\r\ndata: {json.dumps(d)}\r\n\r\n".encode() for n, d in events)
+    scanner = _UsageScanner()
+    for i in range(0, len(stream), 37):
+        scanner.feed(stream[i:i + 37])
+    flat, hour, prompt = _usage_from_json(json.dumps({"usage": u}).encode())
+    assert hour == scanner.written_1h == top_1h
+    assert prompt == 76_000 and scanner.prompt == (37_000 if cut else 76_000)
+    assert flat == {k: u[k] for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens",
+                                      "cache_read_input_tokens")}
+    assert scanner.usage == dict(flat, output_tokens=600 if cut else 700)
+    assert _budget_pct(MODEL, flat, False, prompt) == 38.0
+    assert _budget_pct(MODEL, flat, False) == 56.5  # the top-level sum, without iterations
+
+
+def test_a_stream_line_too_long_to_carry_usage_is_dropped_not_buffered(monkeypatch):
+    """A huge content line (a server tool's result arrives whole) is not
+    buffered whole: the scanner drops it as it grows and reads the usage
+    after it."""
+    import ctx.proxy as P
+    from ctx.proxy import _UsageScanner
+
+    monkeypatch.setattr(P, "_MAX_SSE_LINE", 100)
+    scanner = _UsageScanner()
+    big = b'data: {"type":"content_block_start","content_block":{"text":"' + b"x" * 500 + b'","usage":1}}\n\n'
+    tail = b'data: {"type":"message_delta","usage":{"output_tokens":7,"input_tokens":3}}\n\n'
+    for i in range(0, len(big + tail), 50):
+        scanner.feed((big + tail)[i:i + 50])
+        assert len(scanner._line) <= 100 + 50
+    assert scanner.usage == {"output_tokens": 7, "input_tokens": 3}
+
+
+def test_the_window_file_takes_the_last_iterations_prompt(tmp_path):
+    """The observer's window file reports the prompt's size the same way:
+    the last executor iteration's when the response itemizes them."""
+    from ctx.proxy import _Observer
+
+    obs = _Observer(tmp_path, "ws")
+    usage = {"input_tokens": 9_000, "cache_read_input_tokens": 100_000, "cache_creation_input_tokens": 4_000}
+    obs.record(path="/v1/messages", status=200, req_obs={"model": MODEL}, usage=usage, beta_1m_header=False,
+               prompt=76_000)
+    window = json.loads((tmp_path / "window.json").read_text())
+    assert window["last_input_tokens"] == 76_000 and window["budget_pct"] == 38.0
+    obs.record(path="/v1/messages", status=200, req_obs={"model": MODEL}, usage=usage, beta_1m_header=False)
+    window = json.loads((tmp_path / "window.json").read_text())
+    assert window["last_input_tokens"] == 113_000
+
+
+@pytest.mark.parametrize(
+    "last, prompt",
+    [
+        # The advisor's own sub-inference and a compaction's are not the
+        # conversation: the executor iteration before them gives its size.
+        ("advisor_message", 33_000),
+        ("compaction", 33_000),
+        # A server-side fallback's iteration sent the conversation to
+        # another model: its prompt is the conversation's.
+        ("fallback_message", 50_000),
+        ("message", 50_000),
+    ],
+)
+def test_the_prompt_is_the_last_iteration_that_sent_the_conversation(last, prompt):
+    from ctx.proxy import _usage_parts
+
+    u = {
+        "input_tokens": 9_000, "cache_read_input_tokens": 70_000, "cache_creation_input_tokens": 4_000,
+        "iterations": [
+            {"type": "message", "input_tokens": 3_000, "cache_read_input_tokens": 30_000},
+            {"type": last, "input_tokens": 6_000, "cache_read_input_tokens": 40_000,
+             "cache_creation_input_tokens": 4_000},
+        ],
+    }
+    flat, hour, got = _usage_parts(u)
+    assert got == prompt and hour is None
+    assert flat == {"input_tokens": 9_000, "cache_read_input_tokens": 70_000, "cache_creation_input_tokens": 4_000}
+    # Without an itemization the caller falls back to the top-level sum.
+    assert _usage_parts({k: v for k, v in u.items() if k != "iterations"})[2] is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_conversations_fullness_is_its_last_iterations_prompt_through_the_proxy(tmp_path, stream):
+    """Through the relay: a response that ran the advisor tool reports the
+    conversation's fullness from its last executor iteration's prompt
+    (76,000 tokens, 38% of the 200k budget), both to rescue, which opens
+    threshold epochs on it, and to the window file, not from the top-level
+    sum (56.5%)."""
+    import http.client
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from ctx.proxy import _make_server
+
+    u = _advisor_usage(4_000, 0)
+
+    class _Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if stream:
+                start = {k: v for k, v in u.items() if k != "iterations"}
+                events = [
+                    ("message_start", {"type": "message_start", "message": {"model": MODEL, "usage": start}}),
+                    ("message_delta", {"type": "message_delta", "usage": {"output_tokens": 700,
+                                                                          "iterations": u["iterations"]}}),
+                    ("message_stop", {"type": "message_stop"}),
+                ]
+                resp = b"".join(f"event: {n}\ndata: {json.dumps(d)}\n\n".encode() for n, d in events)
+                ctype = "text/event-stream"
+            else:
+                resp = json.dumps({"model": MODEL, "usage": u}).encode()
+                ctype = "application/json"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    up = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    srv = _make_server(0, f"http://127.0.0.1:{up.server_address[1]}", tmp_path / "state", "ws",
+                       rescue_break_even=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        doc = json.loads(_body(_bash_transcript()[:5], ttl="1h"))
+        doc["stream"] = stream
+        payload = json.dumps(doc).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+        conn.request("POST", "/v1/messages", body=payload,
+                     headers={"Content-Type": "application/json", "Content-Length": str(len(payload))})
+        conn.getresponse().read()
+        conn.close()
+        window = tmp_path / "state" / "window.json"
+        deadline = time.monotonic() + 5
+        while not window.is_file() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        (track,) = srv.ctx_rescue._convs.values()
+        assert track.pct == 38.0
+        w = json.loads(window.read_text())
+        assert (w["last_input_tokens"], w["budget_pct"]) == (76_000, 38.0)
+    finally:
+        srv.shutdown(); srv.server_close(); up.shutdown(); up.server_close()
