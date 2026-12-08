@@ -190,7 +190,8 @@ Such an entry may be:
   them may. Of the 64 conversations it keeps, the proxy
   drops one nothing of which may live first, then one that shares its first
   message with no other (a helper call, a subagent), and only then one model's
-  conversation of a transcript another model also sends;
+  conversation of a transcript another model also sends; never one with a
+  request in flight, whose entries are known only once it is sent;
 - anything within reach of where the proxy first saw the transcript part way
   through, until the proxy has run longer than an hour: it cannot tell which
   model wrote the entries it never saw from before it started. A resumed
@@ -398,9 +399,9 @@ is not measured, which is why break-even is opt-in.
   cannot be written, nothing is elided for that request, and the failure is
   named: `degraded_reason = rescue_archive_write_failed` (one stderr line) plus
   an `archive_errors` count on that request's `wire.jsonl` row. Break-even
-  tracks that request as it was sent, its blocks as they are; an epoch it
-  opened stays frozen, and its stubs go with the next request whose archive
-  is written. Each blob's
+  tracks that request as it was sent, its blocks as they are, and takes the
+  transcript as one it saw; an epoch it opened stays frozen, and its stubs go
+  with the next request whose archive is written. Each blob's
   data is fsynced before its rename (up to 8 at a time, when an epoch archives
   several), and then `elided/` gets one best-effort fsync (POSIX only; an
   error there is ignored) before that request's stubs are sent. A blob found

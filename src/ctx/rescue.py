@@ -2732,14 +2732,15 @@ def _note_reader(readers: dict[str, float], prefix: str, now: float) -> None:
     """Note in ``readers`` that a request under ``prefix`` may have read an
     entry now; past :data:`_MAX_SPAN_READERS` prefixes that may still keep
     one alive, every prefix may (:data:`_ANY_PREFIX`)."""
-    readers.pop(prefix, None)
-    readers[prefix] = now
+    readers[prefix] = max(now, readers.pop(prefix, now))
     if len(readers) > _MAX_SPAN_READERS:
-        for p in [p for p, t in readers.items() if now - t > LONGEST_CACHE_TTL_S + COLD_MARGIN_S]:
+        # Against the newest read, which a merged one's time may predate.
+        newest = max(readers.values())
+        for p in [p for p, t in readers.items() if newest - t > LONGEST_CACHE_TTL_S + COLD_MARGIN_S]:
             del readers[p]
         if len(readers) > _MAX_SPAN_READERS:
             readers.clear()
-            readers[_ANY_PREFIX] = now
+            readers[_ANY_PREFIX] = newest
 
 
 def _read_by_other(readers: dict[str, float], prefix: str, now: float) -> bool:
@@ -2891,6 +2892,10 @@ class _ConvTrack:
     #: The prefixes under which those folded into ``folded_all`` may have
     #: been read (see :attr:`_Hidden.readers`).
     folded_readers: dict[str, float] = field(default_factory=dict)
+    #: Requests of the key the tracker has yet to record (see
+    #: :meth:`RescueState._record_sent`): until then its entries are not
+    #: known, so it is never dropped to make room.
+    inflight: int = 0
 
     def pct_for(self, messages: list[dict]) -> float | None:
         """``pct``, if ``messages`` still holds the request it was measured on
@@ -2939,6 +2944,7 @@ class _ConvTrack:
         settled: bool = False,
         peers: tuple[dict[tuple[int, int], bool], ...] = (),
         peer_spans: tuple[list[_Hidden], ...] = (),
+        as_it_came: Callable[[], list[int]] | None = None,
     ) -> None:
         """Before pricing a request: a transcript past its first message none
         of whose last requests (the previous one, or a retry) the proxy saw
@@ -2953,7 +2959,10 @@ class _ConvTrack:
         not ``fresh``. Where only another key saw the last requests, the key
         takes that key's spans (``peer_spans``) that may live: what they
         stand for (entries from before the proxy started, under any model)
-        this key's requests may read too, and so keep alive."""
+        this key's requests may read too, and so keep alive. ``as_it_came``
+        gives the transcript's chain as the client sent it, where the request
+        is sent with stubs: a request the proxy forwarded as it came (its
+        archive could not be written) is one it saw too."""
         n = len(view.chain) - 1
         self.hidden = [h for h in self.hidden if h.live(now)]
         self.folded = [h for h in self.folded if h.live(now)]
@@ -2962,14 +2971,21 @@ class _ConvTrack:
         last = range(max(n - 2, 1), n + 1)
         if any((m, view.chain[m]) in self.seen for m in last):
             return
-        if any((m, view.chain[m]) in s for s in peers for m in last):
+        chains = [view.chain]
+        if as_it_came is not None:
+            chains.append(as_it_came())
+            if any((m, chains[1][m]) in self.seen for m in last):
+                return
+        if any((m, ch[m]) in s for s in peers for ch in chains for m in last):
             for h in (h for spans in peer_spans for h in spans):
                 if h.live(now) and h.shared(view) > 0 and not any(
                     x.end == h.end and x.chain == h.chain for x in self.hidden
                 ):
                     self._add_span(_Hidden(h.end, list(h.chain), h.last, h.fresh))
             return
-        fresh = not any(1 < m <= n and view.chain[m] == ch for s in (self.seen, *peers) for m, ch in s)
+        fresh = not any(
+            1 < m <= n and any(c[m] == ch for c in chains) for s in (self.seen, *peers) for m, ch in s
+        )
         self._add_span(_Hidden(n, list(view.chain[: n + 1]), now, fresh))
 
     def _add_span(self, span: _Hidden) -> None:
@@ -3746,6 +3762,24 @@ class RescueState:
 
         return sent
 
+    def _planned_view(self, doc: dict, messages: list[dict]) -> tuple[_CacheView, bool]:
+        """The request's :func:`_cache_view` as the frozen sets send it, and
+        whether they send any of its blocks as a stub (if not, the view is
+        that of the body as it comes). Caller holds _LOCK."""
+        base = self._sent(messages)
+        if base is None:
+            return _cache_view(doc, messages, None), False
+        stubbed = False
+
+        def sent(kind: str, tid: str, block: dict) -> tuple | None:
+            nonlocal stubbed
+            form = base(kind, tid, block)
+            if form is not None:
+                stubbed = True
+            return form
+
+        return _cache_view(doc, messages, sent), stubbed
+
     def _stubs(
         self, kind: str, tid: str, block: dict, note: str | None, prefix: str, private: bool
     ) -> bool:
@@ -3916,14 +3950,15 @@ class RescueState:
         also sends, which bounds the other's cut: see :meth:`_kept`); else
         the least recently used. One dropped while an entry of it may live is
         remembered (:meth:`_lose`), and its key's next track counts what it
-        dropped as never seen. False when there is none to drop. Caller holds
-        _LOCK."""
+        dropped as never seen. A track with a request yet to be recorded is
+        never dropped: what it holds is not known yet. False when there is
+        none to drop. Caller holds _LOCK."""
         firsts: dict[str, int] = {}
         for other in self._convs.values():
             firsts[other.first] = firsts.get(other.first, 0) + 1
         dead = lone = oldest = None
         for k, other in self._convs.items():
-            if k == key:
+            if k == key or other.inflight:
                 continue
             until = other.until()
             if until is None or until < now:
@@ -4328,6 +4363,7 @@ class RescueState:
         and that one's view (its writes under the stubs) is recorded then."""
         key, track, view, now, maybe, surely, spans, unseen, cumpos = pending
         with _LOCK:
+            track.inflight -= 1
             if not planned:
                 sent = _cache_view(doc, messages, None)
                 if sent.prefix != view.prefix or sent.chain != view.chain or sent.ends != view.ends:
@@ -4429,7 +4465,7 @@ class RescueState:
                         self._gap_count = g
                         for other in self._convs.values():
                             other.doubt()
-                    view = _cache_view(doc, messages, self._sent(messages))
+                    view, stubbed = self._planned_view(doc, messages)
                     kept_track = isinstance(self._evicted, set) and key not in self._evicted
                     kin = (
                         [o for o in self._convs.values() if o is not track and o.first == track.first]
@@ -4442,6 +4478,7 @@ class RescueState:
                         settled=kept_track and now - self._started > LONGEST_CACHE_TTL_S + COLD_MARGIN_S,
                         peers=tuple(o.seen for o in kin),
                         peer_spans=tuple(o.hidden for o in kin),
+                        as_it_came=(lambda: _prefix_chain(messages)) if stubbed else None,
                     )
                     hidden: tuple[set[int], list[_Hidden]] = (set(), [])
                     held: list[list[int]] = []
@@ -4470,8 +4507,12 @@ class RescueState:
                         # included, and so is every later request of a
                         # transcript that holds them, under any model: the
                         # entries past the cut match none of those.
-                        view = _cache_view(doc, messages, self._sent(messages))
+                        view, stubbed = self._planned_view(doc, messages)
                     pending = (key, track, view, now, maybe, surely, [*hidden[1], *folds], hidden[0], cumpos)
+                    track.inflight += 1
+                    # A plan that stubs no block has the view of the body as
+                    # it comes: nothing need be taken again once it is sent.
+                    planned = not stubbed
                 elif window_pct is not None and window_pct >= self.threshold_pct:
                     new_tr, new_tu, new_ev = self._new_ids(self._plan(messages, dead_only=False), *gone)
                     if new_tr or new_tu:

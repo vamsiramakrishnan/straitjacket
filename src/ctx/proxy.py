@@ -18,6 +18,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import socket
 import ssl
 import sys
@@ -66,6 +67,7 @@ _SIDE_ITERATIONS = frozenset({"advisor_message", "compaction"})
 # An SSE line longer than this carries no usage (those are small): it is
 # dropped rather than buffered whole.
 _MAX_SSE_LINE = 1 << 20
+_SSE_EOL = re.compile(rb"\r\n|\r|\n")
 
 
 def _int(v: Any) -> int | None:
@@ -228,38 +230,79 @@ def _observe_request(path: str, body: bytes) -> dict:
 
 
 class _UsageScanner:
-    """Incremental usage read from relayed SSE chunks: each complete ``data:``
-    line whose event carries a usage object (``message_start``'s
-    ``message.usage``, ``message_delta``'s ``usage``) is parsed, a partial
-    line carried to the next chunk; later events win (message_delta carries
-    the final counts). Only the top-level usage counts (see
-    :func:`_usage_parts`): ``usage.iterations`` holds the advisor's and each
-    sampling iteration's own counters."""
+    """Incremental usage read from relayed SSE chunks, framed as SSE frames
+    them: a line ends at CRLF, LF or a lone CR, an event's ``data:`` lines
+    join with LF, and a blank line ends the event. Each event whose data
+    carries a usage object (``message_start``'s ``message.usage``,
+    ``message_delta``'s ``usage``) is parsed, a partial line carried to the
+    next chunk; later events win (message_delta carries the final counts).
+    Only the top-level usage counts (see :func:`_usage_parts`):
+    ``usage.iterations`` holds the advisor's and each sampling iteration's
+    own counters."""
 
     def __init__(self) -> None:
         self._line = b""
+        # The last chunk ended in CR: an LF opening the next ends no line.
+        self._cr = False
+        # The event's data lines so far; None once they outgrow
+        # _MAX_SSE_LINE (such an event carries no usage).
+        self._data: list[bytes] | None = []
+        self._size = 0
         self.usage: dict[str, int] = {}
         self.written_1h: int | None = None
         self.prompt: int | None = None
 
     def feed(self, chunk: bytes) -> None:
         try:
-            lines = (self._line + chunk).split(b"\n")
+            if self._cr and chunk[:1] == b"\n":
+                chunk = chunk[1:]
+            if not chunk:
+                return
+            self._cr = chunk[-1:] == b"\r"
+            # Only the chunk is split: the partial line carried holds no
+            # line end, and a lone CR is rare enough to leave to the regex.
+            lines = _SSE_EOL.split(chunk) if b"\r" in chunk else chunk.split(b"\n")
+            lines[0] = self._line + lines[0]
             self._line = lines.pop()
             if len(self._line) > _MAX_SSE_LINE:
                 # One that long carries no usage, and what is left of it
-                # parses as no event.
-                self._line = b""
+                # joins no event.
+                self._line, self._data = b"", None
             for line in lines:
-                if line.startswith(b"data:") and b'"usage"' in line:
-                    self._event(line[5:])
+                self._field(line)
         except Exception:
+            self._line, self._data, self._size = b"", [], 0
+
+    def finish(self) -> None:
+        """The stream ended: an event it left unterminated still counts."""
+        if self._line:
+            self._field(self._line)
             self._line = b""
+        self._field(b"")
+
+    def _field(self, line: bytes) -> None:
+        if not line:
+            data, self._data, self._size = self._data, [], 0
+            if data:
+                joined = b"\n".join(data)
+                if b'"usage"' in joined:
+                    self._event(joined)
+            return
+        if self._data is None or not (line.startswith(b"data:") or line == b"data"):
+            return
+        value = line[5:]
+        if value[:1] == b" ":
+            value = value[1:]
+        self._size += len(value) + 1
+        if self._size > _MAX_SSE_LINE:
+            self._data = None
+        else:
+            self._data.append(value)
 
     def _event(self, data: bytes) -> None:
         try:
             ev = json.loads(data)
-        except ValueError:
+        except (ValueError, RecursionError):  # not JSON, or nested too deep
             return
         if not isinstance(ev, dict):
             return
@@ -448,8 +491,9 @@ class _ProxyServer(ThreadingHTTPServer):
     allow_reuse_address = True
     # socketserver listens with a backlog of 5. Every relayed request opens a
     # new connection (the proxy answers with Connection: close), so a burst of
-    # parallel subagents or `claude -p` runs overflowed it and had connections
-    # reset (13-25 of 60 concurrent requests in the review's repro).
+    # parallel requests could overflow it and have connections reset (in the
+    # review's repro, up to 25 of 60 concurrent connects under CPU load, none
+    # on an idle machine).
     request_queue_size = socket.SOMAXCONN
     # Dynamic server slots, always set by _make_server before serving —
     # typed Any because their None defaults never survive construction.
@@ -582,6 +626,8 @@ class _RelayHandler(BaseHTTPRequestHandler):
         total_ms = (time.monotonic() - t_start) * 1000
 
         try:
+            if is_sse:
+                scanner.finish()
             usage, written_1h, prompt = (
                 (scanner.usage, scanner.written_1h, scanner.prompt)
                 if is_sse

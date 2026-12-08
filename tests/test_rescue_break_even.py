@@ -328,14 +328,132 @@ def test_a_request_whose_archive_cannot_be_written_is_tracked_as_it_was_sent(tmp
     assert (end, sent.chain[end]) in track.seen and (end, planned.chain[end]) not in track.seen
     # It read the previous request's entry, which surely lives again.
     assert track.entries[(before, sent.chain[before], sent.prefix)].surely == clock.t
+    # The next one would go with the stubs, as no request went: the proxy
+    # still saw its transcript (as it came), so even a young proxy takes
+    # none of its entries for ones it never saw.
+    msgs = msgs + _bash_turn("b8")
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert out == _body(msgs) and n == 0 and not track.hidden
 
     monkeypatch.setattr(os, "replace", real_replace)  # the disk recovered
     msgs = msgs + _bash_turn("b9")
     clock.t += 5
     out, n = rs.maybe_rescue(_body(msgs), 10.0)
-    assert n == 1 and _stubbed(out) == {"r1"}
+    assert n == 1 and _stubbed(out) == {"r1"} and not track.hidden
     after = _req_view(msgs, rs=rs)
     assert (len(msgs), after.chain[len(msgs)], after.prefix) in track.entries
+
+
+def test_a_track_whose_request_is_in_flight_is_never_dropped_to_make_room(tmp_path, monkeypatch):
+    """A request is recorded once its body is known (after apply_elision):
+    until then its track, new or quiet, shows no entry that may live. A
+    request of another conversation that needs room meanwhile drops some
+    other track, never that one, so what the request writes is tracked under
+    its key, and its conversation's next request finds it warm."""
+    import threading
+
+    import ctx.rescue as R
+    from ctx.rescue import _MAX_TRACKED_CONVERSATIONS, RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    # Something frozen elsewhere, so every request runs apply_elision.
+    steps = [[{"role": "user", "content": "fix x.py"}], *(_bash_turn(f"xb{i}") for i in range(4))]
+    msgs, _ = _replay(rs, [*steps, _read_turn("x1", "src/x.py")], ttl="1h", clock=clock)
+    clock.t += 5
+    rs.maybe_rescue(_body(msgs + _edit_turn("xe", "src/x.py"), ttl="1h"), 10.0)
+    assert "x1" in rs._elide_ids
+    clock.t += _SETTLED
+    for i in range(_MAX_TRACKED_CONVERSATIONS - 2):  # live helper calls and subagents
+        rs.maybe_rescue(_body([{"role": "user", "content": f"subagent {i}"}], ttl="1h"), 10.0)
+    clock.t += 1
+    rs.maybe_rescue(_body(msgs + _edit_turn("xe", "src/x.py") + _bash_turn("xb9"), ttl="1h"), 10.0)
+    assert len(rs._convs) == _MAX_TRACKED_CONVERSATIONS - 1
+
+    real = R.apply_elision
+    hook = {"armed": True}
+
+    def apply(*args, **kwargs):
+        if hook.pop("armed", False):
+            # A new conversation's first request while C's is in flight.
+            other = threading.Thread(
+                target=rs.maybe_rescue, args=(_body([{"role": "user", "content": "subagent D"}], ttl="1h"), 10.0)
+            )
+            other.start()
+            other.join()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(R, "apply_elision", apply)
+    c = [{"role": "user", "content": "main task"}, *_bash_turn("c1")]
+    key = rs._conversation_key({"model": MODEL}, c)
+    clock.t += 1
+    rs.maybe_rescue(_body(c, ttl="1h"), 10.0)
+    assert "armed" not in hook and len(rs._convs) == _MAX_TRACKED_CONVERSATIONS
+    track = rs._convs[key]
+    view = _req_view(c, _body(c, ttl="1h"))
+    assert (len(c), view.chain[len(c)], view.prefix) in track.entries and track.inflight == 0
+    assert key not in rs._lost and key not in rs._evicted
+    assert track.until() is not None and track.until() > clock.t
+
+
+def test_a_request_none_of_whose_blocks_is_frozen_is_scanned_once(tmp_path, monkeypatch):
+    """Once anything is frozen, a request none of whose blocks the frozen
+    sets stub (a subagent, a helper call) goes out as it comes: the view the
+    plan took of it is the one recorded, not taken again as sent."""
+    import ctx.rescue as R
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    steps = [[{"role": "user", "content": "fix x.py"}], *(_bash_turn(f"xb{i}") for i in range(4))]
+    msgs, _ = _replay(rs, [*steps, _read_turn("x1", "src/x.py")], clock=clock)
+    clock.t += 5
+    rs.maybe_rescue(_body(msgs + _edit_turn("xe", "src/x.py")), 10.0)
+    assert "x1" in rs._elide_ids
+    calls = []
+    real = R._cache_view
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(R, "_cache_view", counted)
+    other = [{"role": "user", "content": "a subagent"}, *_bash_turn("s1"), *_bash_turn("s2")]
+    for k in range(1, len(other) + 1):
+        clock.t += 5
+        calls.clear()
+        out, n = rs.maybe_rescue(_body(other[:k]), 10.0)
+        assert n == 0 and len(calls) == 1
+    (track,) = [t for t in rs._convs.values() if t.first == rs._first_key(other)]
+    view = _req_view(other)
+    assert (len(other), view.chain[len(other)], view.prefix) in track.entries
+
+
+def test_a_reader_merged_late_never_makes_the_others_look_stale():
+    """A folded span's readers merge in at their own past times: the others,
+    read within the hour, are pruned or collapsed against the newest read,
+    never against an older one merged later."""
+    from ctx.rescue import _ANY_PREFIX, _MAX_SPAN_READERS, _note_reader, _read_by_other
+
+    now = 10_000.0
+
+    def recent():
+        readers: dict[str, float] = {}
+        for i in range(_MAX_SPAN_READERS):
+            _note_reader(readers, f"P{i}", now - 100 + i)
+        return readers
+
+    readers = recent()
+    _note_reader(readers, "Q", now - 5_400)  # read an hour and a half ago: none it kept lives
+    assert "Q" not in readers and len(readers) == _MAX_SPAN_READERS and _read_by_other(readers, "P0", now)
+    readers = recent()
+    _note_reader(readers, "Q", now - 3_000)  # one more that may live: any prefix may
+    assert readers == {_ANY_PREFIX: now - 100 + _MAX_SPAN_READERS - 1}
+    assert _read_by_other(readers, "P0", now)
+    _note_reader(readers, "P0", now - 50)
+    _note_reader(readers, "P0", now - 4_000)  # merged later at its own past time
+    assert readers == {_ANY_PREFIX: now - 100 + _MAX_SPAN_READERS - 1, "P0": now - 50}
 
 
 def test_a_retry_whose_original_request_was_forgotten_is_guessed_at_its_own_end(tmp_path):
@@ -6277,6 +6395,40 @@ def test_a_stream_line_too_long_to_carry_usage_is_dropped_not_buffered(monkeypat
         scanner.feed((big + tail)[i:i + 50])
         assert len(scanner._line) <= 100 + 50
     assert scanner.usage == {"output_tokens": 7, "input_tokens": 3}
+
+
+@pytest.mark.parametrize("eol", [b"\n", b"\r\n", b"\r"], ids=["lf", "crlf", "cr"])
+@pytest.mark.parametrize("split_data", [False, True], ids=["one-line", "multi-line"])
+@pytest.mark.parametrize("step", [1, 7, 4096])
+def test_the_proxy_reads_usage_from_every_sse_framing(eol, split_data, step):
+    """SSE ends a line at CRLF, LF or a lone CR, and an event's data may span
+    several ``data:`` lines that join with LF: a gateway that re-frames the
+    stream so still has its usage read, the hour-long write and the prompt
+    too, whatever the chunks (a CRLF split between two of them is one line
+    end), and an event the stream leaves unterminated counts when it ends."""
+    from ctx.proxy import _UsageScanner
+
+    u = _advisor_usage(4_000, 0)
+    start = dict(u, output_tokens=1)
+    del start["iterations"]
+    events = [
+        ("message_start", {"type": "message_start", "message": {"model": MODEL, "usage": start}}),
+        ("message_delta", {"type": "message_delta", "usage": {"output_tokens": 700, "iterations": u["iterations"]}}),
+    ]
+
+    def frame(name, data, last):
+        text = json.dumps(data, indent=1 if split_data else None).encode()
+        lines = [b"event: " + name.encode(), *(b"data: " + part for part in text.split(b"\n"))]
+        return eol.join(lines) + (b"" if last else eol + eol)
+
+    for unterminated in (False, True):
+        stream = b"".join(frame(n, d, unterminated and i == len(events) - 1) for i, (n, d) in enumerate(events))
+        scanner = _UsageScanner()
+        for i in range(0, len(stream), step):
+            scanner.feed(stream[i:i + step])
+        scanner.finish()
+        assert scanner.written_1h == 4_000 and scanner.prompt == 76_000
+        assert scanner.usage["output_tokens"] == 700 and scanner.usage["input_tokens"] == u["input_tokens"]
 
 
 def test_the_window_file_takes_the_last_iterations_prompt(tmp_path):
