@@ -1605,8 +1605,10 @@ class _BlobBatch:
         temp files, fsyncs the directory over any renames already made, and
         re-raises (the caller fails closed). With ``each``, a blob that could
         not be made durable (an OSError: no space, say) is left out instead,
-        and every other one still is: returns those left out, by path, with
-        their errors (any other error is raised as without ``each``)."""
+        unless another request put the same bytes there meanwhile (a blob is
+        named by its content), and every other one still is: returns those
+        left out, by path, with their errors (any other error is raised as
+        without ``each``)."""
         failed: dict[Path, OSError] = {}
         if not self._pending and not self._verified:
             return failed
@@ -1653,6 +1655,12 @@ class _BlobBatch:
             for edir in sorted({blob.path.parent for blob in renamed}):
                 _fsync_dir(edir)
             raise
+        for path in [p for p in failed if p in self._pending]:
+            # Another request of the same transcript may have written it: its
+            # stub went out with that request, so it goes with this one.
+            _, sha, raw = self._pending[path]
+            if _check_blob(path, sha, raw) is not None:
+                del failed[path]  # its directory is fsynced below
         # The renames must survive power loss too, or an already-sent stub could
         # point at a directory entry the disk never persisted.
         for edir in sorted(dirs):
@@ -1753,13 +1761,23 @@ def _entry_for(
     ``proofs``) if that entry's evidence call is present, else the first later
     entry (``alternates``: ``(note, evidence)`` pairs, oldest first) whose is.
     An entry without evidence always holds."""
+    i = _entry_index(tid, proofs, alternates, present)
+    if i is None:
+        return False, None
+    return True, notes.get(tid) if i == 0 else alternates[tid][i - 1][0]
+
+
+def _entry_index(tid: str, proofs: dict[str, str], alternates: dict[str, Any], present: set[str]) -> int | None:
+    """Which of frozen id ``tid``'s entries holds first in a transcript
+    holding the tool_use ids ``present`` (see :func:`_entry_for`): 0 for its
+    first, k for its k-th later one, None for none."""
     proof = proofs.get(tid)
     if not proof or proof in present:
-        return True, notes.get(tid)
-    for note, evidence in alternates.get(tid, ()):
+        return 0
+    for i, (_, evidence) in enumerate(alternates.get(tid, ()), 1):
         if not evidence or evidence in present:
-            return True, note
-    return False, None
+            return i
+    return None
 
 
 def _gone_ids(
@@ -3425,6 +3443,12 @@ class RescueState:
         # (each one loaded may have been): see _unfreeze.
         self._holding: dict[int, int] = {}
         self._sent_through = 0
+        # Each epoch this process opened none of whose stubs any request has
+        # gone out with yet, with the entry it gave each ("r"|"u", id) it
+        # froze (0 for its first, k for its k-th later one): the stubs of
+        # such epochs go together or not at all (see maybe_rescue). One
+        # loaded may have gone out.
+        self._unsent: dict[int, dict[tuple[str, str], int]] = {}
         self._rewrite_legacy = False
         self._snapshot()
         # In memory only: what the break-even trigger has seen of each conversation.
@@ -3938,6 +3962,7 @@ class RescueState:
         evidence = evidence or {}
         self._epochs += 1
         undo: list[tuple] | None = []
+        entries = self._unsent[self._epochs] = {}
         for kind, new, frozen, notes, proofs, alts in (
             ("r", new_tr, self._elide_ids, self._result_notes, self._result_evidence, self._result_alts),
             ("u", new_tu, self._elide_tool_use_ids, self._tool_use_notes, self._tool_use_evidence,
@@ -3948,7 +3973,9 @@ class RescueState:
                 undo.append((frozen, notes, proofs, alts, tid, frozen.get(tid)))
                 if tid in frozen:
                     alts.setdefault(tid, []).append((note or None, proof or None))
+                    entries[(kind, tid)] = len(alts[tid])
                 else:
+                    entries[(kind, tid)] = 0
                     if note:
                         notes[tid] = note
                     if proof:
@@ -3973,6 +4000,14 @@ class RescueState:
                     "rescue_frozen_ids_pruned",
                     f"kept the newest {MAX_FROZEN_IDS} frozen ids of a kind; older epochs' ids dropped",
                 )
+        if undo is None:
+            tables = {"r": self._elide_ids, "u": self._elide_tool_use_ids}
+            for epoch, given in list(self._unsent.items()):
+                kept_ids = {key: i for key, i in given.items() if key[1] in tables[key[0]]}
+                if kept_ids:
+                    self._unsent[epoch] = kept_ids
+                else:
+                    del self._unsent[epoch]
         self._snapshot()
         self._save()
         return undo
@@ -4003,10 +4038,43 @@ class RescueState:
                 alts[tid].pop()
                 if not alts[tid]:
                     del alts[tid]
+        self._unsent.pop(epoch, None)
         self._epochs -= 1
         self._snapshot()
         self._save()
         return True
+
+    def _unsent_used(self, view: tuple, messages: list[dict]) -> list[tuple[int, str, str]]:
+        """Each (epoch, "r"|"u", id) such that no request has gone out with
+        stubs of the epoch, ``view`` (a frozen view) holds the id, and the
+        transcript ``messages`` uses the entry the epoch gave it (see
+        :func:`_entry_for`): a stub there is that epoch's. Caller holds _LOCK."""
+        if not self._unsent:
+            return []
+        present = _tool_use_ids_in(messages)
+        used = []
+        for epoch, given in self._unsent.items():
+            for (kind, tid), i in given.items():
+                ids, proofs, alts = (view[0], view[4], view[6]) if kind == "r" else (view[1], view[5], view[7])
+                if tid in ids and _entry_index(tid, proofs, alts, present) == i:
+                    used.append((epoch, kind, tid))
+        return used
+
+    def _hold(self, messages: list[dict]) -> int | None:
+        """Count a request about to go with the frozen view as holding the
+        newest epoch among the frozen ids its transcript holds, and return
+        it (None when it holds none): an epoch's stubs go only with a
+        transcript that holds one of its ids, so another conversation's
+        request, or one that holds no frozen id, carries none of them.
+        Caller holds _LOCK."""
+        present = _tool_use_ids_in(messages)
+        held = max(
+            (frozen.get(tid, 0) for frozen in (self._elide_ids, self._elide_tool_use_ids) for tid in present),
+            default=0,
+        ) or None
+        if held is not None:
+            self._holding[held] = self._holding.get(held, 0) + 1
+        return held
 
     def _let_go(self, held: int, sent: int) -> None:
         """A request whose transcript holds frozen ids of epochs up to
@@ -4680,18 +4748,7 @@ class RescueState:
                 (elide_ids, elide_tool_use_ids, result_notes, tool_use_notes,
                  result_evidence, tool_use_evidence, result_alts, tool_use_alts) = self._frozen_view
                 if self.break_even and (elide_ids or elide_tool_use_ids):
-                    # The newest epoch whose stubs this request can carry:
-                    # an epoch's stubs go only with a transcript that holds
-                    # one of its ids (another conversation's request, or one
-                    # that holds no frozen id, carries none of them).
-                    present = _tool_use_ids_in(messages)
-                    took = max(
-                        (frozen.get(tid, 0) for frozen in (self._elide_ids, self._elide_tool_use_ids)
-                         for tid in present),
-                        default=0,
-                    ) or None
-                    if took is not None:
-                        self._holding[took] = self._holding.get(took, 0) + 1
+                    took = self._hold(messages)
             if not elide_ids and not elide_tool_use_ids:
                 planned = True  # nothing frozen: the plan sends the body as it is
                 return body, 0
@@ -4735,45 +4792,60 @@ class RescueState:
                 )
 
             whole = False
-            before: tuple | None = None
             counted = dict(stats)
+            view = (elide_ids, elide_tool_use_ids, result_notes, tool_use_notes,
+                    result_evidence, tool_use_evidence, result_alts, tool_use_alts)
             try:
-                new_messages, n = elide((elide_ids, elide_tool_use_ids, result_notes, tool_use_notes,
-                                         result_evidence, tool_use_evidence, result_alts, tool_use_alts))
-                if errors and took is not None and opened is not None:
+                new_messages, n = elide(view)
+                retried = False
+                while unarchived:
+                    # The stubs of epochs none of whose stubs has gone out go
+                    # together or not at all: sent in parts, each part would
+                    # break the cache again where it starts. They go as they
+                    # came if one of their blocks could not be archived, and
+                    # go together with a later request that archives them
+                    # all (an epoch whose stubs went out keeps them: only a
+                    # block whose bytes could not be archived goes as it is).
+                    again: tuple | None = None
                     with _LOCK:
-                        # The epoch this request opened goes all or nothing:
-                        # if one of its blocks could not be archived and it
-                        # can be undone, the request goes with the view
-                        # before it (its other stubs taken back), and a
-                        # later request prices it again.
-                        tables = {"r": self._elide_ids, "u": self._elide_tool_use_ids}
-                        if any(tables[k].get(t, 0) == opened[0] for k, t in unarchived):
-                            self._let_go(took, max(
-                                (e for k, t in sent_ids if (e := tables[k].get(t, 0)) != opened[0]), default=0
-                            ))
-                            took = None
+                        used = self._unsent_used(view, messages)
+                        if opened is not None and any(e == opened[0] and (k, t) in unarchived for e, k, t in used):
+                            # The epoch this request opened is undone if none
+                            # of its stubs can have gone out (this request's
+                            # own hold does not count), and a later request
+                            # prices it again at its own transcript.
+                            if took is not None:
+                                self._let_go(took, 0)
                             if self._unfreeze(*opened):
                                 opened = None
                                 self._tls.epoch = None  # no epoch was opened after all
-                                before = self._frozen_view
-                                present = _tool_use_ids_in(messages)
-                                took = max(
-                                    (frozen.get(tid, 0) for frozen in (self._elide_ids, self._elide_tool_use_ids)
-                                     for tid in present),
-                                    default=0,
-                                ) or None
-                                if took is not None:
-                                    self._holding[took] = self._holding.get(took, 0) + 1
-                            elif any(tables[k].get(t, 0) == opened[0] for k, t in sent_ids):
-                                # Some of its stubs go out: it stays frozen.
-                                self._sent_through = max(self._sent_through, opened[0])
-                    if before is not None:
-                        sent_ids.clear()
-                        unarchived.clear()
-                        stats.clear()
-                        stats.update(counted)  # counted once, for the body that goes
-                        new_messages, n = elide(before)
+                                again = view = self._frozen_view
+                                used = self._unsent_used(view, messages)
+                            took = self._hold(messages) if took is not None else None
+                        # An id an epoch froze again goes with that epoch
+                        # only where this transcript uses the entry it gave
+                        # it: an earlier entry went out with its own.
+                        out = {(k, t) for _, k, t in used}
+                        if any(key in unarchived for key in out):
+                            again = view = (
+                                view[0] - {t for k, t in out if k == "r"},
+                                view[1] - {t for k, t in out if k == "u"},
+                                *view[2:],
+                            )
+                        if again is None and not retried:
+                            # An epoch that has gone out did so with a request
+                            # that archived its blocks first: one this request
+                            # could not write may be there now, and goes as a
+                            # stub, as it went with that request.
+                            again = view
+                    if again is None:
+                        break
+                    retried = True
+                    sent_ids.clear()
+                    unarchived.clear()
+                    stats.clear()
+                    stats.update(counted)  # counted once, for the body that goes
+                    new_messages, n = elide(again)
             except OSError as exc:
                 errors.append(exc)  # none could be archived: the body goes as it came
                 new_messages, n, whole = messages, 0, True
@@ -4797,8 +4869,11 @@ class RescueState:
                 # they came, not of the stubs this conversation's requests go
                 # with: none is recorded (see note_budget_pct).
                 self._tls.at = None
-            if took is not None or (whole and opened is not None):
+            if took is not None or (whole and opened is not None) or (sent_ids and self._unsent):
                 with _LOCK:
+                    if any(key in sent_ids for given in self._unsent.values() for key in given):
+                        for epoch in {e for e, k, t in self._unsent_used(view, messages) if (k, t) in sent_ids}:
+                            del self._unsent[epoch]  # its stubs go out with this request
                     if took is not None:
                         # The newest epoch whose stubs it went out with.
                         tables = {"r": self._elide_ids, "u": self._elide_tool_use_ids}

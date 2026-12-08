@@ -646,6 +646,135 @@ def test_interim_responses_are_skipped_and_the_connection_stays_in_step(tmp_path
         ls.close()
 
 
+def _scripted_upstream(answers: list) -> tuple[socket.socket, list[int]]:
+    """A raw-socket upstream that answers each request, on any connection,
+    with the next of ``answers`` (bytes, or a list of parts sent 0.1 s
+    apart), and records the number of the connection each request came on."""
+    ls = socket.socket()
+    ls.bind(("127.0.0.1", 0))
+    ls.listen()
+    seen: list[int] = []
+    left = iter(answers)
+
+    def serve(c: socket.socket, k: int) -> None:
+        f = c.makefile("rb")
+        while f.readline():
+            headers = {}
+            while (line := f.readline()) not in (b"\r\n", b""):
+                name, _, value = line.decode().partition(":")
+                headers[name.strip().lower()] = value.strip()
+            f.read(int(headers.get("content-length", 0)))
+            seen.append(k)
+            parts = next(left, None)
+            if parts is None:
+                break
+            for i, part in enumerate(parts if isinstance(parts, list) else [parts]):
+                if i:
+                    time.sleep(0.1)
+                c.sendall(part)
+        c.close()
+
+    def accept() -> None:
+        k = 0
+        while True:
+            try:
+                c, _ = ls.accept()
+            except OSError:
+                return
+            k += 1
+            threading.Thread(target=serve, args=(c, k), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    return ls, seen
+
+
+def _proxy_to(tmp_path: Path, ls: socket.socket):
+    from ctx.proxy import _make_server
+
+    state = tmp_path / "proxy-state"
+    srv = _make_server(0, f"http://127.0.0.1:{ls.getsockname()[1]}", state, "ws-test")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, state
+
+
+_GO = json.dumps({"model": "claude-sonnet-5", "messages": [{"role": "user", "content": "go"}]}).encode()
+
+
+@pytest.mark.parametrize("version", ["HTTP/1.1", "HTTP/1.0"])
+def test_a_content_length_beside_chunked_framing_is_not_relayed(tmp_path, version):
+    """Upstream sends Transfer-Encoding: chunked and a Content-Length too
+    (RFC 9112 says the length is ignored then, and an intermediary removes
+    it): the client gets the whole body, chunked or close-delimited, with no
+    Content-Length that would end it early."""
+    ls, _ = _scripted_upstream([
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
+            b"Content-Length: 5\r\n\r\nb\r\nhello world\r\n0\r\n\r\n"
+        )
+    ])
+    srv, _ = _proxy_to(tmp_path, ls)
+    try:
+        raw, how = _raw_exchange(srv.server_address[1], _GO, version, 0.0)
+        head, _, rest = raw.partition(b"\r\n\r\n")
+        headers = head.lower().split(b"\r\n")
+        assert how == "eof" and headers[0].endswith(b" 200 ok")
+        assert not any(h.startswith(b"content-length:") for h in headers)
+        if version == "HTTP/1.1":
+            assert _dechunk(rest) == (b"hello world", True)
+        else:
+            assert rest == b"hello world"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        ls.close()
+
+
+@pytest.mark.parametrize(("interim", "status"), [(32, 200), (33, 502)])
+def test_up_to_32_interim_responses_are_skipped(tmp_path, interim, status):
+    ok = b'{"usage": {"input_tokens": 1, "output_tokens": 1}}'
+    ls, _ = _scripted_upstream([
+        b"HTTP/1.1 103 Early Hints\r\n\r\n" * interim
+        + b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%b" % (len(ok), ok)
+    ])
+    srv, _ = _proxy_to(tmp_path, ls)
+    try:
+        assert _post(srv.server_address[1], "/v1/messages", _GO)[0] == status
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        ls.close()
+
+
+@pytest.mark.parametrize("stray", [False, True])
+@pytest.mark.parametrize("status", [b"204 No Content", b"304 Not Modified"])
+def test_a_response_with_no_body_ends_at_once_though_its_headers_say_chunked(tmp_path, status, stray):
+    """A 204 or 304 has no body, whatever its headers say. One whose headers
+    say Transfer-Encoding: chunked is answered and recorded at once, not when
+    the upstream read times out waiting for a chunk, and its connection is
+    not pooled: a stray last chunk sent after it is never read as the next
+    request's answer."""
+    ok = b'{"usage": {"input_tokens": 1, "output_tokens": 1}}'
+    head = b"HTTP/1.1 " + status + b"\r\nTransfer-Encoding: chunked\r\n\r\n"
+    ls, seen = _scripted_upstream([
+        [head, b"0\r\n\r\n"] if stray else head,
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%b" % (len(ok), ok),
+    ])
+    srv, state = _proxy_to(tmp_path, ls)
+    try:
+        start = time.monotonic()
+        raw, how = _raw_exchange(srv.server_address[1], _GO, "HTTP/1.1", 0.0)
+        assert raw.split(b"\r\n")[0].endswith(status) and how == "eof"
+        assert time.monotonic() - start < 5
+        assert _wait_wire(state, 1)[0]["status"] == int(status[:3])
+        time.sleep(0.3)  # the stray last chunk has come
+        assert _post(srv.server_address[1], "/v1/messages", _GO) == (200, ok)
+        assert seen == [1, 2]  # the next request went on a new connection
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        ls.close()
+
+
 class _Upstream11(_Upstream):
     protocol_version = "HTTP/1.1"  # keep-alive capable → poolable by the relay
 

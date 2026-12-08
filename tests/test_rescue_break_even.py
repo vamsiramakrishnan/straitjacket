@@ -184,6 +184,7 @@ def test_frozen_ids_are_capped_by_dropping_the_oldest_epochs(tmp_path, monkeypat
     assert rs._elide_ids == {"b0": 2, "c0": 3, "c1": 3}
     assert "a0" not in rs._result_notes and rs._result_notes["b0"] == "n-b0"
     assert rs._elide_tool_use_ids == {"tb0": 2}
+    assert rs._unsent == {2: {("r", "b0"): 0, ("u", "tb0"): 0}, 3: {("r", "c0"): 0, ("r", "c1"): 0}}
     saved = json.loads((tmp_path / "rescue.json").read_text())
     assert saved["elide_ids"] == {"b0": 2, "c0": 3, "c1": 3} and saved["epochs"] == 3
     rs.close()
@@ -469,7 +470,7 @@ def test_the_epoch_a_request_opens_goes_all_or_nothing(tmp_path, monkeypatch):
     clock.t += 5
     out, n = rs.maybe_rescue(_body(msgs), 10.0)
     assert out == _body(msgs) and n == 0 and rs.last_epoch is None
-    assert not rs._elide_ids and rs._epochs == 0 and not rs._holding
+    assert not rs._elide_ids and rs._epochs == 0 and not rs._holding and not rs._unsent
     assert rs.last_stats["archive_errors"] == 1
     monkeypatch.setattr(os, "replace", real_replace)
     msgs = msgs + _bash_turn("b9")
@@ -478,10 +479,12 @@ def test_the_epoch_a_request_opens_goes_all_or_nothing(tmp_path, monkeypatch):
     assert _stubbed(out) == {"r2", "r3"} and rs.last_epoch == "break_even"
 
 
-def test_an_epoch_another_request_holds_keeps_the_stubs_its_request_sent(tmp_path, monkeypatch):
+def test_an_epoch_another_request_holds_goes_whole_with_a_later_request(tmp_path, monkeypatch):
     """The same, while another request holding the epoch's ids is in flight:
-    the epoch cannot be undone, so its request sends the stub it could
-    archive, and counts as having sent the epoch."""
+    the epoch cannot be undone, and none of its stubs has gone out, so its
+    request sends none of them, not the one it could archive (the rest
+    would break the cache again when they came); the epoch stays frozen and
+    goes whole with the other request, which archives both."""
     import os
     import threading
 
@@ -519,12 +522,284 @@ def test_an_epoch_another_request_holds_keeps_the_stubs_its_request_sent(tmp_pat
     monkeypatch.setattr(os, "replace", boom)
     clock.t += 5
     out, n = rs.maybe_rescue(_body(msgs), 10.0)
-    assert n == 1 and _stubbed(out) == {"r3"} and rs.last_epoch == "break_even"
-    assert {"r2", "r3"} <= set(rs._elide_ids) and rs._epochs == 1 and rs._sent_through == 1
+    assert out == _body(msgs) and n == 0 and rs.last_epoch == "break_even"
+    assert rs.last_stats["archive_errors"] == 1
+    assert {"r2", "r3"} <= set(rs._elide_ids) and rs._epochs == 1 and rs._sent_through == 0
+    assert 1 in rs._unsent
     monkeypatch.setattr(os, "replace", real_replace)
     go.set()
     apply.peer.join(10)
     assert _stubbed(results[0][0]) == {"r2", "r3"} and not rs._holding
+    assert rs._sent_through == 1 and not rs._unsent
+
+
+def _ten_bash_results() -> tuple[list[dict], str]:
+    """A transcript whose four oldest Bash results (m0..m3) a threshold epoch
+    elides, and the sha of m1's bytes."""
+    import hashlib
+
+    msgs = [{"role": "user", "content": "task"}]
+    for i in range(10):
+        msgs += _bash_turn(f"m{i}", 3000)
+    (m1,) = (b for m in msgs if isinstance(m["content"], list) for b in m["content"] if b.get("tool_use_id") == "m1")
+    return msgs, hashlib.sha256(m1["content"].encode()).hexdigest()
+
+
+def test_a_threshold_epoch_goes_whole_or_not_at_all(tmp_path, monkeypatch):
+    """The threshold trigger opens an epoch with no undo. When one of its
+    blocks cannot be archived, none of its stubs goes (sent in parts, each
+    part would break the cache again where it starts): it stays frozen, and
+    goes whole with the first request that archives all of it."""
+    import os
+
+    from ctx.rescue import RescueState
+
+    msgs, bad = _ten_bash_results()
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).name.startswith(bad):
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", boom)
+    rs = RescueState(tmp_path, 70.0)
+    body = _body(msgs)
+    out, n = rs.maybe_rescue(body, 80.0)
+    assert out == body and n == 0 and rs.last_epoch == "threshold"
+    assert rs.last_stats["archive_errors"] == 1
+    ids = {f"m{i}" for i in range(4)}
+    assert set(rs._elide_ids) == ids and rs._unsent == {1: {("r", t): 0 for t in ids}}
+    out, n = rs.maybe_rescue(body, 10.0)  # the disk still full: still none of it
+    assert out == body and n == 0 and rs._unsent
+    monkeypatch.setattr(os, "replace", real_replace)
+    out, n = rs.maybe_rescue(body, 10.0)
+    assert n == 4 and _stubbed(out) == ids and not rs._unsent
+
+
+def test_epochs_none_of_whose_stubs_has_gone_out_go_together(tmp_path, monkeypatch):
+    """Two epochs no request has gone out with: one of the first one's
+    blocks cannot be archived, so the second one's stubs do not go either
+    (sent now, the first one's would break the cache again when they come);
+    the disk back, both go with one request."""
+    import os
+
+    from ctx.rescue import RescueState
+
+    msgs, bad = _ten_bash_results()
+    rs = RescueState(tmp_path, 70.0)
+    rs._freeze({"m0": None, "m1": None}, {})
+    rs._freeze({"m2": None, "m3": None}, {})
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).name.startswith(bad):
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", boom)
+    body = _body(msgs)
+    out, n = rs.maybe_rescue(body, 10.0)
+    assert out == body and n == 0 and set(rs._unsent) == {1, 2}
+    monkeypatch.setattr(os, "replace", real_replace)
+    out, n = rs.maybe_rescue(body, 10.0)
+    assert n == 4 and _stubbed(out) == {"m0", "m1", "m2", "m3"} and not rs._unsent
+
+
+def _blob_of(tmp_path: Path, sha: str) -> Path:
+    (path,) = (tmp_path / "elided").glob(f"{sha}.*")
+    return path
+
+
+def test_an_epoch_that_has_gone_out_keeps_its_stubs_when_a_block_cannot_be_archived(tmp_path, monkeypatch):
+    """Once a request has gone out with an epoch's stubs, a later request
+    that cannot archive one of its blocks (its blob lost, the disk full)
+    sends that block as it is and keeps the other stubs: they are in the
+    cache already."""
+    import os
+
+    from ctx.rescue import RescueState
+
+    msgs, bad = _ten_bash_results()
+    rs = RescueState(tmp_path, 70.0)
+    _, n = rs.maybe_rescue(_body(msgs), 80.0)
+    assert n == 4 and not rs._unsent
+    _blob_of(tmp_path, bad).unlink()
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).name.startswith(bad):
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", boom)
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert n == 3 and _stubbed(out) == {"m0", "m2", "m3"} and rs.last_stats["archive_errors"] == 1
+    assert set(rs._elide_ids) == {"m0", "m1", "m2", "m3"}  # still frozen
+
+
+def test_a_block_another_request_archived_meanwhile_goes_as_a_stub(tmp_path, monkeypatch):
+    """A request cannot write the blob of a block of an epoch that has gone
+    out, and another request (which went out with its stub) writes it
+    meanwhile: the block goes as a stub, as it did with that request, not as
+    it came."""
+    import os
+
+    import ctx.rescue as R
+    from ctx.rescue import RescueState
+
+    msgs, bad = _ten_bash_results()
+    rs = RescueState(tmp_path, 70.0)
+    _, n = rs.maybe_rescue(_body(msgs), 80.0)
+    assert n == 4
+    blob = _blob_of(tmp_path, bad)
+    raw = blob.read_bytes()
+    blob.unlink()
+    real_replace, real_apply = os.replace, R.apply_elision
+
+    def boom(src, dst):
+        if Path(dst).name.startswith(bad):
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    def apply(*args, **kwargs):
+        got = real_apply(*args, **kwargs)
+        if not blob.exists():
+            blob.write_bytes(raw)  # the other request's copy lands
+        return got
+
+    monkeypatch.setattr(os, "replace", boom)
+    monkeypatch.setattr(R, "apply_elision", apply)
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert n == 4 and _stubbed(out) == {"m0", "m1", "m2", "m3"}
+
+
+def test_a_block_that_fails_only_on_the_second_pass_still_holds_unsent_epochs_back(tmp_path, monkeypatch):
+    """Epoch 1 has gone out, epoch 2 (m2, m3) has not. The first pass cannot
+    archive m1 (epoch 1's), so the request tries again; by then m2's blob,
+    written on the first pass, is gone and cannot be written again. Epoch 2's
+    stubs still go together or not at all: m3 does not go without m2."""
+    import hashlib
+    import os
+
+    import ctx.rescue as R
+    from ctx.rescue import RescueState
+
+    msgs, bad = _ten_bash_results()
+    (m2,) = (b for m in msgs if isinstance(m["content"], list) for b in m["content"] if b.get("tool_use_id") == "m2")
+    bad2 = hashlib.sha256(m2["content"].encode()).hexdigest()
+    rs = RescueState(tmp_path, 70.0)
+    rs._freeze({"m0": None, "m1": None}, {})
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert _stubbed(out) == {"m0", "m1"} and not rs._unsent
+    rs._freeze({"m2": None, "m3": None}, {})
+    _blob_of(tmp_path, bad).unlink()
+    real_replace, real_apply = os.replace, R.apply_elision
+    full = {bad}
+
+    def boom(src, dst):
+        if any(Path(dst).name.startswith(sha) for sha in full):
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    def apply(*args, **kwargs):
+        got = real_apply(*args, **kwargs)
+        if bad2 not in full:
+            _blob_of(tmp_path, bad2).unlink()  # lost after the first pass wrote it
+            full.add(bad2)
+        return got
+
+    monkeypatch.setattr(os, "replace", boom)
+    monkeypatch.setattr(R, "apply_elision", apply)
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert _stubbed(out) == {"m0"} and n == 1 and set(rs._unsent) == {2}
+
+
+def test_an_unsent_epoch_takes_an_id_it_froze_again_only_where_its_entry_is_the_one_used(tmp_path, monkeypatch):
+    """Epoch 1 froze r1 (its edit e1 as evidence) and went out; epoch 2 froze
+    r1 again for a branch without e1 (a later entry, evidence zz) and y with
+    it, and cannot archive y. On the branch holding e1, r1 goes as the stub
+    epoch 1 sent; on the branch holding zz, r1 is epoch 2's and goes as it
+    came, as y does, until both can go."""
+    import hashlib
+    import os
+
+    from ctx.rescue import RescueState
+
+    head = [{"role": "user", "content": "fix app.py"}, *_read_turn("r1", "src/app.py", 20000)]
+    tail = _bash_turn("y", 6000) + [m for i in range(4) for m in _bash_turn(f"b{i}")]
+    first = head + _edit_turn("e1", "src/app.py") + tail
+    other = head + _edit_turn("zz", "src/app.py") + tail
+    (y,) = (b for m in tail if isinstance(m["content"], list) for b in m["content"] if b.get("tool_use_id") == "y")
+    bad = hashlib.sha256(y["content"].encode()).hexdigest()
+    rs = RescueState(tmp_path, 70.0)
+    rs._freeze({"r1": None}, {}, {("r", "r1"): "e1"})
+    out, n = rs.maybe_rescue(_body(first), 10.0)
+    assert _stubbed(out) == {"r1"} and not rs._unsent
+    rs._freeze({"r1": None, "y": None}, {}, {("r", "r1"): "zz"})
+    assert rs._result_alts == {"r1": [(None, "zz")]} and rs._unsent == {2: {("r", "r1"): 1, ("r", "y"): 0}}
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).name.startswith(bad):
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", boom)
+    kept, n = rs.maybe_rescue(_body(first), 10.0)
+    assert kept == out and n == 1
+    came, n = rs.maybe_rescue(_body(other), 10.0)
+    assert came == _body(other) and n == 0 and rs._unsent
+    monkeypatch.setattr(os, "replace", real_replace)
+    both, n = rs.maybe_rescue(_body(other), 10.0)
+    assert n == 2 and _stubbed(both) == {"r1", "y"} and not rs._unsent
+
+
+def test_pruning_keeps_each_unsent_epochs_entries_for_the_ids_it_keeps(tmp_path, monkeypatch):
+    """Pruning drops ids, not entries: an id two unsent epochs froze (the
+    second under a later entry) stays in both, each with its own entry."""
+    import ctx.rescue as R
+    from ctx.rescue import RescueState
+
+    monkeypatch.setattr(R, "MAX_FROZEN_IDS", 3)
+    rs = RescueState(tmp_path, 70.0)
+    rs._freeze({"a0": None}, {}, {("r", "a0"): "e1"})
+    rs._freeze({"a0": None, "x": None}, {}, {("r", "a0"): "zz"})
+    rs._freeze({"c0": None, "c1": None}, {})
+    assert rs._elide_ids == {"a0": 2, "c0": 3, "c1": 3}  # x pruned
+    assert rs._unsent == {1: {("r", "a0"): 0}, 2: {("r", "a0"): 1}, 3: {("r", "c0"): 0, ("r", "c1"): 0}}
+
+
+@pytest.mark.parametrize("landed", [True, False])
+def test_a_blob_whose_rename_fails_after_its_bytes_landed_is_archived(tmp_path, monkeypatch, landed):
+    """A blob is named by its content: when another request put the same
+    bytes at its name before this one's rename failed, the block is archived
+    and goes as a stub. A file there with other bytes (a torn copy) is not."""
+    import hashlib
+    import os
+
+    from ctx.rescue import apply_elision
+
+    msgs = [{"role": "user", "content": "go"}, *_read_turn("a", "src/a.py"), *_read_turn("b", "src/b.py", 5000)]
+    text = msgs[2]["content"][0]["content"]
+    bad = hashlib.sha256(text.encode()).hexdigest()
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).name.startswith(bad):
+            Path(dst).write_bytes(text.encode() if landed else text.encode()[:100])
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", boom)
+    errors: list[OSError] = []
+    stubbed: set[tuple[str, str]] = set()
+    out, n = apply_elision(msgs, set(), tmp_path, elide_ids={"a", "b"}, archive_errors=errors, stubbed_out=stubbed)
+    if landed:
+        assert n == 2 and stubbed == {("r", "a"), ("r", "b")} and not errors
+    else:
+        assert n == 1 and stubbed == {("r", "b")} and len(errors) == 1 and out[2] == msgs[2]
+    assert not list((tmp_path / "elided").glob(".*.tmp"))
 
 
 @pytest.mark.parametrize("other", ["sent", "in_flight"])

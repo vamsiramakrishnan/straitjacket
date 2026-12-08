@@ -55,9 +55,10 @@ same pure function to a byte-identical prefix. Further crossings latch further
 epochs; sets only grow, up to the cap below; state survives restarts
 (`rescue.json` persists `elide_ids` and `elide_tool_use_ids`, each block id
 mapped to the epoch that froze it). Fullness is the conversation's own: the
-prompt size its last response reported, while the request extends the one that
-response answered, or else an estimate of the request as it will be sent
-(messages at about 4 characters a token, frozen blocks at their stub size,
+prompt size its last response reported (not one answering a request some of
+whose blocks went as they came because their archive could not be written),
+while the request extends the one that response answered, or else an estimate
+of the request as it will be sent (messages at about 4 characters a token, frozen blocks at their stub size,
 images at about what a full-size one is billed, documents by their size, tools
 marked `defer_loading` left out). So a proxy restarted under a resumed session, a model switch or a
 rewound branch is not taken for fuller than it is. A subagent's requests never read the main
@@ -398,19 +399,25 @@ is not measured, which is why break-even is opt-in.
   so a stub's address always resolves to the right bytes. A block whose
   archive cannot be written goes as it is on that request, and the failure is
   named: `degraded_reason = rescue_archive_write_failed` (one stderr line) plus
-  an `archive_errors` count on that request's `wire.jsonl` row. Every other
-  block still goes as its stub, so the stubs earlier requests sent (archived
-  then) stay byte-identical and the request reads the cache its conversation
-  wrote. Break-even tracks that request as it was sent, each block as it
-  went, and takes the transcript as one it saw, and an epoch that request
-  opened goes all or nothing: when one of its blocks cannot be archived, it is
-  undone if none of its stubs can have gone out (no request whose transcript
-  holds one of its ids has been sent with its stubs, or is in flight, and no
-  later epoch was opened), and the request goes with only the stubs from
-  before it (its blocks that were archived go as they are too), so the next
-  request prices it again at its own transcript; otherwise it stays frozen,
-  the request sends the stubs it could archive, and the rest go with the
-  next request whose archive is written. Each blob's
+  an `archive_errors` count on that request's `wire.jsonl` row. A blob that
+  another request put in place meanwhile, with the same bytes (a blob is
+  named by its content), counts as written, and a block of an epoch some
+  request has already gone out with is tried once more before it goes as it
+  is (that request archived it first). The stubs of epochs no request has
+  gone out with yet go together or not at all, with either trigger: when one
+  of their blocks cannot be archived, none of them goes on that request (sent
+  in parts, each part would rebuild the cache again where it starts), and
+  they go together with the first request that archives all of them (an id an
+  epoch froze again goes with that epoch only where the transcript uses the
+  entry that epoch gave it). Every other block still goes as its stub, so the
+  stubs earlier requests sent (archived then) stay byte-identical and the
+  request reads the cache its conversation wrote. Break-even tracks that request as it was
+  sent, each block as it went, and takes the transcript as one it saw; an
+  epoch that request opened and could not archive is undone if none of its
+  stubs can have gone out (no request whose transcript holds one of its ids
+  has been sent with its stubs, or is in flight, and no later epoch was
+  opened), so the next request prices it again at its own transcript, and
+  otherwise stays frozen. Each blob's
   data is fsynced before its rename (up to 8 at a time, when an epoch archives
   several), and then `elided/` gets one best-effort fsync (POSIX only; an
   error there is ignored) before that request's stubs are sent. A blob found

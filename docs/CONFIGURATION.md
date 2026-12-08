@@ -610,9 +610,10 @@ Tier-1 rescue is off unless you opt in on the Claude proxy (`ctx wrap claude
 --rescue-pct 70 -- ...` or `ctx proxy --rescue-pct 70`). `--rescue-pct T` opens an
 epoch whenever the conversation's working budget is at least T% full and there is
 an old large result or a dead block not yet elided. Fullness is per conversation:
-the prompt size the conversation's own last response reported (before its first
-response, or on a rewound branch, an estimate of the request as it will be sent:
-frozen blocks at stub size, images at about a full-size image's tokens, documents by
+the prompt size the conversation's own last response reported (unless some of its
+request's blocks went as they came because their archive could not be written;
+before its first response, or on a rewound branch, an estimate of the request as it
+will be sent: frozen blocks at stub size, images at about a full-size image's tokens, documents by
 their size or, sent by URL or file id, as a page), so a subagent is never
 rescued because the main session is full. Keep T at
 70 or above: in the [break-even receipt](../evals/release-delta-break-even-2026-12-07.md)'s
@@ -634,7 +635,9 @@ the cut, and the client sees it fail, as a direct one would, rather than end as 
 were whole: a body framed by its `Content-Length` stays so (a cut falls short of it),
 and any other goes to an HTTP/1.1 client chunked, its last chunk sent only once the
 upstream's body ended whole (an HTTP/1.0 client gets it close-delimited, and its
-connection is reset at a cut). Interim `1xx` responses (`103 Early Hints`) are skipped
+connection is reset at a cut); a `Content-Length` that does not frame the body (beside
+chunked framing, or unreadable) is not relayed. A `204` or `304` ends at its headers
+whatever they say. Up to 32 interim `1xx` responses (`103 Early Hints`) are skipped
 like `100 Continue`. See [Lossless rescue](LOSSLESS-RESCUE.md).
 
 Tier-1 rescue keeps the full bytes of every elided block under

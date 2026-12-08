@@ -504,7 +504,7 @@ class _FinalResponse(http.client.HTTPResponse):
     returned as it came."""
 
     def _read_status(self) -> tuple[str, int, str]:
-        for _ in range(_MAX_INTERIM):
+        for _ in range(_MAX_INTERIM + 1):
             version, status, reason = super()._read_status()
             if not 100 <= status < 200 or status == 101:
                 return version, status, reason
@@ -601,14 +601,17 @@ class _RelayHandler(BaseHTTPRequestHandler):
         # short of it); any other goes on chunked to an HTTP/1.1 client, its
         # last chunk sent only once upstream's body ended whole, so a cut
         # fails the client as a direct connection would. An HTTP/1.0 client
-        # gets it close-delimited.
+        # gets it close-delimited. A Content-Length that does not frame the
+        # body (beside chunked framing, or unreadable) is not relayed.
         unframed = getattr(resp, "length", None) is None
         chunk_out = unframed and self.request_version not in ("HTTP/0.9", "HTTP/1.0")
+        # No body to read (a 204 or 304 says so whatever its headers say).
+        bodiless = getattr(resp, "length", None) == 0
         try:
             self.send_response_only(status, resp.reason)
             for name, value in resp.getheaders():
                 lower = name.lower()
-                if lower in _HOP_BY_HOP or (chunk_out and lower == "content-length"):
+                if lower in _HOP_BY_HOP or (unframed and lower == "content-length"):
                     continue
                 self.send_header(name, value)
             if chunk_out:
@@ -631,6 +634,10 @@ class _RelayHandler(BaseHTTPRequestHandler):
             # not wait to fill the window) and write+flush immediately, so
             # each SSE event reaches the client as soon as upstream emits it.
             while True:
+                if bodiless:
+                    # read1() would wait for a chunk if its headers say chunked.
+                    upstream_done = True
+                    break
                 try:
                     chunk = resp.read1(_CHUNK)
                 except (http.client.HTTPException, ValueError, OSError):
@@ -658,11 +665,13 @@ class _RelayHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass  # client went away mid-stream; nothing to salvage
         finally:
-            if upstream_done and not resp.will_close and status >= 200:
+            if upstream_done and not resp.will_close and status >= 200 and not (bodiless and getattr(resp, "chunked", False)):
                 # ``read1()`` reaching EOF does not perform the response
                 # cleanup that ``read()`` does.  Close its file wrapper before
                 # pooling the HTTPConnection; otherwise a later response
                 # finalizer can close the socket after it has been released.
+                # (A bodiless response whose headers say chunked may yet be
+                # followed by a stray last chunk: its connection is closed.)
                 resp.close()
                 self._release(server, conn)
             else:
