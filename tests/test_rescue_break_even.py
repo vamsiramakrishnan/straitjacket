@@ -291,8 +291,8 @@ def test_a_request_whose_archive_cannot_be_written_is_tracked_as_it_was_sent(tmp
     """The epoch's request goes out unchanged when its archive cannot be
     written (fail closed): it reads and writes the entries of its blocks as
     they are, which the tracker records, not the stubs it planned, which no
-    request wrote. The epoch stays frozen, and its stubs go with the next
-    request whose archive is written."""
+    request wrote. No stub of its epoch went out, so the epoch is undone: the
+    next request whose archive is written prices it again."""
     import os
 
     from ctx.rescue import RescueState
@@ -316,10 +316,16 @@ def test_a_request_whose_archive_cannot_be_written_is_tracked_as_it_was_sent(tmp
     monkeypatch.setattr(os, "replace", boom)
     clock.t += 5
     out, n = rs.maybe_rescue(body, 10.0)
-    assert out == body and n == 0 and rs.last_epoch == "break_even"
-    assert "r1" in rs._elide_ids  # the epoch stays frozen
+    assert out == body and n == 0 and rs.last_epoch is None
+    assert not rs._elide_ids and rs._epochs == 0  # undone
+    assert json.loads((tmp_path / "rescue.json").read_text())["epochs"] == 0
     (track,) = rs._convs.values()
-    sent, planned = _req_view(msgs), _req_view(msgs, rs=rs)
+    sent = _req_view(msgs)
+    rs._elide_ids["r1"] = 1  # the plan's view, to tell it apart
+    rs._snapshot()
+    planned = _req_view(msgs, rs=rs)
+    del rs._elide_ids["r1"]
+    rs._snapshot()
     end = len(msgs)
     assert planned.chain[end] != sent.chain[end]
     # Its write is under what it sent; nothing is under the stubs.
@@ -328,21 +334,97 @@ def test_a_request_whose_archive_cannot_be_written_is_tracked_as_it_was_sent(tmp
     assert (end, sent.chain[end]) in track.seen and (end, planned.chain[end]) not in track.seen
     # It read the previous request's entry, which surely lives again.
     assert track.entries[(before, sent.chain[before], sent.prefix)].surely == clock.t
-    # The next one would go with the stubs, as no request went: the proxy
-    # still saw its transcript (as it came), so even a young proxy takes
-    # none of its entries for ones it never saw.
+    # The next one plans the epoch again, and fails again: the proxy still
+    # saw its transcript (as it came), so even a young proxy takes none of
+    # its entries for ones it never saw.
     msgs = msgs + _bash_turn("b8")
     clock.t += 5
     out, n = rs.maybe_rescue(_body(msgs), 10.0)
-    assert out == _body(msgs) and n == 0 and not track.hidden
+    assert out == _body(msgs) and n == 0 and not track.hidden and not rs._elide_ids
 
     monkeypatch.setattr(os, "replace", real_replace)  # the disk recovered
     msgs = msgs + _bash_turn("b9")
     clock.t += 5
     out, n = rs.maybe_rescue(_body(msgs), 10.0)
-    assert n == 1 and _stubbed(out) == {"r1"} and not track.hidden
+    assert n == 1 and _stubbed(out) == {"r1"} and not track.hidden and rs.last_epoch == "break_even"
     after = _req_view(msgs, rs=rs)
     assert (len(msgs), after.chain[len(msgs)], after.prefix) in track.entries
+
+
+@pytest.mark.parametrize("other", ["sent", "in_flight"])
+def test_an_epoch_whose_stubs_another_request_may_send_stays_frozen(tmp_path, monkeypatch, other):
+    """The request that opened an epoch cannot write its archive, but another
+    took the frozen view with it meanwhile: that one went out with the stubs,
+    or may yet. The epoch is not undone (the stubs it sent stay byte-identical
+    on later requests)."""
+    import threading
+
+    import ctx.rescue as R
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    steps = [[{"role": "user", "content": "fix app.py"}], *(_bash_turn(f"b{i}") for i in range(4))]
+    msgs, _ = _replay(rs, [*steps, _read_turn("r1", "src/app.py")], clock=clock)
+    msgs = msgs + _edit_turn("e1", "src/app.py")
+    real = R.apply_elision
+    opener = threading.current_thread()
+    go, results = threading.Event(), []
+
+    def apply(*args, **kwargs):
+        if threading.current_thread() is not opener:
+            if other == "in_flight":
+                go.wait(10)
+            return real(*args, **kwargs)
+        # The same transcript, sent again (a retry) while this one is archived.
+        peer = threading.Thread(target=lambda: results.append(rs.maybe_rescue(_body(msgs), 10.0)))
+        peer.start()
+        if other == "sent":
+            peer.join(10)
+            assert results and results[0][1] == 1
+        else:
+            while not rs._holding.get(1):
+                threading.Event().wait(0.001)
+        apply.peer = peer
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(R, "apply_elision", apply)
+    clock.t += 5
+    _, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert n == 0 and rs.last_epoch == "break_even"
+    assert "r1" in rs._elide_ids and rs._epochs == 1  # still frozen
+    go.set()
+    apply.peer.join(10)
+    assert results[0][1] == 1 and _stubbed(results[0][0]) == {"r1"}
+    assert not rs._holding
+
+
+def test_an_undone_epoch_puts_back_what_it_froze_over():
+    """Undoing an epoch restores the frozen sets as the epoch before left
+    them, the later entry an id frozen before gained included."""
+    import copy
+
+    from ctx.rescue import RescueState
+
+    def state(rs):
+        return copy.deepcopy((rs._elide_ids, rs._elide_tool_use_ids, rs._result_notes, rs._tool_use_notes,
+                              rs._result_evidence, rs._tool_use_evidence, rs._result_alts, rs._tool_use_alts,
+                              rs._epochs, rs._frozen_view))
+
+    import tempfile
+
+    rs = RescueState(Path(tempfile.mkdtemp()), 70.0, break_even=True)
+    rs._freeze({"a": "note a", "b": None}, {"u": "note u"}, {("r", "a"): "proof a"})
+    before = state(rs)
+    undo = rs._freeze({"a": "note a2", "c": "note c"}, {"u": None, "v": "note v"}, {("r", "c"): "proof c"})
+    assert rs._result_alts == {"a": [("note a2", None)]} and rs._epochs == 2
+    assert rs._unfreeze(2, undo)
+    assert state(rs) == before
+    # Only the newest epoch, and only one none of whose stubs can have gone out.
+    undo = rs._freeze({"d": None}, {}, {})
+    assert not rs._unfreeze(1, None) and not rs._unfreeze(3, undo)
+    rs._sent_through = 2
+    assert not rs._unfreeze(2, undo)
 
 
 def test_a_track_whose_request_is_in_flight_is_never_dropped_to_make_room(tmp_path, monkeypatch):
@@ -6429,6 +6511,95 @@ def test_the_proxy_reads_usage_from_every_sse_framing(eol, split_data, step):
         scanner.finish()
         assert scanner.written_1h == 4_000 and scanner.prompt == 76_000
         assert scanner.usage["output_tokens"] == 700 and scanner.usage["input_tokens"] == u["input_tokens"]
+
+
+def _sse_reference_usage(stream: bytes) -> tuple[dict, int | None]:
+    """Usage as the event-stream spec frames a terminated stream: one BOM
+    dropped, CRLF, LF or a lone CR ending each line, an event's data lines
+    joined with LF, a blank line dispatching it."""
+    import re
+
+    from ctx.proxy import _UsageScanner
+
+    if stream.startswith(b"\xef\xbb\xbf"):
+        stream = stream[3:]
+    ref = _UsageScanner()
+    data: list[bytes] = []
+    for line in re.split(rb"\r\n|\r|\n", stream)[:-1]:
+        if not line:
+            if data:
+                ref._event(b"\n".join(data))
+            data = []
+        elif line.startswith(b"data:") or line == b"data":
+            value = line[5:]
+            data.append(value[1:] if value[:1] == b" " else value)
+    return ref.usage, ref.written_1h
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_the_usage_scanner_frames_mixed_line_ends_and_a_bom_as_sse_does(seed):
+    """Line ends may differ line by line (a CRLF data line, then an LF blank
+    line), a BOM may open the stream, and chunks may split anywhere, down to
+    a chunk that is only the LF of a CRLF followed by one opening with LF:
+    the scanner reads what the spec's framing reads."""
+    import itertools
+    import random
+
+    from ctx.proxy import _UsageScanner
+
+    rng = random.Random(seed)
+    eols = [b"\n", b"\r\n", b"\r"]
+    u = _advisor_usage(4_000 + seed, 0)
+    start = dict(u, output_tokens=1)
+    del start["iterations"]
+    events = [
+        {"type": "message_start", "message": {"model": MODEL, "usage": start}},
+        {"type": "content_block_delta", "delta": {"text": "x" * rng.randrange(0, 50)}},
+        {"type": "message_delta", "usage": {"output_tokens": 700 + seed}},
+    ]
+    stream = b"\xef\xbb\xbf" if rng.random() < 0.5 else b""
+    for ev in events:
+        text = json.dumps(ev, indent=1 if rng.random() < 0.5 else None).encode()
+        # A gateway may drop event lines: data then opens the stream.
+        lines = [b"event: " + ev["type"].encode()] if rng.random() < 0.5 else []
+        if rng.random() < 0.3:
+            lines.append(b": a comment")
+        lines += [b"data: " + part for part in text.split(b"\n")]
+        for line in lines:
+            eol = rng.choice(eols)
+            stream += line + eol
+        # After a lone CR, an LF would only complete its CRLF.
+        stream += rng.choice(eols[1:] if eol == b"\r" else eols)
+    want = _sse_reference_usage(stream)
+    assert want[0]["output_tokens"] == 700 + seed and want[1] == 4_000 + seed
+    for _ in range(5):
+        cuts = sorted(rng.sample(range(len(stream) + 1), rng.randrange(1, 60)))
+        # Chunks of one byte around every CR, so an LF may come alone.
+        cuts += [i for i, b in enumerate(stream) if b == 13] + [i + 1 for i, b in enumerate(stream) if b == 13]
+        cuts = sorted(set(cuts) | {0, len(stream)})
+        scanner = _UsageScanner()
+        for a, b in itertools.pairwise(cuts):
+            scanner.feed(stream[a:b])
+            if rng.random() < 0.1:
+                scanner.feed(b"")
+        scanner.finish()
+        assert (scanner.usage, scanner.written_1h) == want
+
+
+def test_a_chunk_that_ends_one_event_and_opens_a_line_too_long_keeps_the_event(monkeypatch):
+    """A line too long to carry usage is dropped, but the lines before it in
+    the same chunk end their event first: message_start's usage is read."""
+    import ctx.proxy as P
+    from ctx.proxy import _UsageScanner
+
+    monkeypatch.setattr(P, "_MAX_SSE_LINE", 100)
+    start = b'data: {"type":"message_start","message":{"usage":{"input_tokens":3,"cache_read_input_tokens":90}}}\n\n'
+    big = b'data: {"type":"content_block_delta","delta":{"text":"' + b"x" * 500
+    scanner = _UsageScanner()
+    scanner.feed(start + big)
+    scanner.feed(b'"}}\n\ndata: {"type":"message_delta","usage":{"output_tokens":7}}\n\n')
+    scanner.finish()
+    assert scanner.usage == {"input_tokens": 3, "cache_read_input_tokens": 90, "output_tokens": 7}
 
 
 def test_the_window_file_takes_the_last_iterations_prompt(tmp_path):

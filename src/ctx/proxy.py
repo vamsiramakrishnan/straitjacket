@@ -21,6 +21,7 @@ import os
 import re
 import socket
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -232,7 +233,8 @@ def _observe_request(path: str, body: bytes) -> dict:
 class _UsageScanner:
     """Incremental usage read from relayed SSE chunks, framed as SSE frames
     them: a line ends at CRLF, LF or a lone CR, an event's ``data:`` lines
-    join with LF, and a blank line ends the event. Each event whose data
+    join with LF, a blank line ends the event, and one UTF-8 BOM opening the
+    stream is dropped. Each event whose data
     carries a usage object (``message_start``'s ``message.usage``,
     ``message_delta``'s ``usage``) is parsed, a partial line carried to the
     next chunk; later events win (message_delta carries the final counts).
@@ -248,6 +250,8 @@ class _UsageScanner:
         # _MAX_SSE_LINE (such an event carries no usage).
         self._data: list[bytes] | None = []
         self._size = 0
+        # No line has ended yet: the first may open with a BOM.
+        self._bom = True
         self.usage: dict[str, int] = {}
         self.written_1h: int | None = None
         self.prompt: int | None = None
@@ -256,6 +260,7 @@ class _UsageScanner:
         try:
             if self._cr and chunk[:1] == b"\n":
                 chunk = chunk[1:]
+                self._cr = False
             if not chunk:
                 return
             self._cr = chunk[-1:] == b"\r"
@@ -264,14 +269,14 @@ class _UsageScanner:
             lines = _SSE_EOL.split(chunk) if b"\r" in chunk else chunk.split(b"\n")
             lines[0] = self._line + lines[0]
             self._line = lines.pop()
-            if len(self._line) > _MAX_SSE_LINE:
-                # One that long carries no usage, and what is left of it
-                # joins no event.
-                self._line, self._data = b"", None
             for line in lines:
                 self._field(line)
+            if len(self._line) > _MAX_SSE_LINE:
+                # One that long carries no usage, and what is left of it
+                # joins no event (the lines before it ended theirs).
+                self._line, self._data = b"", None
         except Exception:
-            self._line, self._data, self._size = b"", [], 0
+            self._line, self._data, self._size, self._cr = b"", [], 0, False
 
     def finish(self) -> None:
         """The stream ended: an event it left unterminated still counts."""
@@ -281,6 +286,10 @@ class _UsageScanner:
         self._field(b"")
 
     def _field(self, line: bytes) -> None:
+        if self._bom:
+            self._bom = False
+            if line[:3] == b"\xef\xbb\xbf":
+                line = line[3:]
         if not line:
             data, self._data, self._size = self._data, [], 0
             if data:
@@ -591,15 +600,23 @@ class _RelayHandler(BaseHTTPRequestHandler):
         decoder = _Decoder(resp.getheader("Content-Encoding") or "")
         scanner = _UsageScanner()
         accumulated = bytearray()
-        upstream_done = False
+        upstream_done = upstream_cut = False
         try:
             # Unbuffered relay: read whatever bytes are available (read1 does
             # not wait to fill the window) and write+flush immediately, so
             # each SSE event reaches the client as soon as upstream emits it.
             while True:
-                chunk = resp.read1(_CHUNK)
+                try:
+                    chunk = resp.read1(_CHUNK)
+                except (http.client.HTTPException, ValueError, OSError):
+                    # Upstream cut the response (mid-chunk, a bad chunk
+                    # line, a reset or a timeout): what came of it counts.
+                    upstream_cut = True
+                    break
                 if not chunk:
-                    upstream_done = True
+                    # Short of its Content-Length, it was cut too.
+                    upstream_cut = bool(getattr(resp, "length", None))
+                    upstream_done = not upstream_cut
                     break
                 self.wfile.write(chunk)
                 self.wfile.flush()
@@ -623,6 +640,8 @@ class _RelayHandler(BaseHTTPRequestHandler):
             else:
                 resp.close()
                 conn.close()
+        if upstream_cut:
+            self._reset_client()
         total_ms = (time.monotonic() - t_start) * 1000
 
         try:
@@ -670,6 +689,20 @@ class _RelayHandler(BaseHTTPRequestHandler):
             pass
 
     do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _relay
+
+    def _reset_client(self) -> None:
+        """Upstream cut the response short: reset the client's connection,
+        as a direct one would have failed, instead of ending the relayed
+        body as if it were whole. Closed here with a zero linger, the
+        socket is let go when the handler's files close, before
+        socketserver would shut it down cleanly."""
+        try:
+            self.connection.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+            )
+            self.connection.close()
+        except OSError:
+            pass
 
     def _send_upstream(
         self, server: _ProxyServer, conn: http.client.HTTPConnection, body: bytes

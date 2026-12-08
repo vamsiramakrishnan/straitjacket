@@ -400,7 +400,10 @@ is not measured, which is why break-even is opt-in.
   named: `degraded_reason = rescue_archive_write_failed` (one stderr line) plus
   an `archive_errors` count on that request's `wire.jsonl` row. Break-even
   tracks that request as it was sent, its blocks as they are, and takes the
-  transcript as one it saw; an epoch it opened stays frozen, and its stubs go
+  transcript as one it saw. An epoch that request opened is undone when none
+  of its stubs can have gone out (no request has been sent, or is in flight,
+  with them, and no later epoch was opened), so the next request prices it
+  again at its own transcript; otherwise it stays frozen, and its stubs go
   with the next request whose archive is written. Each blob's
   data is fsynced before its rename (up to 8 at a time, when an epoch archives
   several), and then `elided/` gets one best-effort fsync (POSIX only; an

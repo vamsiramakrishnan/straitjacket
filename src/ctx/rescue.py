@@ -3340,6 +3340,11 @@ class RescueState:
         self._result_alts: dict[str, list[tuple[str | None, str | None]]] = {}
         self._tool_use_alts: dict[str, list[tuple[str | None, str | None]]] = {}
         self._epochs = 0
+        # Break-even: requests in flight with the frozen view of each epoch
+        # count, and the newest epoch whose stubs a request may have sent
+        # (each one loaded may have been): see _unfreeze.
+        self._holding: dict[int, int] = {}
+        self._sent_through = 0
         self._rewrite_legacy = False
         self._snapshot()
         # In memory only: what the break-even trigger has seen of each conversation.
@@ -3562,7 +3567,7 @@ class RescueState:
         self._tool_use_evidence = parsed["tool_use_evidence"]
         self._result_alts = parsed["result_alts"]
         self._tool_use_alts = parsed["tool_use_alts"]
-        self._epochs = parsed["epochs"]
+        self._epochs = self._sent_through = parsed["epochs"]
         self._snapshot()
         self._rewrite_legacy = bool(parsed.get("legacy_keys"))
         if parsed["legacy"]:
@@ -3839,15 +3844,18 @@ class RescueState:
         new_tr: dict[str, str | None],
         new_tu: dict[str, str | None],
         evidence: dict[tuple[str, str], str] | None = None,
-    ) -> None:
+    ) -> list[tuple] | None:
         """Open one epoch. Notes and evidence are frozen ONLY for newly frozen
         ids, so stubs already sent stay byte-identical across epochs. An id
         frozen before (one :meth:`_new_ids` let through because none of its
         entries holds in this transcript) gains a later entry instead, so the
         stub a branch that still holds an earlier entry was sent stays
-        byte-identical too."""
+        byte-identical too. Returns what :meth:`_unfreeze` takes to undo the
+        epoch, or None when it pruned older ids (they are not kept to put
+        back)."""
         evidence = evidence or {}
         self._epochs += 1
+        undo: list[tuple] | None = []
         for kind, new, frozen, notes, proofs, alts in (
             ("r", new_tr, self._elide_ids, self._result_notes, self._result_evidence, self._result_alts),
             ("u", new_tu, self._elide_tool_use_ids, self._tool_use_notes, self._tool_use_evidence,
@@ -3855,6 +3863,7 @@ class RescueState:
         ):
             for tid, note in sorted(new.items()):
                 proof = evidence.get((kind, tid))
+                undo.append((frozen, notes, proofs, alts, tid, frozen.get(tid)))
                 if tid in frozen:
                     alts.setdefault(tid, []).append((note or None, proof or None))
                 else:
@@ -3875,6 +3884,7 @@ class RescueState:
                     notes.pop(tid, None)
                     proofs.pop(tid, None)
                     alts.pop(tid, None)
+                undo = None
                 # A pruned id still in a live transcript goes back to verbatim:
                 # one cache rebuild for that conversation, so say it once.
                 self._degrade(
@@ -3883,6 +3893,49 @@ class RescueState:
                 )
         self._snapshot()
         self._save()
+        return undo
+
+    def _unfreeze(self, epoch: int, undo: list[tuple] | None) -> bool:
+        """Undo ``epoch`` when the request that opened it could not write its
+        archive and no stub of it can have been sent: no request has gone out
+        with a frozen view that holds it, none is in flight with one, and no
+        later epoch was opened. A later request then prices it again at its
+        own transcript, bounded by the entries it may kill (a frozen epoch's
+        stubs go out with the next request that archives, unpriced). True if
+        undone. Caller holds _LOCK."""
+        if (
+            undo is None
+            or epoch != self._epochs
+            or self._sent_through >= epoch
+            or any(held >= epoch for held in self._holding)
+        ):
+            return False
+        for frozen, notes, proofs, alts, tid, before in reversed(undo):
+            if before is None:
+                del frozen[tid]
+                notes.pop(tid, None)
+                proofs.pop(tid, None)
+            else:
+                frozen[tid] = before
+                alts[tid].pop()
+                if not alts[tid]:
+                    del alts[tid]
+        self._epochs -= 1
+        self._snapshot()
+        self._save()
+        return True
+
+    def _let_go(self, held: int, sent: bool) -> None:
+        """A request holding the frozen view of ``held`` epochs is done with it:
+        it went out with its stubs (``sent``), or as it came. Caller holds
+        _LOCK."""
+        left = self._holding[held] - 1
+        if left:
+            self._holding[held] = left
+        else:
+            del self._holding[held]
+        if sent:
+            self._sent_through = max(self._sent_through, held)
 
     def _write_read_ratio(self, model: str, ttl: float | None, prompt_tokens: int) -> float:
         """Cache write price over cache read price for ``model``: the table's
@@ -4358,9 +4411,11 @@ class RescueState:
         """Record a request with what it was sent as: the plan's view when its
         body went out as planned, else (the archive could not be written, or
         nothing was elided after all) the body as it came, which reads and
-        writes the entries of what it sends, not of the plan. The epoch stays
-        frozen: its stubs go with the next request whose archive is written,
-        and that one's view (its writes under the stubs) is recorded then."""
+        writes the entries of what it sends, not of the plan. An epoch it
+        opened is undone if none of its stubs can have been sent
+        (:meth:`_unfreeze`); else it stays frozen: its stubs go with the next
+        request whose archive is written, and that one's view (its writes
+        under the stubs) is recorded then."""
         key, track, view, now, maybe, surely, spans, unseen, cumpos = pending
         with _LOCK:
             track.inflight -= 1
@@ -4427,6 +4482,10 @@ class RescueState:
         # it goes out with is known (see _record_sent).
         pending: tuple | None = None
         planned = False
+        # The epoch this request opened, with its undo, and the epochs count
+        # of the frozen view it holds (break-even: see _unfreeze).
+        opened: tuple[int, list[tuple] | None] | None = None
+        took: int | None = None
         doc: Any = None
         messages: Any = None
         try:
@@ -4498,7 +4557,7 @@ class RescueState:
                         doc, messages, window_pct, track, now, view, gone, hidden[0], keep
                     )
                     if new_tr or new_tu:
-                        self._freeze(new_tr, new_tu, new_ev)
+                        opened = (self._epochs + 1, self._freeze(new_tr, new_tu, new_ev))
                         self._tls.epoch = trigger
                     else:
                         cut = None
@@ -4520,6 +4579,9 @@ class RescueState:
                         self._tls.epoch = "threshold"
                 (elide_ids, elide_tool_use_ids, result_notes, tool_use_notes,
                  result_evidence, tool_use_evidence, result_alts, tool_use_alts) = self._frozen_view
+                if self.break_even:
+                    took = self._epochs
+                    self._holding[took] = self._holding.get(took, 0) + 1
             if not elide_ids and not elide_tool_use_ids:
                 planned = True  # nothing frozen: the plan sends the body as it is
                 return body, 0
@@ -4559,6 +4621,12 @@ class RescueState:
                     "rescue_archive_write_failed",
                     f"{errno.errorcode.get(exc.errno or 0, 'OSError')}: {exc.strerror or exc}",
                 )
+                if took is not None:
+                    with _LOCK:
+                        self._let_go(took, sent=False)
+                        took = None
+                        if opened is not None and self._unfreeze(*opened):
+                            self._tls.epoch = None  # no epoch was opened after all
                 return body, 0
             finally:
                 if owned_store is not None:
@@ -4575,10 +4643,17 @@ class RescueState:
                 return body, 0
             out = json.dumps({**doc, "messages": new_messages}, ensure_ascii=False).encode("utf-8")
             planned = True
+            if took is not None:
+                with _LOCK:
+                    self._let_go(took, sent=True)
+                    took = None
             return out, n
         except Exception:
             return body, 0
         finally:
+            if took is not None:
+                with _LOCK:
+                    self._let_go(took, sent=False)
             if pending is not None:
                 try:
                     self._record_sent(pending, doc, messages, planned)

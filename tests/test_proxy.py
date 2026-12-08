@@ -418,6 +418,68 @@ def test_unknown_encoding_fails_open(proxy, upstream):
     assert rec["req_bytes"] == len(REQ_BODY)  # request-side facts still land
 
 
+class _CutUpstream(BaseHTTPRequestHandler):
+    """Streams message_start, then drops the connection partway through the
+    response: mid-chunk under chunked framing, or short of its
+    Content-Length."""
+
+    protocol_version = "HTTP/1.1"
+    framing = "chunked"
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        start, rest = SSE_EVENTS[0], SSE_EVENTS[1] + SSE_EVENTS[2]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        if self.framing == "chunked":
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(f"{len(start):x}\r\n".encode() + start + b"\r\n")
+            self.wfile.write(f"{len(rest):x}\r\n".encode() + rest[: len(rest) // 2])
+        else:
+            self.send_header("Content-Length", str(len(start) + len(rest)))
+            self.end_headers()
+            self.wfile.write(start + rest[: len(rest) // 2])
+        self.wfile.flush()
+        time.sleep(0.05)
+        self.connection.shutdown(socket.SHUT_RDWR)
+        self.close_connection = True
+
+
+@pytest.mark.parametrize("framing", ["chunked", "length"])
+def test_an_upstream_cut_short_is_recorded_and_fails_the_client(tmp_path, capfd, framing):
+    """Upstream drops the stream partway: the relay neither raises (no
+    traceback in the terminal ``ctx wrap`` shares) nor ends the client's
+    response as if it were whole; the usage relayed before the cut is
+    recorded."""
+    from ctx.proxy import _make_server
+
+    handler = type("_Cut", (_CutUpstream,), {"framing": framing})
+    up = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    state = tmp_path / "proxy-state"
+    srv = _make_server(0, f"http://127.0.0.1:{up.server_address[1]}", state, "ws-test")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        body = json.dumps({"model": "claude-sonnet-5", "stream": True,
+                           "messages": [{"role": "user", "content": "go"}]}).encode()
+        with pytest.raises((OSError, http.client.HTTPException)):
+            _post(srv.server_address[1], "/v1/messages", body)
+        rec = _wait_wire(state, 1)[0]
+        assert rec["status"] == 200
+        assert rec["usage"] == dict(JSON_USAGE, output_tokens=2)  # message_start's
+        assert _wait_window(state, requests=1)["last_input_tokens"] == 1200 + 8500 + 300
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        up.shutdown()
+        up.server_close()
+    assert "Traceback" not in capfd.readouterr().err
+
+
 class _Upstream11(_Upstream):
     protocol_version = "HTTP/1.1"  # keep-alive capable → poolable by the relay
 

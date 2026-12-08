@@ -629,7 +629,9 @@ the proxy, and a hand-run `ctx proxy` takes it as `--workspace-root`. Each epoch
 trigger is on the `wire.jsonl` record of the request that opened it, as
 `rescue_epoch`; a request the relay drops (no upstream response, or the client gone
 before the headers) has no record, so its trigger is not written (the epoch itself is counted in `rescue.json`'s
-`epochs`). See [Lossless rescue](LOSSLESS-RESCUE.md).
+`epochs`). A response the upstream cuts short is recorded with the usage relayed before
+the cut, and the client's connection is reset, as a direct one would fail, rather than
+ended as if the response were whole. See [Lossless rescue](LOSSLESS-RESCUE.md).
 
 Tier-1 rescue keeps the full bytes of every elided block under
 `<state_dir>/elided/`. A newly created directory is `0700` and newly written blobs are
