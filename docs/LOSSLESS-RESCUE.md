@@ -409,15 +409,24 @@ is not measured, which is why break-even is opt-in.
   in parts, each part would rebuild the cache again where it starts), and
   they go together with the first request that archives all of them (an id an
   epoch froze again goes with that epoch only where the transcript uses the
-  entry that epoch gave it). Every other block still goes as its stub, so the
+  entry that epoch gave it). An epoch loaded from `rescue.json` counts as gone
+  out, since the file does not say whether a request went with it before the
+  proxy restarted: after a restart during an outage, its blocks go per block.
+  Two requests of a transcript in flight together each decide by what has gone
+  out when they decide: one that found an epoch not gone out and could not
+  archive one of its blocks sends them all as they came, even when the other
+  then goes out first with their stubs. A write that works on the second try,
+  or a blob found there by then, is no failure: nothing is named or counted.
+  Every other block still goes as its stub, so the
   stubs earlier requests sent (archived then) stay byte-identical and the
   request reads the cache its conversation wrote. Break-even tracks that request as it was
   sent, each block as it went, and takes the transcript as one it saw; an
   epoch that request opened and could not archive is undone if none of its
   stubs can have gone out (no request whose transcript holds one of its ids
-  has been sent with its stubs, or is in flight, and no later epoch was
-  opened), so the next request prices it again at its own transcript, and
-  otherwise stays frozen. Each blob's
+  has been sent with its stubs, or is in flight without having taken them
+  out as above, and no later epoch was opened; while another request holds
+  it, the request that opened it tries again before it goes), so the next
+  request prices it again at its own transcript, and otherwise stays frozen. Each blob's
   data is fsynced before its rename (up to 8 at a time, when an epoch archives
   several), and then `elided/` gets one best-effort fsync (POSIX only; an
   error there is ignored) before that request's stubs are sent. A blob found

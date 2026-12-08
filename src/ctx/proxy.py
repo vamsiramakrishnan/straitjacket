@@ -19,6 +19,7 @@ import http.client
 import json
 import os
 import re
+import select
 import socket
 import ssl
 import struct
@@ -70,6 +71,25 @@ _SIDE_ITERATIONS = frozenset({"advisor_message", "compaction"})
 # dropped rather than buffered whole.
 _MAX_SSE_LINE = 1 << 20
 _SSE_EOL = re.compile(rb"\r\n|\r|\n")
+
+
+def _quiet(conn: http.client.HTTPConnection) -> bool:
+    """True if a pooled upstream connection has nothing to read. It should
+    have nothing until it is sent the next request: bytes there were sent
+    past the end of the last answer, or the upstream closed it."""
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        return True  # no socket to read from: the next request opens one
+    try:
+        if isinstance(sock, ssl.SSLSocket) and sock.pending():
+            return False
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(sock, select.POLLIN)
+            return not poller.poll(0)
+        return not select.select([sock], [], [], 0)[0]
+    except (OSError, ValueError):
+        return False
 
 
 def _int(v: Any) -> int | None:
@@ -769,9 +789,18 @@ class _RelayHandler(BaseHTTPRequestHandler):
         conn.endheaders(body if body else None)
 
     def _acquire(self, server: _ProxyServer, *, allow_pool: bool = True) -> tuple[http.client.HTTPConnection, bool]:
-        with server.ctx_pool_lock:
-            if allow_pool and server.ctx_pool:
-                return server.ctx_pool.pop(), True
+        while allow_pool:
+            with server.ctx_pool_lock:
+                if not server.ctx_pool:
+                    break
+                conn = server.ctx_pool.pop()
+            if _quiet(conn):
+                return conn, True
+            # Anything there to read (bytes past the end of its last answer,
+            # such as a body after a HEAD, 204 or 304, or the upstream's
+            # close) would be read as the next answer, and the request sent
+            # again on a new connection: the upstream would get it twice.
+            conn.close()
         u = server.ctx_upstream
         if u.scheme == "https":
             conn = http.client.HTTPSConnection(

@@ -9,8 +9,11 @@ import gzip
 import http.client
 import json
 import os
+import shutil
 import socket
+import ssl
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -593,6 +596,19 @@ def test_a_stream_without_a_length_is_relayed_chunked_and_a_cut_one_loses_no_byt
         up.server_close()
 
 
+def _listener() -> socket.socket:
+    """A listening socket for a raw upstream whose accept loop runs in a
+    thread. The loop wakes every 0.2 s: a thread blocked in accept() keeps a
+    closed socket listening (on Linux close() does not wake it), and the
+    upstream would answer the connections of later tests for the rest of
+    the session; awake, it finds the socket closed and ends."""
+    ls = socket.socket()
+    ls.bind(("127.0.0.1", 0))
+    ls.listen()
+    ls.settimeout(0.2)
+    return ls
+
+
 def test_interim_responses_are_skipped_and_the_connection_stays_in_step(tmp_path):
     """Upstream answers the first request with 103 Early Hints before its 200
     (a 1xx other than 100, which http.client returns as the response). The
@@ -600,9 +616,7 @@ def test_interim_responses_are_skipped_and_the_connection_stays_in_step(tmp_path
     unread, so each later request gets its own answer."""
     from ctx.proxy import _make_server
 
-    ls = socket.socket()
-    ls.bind(("127.0.0.1", 0))
-    ls.listen()
+    ls = _listener()
 
     def serve(c: socket.socket) -> None:
         f = c.makefile("rb")
@@ -625,6 +639,8 @@ def test_interim_responses_are_skipped_and_the_connection_stays_in_step(tmp_path
         while True:
             try:
                 c, _ = ls.accept()
+            except TimeoutError:
+                continue  # see _listener
             except OSError:
                 return
             threading.Thread(target=serve, args=(c,), daemon=True).start()
@@ -646,39 +662,48 @@ def test_interim_responses_are_skipped_and_the_connection_stays_in_step(tmp_path
         ls.close()
 
 
-def _scripted_upstream(answers: list) -> tuple[socket.socket, list[int]]:
+def _scripted_upstream(
+    answers: list, tls: ssl.SSLContext | None = None
+) -> tuple[socket.socket, list[int]]:
     """A raw-socket upstream that answers each request, on any connection,
     with the next of ``answers`` (bytes, or a list of parts sent 0.1 s
-    apart), and records the number of the connection each request came on."""
-    ls = socket.socket()
-    ls.bind(("127.0.0.1", 0))
-    ls.listen()
+    apart), and records the number of the connection each request came on.
+    With ``tls``, each connection is served over TLS with that context."""
+    ls = _listener()
     seen: list[int] = []
     left = iter(answers)
 
     def serve(c: socket.socket, k: int) -> None:
-        f = c.makefile("rb")
-        while f.readline():
-            headers = {}
-            while (line := f.readline()) not in (b"\r\n", b""):
-                name, _, value = line.decode().partition(":")
-                headers[name.strip().lower()] = value.strip()
-            f.read(int(headers.get("content-length", 0)))
-            seen.append(k)
-            parts = next(left, None)
-            if parts is None:
-                break
-            for i, part in enumerate(parts if isinstance(parts, list) else [parts]):
-                if i:
-                    time.sleep(0.1)
-                c.sendall(part)
-        c.close()
+        try:
+            if tls is not None:
+                c = tls.wrap_socket(c, server_side=True)
+            f = c.makefile("rb")
+            while f.readline():
+                headers = {}
+                while (line := f.readline()) not in (b"\r\n", b""):
+                    name, _, value = line.decode().partition(":")
+                    headers[name.strip().lower()] = value.strip()
+                f.read(int(headers.get("content-length", 0)))
+                seen.append(k)
+                parts = next(left, None)
+                if parts is None:
+                    break
+                for i, part in enumerate(parts if isinstance(parts, list) else [parts]):
+                    if i:
+                        time.sleep(0.1)
+                    c.sendall(part)
+        except OSError:
+            pass  # the relay closed a connection with bytes it had not read: a reset
+        finally:
+            c.close()
 
     def accept() -> None:
         k = 0
         while True:
             try:
                 c, _ = ls.accept()
+            except TimeoutError:
+                continue  # see _listener
             except OSError:
                 return
             k += 1
@@ -769,6 +794,105 @@ def test_a_response_with_no_body_ends_at_once_though_its_headers_say_chunked(tmp
         time.sleep(0.3)  # the stray last chunk has come
         assert _post(srv.server_address[1], "/v1/messages", _GO) == (200, ok)
         assert seen == [1, 2]  # the next request went on a new connection
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        ls.close()
+
+
+@pytest.mark.parametrize(
+    "method, head",
+    [
+        ("HEAD", b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"),
+        ("POST", b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n"),
+        ("GET", b'HTTP/1.1 304 Not Modified\r\nETag: "x"\r\nContent-Length: 5\r\n\r\n'),
+        ("POST", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+    ],
+    ids=["head", "204", "304", "length-0"],
+)
+def test_a_pooled_connection_with_bytes_to_read_is_not_reused(tmp_path, method, head):
+    """Bytes the upstream sends past the end of an answer with nothing to
+    read (a body after a HEAD, 204 or 304, or past a Content-Length of 0,
+    which RFC 9112 section 6.3 forbids) would be read as the next request's
+    answer, and that request sent again on a new connection: the upstream
+    would get it twice. A pooled connection with anything to read is closed,
+    and the next request goes on a new one, once."""
+    ok = b'{"usage": {"input_tokens": 1, "output_tokens": 1}}'
+    ls, seen = _scripted_upstream([
+        [head, b"hello"],
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%b" % (len(ok), ok),
+    ])
+    srv, state = _proxy_to(tmp_path, ls)
+    try:
+        port = srv.server_address[1]
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request(method, "/v1/other", body=b"{}" if method == "POST" else None)
+        r = c.getresponse()
+        assert r.read() == b"" and r.status == int(head.split()[1])
+        c.close()
+        _wait_wire(state, 1)
+        time.sleep(0.3)  # the stray bytes have come
+        assert _post(port, "/v1/messages", _GO) == (200, ok)
+        assert seen == [1, 2]  # once, on a new connection
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        ls.close()
+
+
+def _tls_pair(tmp_path: Path) -> tuple[ssl.SSLContext, ssl.SSLContext]:
+    """A server context with a new self-signed certificate for 127.0.0.1,
+    and a client context that trusts it."""
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        pytest.skip("no openssl on PATH to make a certificate for a TLS upstream")
+    key, cert = tmp_path / "key.pem", tmp_path / "cert.pem"
+    subprocess.run(
+        [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+         "-keyout", str(key), "-out", str(cert), "-subj", "/CN=127.0.0.1",
+         "-addext", "subjectAltName=IP:127.0.0.1"],
+        check=True, capture_output=True,
+    )
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(cert, key)
+    return server, ssl.create_default_context(cafile=str(cert))
+
+
+def test_a_pooled_tls_connection_with_bytes_decrypted_but_not_read_is_not_reused(tmp_path):
+    """Bytes past the end of an answer that came in the same TLS record as
+    its headers are decrypted with them and wait in the TLS connection, not
+    in the socket: the socket has nothing to read. They would be read as the
+    next request's answer, and that request sent again on a new connection.
+    A pooled TLS connection with such bytes is closed, and the next request
+    goes on a new one, once."""
+    from ctx.proxy import _make_server
+
+    server_tls, client_tls = _tls_pair(tmp_path)
+    ok = b'{"usage": {"input_tokens": 1, "output_tokens": 1}}'
+    # One write, one TLS record (at most 16 KiB), longer than the 8 KiB
+    # http.client reads at once.
+    stray = b"x" * 16000
+    ls, seen = _scripted_upstream(
+        [
+            b"HTTP/1.1 204 No Content\r\nContent-Length: %d\r\n\r\n%b" % (len(stray), stray),
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%b" % (len(ok), ok),
+        ],
+        tls=server_tls,
+    )
+    state = tmp_path / "proxy-state"
+    srv = _make_server(0, f"https://127.0.0.1:{ls.getsockname()[1]}", state, "ws-test")
+    srv.ctx_ssl = client_tls
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        port = srv.server_address[1]
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request("POST", "/v1/other", body=b"{}")
+        r = c.getresponse()
+        assert r.read() == b"" and r.status == 204
+        c.close()
+        _wait_wire(state, 1)
+        assert _post(port, "/v1/messages", _GO) == (200, ok)
+        assert seen == [1, 2]  # once, on a new connection
     finally:
         srv.shutdown()
         srv.server_close()

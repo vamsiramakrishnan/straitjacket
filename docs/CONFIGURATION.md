@@ -637,7 +637,8 @@ and any other goes to an HTTP/1.1 client chunked, its last chunk sent only once 
 upstream's body ended whole (an HTTP/1.0 client gets it close-delimited, and its
 connection is reset at a cut); a `Content-Length` that does not frame the body (beside
 chunked framing, or unreadable) is not relayed. A `204` or `304` ends at its headers
-whatever they say. Up to 32 interim `1xx` responses (`103 Early Hints`) are skipped
+whatever they say, and a pooled upstream connection with anything to read (bytes
+sent past the end of its last answer) is closed, not reused. Up to 32 interim `1xx` responses (`103 Early Hints`) are skipped
 like `100 Continue`. See [Lossless rescue](LOSSLESS-RESCUE.md).
 
 Tier-1 rescue keeps the full bytes of every elided block under

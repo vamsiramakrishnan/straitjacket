@@ -4060,16 +4060,24 @@ class RescueState:
                     used.append((epoch, kind, tid))
         return used
 
-    def _hold(self, messages: list[dict]) -> int | None:
-        """Count a request about to go with the frozen view as holding the
-        newest epoch among the frozen ids its transcript holds, and return
-        it (None when it holds none): an epoch's stubs go only with a
-        transcript that holds one of its ids, so another conversation's
-        request, or one that holds no frozen id, carries none of them.
-        Caller holds _LOCK."""
+    def _hold(self, messages: list[dict], view: tuple | None = None) -> int | None:
+        """Count a request about to go with the frozen view (or ``view``, one
+        with ids taken out) as holding the newest epoch among the frozen ids
+        its transcript holds that the view has, and return it (None when it
+        holds none): an epoch's stubs go only with a transcript that holds
+        one of its ids, so another conversation's request, or one that holds
+        no frozen id, carries none of them. Caller holds _LOCK."""
         present = _tool_use_ids_in(messages)
         held = max(
-            (frozen.get(tid, 0) for frozen in (self._elide_ids, self._elide_tool_use_ids) for tid in present),
+            (
+                frozen.get(tid, 0)
+                for frozen, ids in (
+                    (self._elide_ids, None if view is None else view[0]),
+                    (self._elide_tool_use_ids, None if view is None else view[1]),
+                )
+                for tid in present
+                if ids is None or tid in ids
+            ),
             default=0,
         ) or None
         if held is not None:
@@ -4792,6 +4800,9 @@ class RescueState:
                 )
 
             whole = False
+            # Whether blocks of the view went as they came on a later pass:
+            # an epoch undone, or the unsent epochs' ids taken out.
+            narrowed = False
             counted = dict(stats)
             view = (elide_ids, elide_tool_use_ids, result_notes, tool_use_notes,
                     result_evidence, tool_use_evidence, result_alts, tool_use_alts)
@@ -4820,6 +4831,7 @@ class RescueState:
                                 opened = None
                                 self._tls.epoch = None  # no epoch was opened after all
                                 again = view = self._frozen_view
+                                narrowed = True
                                 used = self._unsent_used(view, messages)
                             took = self._hold(messages) if took is not None else None
                         # An id an epoch froze again goes with that epoch
@@ -4832,6 +4844,13 @@ class RescueState:
                                 view[1] - {t for k, t in out if k == "u"},
                                 *view[2:],
                             )
+                            narrowed = True
+                            if took is not None:
+                                # It goes with none of those epochs' stubs, so
+                                # it holds only those its view still has: the
+                                # request that opened one may yet undo it.
+                                self._let_go(took, 0)
+                                took = self._hold(messages, view)
                         if again is None and not retried:
                             # An epoch that has gone out did so with a request
                             # that archived its blocks first: one this request
@@ -4856,6 +4875,11 @@ class RescueState:
                         owned_store.close()
                     except Exception:
                         pass
+            if errors and not (whole or unarchived or narrowed):
+                # The pass once more found or wrote every blob it could not
+                # write before: every block went as its stub, none as it
+                # came, as if the first write had worked.
+                errors.clear()
             if errors:
                 # Lossless first: a block whose verbatim bytes could not be
                 # archived is never stubbed. Said once per request.
@@ -4869,7 +4893,7 @@ class RescueState:
                 # they came, not of the stubs this conversation's requests go
                 # with: none is recorded (see note_budget_pct).
                 self._tls.at = None
-            if took is not None or (whole and opened is not None) or (sent_ids and self._unsent):
+            if took is not None or ((whole or narrowed) and opened is not None) or (sent_ids and self._unsent):
                 with _LOCK:
                     if any(key in sent_ids for given in self._unsent.values() for key in given):
                         for epoch in {e for e, k, t in self._unsent_used(view, messages) if (k, t) in sent_ids}:
@@ -4879,7 +4903,10 @@ class RescueState:
                         tables = {"r": self._elide_ids, "u": self._elide_tool_use_ids}
                         self._let_go(took, max((tables[k].get(t, 0) for k, t in sent_ids), default=0))
                         took = None
-                    if whole and opened is not None and self._unfreeze(*opened):
+                    if (whole or narrowed) and opened is not None and self._unfreeze(*opened):
+                        # None of its stubs went with this request: once the
+                        # requests that held it took them out too, or went
+                        # without them, it is undone after all.
                         self._tls.epoch = None  # no epoch was opened after all
             if stats.get("elided_dir_loose"):
                 self._degrade(

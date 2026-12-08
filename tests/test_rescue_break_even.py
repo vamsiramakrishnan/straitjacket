@@ -533,6 +533,72 @@ def test_an_epoch_another_request_holds_goes_whole_with_a_later_request(tmp_path
     assert rs._sent_through == 1 and not rs._unsent
 
 
+def test_an_epoch_every_request_holding_it_took_out_is_undone_by_its_opener(tmp_path, monkeypatch):
+    """The same, but the other request cannot archive r2 either. It takes
+    the epoch's ids out of its body too, so it no longer holds the epoch:
+    neither request goes with its stubs. The request that opened it, whose
+    undo was refused while the other held it, tries again before it goes,
+    and the epoch is undone; a later request prices it again."""
+    import os
+    import threading
+
+    import ctx.rescue as R
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    msgs, bad = _two_dead_reads(rs, clock)
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).name.startswith(bad):
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    real = R.apply_elision
+    opener = threading.current_thread()
+    entered, go, took_out, done = (threading.Event() for _ in range(4))
+    results = []
+    calls = {"opener": 0, "peer": 0}
+
+    def apply(*args, **kwargs):
+        if threading.current_thread() is not opener:
+            calls["peer"] += 1
+            if calls["peer"] == 1:
+                entered.set()
+                go.wait(10)
+            else:
+                took_out.set()  # its second pass: it has taken the ids out
+                done.wait(10)  # and is still in flight when the opener goes
+            return real(*args, **kwargs)
+        calls["opener"] += 1
+        if calls["opener"] == 1:
+            peer = threading.Thread(target=lambda: results.append(rs.maybe_rescue(_body(msgs), 10.0)))
+            peer.start()
+            assert entered.wait(10)  # it holds the epoch
+            apply.peer = peer
+        else:
+            go.set()
+            assert took_out.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(R, "apply_elision", apply)
+    monkeypatch.setattr(os, "replace", boom)
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    done.set()
+    assert out == _body(msgs) and n == 0 and rs.last_epoch is None
+    assert rs.last_stats["archive_errors"] == 1
+    assert rs._epochs == 0 and not ({"r2", "r3"} & set(rs._elide_ids)) and not rs._unsent
+    apply.peer.join(10)
+    assert results[0][1] == 0 and not rs._holding and rs._sent_through == 0
+    monkeypatch.setattr(R, "apply_elision", real)
+    monkeypatch.setattr(os, "replace", real_replace)
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert _stubbed(out) == {"r2", "r3"} and rs.last_epoch == "break_even" and rs._epochs == 1
+
+
 def _ten_bash_results() -> tuple[list[dict], str]:
     """A transcript whose four oldest Bash results (m0..m3) a threshold epoch
     elides, and the sha of m1's bytes."""
@@ -713,6 +779,118 @@ def test_a_block_that_fails_only_on_the_second_pass_still_holds_unsent_epochs_ba
     monkeypatch.setattr(R, "apply_elision", apply)
     out, n = rs.maybe_rescue(_body(msgs), 10.0)
     assert _stubbed(out) == {"m0"} and n == 1 and set(rs._unsent) == {2}
+
+
+@pytest.mark.parametrize("how", ["written-meanwhile", "written-again"])
+def test_a_blob_the_second_pass_finds_or_writes_is_no_archive_failure(tmp_path, monkeypatch, how):
+    """Epoch 1 has gone out and m1's blob is lost. The first pass cannot
+    write it again; the second finds it there (another request wrote it
+    meanwhile) or writes it (the disk has room again). Every block goes as
+    its stub and none as it came, so no archive failure is reported and the
+    response's fullness is recorded."""
+    import os
+
+    import ctx.rescue as R
+    from ctx.rescue import RescueState
+
+    msgs, bad = _ten_bash_results()
+    rs = RescueState(tmp_path, 70.0)
+    rs._freeze({"m0": None, "m1": None}, {})
+    out, n = rs.maybe_rescue(_body(msgs), None)
+    assert _stubbed(out) == {"m0", "m1"} and not rs._unsent
+    rs.note_budget_pct(60.0)
+    blob = _blob_of(tmp_path, bad)
+    kept = blob.read_bytes()
+    blob.unlink()
+    real_replace, real_apply = os.replace, R.apply_elision
+    fails = [1 if how == "written-again" else 10]
+
+    def boom(src, dst):
+        if Path(dst).name.startswith(bad) and fails[0]:
+            fails[0] -= 1
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    def apply(*args, **kwargs):
+        got = real_apply(*args, **kwargs)
+        if how == "written-meanwhile" and not blob.exists():
+            blob.write_bytes(kept)  # after this request's write failed and its recheck
+        return got
+
+    monkeypatch.setattr(os, "replace", boom)
+    monkeypatch.setattr(R, "apply_elision", apply)
+    out, n = rs.maybe_rescue(_body(msgs + _bash_turn("x1")), None)
+    assert _stubbed(out) == {"m0", "m1"} and n == 2 and blob.read_bytes() == kept
+    assert "archive_errors" not in rs.last_stats and rs.degraded_reason is None
+    rs.note_budget_pct(75.0)
+    assert rs._convs[rs._tls.key].pct == 75.0
+
+
+def test_a_body_sent_whole_because_the_archive_raised_reports_the_failure(tmp_path, monkeypatch):
+    """Epoch 1 has gone out. The next request's archive raises before any
+    blob is written, so its body goes as it came: the failure is reported
+    once, and the response's fullness, that of blocks sent as they came, is
+    not recorded."""
+    import ctx.rescue as R
+    from ctx.rescue import RescueState
+
+    msgs, _ = _ten_bash_results()
+    rs = RescueState(tmp_path, 70.0)
+    rs._freeze({"m0": None, "m1": None}, {})
+    out, n = rs.maybe_rescue(_body(msgs), None)
+    assert _stubbed(out) == {"m0", "m1"} and n == 2
+    rs.note_budget_pct(60.0)
+
+    def apply(*args, **kwargs):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(R, "apply_elision", apply)
+    body = _body(msgs + _bash_turn("x1"))
+    out, n = rs.maybe_rescue(body, None)
+    assert json.loads(out) == json.loads(body) and n == 0
+    assert rs.last_stats["archive_errors"] == 1
+    assert rs.degraded_reason == "rescue_archive_write_failed"
+    rs.note_budget_pct(75.0)
+    assert rs._convs[rs._tls.key].pct == 60.0
+
+
+def test_an_undone_epoch_lets_an_older_unsent_epoch_whose_blocks_archive_go(tmp_path, monkeypatch):
+    """An older epoch no request has gone out with (big), and a request that
+    opens another (r2, r3) whose r2 cannot be archived, so it is undone. The
+    older epoch's blocks archive, so its stub goes with this request, and it
+    has gone out: the undone epoch's entries do not hold it back."""
+    import hashlib
+    import os
+
+    from ctx.rescue import RescueState
+
+    clock = _Clock()
+    rs = RescueState(tmp_path, 70.0, break_even=True, clock=clock)
+    steps = [
+        [{"role": "user", "content": "fix app.py and lib.py"}],
+        _bash_turn("big", 8000),
+        *(_bash_turn(f"b{i}") for i in range(4)),
+        _read_turn("r2", "src/app.py", 5000),
+        _read_turn("r3", "src/lib.py", 6000),
+    ]
+    msgs, _ = _replay(rs, steps, clock=clock)
+    msgs = msgs + _edit_turn("e2", "src/app.py") + _edit_turn("e3", "src/lib.py")
+    (r2,) = (b for m in msgs if isinstance(m["content"], list) for b in m["content"] if b.get("tool_use_id") == "r2")
+    bad = hashlib.sha256(r2["content"].encode()).hexdigest()
+    rs._freeze({"big": None}, {})
+    assert set(rs._unsent) == {rs._epochs}
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).name.startswith(bad):
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", boom)
+    clock.t += 5
+    out, n = rs.maybe_rescue(_body(msgs), 10.0)
+    assert rs.last_epoch is None  # the epoch it opened was undone
+    assert _stubbed(out) == {"big"} and n == 1 and not rs._unsent
 
 
 def test_an_unsent_epoch_takes_an_id_it_froze_again_only_where_its_entry_is_the_one_used(tmp_path, monkeypatch):
