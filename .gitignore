@@ -10,7 +10,7 @@ venv/
 .coverage
 .testmondata*
 .agents/
-native/ctx-hook-native/target/
+native/*/target/
 
 # Runtime session state (never source)
 .ctx-session-reads/

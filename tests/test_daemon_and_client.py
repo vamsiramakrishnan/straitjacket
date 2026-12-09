@@ -1,0 +1,322 @@
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from conftest import make_ws
+from ctx import daemon, hook
+from ctx.native_hooks import render as render_native_hook
+
+REPO = Path(__file__).resolve().parent.parent
+SRC = str(REPO / "src")
+CTX_CLIENT = REPO / "native" / "ctx-client" / "target" / "release" / "ctx-client"
+
+
+def _sub_env(state_dir: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = SRC
+    env["CTX_STATE_HOME"] = str(state_dir)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def test_dispatch_hook_is_thread_safe_under_concurrency(tmp_path, state_home, monkeypatch):
+    ws = make_ws(tmp_path)
+    monkeypatch.setenv("CTX_STATE_HOME", str(state_home))
+
+    def worker(i: int) -> tuple[dict, dict, dict]:
+        allow_raw = json.dumps({
+            "cwd": str(ws.root),
+            "tool_name": "Bash",
+            "tool_input": {"command": "git status"},
+            "session_id": f"s-{i}",
+        })
+        deny_raw = json.dumps({
+            "cwd": str(ws.root),
+            "tool_name": "Read",
+            "tool_input": {"file_path": str(ws.root / ".env")},
+            "session_id": f"s-{i}",
+        })
+        big_raw = json.dumps({
+            "cwd": str(ws.root),
+            "tool_name": "Bash",
+            "tool_input": {"command": f"echo item-{i}"},
+            "tool_response": f"ITEM_{i}\n" + ("noise line\n" * 4000),
+            "session_id": f"s-{i}",
+        })
+        res_allow = json.loads(hook.dispatch_hook("claude-code", "pre-tool-use", allow_raw))
+        res_deny = json.loads(hook.dispatch_hook("claude-code", "pre-tool-use", deny_raw))
+        res_big = json.loads(hook.dispatch_hook("claude-code", "post-tool-use", big_raw))
+        return res_allow, res_deny, res_big
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(worker, range(16)))
+
+    for idx, (res_allow, res_deny, res_big) in enumerate(outcomes):
+        assert res_allow == {} or res_allow.get("hookSpecificOutput", {}).get("permissionDecision") == "allow"
+        assert res_deny.get("hookSpecificOutput", {}).get("permissionDecision") in ("deny", "ask")
+        hso = res_big.get("hookSpecificOutput", {})
+        assert "updatedToolOutput" in hso or "additionalContext" in hso
+        assert len(json.dumps(res_big)) < 25_000
+
+
+def test_daemon_two_lane_isolation(tmp_path):
+    ws = make_ws(tmp_path)
+    state = daemon._EngineState(idle_seconds=60.0)
+    entered = threading.Event()
+    release = threading.Event()
+    count_lock = threading.Lock()
+    in_heavy = [0]
+
+    def slow_heavy():
+        with count_lock:
+            in_heavy[0] += 1
+            if in_heavy[0] >= daemon._HEAVY_WORKERS:
+                entered.set()
+        release.wait(timeout=5.0)
+
+    try:
+        heavy_futs = [state.heavy_pool.submit(slow_heavy) for _ in range(daemon._HEAVY_WORKERS)]
+        assert entered.wait(timeout=2.0)
+
+        payload = json.dumps({
+            "cwd": str(ws.root),
+            "tool_name": "Bash",
+            "tool_input": {"command": "git status"},
+        })
+        t0 = time.perf_counter()
+        resp = state.execute_request({
+            "op": "hook",
+            "flavor": "claude-code",
+            "stage": "pre-tool-use",
+            "payload_raw": payload,
+        })
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert resp["ok"] is True
+        assert elapsed_ms < 250.0
+    finally:
+        release.set()
+        for f in heavy_futs:
+            f.result(timeout=5.0)
+        state.close()
+
+
+def test_daemon_lifecycle_socket_perms_and_operations(tmp_path):
+    ws = make_ws(tmp_path)
+    sock_dir = tmp_path / "sockdir"
+    sock_dir.mkdir(mode=0o700)
+    sock_path = sock_dir / "daemon.sock"
+    state_dir = tmp_path / "state"
+    env = _sub_env(state_dir, {"CTX_TASK_CONTEXT_FILE": str(tmp_path / "task-ctx.json")})
+
+    proc = subprocess.Popen(
+        [sys.executable, "-P", "-m", "ctx", "daemon", "serve", "--socket", str(sock_path), "--idle-seconds", "30"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        ping = None
+        while time.monotonic() < deadline:
+            if sock_path.exists():
+                try:
+                    ping = daemon.request({"op": "ping"}, socket_path=sock_path, timeout=1.0)
+                    if ping.get("ok"):
+                        break
+                except (OSError, daemon.DaemonError):
+                    pass
+            time.sleep(0.01)
+        assert ping is not None and ping["ok"] is True
+        assert (sock_path.stat().st_mode & 0o777) == 0o600
+
+        prompt_resp = daemon.request({
+            "op": "hook",
+            "flavor": "claude-code",
+            "stage": "user-prompt-submit",
+            "cwd": str(ws.root),
+            "payload_raw": json.dumps({"prompt": "debug the failing check"}),
+        }, socket_path=sock_path)
+        assert prompt_resp["ok"] is True and prompt_resp["stdout"] == "{}\n"
+        assert json.loads((tmp_path / "task-ctx.json").read_text())["query"] == "debug the failing check"
+
+        run_resp = daemon.request({
+            "op": "run",
+            "cwd": str(ws.root),
+            "argv": ["--workspace", str(ws.root), "run", "--passthrough", "--", "/usr/bin/printf", "hello-daemon\n"],
+        }, socket_path=sock_path)
+        assert run_resp["ok"] is True
+        assert run_resp["exit_code"] == 0
+        assert "hello-daemon" in run_resp["stdout"]
+
+        assert daemon.stop_daemon(socket_path=sock_path) is True
+        proc.wait(timeout=5.0)
+        assert proc.returncode == 0
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5.0)
+
+
+def test_rust_ctx_client_parity_unicode_and_fallback(tmp_path):
+    assert CTX_CLIENT.is_file(), f"missing compiled binary: {CTX_CLIENT}"
+    ws = make_ws(tmp_path)
+    sock_dir = tmp_path / "sockdir"
+    sock_dir.mkdir(mode=0o700)
+    sock_path = sock_dir / "client.sock"
+    state_dir = tmp_path / "state"
+    env = _sub_env(state_dir, {
+        "CTX_DAEMON_SOCKET": str(sock_path),
+        "CTX_PYTHON_BIN": sys.executable,
+    })
+
+    proc = subprocess.Popen(
+        [sys.executable, "-P", "-m", "ctx", "daemon", "serve", "--socket", str(sock_path), "--idle-seconds", "30"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                if daemon.request({"op": "ping"}, socket_path=sock_path, timeout=0.5).get("ok"):
+                    break
+            except (OSError, daemon.DaemonError):
+                time.sleep(0.01)
+
+        cases = [
+            ("pre-tool-use", {"cwd": str(ws.root), "tool_name": "Bash", "tool_input": {"command": "git status"}}),
+            ("pre-tool-use", {"cwd": str(ws.root), "tool_name": "Bash", "tool_input": {"command": "grep -rn ✓ src"}}),
+            ("post-tool-use", {
+                "cwd": str(ws.root),
+                "tool_name": "Bash",
+                "tool_input": {"command": "pytest -q"},
+                "tool_response": "Unicode 🚀 café\n" + ("repeated line ✓\n" * 3000),
+            }),
+        ]
+        for stage, obj in cases:
+            raw = json.dumps(obj, ensure_ascii=False)
+            c_res = subprocess.run(
+                [str(CTX_CLIENT), "--socket", str(sock_path), "hook", "claude-code", stage],
+                input=raw, capture_output=True, text=True, env=env, cwd=str(ws.root), timeout=10,
+            )
+            p_res = subprocess.run(
+                [sys.executable, "-P", "-m", "ctx", "hook", "claude-code", stage],
+                input=raw, capture_output=True, text=True, env=env, cwd=str(ws.root), timeout=10,
+            )
+            assert c_res.returncode == 0
+            assert p_res.returncode == 0
+            assert json.loads(c_res.stdout) == json.loads(p_res.stdout)
+
+        daemon.stop_daemon(socket_path=sock_path)
+        proc.wait(timeout=5.0)
+
+        # Verify transparent fallback when socket is gone and autostart is disabled.
+        missing = sock_dir / "missing.sock"
+        fb_env = dict(env, CTX_DAEMON_NO_AUTOSTART="1")
+        raw = json.dumps(cases[1][1], ensure_ascii=False)
+        fb = subprocess.run(
+            [str(CTX_CLIENT), "--socket", str(missing), "hook", "claude-code", "pre-tool-use"],
+            input=raw, capture_output=True, text=True, env=fb_env, cwd=str(ws.root), timeout=10,
+        )
+        direct = subprocess.run(
+            [sys.executable, "-P", "-m", "ctx", "hook", "claude-code", "pre-tool-use"],
+            input=raw, capture_output=True, text=True, env=fb_env, cwd=str(ws.root), timeout=10,
+        )
+        assert fb.returncode == 0
+        assert fb.stdout == direct.stdout
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5.0)
+
+
+def test_hermes_and_js_bridge_use_daemon_socket_without_subprocess(tmp_path, monkeypatch):
+    ws = make_ws(tmp_path)
+    (ws.root / "ctx.toml").write_text("version = 1\n", encoding="utf-8")
+    sock_dir = tmp_path / "sockdir"
+    sock_dir.mkdir(mode=0o700)
+    sock_path = sock_dir / "bridge.sock"
+    state_dir = tmp_path / "state"
+    env = _sub_env(state_dir)
+
+    proc = subprocess.Popen(
+        [sys.executable, "-P", "-m", "ctx", "daemon", "serve", "--socket", str(sock_path), "--idle-seconds", "30"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                if daemon.request({"op": "ping"}, socket_path=sock_path, timeout=0.5).get("ok"):
+                    break
+            except (OSError, daemon.DaemonError):
+                time.sleep(0.01)
+
+        # Hermes bridge: set CTX_ARGV to nonexistent binary to prove socket path ran.
+        hermes_path = ws.root / "hermes_plugin.py"
+        hermes_path.write_text(render_native_hook("hermes", "/nonexistent-ctx-binary"), encoding="utf-8")
+        spec = importlib.util.spec_from_file_location("hermes_daemon_test", hermes_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        hooks = {}
+
+        class _Ctx:
+            def register_hook(self, name, cb):
+                hooks[name] = cb
+
+        mod.register(_Ctx())
+        monkeypatch.chdir(ws.root)
+        monkeypatch.setenv("CTX_DAEMON_SOCKET", str(sock_path))
+        res = hooks["pre_tool_call"]("terminal", {"command": "find . -type f"})
+        assert res["action"] == "modify" and "ctx" in res["args"]["command"]
+        post = hooks["transform_tool_result"]("terminal", {}, "repeated line\n" * 4000)
+        assert post is not None and len(post) < 40_000
+
+        # JS bridge (omp): prove socket path runs with nonexistent binary.
+        node = shutil.which("node")
+        if node:
+            omp_path = ws.root / "omp.mjs"
+            omp_path.write_text(render_native_hook("omp", "/nonexistent-ctx-binary"), encoding="utf-8")
+            script = ws.root / "test_omp.mjs"
+            script.write_text(
+                """
+import assert from 'node:assert/strict';
+const mod = await import(process.argv[2]);
+const hooks = {};
+mod.default({ on: (name, cb) => hooks[name] = cb });
+const pre = await hooks.tool_call({ toolName: 'bash', input: { command: 'find . -type f' }, toolCallId: 'c1' }, { cwd: process.cwd() });
+assert.equal(pre.action, undefined);
+assert.match(pre.input.command, /ctx/);
+const large = 'raw line\\n'.repeat(4000);
+const post = await hooks.tool_result({ toolName: 'bash', input: {}, content: [{ type: 'text', text: large }] }, { cwd: process.cwd() });
+assert.ok(post.content[0].text.length < large.length);
+                """,
+                encoding="utf-8",
+            )
+            js_env = dict(os.environ, CTX_DAEMON_SOCKET=str(sock_path))
+            res_js = subprocess.run([node, str(script), omp_path.as_uri()], cwd=ws.root, env=js_env, text=True, capture_output=True, timeout=15)
+            assert res_js.returncode == 0, res_js.stderr
+    finally:
+        daemon.stop_daemon(socket_path=sock_path)
+        if proc.poll() is None:
+            proc.wait(timeout=5.0)

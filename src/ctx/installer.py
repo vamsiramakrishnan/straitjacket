@@ -605,7 +605,8 @@ def _is_ctx_hook_command(command: object, slug: str) -> bool:
     if len(prefix) == 1:
         # `ctx-hook-native` is the Rust post-tool-use shim earlier releases
         # wrote in place of ctx (wrap.py `_post_hook_exe`, removed since).
-        return os.path.basename(prefix[0]) in ("ctx", "ctx.exe", "ctx-hook-native")
+        # `ctx-client` is the thin Rust daemon launcher.
+        return os.path.basename(prefix[0]) in ("ctx", "ctx.exe", "ctx-hook-native", "ctx-client")
     if prefix[1:] in (["-m", "ctx"], ["-P", "-m", "ctx"]):
         # Both the pre-fix unsafe form and the safe ``-P`` form are ctx's.
         return os.path.basename(prefix[0]).startswith("python")

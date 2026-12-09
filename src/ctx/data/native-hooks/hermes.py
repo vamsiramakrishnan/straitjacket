@@ -2,10 +2,53 @@
 """Hermes plugin: active only where ctx.toml is present above the working directory."""
 import json
 import os
+import socket
+import struct
 import subprocess
 from pathlib import Path
 
 CTX_ARGV = __CTX_ARGV__
+
+
+def _bridge_daemon(stage, payload, cwd):
+    sock_path = os.environ.get("CTX_DAEMON_SOCKET", "").strip()
+    if not sock_path:
+        return None
+    req = json.dumps({
+        "op": "hook",
+        "flavor": "hermes",
+        "stage": stage,
+        "cwd": str(cwd),
+        "payload_raw": json.dumps(payload),
+    }).encode("utf-8")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(15.0)
+    try:
+        sock.connect(sock_path)
+        sock.sendall(struct.pack("!I", len(req)) + req)
+        hdr = bytearray()
+        while len(hdr) < 4:
+            chunk = sock.recv(4 - len(hdr))
+            if not chunk:
+                return None
+            hdr.extend(chunk)
+        size = struct.unpack("!I", bytes(hdr))[0]
+        if size <= 0 or size > 16 * 1024 * 1024:
+            return None
+        body = bytearray()
+        while len(body) < size:
+            chunk = sock.recv(size - len(body))
+            if not chunk:
+                return None
+            body.extend(chunk)
+        outer = json.loads(bytes(body).decode("utf-8"))
+        if not isinstance(outer, dict) or not outer.get("ok"):
+            return None
+        return json.loads(outer["stdout"])
+    except (OSError, ValueError):
+        return None
+    finally:
+        sock.close()
 
 
 def _bridge(stage, tool_name, args, task_id="", result=None, **kwargs):
@@ -18,6 +61,9 @@ def _bridge(stage, tool_name, args, task_id="", result=None, **kwargs):
                "is_error": kwargs.get("status") == "error"}
     if result is not None:
         payload["tool_response"] = result
+    warm = _bridge_daemon(stage, payload, cwd)
+    if warm is not None:
+        return warm
     try:
         proc = subprocess.run([*CTX_ARGV, "hook", "hermes", stage], input=json.dumps(payload),
                               capture_output=True, text=True, timeout=15, cwd=cwd)

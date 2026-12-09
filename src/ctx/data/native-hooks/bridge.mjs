@@ -1,8 +1,67 @@
 // Straitjacket managed native hooks v1
 import { execFile } from "node:child_process";
+import net from "node:net";
 
 const ctxArgv = __CTX_ARGV__;
-function bridge(host, stage, payload) {
+
+function bridgeSocket(sockPath, host, stage, payload) {
+  return new Promise((resolve) => {
+    const req = Buffer.from(JSON.stringify({
+      op: "hook",
+      flavor: host,
+      stage,
+      cwd: payload.cwd || process.cwd(),
+      payload_raw: JSON.stringify(payload),
+    }), "utf8");
+    const hdr = Buffer.allocUnsafe(4);
+    hdr.writeUInt32BE(req.length, 0);
+    const sock = net.createConnection(sockPath);
+    sock.setTimeout(15000);
+    let settled = false;
+    let chunks = [];
+    let total = 0;
+    let expected = -1;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve(val);
+    };
+    sock.on("error", () => finish(null));
+    sock.on("timeout", () => finish(null));
+    sock.on("connect", () => {
+      sock.write(Buffer.concat([hdr, req]));
+    });
+    sock.on("data", (chunk) => {
+      chunks.push(chunk);
+      total += chunk.length;
+      if (expected < 0 && total >= 4) {
+        const merged = Buffer.concat(chunks);
+        expected = merged.readUInt32BE(0);
+        chunks = [merged.subarray(4)];
+        total = chunks[0].length;
+      }
+      if (expected >= 0 && total >= expected) {
+        try {
+          const body = Buffer.concat(chunks, expected).toString("utf8");
+          const outer = JSON.parse(body);
+          if (outer && outer.ok && typeof outer.stdout === "string") {
+            return finish(JSON.parse(outer.stdout));
+          }
+        } catch {}
+        finish(null);
+      }
+    });
+    sock.on("end", () => finish(null));
+  });
+}
+
+async function bridge(host, stage, payload) {
+  const sockPath = (process.env.CTX_DAEMON_SOCKET || "").trim();
+  if (sockPath) {
+    const warm = await bridgeSocket(sockPath, host, stage, payload);
+    if (warm !== null) return warm;
+  }
   return new Promise((resolve) => {
     const failed = () => resolve(stage === "pre-tool-use"
       ? { action: "block", reason: "Straitjacket hook failed; check ctx doctor before retrying." }

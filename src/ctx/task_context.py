@@ -57,20 +57,16 @@ def submit_prompt(payload: dict) -> None:
         json.dump({"query": query}, handle)
 
 
-def main_prompt(flavor: str = "claude-code") -> int:
-    """UserPromptSubmit hook: save the task hint, then let the prompt gate act.
-
-    Always exits 0 with exactly one JSON object on stdout; any failure lets
-    the prompt through unchanged. For a long prompt a deadline is armed
-    before ANY work proportional to its size, hint included."""
-    import sys
-
+def run_prompt(flavor: str, raw: str, *, cwd: str | None = None) -> str:
+    """Thread-safe UserPromptSubmit handler taking raw stdin and returning JSON."""
     payload: dict = {}
     try:
-        data = json.load(sys.stdin)
+        data = json.loads(raw) if raw.strip() else {}
         payload = data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         payload = {}
+    if cwd and "cwd" not in payload and "Cwd" not in payload:
+        payload["cwd"] = cwd
     prompt = payload.get("prompt")
     text = "{}"
     # Decide by length first: a short prompt costs nothing more than this.
@@ -81,7 +77,22 @@ def main_prompt(flavor: str = "claude-code") -> int:
             submit_prompt(payload)
         except OSError:
             pass
-    sys.stdout.write(text + "\n")
+    return text + "\n"
+
+
+def main_prompt(flavor: str = "claude-code") -> int:
+    """UserPromptSubmit hook: save the task hint, then let the prompt gate act.
+
+    Always exits 0 with exactly one JSON object on stdout; any failure lets
+    the prompt through unchanged. For a long prompt a deadline is armed
+    before ANY work proportional to its size, hint included."""
+    import sys
+
+    try:
+        raw = sys.stdin.read()
+    except OSError:
+        raw = ""
+    sys.stdout.write(run_prompt(flavor, raw))
     return 0
 
 

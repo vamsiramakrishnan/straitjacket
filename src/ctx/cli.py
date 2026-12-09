@@ -115,6 +115,11 @@ def main(argv: list[str] | None = None) -> int:
 
         return supervise_main(args[2])
 
+    if rest and rest[0] == "daemon":
+        from ctx.daemon import main as daemon_main
+
+        return daemon_main(rest[1:])
+
     if rest and rest[0] == "mcp":
         return _mcp_main([*leading, *rest[1:]])
 

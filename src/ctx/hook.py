@@ -128,6 +128,72 @@ import os
 import re
 import shlex
 import sys
+import threading
+
+
+class _ThreadLocalDict:
+    """Thread-local dict facade so concurrent resident hook calls never race."""
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+
+    def _data(self) -> dict[str, Any]:
+        d = getattr(self._local, "data", None)
+        if d is None:
+            d = {}
+            self._local.data = d
+        return d
+
+    def __getitem__(self, key: str) -> Any:
+        return self._data()[key]
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self._data()[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        del self._data()[key]
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._data()
+
+    def __len__(self) -> int:
+        return len(self._data())
+
+    def __iter__(self) -> Any:
+        return iter(self._data())
+
+    def __bool__(self) -> bool:
+        return bool(self._data())
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._data().get(key, default)
+
+    def pop(self, key: str, *args: Any) -> Any:
+        return self._data().pop(key, *args)
+
+    def clear(self) -> None:
+        self._data().clear()
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        self._data().update(*args, **kwargs)
+
+    def setdefault(self, key: str, default: Any = None) -> Any:
+        return self._data().setdefault(key, default)
+
+    def copy(self) -> dict[str, Any]:
+        return self._data().copy()
+
+    def items(self) -> Any:
+        return self._data().items()
+
+    def keys(self) -> Any:
+        return self._data().keys()
+
+    def values(self) -> Any:
+        return self._data().values()
+
+    def __repr__(self) -> str:
+        return repr(self._data())
 
 # Emission-governor tier size, imported rather than re-typed. ctx.engagement
 # is stdlib-only and is already a per-call hot-path module (see
@@ -592,6 +658,26 @@ def _policy_cache_key(paths: list[str]) -> list[list[Any]]:
     return key
 
 
+_MEM_POLICY_LOCK = threading.Lock()
+_MEM_POLICY_CACHE: dict[
+    tuple[str, str], tuple[bytes | None, bytes | None, dict[str, Any]]
+] = {}
+_MEM_POLICY_MAX = 64
+_MEM_POLICY_READ_CAP = 1048576
+
+
+def _read_policy_bytes(p: str) -> bytes | None:
+    try:
+        with open(p, "rb") as fh:
+            return fh.read(_MEM_POLICY_READ_CAP)
+    except OSError:
+        return None
+
+
+def _copy_policy_dict(src: dict[str, Any]) -> dict[str, Any]:
+    return {k: list(v) if isinstance(v, list) else v for k, v in src.items()}
+
+
 def _env_flag(name: str) -> bool:
     """True when environment variable ``name`` is set to a truthy toggle."""
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
@@ -659,10 +745,25 @@ def _load_guard_policy(workspace_root: str | None) -> dict[str, Any]:
         return policy
     path = os.path.join(workspace_root, "ctx.toml")
     ppath = os.path.join(workspace_root, _POLICY_FILENAME)
-    path_is_file = os.path.isfile(path)
-    ppath_is_file = os.path.isfile(ppath)
+    raw_cfg = _read_policy_bytes(path)
+    raw_pol = _read_policy_bytes(ppath)
+    path_is_file = raw_cfg is not None or os.path.isfile(path)
+    ppath_is_file = raw_pol is not None or os.path.isfile(ppath)
     if not path_is_file and not ppath_is_file:
         return policy
+    mem_cacheable = (
+        (raw_cfg is not None or not path_is_file)
+        and (raw_pol is not None or not ppath_is_file)
+        and (raw_cfg is None or len(raw_cfg) < _MEM_POLICY_READ_CAP)
+        and (raw_pol is None or len(raw_pol) < _MEM_POLICY_READ_CAP)
+    )
+    mem_key = (workspace_root, default_unknown)
+    if mem_cacheable:
+        with _MEM_POLICY_LOCK:
+            cached = _MEM_POLICY_CACHE.get(mem_key)
+        if cached is not None and cached[0] == raw_cfg and cached[1] == raw_pol:
+            policy.update(_copy_policy_dict(cached[2]))
+            return policy
     cache_path = session_reads_dir(workspace_root, _POLICY_CACHE_NAME)
     key = _policy_cache_key([path, ppath]) + [
         ["env:unknown_command", default_unknown],
@@ -675,6 +776,12 @@ def _load_guard_policy(workspace_root: str | None) -> dict[str, Any]:
             # Fresh defaults first so keys added in a newer ctx win over a
             # cache written by an older one.
             policy.update(doc["policy"])
+            if mem_cacheable:
+                snap = _copy_policy_dict(policy)
+                with _MEM_POLICY_LOCK:
+                    if len(_MEM_POLICY_CACHE) >= _MEM_POLICY_MAX:
+                        _MEM_POLICY_CACHE.clear()
+                    _MEM_POLICY_CACHE[mem_key] = (raw_cfg, raw_pol, snap)
             return policy
     except Exception:
         pass
@@ -806,6 +913,12 @@ def _load_guard_policy(workspace_root: str | None) -> dict[str, Any]:
         os.replace(tmp, cache_path)
     except Exception:
         pass
+    if mem_cacheable:
+        snap = _copy_policy_dict(policy)
+        with _MEM_POLICY_LOCK:
+            if len(_MEM_POLICY_CACHE) >= _MEM_POLICY_MAX:
+                _MEM_POLICY_CACHE.clear()
+            _MEM_POLICY_CACHE[mem_key] = (raw_cfg, raw_pol, snap)
     return policy
 
 
@@ -4831,7 +4944,7 @@ def classify_read(
 # The workspace root for the decision currently being built. classify() is the
 # only writer and runs once per hook invocation, so this is a hand-off between
 # two functions in one call, not shared mutable state across calls.
-_APPLY_ROOT: dict[str, Any] = {}
+_APPLY_ROOT: Any = _ThreadLocalDict()
 
 
 #: Rewrite fields that are upper bounds on a result (Read `limit`, Grep
@@ -7320,7 +7433,7 @@ def _gate_failure_digest(
 # What the emission gate measured and did on this call, for the coverage
 # ledger. A hand-off within one hook invocation (the gate is the only writer
 # and runs once), the same idiom as _APPLY_ROOT.
-_GATE_STATS: dict[str, Any] = {}
+_GATE_STATS: Any = _ThreadLocalDict()
 
 #: Kinds whose result the gate never replaces (governance routes observe and
 #: exempt; see ctx.governance.OBSERVE_REASONS / EXEMPT_REASONS).
@@ -8384,27 +8497,26 @@ def _agy_event(payload: dict[str, Any]) -> str:
     return ev if isinstance(ev, str) else ""
 
 
-def main_session_start(flavor: str = "antigravity") -> int:
-    """Entry point for ``ctx hook <flavor> session-start`` (and, on
-    Antigravity, ``pre-invocation``). Runs the capability surface pre-flight
-    ('bound before bloat') once, before the first turn, and injects a bounded
-    advisory when the discretionary surface exceeds budget; then drains the
-    relay. Fail-open: any error emits a no-op, never a blocked session.
+def _read_stdin_safe() -> str:
+    try:
+        return sys.stdin.read()
+    except OSError:
+        return ""
 
-    Antigravity (agy 1.5.5, observed live) has both events. SessionStart
-    fires once, before the first model call, and a ``systemMessage`` step
-    injected there stays in the conversation: a canary injected that way was
-    obeyed in the answer of a later model call. So the once-per-session
-    advisory rides SessionStart and is paid for once, and PreInvocation
-    (before *every* model call) carries only what the relay has pending, as
-    an ephemeral message. A payload without ``hookEventName`` comes from an
-    agy older than 1.5.4, which may have no SessionStart; there PreInvocation
-    keeps doing both, as before."""
+
+def _inject_cwd(payload: dict[str, Any], cwd: str | None) -> None:
+    if cwd and not payload.get("cwd") and not payload.get("Cwd"):
+        payload["cwd"] = cwd
+
+
+def _run_session_start(
+    flavor: str = "antigravity", raw: str = "", *, cwd: str | None = None
+) -> str:
     advisory = ""
     payload: dict[str, Any] = {}
     try:
-        raw = sys.stdin.read()
         payload = _normalize_payload(json.loads(raw) if raw.strip() else {})
+        _inject_cwd(payload, cwd)
     except Exception:
         payload = {}
     event = _agy_event(payload) if flavor == "antigravity" else ""
@@ -8472,24 +8584,40 @@ def main_session_start(flavor: str = "antigravity") -> int:
             }
         else:
             emitted = {"injectSteps": [{"ephemeralMessage": advisory}]}
-    sys.stdout.write(json.dumps(emitted, sort_keys=True))
-    sys.stdout.write("\n")
+    return json.dumps(emitted, sort_keys=True) + "\n"
+
+
+def main_session_start(flavor: str = "antigravity") -> int:
+    """Entry point for ``ctx hook <flavor> session-start`` (and, on
+    Antigravity, ``pre-invocation``). Runs the capability surface pre-flight
+    ('bound before bloat') once, before the first turn, and injects a bounded
+    advisory when the discretionary surface exceeds budget; then drains the
+    relay. Fail-open: any error emits a no-op, never a blocked session.
+
+    Antigravity (agy 1.5.5, observed live) has both events. SessionStart
+    fires once, before the first model call, and a ``systemMessage`` step
+    injected there stays in the conversation: a canary injected that way was
+    obeyed in the answer of a later model call. So the once-per-session
+    advisory rides SessionStart and is paid for once, and PreInvocation
+    (before *every* model call) carries only what the relay has pending, as
+    an ephemeral message. A payload without ``hookEventName`` comes from an
+    agy older than 1.5.4, which may have no SessionStart; there PreInvocation
+    keeps doing both, as before."""
+    sys.stdout.write(_run_session_start(flavor, _read_stdin_safe()))
     sys.stdout.flush()
     return 0
 
 
-def main_post_tool_use(flavor: str = "antigravity") -> int:
-    """Entry point for ``ctx hook <flavor> post-tool-use``. Reads one JSON
-    payload on stdin, writes exactly one JSON object on stdout: either a
-    no-op ``{}`` or a governor nudge (emission or navigation) in the host
-    dialect."""
+def _run_post_tool_use(
+    flavor: str = "antigravity", raw: str = "", *, cwd: str | None = None
+) -> str:
     replacement: str | None = None
     nudge: str | None = None
     payload: dict[str, Any] = {}
     try:
-        raw = sys.stdin.read()
         parsed = json.loads(raw) if raw.strip() else {}
         payload = _normalize_payload(parsed)
+        _inject_cwd(payload, cwd)
         if flavor in ("hermes", "omp", "opencode", "dsh"):
             from ctx.native_hooks import normalize
             payload = normalize(flavor, payload)
@@ -8607,17 +8735,17 @@ def main_post_tool_use(flavor: str = "antigravity") -> int:
             # budget, so nothing is sent and the ledger says so.
             updated_output, shape_context = None, None
     try:
-        raw = _GATE_STATS.get("raw")
+        raw_sz = _GATE_STATS.get("raw")
         decision = str(_GATE_STATS.get("decision") or ("observed" if not gated else "no_result"))
         if not gated and kind in ("control", "schema", "media"):
             decision = "exempt"
         if media:
             decision = "media_untouched"
             try:  # what reached the context, unbounded: the result as produced
-                raw = _jsize(_tool_response(payload))
+                raw_sz = _jsize(_tool_response(payload))
             except Exception:
-                raw = None
-        emitted = raw
+                raw_sz = None
+        emitted_sz = raw_sz
         if replacement is not None:
             if not shaped:
                 decision = "replace_unshaped"
@@ -8625,22 +8753,22 @@ def main_post_tool_use(flavor: str = "antigravity") -> int:
                 # The measured size of what is actually sent, including any
                 # nudge or relay text that shares the additionalContext.
                 sent_context = "\n".join(x for x in (shape_context, nudge, relay_text) if x)
-                emitted = _jsize(updated_output) + len(sent_context.encode("utf-8", "replace"))
+                emitted_sz = _jsize(updated_output) + len(sent_context.encode("utf-8", "replace"))
             else:
-                emitted = len(replacement.encode("utf-8", "replace"))
-        elif isinstance(emitted, int) and flavor in ("claude-code", "codex"):
+                emitted_sz = len(replacement.encode("utf-8", "replace"))
+        elif isinstance(emitted_sz, int) and flavor in ("claude-code", "codex"):
             # Under budget the result passes as is, but any nudge or relay
             # text travels with it in additionalContext: count what was sent.
             rider = "\n".join(x for x in (nudge, relay_text) if x)
-            emitted += len(rider.encode("utf-8", "replace"))
+            emitted_sz += len(rider.encode("utf-8", "replace"))
         if not gated and kind == "skill":
             try:
                 out, err = _normalize_tool_response(_tool_response(payload))
-                raw = emitted = len(out.encode("utf-8", "replace")) + len(err.encode("utf-8", "replace"))
+                raw_sz = emitted_sz = len(out.encode("utf-8", "replace")) + len(err.encode("utf-8", "replace"))
             except Exception:
                 pass
         _note_coverage(_resolve_workspace_root(payload), flavor, "post", payload,
-                       kind, post_route, decision, raw, emitted,
+                       kind, post_route, decision, raw_sz, emitted_sz,
                        note=f"media:{media}" if media else None)
     except Exception:
         pass
@@ -8696,31 +8824,27 @@ def main_post_tool_use(flavor: str = "antigravity") -> int:
             emitted = {"overwriteResult": replacement}
         else:
             emitted = {}
-    sys.stdout.write(json.dumps(emitted, sort_keys=True))
-    sys.stdout.write("\n")
+    return json.dumps(emitted, sort_keys=True) + "\n"
+
+
+def main_post_tool_use(flavor: str = "antigravity") -> int:
+    """Entry point for ``ctx hook <flavor> post-tool-use``. Reads one JSON
+    payload on stdin, writes exactly one JSON object on stdout: either a
+    no-op ``{}`` or a governor nudge (emission or navigation) in the host
+    dialect."""
+    sys.stdout.write(_run_post_tool_use(flavor, _read_stdin_safe()))
     sys.stdout.flush()
     return 0
 
 
-def main_post_tool_use_failure(flavor: str = "claude-code") -> int:
-    """Entry point for ``ctx hook <flavor> post-tool-use-failure``.
-
-    Claude Code fires PostToolUse only for tools that succeeded; a failed
-    tool -- an edit whose ``old_string`` matched nothing, a command that
-    exited non-zero -- fires PostToolUseFailure instead, whose contract can
-    add context but cannot replace the result. So this stage observes -- it
-    records the edit outcome (the failure half of the edit ledger, which
-    PostToolUse alone can never see) and one coverage row with the failure
-    text's size, so failure output shows up as the ungoverned bytes it is --
-    and, for an over-budget shell failure, adds the stored output's digest
-    and evidence map as ``additionalContext`` (:func:`_failure_evidence`).
-    Writes ``{}`` otherwise; every error is swallowed.
-    """
+def _run_post_tool_use_failure(
+    flavor: str = "claude-code", raw: str = "", *, cwd: str | None = None
+) -> str:
     payload: dict[str, Any] = {}
     try:
-        raw = sys.stdin.read()
         parsed = json.loads(raw) if raw.strip() else {}
         payload = _normalize_payload(parsed)
+        _inject_cwd(payload, cwd)
         payload.setdefault("hook_event_name", "PostToolUseFailure")
     except Exception:
         payload = {}
@@ -8747,11 +8871,27 @@ def main_post_tool_use_failure(flavor: str = "claude-code") -> int:
         except Exception:
             pass
     if context:
-        sys.stdout.write(json.dumps({"hookSpecificOutput": {
+        return json.dumps({"hookSpecificOutput": {
             "hookEventName": "PostToolUseFailure", "additionalContext": context}},
-            sort_keys=True) + "\n")
-    else:
-        sys.stdout.write("{}\n")
+            sort_keys=True) + "\n"
+    return "{}\n"
+
+
+def main_post_tool_use_failure(flavor: str = "claude-code") -> int:
+    """Entry point for ``ctx hook <flavor> post-tool-use-failure``.
+
+    Claude Code fires PostToolUse only for tools that succeeded; a failed
+    tool -- an edit whose ``old_string`` matched nothing, a command that
+    exited non-zero -- fires PostToolUseFailure instead, whose contract can
+    add context but cannot replace the result. So this stage observes -- it
+    records the edit outcome (the failure half of the edit ledger, which
+    PostToolUse alone can never see) and one coverage row with the failure
+    text's size, so failure output shows up as the ungoverned bytes it is --
+    and, for an over-budget shell failure, adds the stored output's digest
+    and evidence map as ``additionalContext`` (:func:`_failure_evidence`).
+    Writes ``{}`` otherwise; every error is swallowed.
+    """
+    sys.stdout.write(_run_post_tool_use_failure(flavor, _read_stdin_safe()))
     sys.stdout.flush()
     return 0
 
@@ -8977,27 +9117,18 @@ def _apply_relay_interrupt(
     return updated
 
 
-def main_pre_tool_use(flavor: str = "antigravity") -> int:
-    """Entry point for ``ctx hook <flavor> pre-tool-use``. Reads one JSON
-    payload on stdin, writes exactly one JSON decision on stdout.
-
-    Flavors: ``antigravity`` (spec schema) and ``claude-code``
-    (hookSpecificOutput schema). Classification logic is identical.
-
-    Each stage (read input, load policy, classify) is its own narrow ``try``
-    so an error is attributable instead of collapsing into one blanket allow,
-    and so the configured internal-error policy is loaded on a path that
-    cannot be skipped by an earlier failure.
-    """
+def _run_pre_tool_use(
+    flavor: str = "antigravity", raw: str = "", *, cwd: str | None = None
+) -> str:
     payload: dict[str, Any] = {}
     ws_root: str | None = None
     policy: dict[str, Any] | None = None
     decision: dict[str, Any] | None = None
 
     try:
-        raw = sys.stdin.read()
         parsed = json.loads(raw) if raw.strip() else {}
         payload = _normalize_payload(parsed)
+        _inject_cwd(payload, cwd)
         if flavor in ("hermes", "omp", "opencode", "dsh"):
             from ctx.native_hooks import normalize
             payload = normalize(flavor, payload)
@@ -9065,7 +9196,40 @@ def main_pre_tool_use(flavor: str = "antigravity") -> int:
     # Antigravity emitter records on the decision what it actually sent).
     _note_pre_coverage(payload, flavor, ws_root, policy, decision)
 
-    sys.stdout.write(json.dumps(emitted, sort_keys=True))
-    sys.stdout.write("\n")
+    return json.dumps(emitted, sort_keys=True) + "\n"
+
+
+def main_pre_tool_use(flavor: str = "antigravity") -> int:
+    """Entry point for ``ctx hook <flavor> pre-tool-use``. Reads one JSON
+    payload on stdin, writes exactly one JSON decision on stdout.
+
+    Flavors: ``antigravity`` (spec schema) and ``claude-code``
+    (hookSpecificOutput schema). Classification logic is identical.
+
+    Each stage (read input, load policy, classify) is its own narrow ``try``
+    so an error is attributable instead of collapsing into one blanket allow,
+    and so the configured internal-error policy is loaded on a path that
+    cannot be skipped by an earlier failure.
+    """
+    sys.stdout.write(_run_pre_tool_use(flavor, _read_stdin_safe()))
     sys.stdout.flush()
     return 0
+
+
+def dispatch_hook(
+    flavor: str, stage: str, raw: str, *, cwd: str | None = None
+) -> str:
+    """Thread-safe hook dispatcher taking raw JSON stdin and returning serialized output."""
+    if stage == "pre-tool-use":
+        return _run_pre_tool_use(flavor, raw, cwd=cwd)
+    if stage == "post-tool-use":
+        return _run_post_tool_use(flavor, raw, cwd=cwd)
+    if stage == "post-tool-use-failure":
+        return _run_post_tool_use_failure(flavor, raw, cwd=cwd)
+    if stage in ("session-start", "pre-invocation"):
+        return _run_session_start(flavor, raw, cwd=cwd)
+    if stage == "user-prompt-submit":
+        from ctx.task_context import run_prompt
+
+        return run_prompt(flavor, raw, cwd=cwd)
+    return '{"decision":"allow"}\n'
