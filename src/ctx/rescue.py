@@ -630,6 +630,11 @@ def _format_note_clause(note: str | None) -> str:
     return f"{note}; "
 
 
+_STUB_CACHE_MAX = 4096
+_STUB_CACHE: dict[tuple[Any, ...], str] = {}
+_STUB_CACHE_LOCK = threading.Lock()
+
+
 def stub_for(
     text: str,
     sha: str,
@@ -640,55 +645,71 @@ def stub_for(
     note: str | None = None,
 ) -> str:
     """The replacement content — pure function of the elided bytes (and frozen note)."""
+    cache_key: tuple[Any, ...] | None = None
+    if sha != _SIZING_SHA:
+        cache_key = (sha, len(text), hash(text), prefix, blob_ref, private, note)
+        with _STUB_CACHE_LOCK:
+            cached = _STUB_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
     nbytes = len(text.encode("utf-8"))
-    if note:
-        if note.startswith("superseded_edit:"):
-            basename = note[len("superseded_edit:"):]
-            loc = _ref_location(
-                sha, "txt", prefix, blob_ref=blob_ref, private=private, read_hint=True
-            )
-            return (
+    result: str
+    if note and note.startswith("superseded_edit:"):
+        basename = note[len("superseded_edit:"):]
+        loc = _ref_location(
+            sha, "txt", prefix, blob_ref=blob_ref, private=private, read_hint=True
+        )
+        result = (
+            f"[ctx rescue: tool_result elided ({nbytes} bytes, sha256:{short_id(sha)}) — "
+            f"superseded by later edit to {basename}; pre-edit bytes {loc}]"
+        )
+    elif note and note.startswith("superseded_read:"):
+        basename = note[len("superseded_read:"):]
+        loc = _ref_location(
+            sha, "txt", prefix, blob_ref=blob_ref, private=private, read_hint=True
+        )
+        result = (
+            f"[ctx rescue: tool_result elided ({nbytes} bytes, sha256:{short_id(sha)}) — "
+            f"superseded by later read of {basename}; prior bytes {loc}]"
+        )
+    elif note and note.startswith("resolved_failed:"):
+        clause = _format_note_clause(note)
+        loc = _ref_location(
+            sha, "txt", prefix, blob_ref=blob_ref, private=private, read_hint=True
+        )
+        result = (
+            f"[ctx rescue: tool_result elided ({nbytes} bytes, sha256:{short_id(sha)}) — "
+            f"{clause}error bytes {loc}]"
+        )
+    else:
+        head = head_line(text)
+        head_part = f'first line: "{head}" — ' if head else ""
+        if blob_ref:
+            result = (
                 f"[ctx rescue: tool_result elided ({nbytes} bytes, sha256:{short_id(sha)}) — "
-                f"superseded by later edit to {basename}; pre-edit bytes {loc}]"
+                f"{head_part}full content preserved verbatim as {blob_ref}; "
+                f"retrieve with `ctx get {blob_ref}`]"
             )
-        if note.startswith("superseded_read:"):
-            basename = note[len("superseded_read:"):]
-            loc = _ref_location(
-                sha, "txt", prefix, blob_ref=blob_ref, private=private, read_hint=True
-            )
-            return (
+        elif private:
+            result = (
                 f"[ctx rescue: tool_result elided ({nbytes} bytes, sha256:{short_id(sha)}) — "
-                f"superseded by later read of {basename}; prior bytes {loc}]"
+                f"{head_part}full content preserved verbatim in private rescue archive "
+                f"(elided/{sha}.txt); retrieve by sha256:{short_id(sha)}]"
             )
-        if note.startswith("resolved_failed:"):
-            clause = _format_note_clause(note)
-            loc = _ref_location(
-                sha, "txt", prefix, blob_ref=blob_ref, private=private, read_hint=True
-            )
-            return (
+        else:
+            result = (
                 f"[ctx rescue: tool_result elided ({nbytes} bytes, sha256:{short_id(sha)}) — "
-                f"{clause}error bytes {loc}]"
+                f"{head_part}full content preserved verbatim at "
+                f"{prefix}/elided/{sha}.txt; read that file for any detail]"
             )
 
-    head = head_line(text)
-    head_part = f'first line: "{head}" — ' if head else ""
-    if blob_ref:
-        return (
-            f"[ctx rescue: tool_result elided ({nbytes} bytes, sha256:{short_id(sha)}) — "
-            f"{head_part}full content preserved verbatim as {blob_ref}; "
-            f"retrieve with `ctx get {blob_ref}`]"
-        )
-    if private:
-        return (
-            f"[ctx rescue: tool_result elided ({nbytes} bytes, sha256:{short_id(sha)}) — "
-            f"{head_part}full content preserved verbatim in private rescue archive "
-            f"(elided/{sha}.txt); retrieve by sha256:{short_id(sha)}]"
-        )
-    return (
-        f"[ctx rescue: tool_result elided ({nbytes} bytes, sha256:{short_id(sha)}) — "
-        f"{head_part}full content preserved verbatim at "
-        f"{prefix}/elided/{sha}.txt; read that file for any detail]"
-    )
+    if cache_key is not None:
+        with _STUB_CACHE_LOCK:
+            if len(_STUB_CACHE) >= _STUB_CACHE_MAX:
+                _STUB_CACHE.clear()
+            _STUB_CACHE[cache_key] = result
+    return result
 
 
 def _bound_preview_lines(lines: list[str], max_chars: int = DIFF_PREVIEW_MAX_CHARS) -> str:

@@ -104,10 +104,19 @@ class StreamView:
     text: str  # decoded (possibly lossy) view, capped at MAX_PARSE_BYTES
     parsed_fully: bool
     head: bytes = b""  # first raw bytes, for binary-format sniffing pre-decode
+    _cached_text_source: str | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _cached_text_lines: list[str] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def text_lines(self) -> list[str]:
-        return index_lines(self.text)  # fix: splitlines() also breaks on \r etc, disagreeing with the store's \n-only line index
+        if self._cached_text_lines is None or self._cached_text_source is not self.text:
+            self._cached_text_lines = index_lines(self.text)
+            self._cached_text_source = self.text
+        return self._cached_text_lines  # fix: splitlines() also breaks on \r etc, disagreeing with the store's \n-only line index
 
 
 @dataclass

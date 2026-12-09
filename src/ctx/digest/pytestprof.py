@@ -83,6 +83,11 @@ _MSG_CLASS_RE = re.compile(
 )
 
 
+_SIG_CLASS_RE = re.compile(
+    r"^E?\s*([A-Z][A-Za-z0-9_.]*(?:Error|Exception|Timeout|Failure))\b"
+)
+
+
 def _is_banner(line: str) -> bool:
     return line.startswith("=") and line.rstrip().endswith("=")
 
@@ -144,11 +149,15 @@ def _collect_failed_tests(out_lines: list[str]) -> list[tuple[int, str, str]]:
     output) verbose progress rows. (line_no, nodeid, msg)."""
     failed_tests: list[tuple[int, str, str]] = []
     for i, ln in enumerate(out_lines, start=1):
+        if "FAILED " not in ln and "ERROR " not in ln:
+            continue
         fm = _FAILED_LINE_RE.match(ln.strip())
         if fm:
             failed_tests.append((i, fm.group("nodeid"), fm.group("msg") or ""))
     if not failed_tests:
         for i, ln in enumerate(out_lines, start=1):
+            if "::" not in ln or (" FAILED" not in ln and " ERROR" not in ln):
+                continue
             vm = _VERBOSE_PROG_RE.match(ln.strip())
             if vm:
                 failed_tests.append((i, vm.group("nodeid"), ""))
@@ -174,7 +183,7 @@ def _collect_blocks(out_lines: list[str]) -> list[tuple[str, int, int]]:
     headers: list[tuple[str, int]] = []
     boundaries: list[int] = []
     for i, ln in enumerate(out_lines, start=1):
-        hm = _FAIL_HEADER_RE.match(ln.strip())
+        hm = _FAIL_HEADER_RE.match(ln.strip()) if "___" in ln else None
         if hm:
             headers.append((_block_node(hm.group("nodeid")), i))
             boundaries.append(i)
@@ -622,7 +631,14 @@ class PytestProfile(Profile):
         # Modal failure signature: exception class frequencies.
         sig = Counter()
         for ln in out_lines:
-            m = re.match(r"^E?\s*([A-Z][A-Za-z0-9_.]*(?:Error|Exception|Timeout|Failure))\b", ln.strip())
+            if (
+                "Error" not in ln
+                and "Exception" not in ln
+                and "Timeout" not in ln
+                and "Failure" not in ln
+            ):
+                continue
+            m = _SIG_CLASS_RE.match(ln.strip())
             if m:
                 sig[m.group(1)] += 1
         if sig:

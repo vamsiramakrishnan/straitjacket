@@ -436,14 +436,28 @@ class Store:
         self._register(h, "blob", {"bytes": len(data)})
         return h
 
-    def put_blob_from_file(self, src: Path) -> tuple[str, int]:
-        """Stream-hash a spooled capture file into the blob store."""
+    def put_blob_from_file_with_meta(self, src: Path) -> tuple[str, int, int, bytes]:
+        """Stream-hash a spooled capture file into the blob store and collect
+        byte count, line count, and first 8 KiB in one read pass."""
         hasher = hashlib.sha256()
         size = 0
+        lines = 0
+        last = b"\n"
+        head_parts: list[bytes] = []
+        head_rem = 8192
         with src.open("rb") as fh:
             while chunk := fh.read(1 << 20):
                 hasher.update(chunk)
                 size += len(chunk)
+                lines += chunk.count(b"\n")
+                last = chunk[-1:]
+                if head_rem > 0:
+                    piece = chunk[:head_rem]
+                    head_parts.append(piece)
+                    head_rem -= len(piece)
+        if last not in (b"\n", b""):
+            lines += 1
+        head = b"".join(head_parts)
         h = hasher.hexdigest()
         path = self.blob_path(h)
         if not path.exists():
@@ -462,6 +476,11 @@ class Store:
                     pass
                 raise
         self._register(h, "blob", {"bytes": size})
+        return h, size, lines, head
+
+    def put_blob_from_file(self, src: Path) -> tuple[str, int]:
+        """Stream-hash a spooled capture file into the blob store."""
+        h, size, _, _ = self.put_blob_from_file_with_meta(src)
         return h, size
 
     def _missing_id_message(self, label: str, short: str) -> str:

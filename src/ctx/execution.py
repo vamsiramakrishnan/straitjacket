@@ -71,15 +71,20 @@ def stream_entries(
     whole stream's exact counts and where the dropped middle was.
     """
     streams: dict[str, dict[str, Any]] = {}
+    with_meta = getattr(store, "put_blob_from_file_with_meta", None)
     for name, path in paths.items():
-        blob_hash, size = store.put_blob_from_file(path)
-        with path.open("rb") as fh:
-            head = fh.read(8192)
+        if with_meta is not None:
+            blob_hash, size, lines, head = with_meta(path)
+        else:
+            blob_hash, size = store.put_blob_from_file(path)
+            with path.open("rb") as fh:
+                head = fh.read(8192)
+            lines = _count_lines(path)
         _, encoding, media_type = decode_stream(head if size else b"")
         streams[name] = {
             "blob": f"sha256:{blob_hash}",
             "bytes": size,
-            "lines": _count_lines(path),
+            "lines": lines,
             "mediaType": media_type if size else "text/plain",
             "encoding": encoding if size else "utf-8",
         }

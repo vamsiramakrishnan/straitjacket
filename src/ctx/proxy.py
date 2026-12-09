@@ -575,6 +575,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
         rescue_stats: dict[str, int] = {}
         rescue_epoch: str | None = None
         rescue_ran = False
+        rescue_ms = 0.0
         if (
             server.ctx_rescue is not None
             and self.command == "POST"
@@ -585,7 +586,9 @@ class _RelayHandler(BaseHTTPRequestHandler):
             # fullness is passed: the observer's last_budget_pct is whichever
             # conversation answered last, so RescueState uses this
             # conversation's own (note_budget_pct below), else an estimate.
+            t_rescue = time.monotonic()
             body, rescued = server.ctx_rescue.maybe_rescue(body, None)
+            rescue_ms = round((time.monotonic() - t_rescue) * 1000.0, 2)
             rescue_stats = server.ctx_rescue.last_stats
             rescue_epoch = getattr(server.ctx_rescue, "last_epoch", None)
             rescue_ran = True
@@ -768,13 +771,16 @@ class _RelayHandler(BaseHTTPRequestHandler):
                 req_obs["archive_errors"] = rescue_stats["archive_errors"]
             if rescue_epoch:
                 req_obs["rescue_epoch"] = rescue_epoch  # what opened an epoch on this request
+            _ms = {"connect": connect_ms, "ttfb": ttfb_ms, "total": total_ms}
+            if rescue_ran:
+                _ms["rescue"] = rescue_ms
             server.ctx_observer.record(
                 path=self.path,
                 status=status,
                 req_obs=req_obs,
                 usage=usage,
                 beta_1m_header=beta_1m,
-                ms={"connect": connect_ms, "ttfb": ttfb_ms, "total": total_ms},
+                ms=_ms,
                 reused_conn=reused,
                 prompt=prompt,
             )
