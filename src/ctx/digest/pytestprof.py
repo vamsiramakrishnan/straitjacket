@@ -499,7 +499,30 @@ class PytestProfile(Profile):
         ctx.rendered_evidence = rendered
         ctx.evidence_graph = graph
         ctx.meta_profile_version = self.failure_version
-        return "\n".join(header_lines + [rendered.text])
+        text_out = "\n".join(header_lines + [rendered.text])
+        if plan.mode in ("fail_census", "dense"):
+            try:
+                from ctx.digest.callsite import hydrate_failure_loci
+
+                loci = hydrate_failure_loci(ctx, graph, max_loci=3)
+                if loci:
+                    rem = max(
+                        0,
+                        int(plan.token_budget * 4)
+                        - env.envelope_bytes
+                        - len(rendered.text.encode("utf-8")),
+                    )
+                    loci_text = "\n".join(loci)
+                    if len(loci_text.encode("utf-8")) + 1 <= rem:
+                        text_out = text_out + "\n" + loci_text
+                    elif rem > 160:
+                        one = hydrate_failure_loci(ctx, graph, max_loci=1)
+                        one_text = "\n".join(one)
+                        if one and len(one_text.encode("utf-8")) + 1 <= rem:
+                            text_out = text_out + "\n" + one_text
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                pass
+        return text_out
 
     # ------------------------------------------------- v1 (pass + legacy)
     def _render_v1(self, ctx: DigestContext) -> str:

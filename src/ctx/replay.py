@@ -547,3 +547,114 @@ def render_regret(reports: list[dict[str, Any]]) -> str:
         "or a slimmer digest (oracle ≪ actual with facts inline)."
     )
     return "\n".join(out)
+
+
+def gate_telemetry_report(ws_root: str | Path) -> dict[str, Any]:
+    """Summarize ``gate-telemetry.jsonl`` by intent, joined against follow-up fetches and reruns."""
+    from ctx.gate_policy import GATE_TELEMETRY_FILENAME
+    from ctx.sessiondir import session_reads_dir
+    from ctx.store import Store
+    from ctx.workspace import resolve_workspace
+
+    root = Path(ws_root)
+    gate_path = Path(session_reads_dir(str(root), GATE_TELEMETRY_FILENAME))
+    rows: list[dict[str, Any]] = []
+    if gate_path.is_file():
+        try:
+            for line in gate_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    doc = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(doc, dict):
+                    rows.append(doc)
+        except OSError:
+            pass
+
+    fetches: dict[str, list[float]] = {}
+    try:
+        from ctx import CtxError
+
+        ws = resolve_workspace(str(root))
+        store = Store(ws.workspace_id, workspace_root=ws.root)
+        try:
+            tpath = store.root / "audit" / "telemetry.jsonl"
+            if tpath.is_file():
+                for line in tpath.read_text(encoding="utf-8", errors="replace").splitlines():
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(ev, dict) and ev.get("op") in ("get", "search") and ev.get("ref"):
+                        short_ref = str(ev["ref"]).split("#", 1)[0]
+                        fetches.setdefault(short_ref, []).append(float(ev.get("ts") or 0.0))
+        finally:
+            store.close()
+    except (CtxError, OSError, ValueError, TypeError, KeyError, RuntimeError):
+        pass
+
+    reruns_by_ts: list[float] = []
+    int_path = Path(session_reads_dir(str(root), "interventions.jsonl"))
+    if int_path.is_file():
+        try:
+            for line in int_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict) and ev.get("op") == "starvation":
+                    reruns_by_ts.append(float(ev.get("ts") or 0.0))
+        except OSError:
+            pass
+
+    by_intent: dict[str, dict[str, int]] = {}
+    for row in rows:
+        intent = str(row.get("intent") or "standard")
+        bucket = by_intent.setdefault(
+            intent,
+            {
+                "events": 0,
+                "gated": 0,
+                "followed_by_fetch": 0,
+                "reruns": 0,
+                "raw_bytes": 0,
+                "digest_bytes": 0,
+            },
+        )
+        bucket["events"] += 1
+        decision = str(row.get("decision") or "")
+        is_gated = decision in ("replaced", "captured", "window_fitted", "gateway_digested")
+        if is_gated:
+            bucket["gated"] += 1
+        bucket["raw_bytes"] += int(row.get("raw_bytes") or 0)
+        if row.get("digest_bytes") is not None:
+            bucket["digest_bytes"] += int(row.get("digest_bytes") or 0)
+        ts = float(row.get("ts") or 0.0)
+        ref = str(row.get("ref") or "").split("#", 1)[0]
+        if ref and any(ft >= ts for ft in fetches.get(ref, ())):
+            bucket["followed_by_fetch"] += 1
+        if is_gated and any(ts <= rt <= ts + 120.0 for rt in reruns_by_ts):
+            bucket["reruns"] += 1
+
+    return {"schema": "ctx.gate-report/v1", "total_events": len(rows), "intents": by_intent}
+
+
+def render_gate_report(report: dict[str, Any]) -> str:
+    """Human-readable summary for :func:`gate_telemetry_report`."""
+    intents = report.get("intents") or {}
+    if not intents:
+        return "gate telemetry: no events recorded"
+    lines = [
+        f"== gate telemetry ({report.get('total_events', 0)} events) ==",
+        f"  {'intent':<12} {'events':>6} {'gated':>6} {'fetches':>7} {'reruns':>6} {'raw_kb':>8} {'dig_kb':>8}",
+    ]
+    for intent in sorted(intents):
+        b = intents[intent]
+        lines.append(
+            f"  {intent:<12} {b['events']:>6} {b['gated']:>6} "
+            f"{b['followed_by_fetch']:>7} {b['reruns']:>6} "
+            f"{b['raw_bytes'] / 1024:>8.1f} {b['digest_bytes'] / 1024:>8.1f}"
+        )
+    return "\n".join(lines)

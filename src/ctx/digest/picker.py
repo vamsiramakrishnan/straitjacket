@@ -35,6 +35,7 @@ import hashlib
 import json
 import os
 import time
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 LEDGER = "picker.jsonl"
@@ -59,6 +60,26 @@ class Scorer(Protocol):
 
 class PickerError(Exception):
     """A failure whose message is a fixed, key-free category."""
+
+
+@dataclass(frozen=True)
+class UnitCandidate:
+    """Normalized structural candidate (call site, JSON record, etc.) for reranking."""
+
+    unit_id: str
+    label: str
+    text: str
+    heuristic_score: float
+
+
+def is_ambiguous(
+    scores: list[float], *, top_k: int = 8, margin: float = 1.0
+) -> bool:
+    """True only when top_k vs top_k+1 heuristic separation is below ``margin``."""
+    if len(scores) <= top_k or top_k < 1:
+        return False
+    ordered = sorted((float(s) for s in scores), reverse=True)
+    return (ordered[top_k - 1] - ordered[top_k]) < float(margin)
 
 
 def _ref(m: Any) -> str:
@@ -205,6 +226,142 @@ class PickerRun:
             json.dumps([rec["local_order"], rec["scores"]]).encode("utf-8")).hexdigest()[:12]
         rec["expanded"] = rec["model_expanded"]
         return order, labels
+
+    def rerank_units(
+        self,
+        candidates: list[UnitCandidate],
+        *,
+        top_k: int = 8,
+        question: str | None = None,
+    ) -> list[UnitCandidate]:
+        """Rerank normalized structural candidates only when heuristic ordering is ambiguous."""
+        mode = getattr(self.policy, "mode", "local")
+        local_slice = list(candidates[:top_k])
+        local_refs = [c.unit_id for c in candidates[:24]]
+        local_exp = [c.unit_id for c in local_slice]
+
+        ambiguous = is_ambiguous(
+            [c.heuristic_score for c in candidates], top_k=top_k
+        )
+        if mode not in ("shadow", "model") or len(candidates) <= top_k or not ambiguous:
+            reason = "unambiguous" if (mode in ("shadow", "model") and len(candidates) > top_k and not ambiguous) else mode
+            self.record = {
+                "schema": SCHEMA,
+                "ts": round(time.time(), 3),
+                "mode": mode if mode in ("shadow", "model") else "local",
+                "handle": None,
+                "candidates": len(local_refs),
+                "messages": len(candidates),
+                "local_order": local_refs,
+                "scores": None,
+                "model_order": None,
+                "local_expanded": local_exp,
+                "expanded": local_exp,
+                "latency_ms": 0.0,
+                "tokens": None,
+                "error": None,
+                "model": None,
+                "skip_reason": reason,
+            }
+            return local_slice
+
+        max_cand = min(len(candidates), int(getattr(self.policy, "max_candidates", 24) or 24), 24)
+        cap = int(getattr(self.policy, "max_candidate_bytes", 600) or 600)
+        pool: list[UnitCandidate] = []
+        texts: list[str] = []
+        used = 0
+        for cand in candidates[:max_cand]:
+            snippet = _redacted(cand.text, cap)
+            size = len(snippet.encode("utf-8"))
+            if used + size > REQUEST_CANDIDATE_BYTES:
+                break
+            used += size
+            pool.append(cand)
+            texts.append(snippet)
+
+        rec: dict[str, Any] = {
+            "schema": SCHEMA,
+            "ts": round(time.time(), 3),
+            "mode": mode,
+            "handle": None,
+            "candidates": len(pool),
+            "messages": len(candidates),
+            "local_order": [c.unit_id for c in pool],
+            "scores": None,
+            "model_order": None,
+            "local_expanded": local_exp,
+            "expanded": None,
+            "latency_ms": None,
+            "tokens": None,
+            "error": None,
+            "model": str(getattr(self.policy, "model", "")),
+        }
+        self.record = rec
+        t0 = time.perf_counter()
+        scores: list[float] | None = None
+        try:
+            if not pool:
+                raise PickerError("no candidates")
+            scorer = self.scorer
+            if scorer is None:
+                from ctx.digest.decision_client import DecisionClient
+
+                scorer = DecisionClient(self.policy)
+            command = _redacted(self.command, INTENT_CHARS)
+            intent = intent_line(self.command, self.focus)
+            accepts_question = False
+            if question is not None:
+                try:
+                    import inspect
+
+                    sig = inspect.signature(scorer.score)
+                    accepts_question = (
+                        "question" in sig.parameters
+                        or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        )
+                    )
+                except (TypeError, ValueError, AttributeError):
+                    accepts_question = False
+            if accepts_question and question is not None:
+                got, tokens = scorer.score(intent, command, texts, question=question)  # type: ignore[call-arg]
+            else:
+                got, tokens = scorer.score(intent, command, texts)
+            if (
+                not isinstance(got, list)
+                or len(got) != len(pool)
+                or not all(
+                    isinstance(s, (int, float))
+                    and not isinstance(s, bool)
+                    and 0.0 <= float(s) <= 1.0
+                    for s in got
+                )
+            ):
+                raise PickerError("malformed answer")
+            scores = [float(s) for s in got]
+            rec["tokens"] = tokens if isinstance(tokens, int) else None
+        except (PickerError, OSError, ValueError, TypeError, KeyError, LookupError, AttributeError, RuntimeError) as exc:  # noqa: BLE001 -- fail open, by contract
+            rec["error"] = _category(exc)
+            _note_failure(self.ws_root, rec["error"])
+        rec["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        if scores is None:
+            rec["expanded"] = local_exp
+            return local_slice
+        rec["scores"] = [round(s, 4) for s in scores]
+        ranked_idx = sorted(range(len(pool)), key=lambda j: (-scores[j], j))
+        reranked = [pool[j] for j in ranked_idx][:top_k]
+        rec["model_order"] = [pool[j].unit_id for j in ranked_idx]
+        rec["model_expanded"] = [c.unit_id for c in reranked]
+        if mode != "model":
+            rec["expanded"] = local_exp
+            return local_slice
+        self.model_used = True
+        self.scores_hash = hashlib.sha256(
+            json.dumps([rec["local_order"], rec["scores"]]).encode("utf-8")
+        ).hexdigest()[:12]
+        rec["expanded"] = rec["model_expanded"]
+        return reranked
 
     def finish(self, handle: str) -> None:
         """Write the ledger record once the digest's handle is known."""

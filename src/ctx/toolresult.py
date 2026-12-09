@@ -351,108 +351,26 @@ def fit_model_view(head: str, body: str, ref: str, max_bytes: int) -> str:
     return head + part + notice
 
 
-_PROJECTION_PROGS = frozenset({
-    "python", "python3", "jq", "awk", "gawk", "pdftotext", "perl", "ruby", "node",
-})
-_FLOOD_PROGS = frozenset({
-    "ps", "top", "env", "printenv", "dmesg", "journalctl", "find",
-})
 _DEFAULT_INLINE_BYTES = 16384
 _DEFAULT_INLINE_LINES = 240
 _DEFAULT_RESULT_TOKENS = 1200
 
 
 def _command_intent(cmd_str: str, _depth: int = 0) -> str:
-    """Classify shell command intent: ``'projection'``, ``'flood'``, or ``'standard'``.
+    """Classify shell command intent via :mod:`ctx.gate_policy` (legacy SDK surface)."""
+    from ctx.gate_policy import command_intent
 
-    Explicit data projections (``python -c``, ``jq``, ``awk``, ``pdftotext``)
-    carry near-certain follow-up retrieval when digested at moderate sizes,
-    costing an extra model turn; ambient host/history dumps (``ps``, ``git log``,
-    ``find``, ``ls /tmp``) rarely warrant wide inline passthrough.
-    Fail-open to ``'standard'``.
-    """
-    try:
-        import os
-        import shlex
-
-        if _depth > 4:
-            return "standard"
-        s = (cmd_str or "").strip()
-        if not s:
-            return "standard"
-        try:
-            lead_argv = shlex.split(s)
-        except ValueError:
-            lead_argv = None
-        if lead_argv:
-            try:
-                from ctx.hook import _unwrap
-
-                unwrapped = _unwrap(lead_argv)
-            except Exception:
-                unwrapped = lead_argv
-            if unwrapped:
-                uprog = os.path.basename(unwrapped[0])
-                if (
-                    uprog in ("bash", "sh", "zsh", "dash")
-                    and len(unwrapped) >= 3
-                    and unwrapped[1] in ("-c", "-lc")
-                ):
-                    return _command_intent(unwrapped[2], _depth + 1)
-                if unwrapped != lead_argv:
-                    s = shlex.join(unwrapped)
-        for sep in ("&&", ";"):
-            if s.startswith("cd ") and sep in s:
-                head_seg, rest_seg = s.split(sep, 1)
-                if head_seg.strip().startswith("cd ") and rest_seg.strip():
-                    s = rest_seg.strip()
-                    break
-        if "|" in s:
-            tail_seg = s.rsplit("|", 1)[-1].strip()
-            try:
-                tail_argv = shlex.split(tail_seg)
-            except ValueError:
-                tail_argv = tail_seg.split()
-            if tail_argv:
-                tprog = os.path.basename(tail_argv[0])
-                if tprog in _PROJECTION_PROGS or tprog in ("head", "tail", "wc"):
-                    return "projection"
-        try:
-            argv = shlex.split(s)
-        except ValueError:
-            argv = s.split()
-        if not argv:
-            return "standard"
-        prog = os.path.basename(argv[0])
-        if prog in ("bash", "sh", "zsh", "dash") and len(argv) >= 3 and argv[1] in ("-c", "-lc"):
-            return _command_intent(argv[2], _depth + 1)
-        if prog in _PROJECTION_PROGS:
-            return "projection"
-        if prog in _FLOOD_PROGS:
-            return "flood"
-        if prog == "git" and len(argv) >= 2 and argv[1] in (
-            "log", "diff", "show", "status", "branch", "rev-parse", "remote"
-        ):
-            return "flood"
-        if prog == "ls" and any(
-            a == "/tmp" or a.startswith("/tmp/") or a.startswith("..") or "R" in a
-            for a in argv[1:]
-            if a
-        ):
-            return "flood"
-        return "standard"
-    except Exception:
-        return "standard"
+    return command_intent(cmd_str, mode="legacy", _depth=_depth)
 
 
 def _inline_thresholds(ws, cmd_str: str, dense: bool) -> tuple[int, int]:
     """Turn-carriage break-even and command-intent inline thresholds ``(bytes, lines)``.
 
-    Honours explicitly tightened ``ctx.toml`` or ``ToolSession(max_tokens=...)``
-    caps without widening them. Fail-open to configured ``(max_inline_bytes,
-    max_inline_lines)``.
+    Delegates to :mod:`ctx.gate_policy` while preserving explicit tightening and
+    step-mode window-pressure parity for the SDK ``CommandResult`` contract.
     """
     from ctx import bounds
+    from ctx.gate_policy import resolve_gate
 
     budgets = ws.config.budgets
     base_bytes = bounds.count(
@@ -464,53 +382,26 @@ def _inline_thresholds(ws, cmd_str: str, dense: bool) -> tuple[int, int]:
     rtok = bounds.count(
         bounds.explicit(getattr(budgets, "result_tokens", None), _DEFAULT_RESULT_TOKENS)
     )
-    try:
-        import math
-        from ctx.proxywindow import budget_pct, read_window_doc
-
-        doc = read_window_doc(getattr(ws, "root", None))
-        # How full the working budget is, not the window: a 1M window must
-        # not postpone trimming to 700K tokens (see ctx.proxywindow).
-        pct = budget_pct(doc)
-        raw_pressure = bounds.explicit(getattr(budgets, "window_pressure_pct", None), 70)
-        pressure_pct = float(raw_pressure) if isinstance(raw_pressure, (int, float)) else 70.0
-        if (
-            isinstance(pct, (int, float))
-            and not isinstance(pct, bool)
-            and math.isfinite(float(pct))
-            and float(pct) >= pressure_pct
-        ):
-            return min(base_bytes, 8192), min(base_lines, 120)
-        raw_c = doc.get("turn_carriage_tokens")
-        if raw_c is None:
-            raw_c = doc.get("last_input_tokens")
-        carriage = (
-            int(raw_c)
-            if isinstance(raw_c, (int, float))
-            and not isinstance(raw_c, bool)
-            and math.isfinite(float(raw_c))
-            else 0
-        )
-    except Exception:
-        carriage = 0
-
-    intent = _command_intent(cmd_str)
-    if intent == "flood" and not dense:
-        return min(base_bytes, 8192), min(base_lines, 120)
-
-    # Never widen an explicitly tightened caller/config cap.
-    if base_bytes < _DEFAULT_INLINE_BYTES or base_lines < _DEFAULT_INLINE_LINES or rtok < _DEFAULT_RESULT_TOKENS:
-        return base_bytes, base_lines
-
-    if dense:
-        return max(base_bytes * 2, 32768), max(base_lines * 2, 500)
-    if intent == "projection":
-        eff_bytes = min(32768, max(24576, base_bytes, int(carriage * 1.5)))
-        return eff_bytes, max(base_lines, 420)
-    if carriage > 0:
-        eff_bytes = min(24576, max(base_bytes, int(carriage * 0.8)))
-        return eff_bytes, max(base_lines, 280)
-    return base_bytes, base_lines
+    raw_pressure = bounds.explicit(getattr(budgets, "window_pressure_pct", None), 70)
+    pressure_pct = float(raw_pressure) if isinstance(raw_pressure, (int, float)) else 70.0
+    dec = resolve_gate(
+        getattr(ws, "root", None),
+        base_bytes=base_bytes,
+        base_lines=base_lines,
+        explicit_cap=(
+            base_bytes < _DEFAULT_INLINE_BYTES
+            or base_lines < _DEFAULT_INLINE_LINES
+            or rtok < _DEFAULT_RESULT_TOKENS
+        ),
+        result_tokens=rtok,
+        window_pressure_pct=pressure_pct,
+        cmd_str=cmd_str,
+        dense=dense,
+        allow_flood_lowering=True,
+        pressure_mode="step",
+        default_bytes=_DEFAULT_INLINE_BYTES,
+    )
+    return dec.threshold_bytes, dec.threshold_lines
 
 
 def render_command_result(ws, store, capture, *, focus=None, delivery="auto") -> CommandResult:

@@ -76,3 +76,74 @@ def test_prompt_hook_is_installed():
 
     hooks = claude_hook_settings("ctx")["hooks"]["UserPromptSubmit"]
     assert hooks[0]["hooks"][0]["command"] == "ctx hook claude-code user-prompt-submit"
+
+
+def test_extract_tool_intent_and_working_set_determinism(state_home, workspace_dir, monkeypatch):
+    monkeypatch.delenv("CTX_TASK_CONTEXT_FILE", raising=False)
+    monkeypatch.delenv("CTX_TASK_QUERY", raising=False)
+    ws = make_ws(workspace_dir)
+
+    # Generic empty calls produce empty intent and None focus (deterministic headless behavior).
+    assert task_context.extract_tool_intent("mcp__github__list_commits", {}) == ""
+    assert task_context.current_focus_context(str(ws.root)) is None
+
+    # Extraction handles Grep, Read, rg, pytest -k, and jq, while filtering secrets.
+    assert "authenticate_user" in task_context.extract_tool_intent(
+        "Grep", {"pattern": "authenticate_user", "path": "src/auth_handler.py"}
+    )
+    assert "rate_limit" in task_context.extract_tool_intent(
+        "Bash", {}, command="rg -n rate_limit src/billing.py"
+    )
+    assert "retry_backoff" in task_context.extract_tool_intent(
+        "Bash", {}, command="pytest -k retry_backoff tests/test_net.py"
+    )
+    assert task_context.extract_tool_intent(
+        "Read", {"file_path": "/repo/.env"}
+    ) == ""
+
+    # Prompt alone returns verbatim; prompt + working set + micro-intent composes cleanly.
+    monkeypatch.setenv("CTX_TASK_QUERY", "cache latency")
+    assert task_context.current_focus_context(str(ws.root)) == "cache latency"
+    task_context.note_working_set(
+        str(ws.root),
+        files=("src/token_bucket.py", "/etc/secret.env"),
+        symbols=("refill_tokens",),
+        intent="burst",
+    )
+    ws_doc = task_context.read_working_set(str(ws.root))
+    assert ws_doc["files"] == ["src/token_bucket.py"]
+    assert ws_doc["symbols"] == ["refill_tokens"]
+    combined = task_context.current_focus_context(
+        str(ws.root), tool_intent="rate_limiter"
+    )
+    assert combined is not None
+    assert combined.startswith("cache latency ")
+    for tok in ("rate_limiter", "refill_tokens", "token_bucket", "burst"):
+        assert tok in combined
+
+
+def test_auto_focus_extends_to_search_and_json_profiles(state_home, workspace_dir, monkeypatch):
+    monkeypatch.delenv("CTX_TASK_CONTEXT_FILE", raising=False)
+    monkeypatch.setenv("CTX_TASK_QUERY", "authenticate_token")
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+
+    grep_lines = "\n".join(
+        [f"src/mod_{i}.py:{i + 1}: helper_{i}(x)" for i in range(14)]
+        + ["src/auth.py:42: def authenticate_token(user): return True"]
+    ) + "\n"
+    auto_search, rid_s = digest_output(store, ws, "Bash", grep_lines, argv=["rg", "-n", "def", "src"])
+    meta_s = store.get_manifest(rid_s)
+    assert meta_s["digest"]["profile"] == "search/v1"
+    unfocused_s, meta_us = render_run_digest(store, ws, meta_s, focus="")
+    assert meta_s["digest"]["focusHash"] != meta_us["digest"]["focusHash"]
+    assert meta_s["digest"]["focusHash"] == render_run_digest(store, ws, meta_s, focus="authenticate_token")[1]["digest"]["focusHash"]
+
+    rows = [{"id": i, "service": f"svc_{i}", "note": "ok", "region": "us"} for i in range(15)]
+    rows.append({"id": 99, "service": "auth_gateway", "note": "authenticate_token failed", "region": "us"})
+    auto_json, rid_j = digest_output(store, ws, "Bash", json.dumps(rows), argv=["curl", "http://x"])
+    meta_j = store.get_manifest(rid_j)
+    assert meta_j["digest"]["profile"] == "json/v1"
+    unfocused_j, meta_uj = render_run_digest(store, ws, meta_j, focus="")
+    assert meta_j["digest"]["focusHash"] != meta_uj["digest"]["focusHash"]
+    assert auto_search != "" and unfocused_s != "" and unfocused_j != ""

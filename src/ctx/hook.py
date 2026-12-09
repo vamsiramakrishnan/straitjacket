@@ -147,6 +147,7 @@ from ctx import governance as _gov
 
 # The house ledger directory, named and joined in exactly one place
 # (ctx.sessiondir). That module imports `os` only, for this contract.
+from ctx import gate_policy
 from ctx.proxywindow import budget_pct, finite_number, pressure_factor, read_window_doc
 from ctx.sessiondir import LEDGER_DIR_NAME as _LEDGER_DIR_NAME
 from ctx.sessiondir import session_reads_dir
@@ -629,6 +630,11 @@ def _load_guard_policy(workspace_root: str | None) -> dict[str, Any]:
         "session_read_budget_bytes": _SESSION_READ_BUDGET_DEFAULT,
         "window_pressure_pct": _WINDOW_PRESSURE_PCT_DEFAULT,
         "max_tool_output_bytes": _MAX_TOOL_OUTPUT_BYTES_DEFAULT,
+        "verdict_coverage_gate": False,
+        "_explicit_max_inline_bytes": False,
+        "_explicit_max_tool_output_bytes": False,
+        "_raw_max_inline_bytes": _MAX_INLINE_BYTES_DEFAULT,
+        "_raw_max_tool_output_bytes": _MAX_TOOL_OUTPUT_BYTES_DEFAULT,
         "allow_commands": [],
         "deny_commands": [],
         "promoted_commands": [],
@@ -658,7 +664,10 @@ def _load_guard_policy(workspace_root: str | None) -> dict[str, Any]:
     if not path_is_file and not ppath_is_file:
         return policy
     cache_path = session_reads_dir(workspace_root, _POLICY_CACHE_NAME)
-    key = _policy_cache_key([path, ppath]) + [["env:unknown_command", default_unknown]]
+    key = _policy_cache_key([path, ppath]) + [
+        ["env:unknown_command", default_unknown],
+        ["schema", "v2"],
+    ]
     try:
         with open(cache_path, encoding="utf-8") as fh:
             doc = json.load(fh)
@@ -737,6 +746,13 @@ def _load_guard_policy(workspace_root: str | None) -> dict[str, Any]:
             policy["max_tool_output_bytes"] = int(
                 budgets.get("max_tool_output_bytes", policy["max_tool_output_bytes"])
             )
+            vcg = budgets.get("verdict_coverage_gate", policy["verdict_coverage_gate"])
+            if isinstance(vcg, bool):
+                policy["verdict_coverage_gate"] = vcg
+            policy["_explicit_max_inline_bytes"] = "max_inline_bytes" in budgets
+            policy["_explicit_max_tool_output_bytes"] = "max_tool_output_bytes" in budgets
+            policy["_raw_max_inline_bytes"] = policy["max_inline_bytes"]
+            policy["_raw_max_tool_output_bytes"] = policy["max_tool_output_bytes"]
             # Repo-tunable classification: prefix matches against canonical argv.
             policy["allow_commands"] = [str(x) for x in guard.get("allow_commands", [])]
             policy["deny_commands"] = [str(x) for x in guard.get("deny_commands", [])]
@@ -904,43 +920,7 @@ _REDIR_ALL_RE = re.compile(
 def _unwrap(argv: list[str]) -> list[str]:
     """Strip wrapper programs, env assignments, and their option arguments so
     classification sees the real command (defeats `env FOO=1 timeout 5 pytest`)."""
-    i = 0
-    while i < len(argv):
-        tok = argv[i]
-        prog = os.path.basename(tok)
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
-            i += 1
-            continue
-        if prog in _WRAPPERS:
-            i += 1
-            if prog == "bwrap":
-                if "--" in argv[i:]:
-                    i = argv.index("--", i) + 1
-                else:
-                    while i < len(argv) and argv[i].startswith("-"):
-                        flag = argv[i]
-                        if flag in _BWRAP_TWO_ARG_FLAGS:
-                            i += 3
-                        elif flag in _BWRAP_ONE_ARG_FLAGS:
-                            i += 2
-                        else:
-                            i += 1
-            elif prog == "timeout":  # skip duration (and -k/-s options)
-                while i < len(argv) and argv[i].startswith("-"):
-                    i += 2 if argv[i] in ("-k", "-s", "--signal", "--kill-after") else 1
-                if i < len(argv):
-                    i += 1  # the DURATION argument
-            elif prog in ("stdbuf", "nice", "nohup", "xvfb-run"):
-                while i < len(argv) and argv[i].startswith("-"):
-                    i += 2 if argv[i] in ("-n", "--adjustment", "-s", "-a") else 1
-            elif prog == "env":
-                while i < len(argv) and (
-                    argv[i].startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", argv[i])
-                ):
-                    i += 1
-            continue
-        break
-    return argv[i:]
+    return gate_policy.unwrap_argv(argv)
 
 
 def _deny(reason: str) -> dict[str, str]:
@@ -5031,6 +5011,18 @@ def classify(
             _capture_pre_edit_baselines(payload, workspace_root, policy)
         except Exception:
             pass
+        try:
+            from ctx import task_context
+
+            efiles = tuple(
+                str(tool_input.get(k))
+                for k in ("file_path", "filePath", "path", "TargetFile", "AbsolutePath")
+                if isinstance(tool_input.get(k), str) and tool_input.get(k)
+            )
+            if efiles:
+                task_context.note_working_set(workspace_root, files=efiles)
+        except (OSError, ValueError, TypeError):
+            pass
         return dict(DECISION_ALLOW)
 
     if kind == "command":
@@ -7914,6 +7906,49 @@ def _read_target_basename(payload: dict[str, Any]) -> str:
     return ""
 
 
+def _verdict_digest_covers_all(
+    ws_root: str | None,
+    tool_name: str,
+    stdout: str,
+    stderr: str,
+    command: str,
+    raw_size: int,
+) -> bool:
+    """Store-free check that a structured verdict profile covers 100% of output."""
+    try:
+        from ctx.digest import detect_profile
+        from ctx.digest.base import DigestContext, StreamView
+        from ctx.workspace import resolve_workspace
+
+        ws = resolve_workspace(ws_root or ".")
+        out_b = stdout.encode("utf-8", "replace")
+        err_b = stderr.encode("utf-8", "replace")
+        out_lines = len(stdout.split("\n")) - (1 if stdout.endswith("\n") else 0) if stdout else 0
+        err_lines = len(stderr.split("\n")) - (1 if stderr.endswith("\n") else 0) if stderr else 0
+        out_view = StreamView("stdout", len(out_b), out_lines, "text/plain", stdout, True)
+        err_view = StreamView("stderr", len(err_b), err_lines, "text/plain", stderr, True)
+        manifest = {
+            "argv": _command_argv(command) or [tool_name],
+            "cwd": ".",
+            "shell": False,
+            "result": {"exitCode": 0, "signal": None, "timedOut": False},
+            "streams": {
+                "stdout": {"blob": "sha256:" + ("0" * 64), "bytes": out_view.bytes, "lines": out_view.lines},
+                "stderr": {"blob": "sha256:" + ("0" * 64), "bytes": err_view.bytes, "lines": err_view.lines},
+            },
+        }
+        dctx = DigestContext(ws=ws, manifest=manifest, stdout=out_view, stderr=err_view, store=None)
+        profile, _ = detect_profile(dctx)
+        body = profile.render(dctx)
+        rendered = f"[ctx run:PENDING profile={profile.version}]\n{body}"
+        return (
+            gate_policy.verdict_coverage_complete(rendered)
+            and len(rendered.encode("utf-8")) + 128 < raw_size
+        )
+    except Exception:  # fail-open: opt-in verdict coverage falls back to base threshold
+        return False
+
+
 def _emission_gate(payload: dict[str, Any], flavor: str, reserve: int = 0) -> str | None:
     """The universal output-side gate. When a tool result exceeds the byte
     budget, persist it losslessly and return a bounded digest (with a working
@@ -8040,9 +8075,6 @@ def _emission_gate(payload: dict[str, Any], flavor: str, reserve: int = 0) -> st
         size = len(stdout.encode("utf-8")) + len(stderr.encode("utf-8"))
     except Exception:
         size = threshold + 1  # cannot measure → treat as over budget
-    _GATE_STATS["raw"] = size
-    _GATE_STATS["threshold"] = threshold
-    _GATE_STATS["decision"] = "pass"
     command = _tool_command(payload)
     is_error = bool(
         payload.get("is_error")
@@ -8050,6 +8082,64 @@ def _emission_gate(payload: dict[str, Any], flavor: str, reserve: int = 0) -> st
         or (isinstance(tr, dict) and tr.get("is_error"))
         or (isinstance(tr, dict) and tr.get("isError"))
     )
+
+    gate_intent = "standard"
+    gate_direction = "default"
+    gate_budget_pct: float | None = None
+    coverage_complete: bool | None = None
+    try:
+        raw_cap = int(policy.get("_raw_max_tool_output_bytes", threshold))
+        explicit_cap = bool(policy.get("_explicit_max_tool_output_bytes", False))
+        verdict_opt_in = bool(policy.get("verdict_coverage_gate", False))
+        dense = False
+        if command and (size > raw_cap or verdict_opt_in):
+            try:
+                from ctx import reflex
+
+                sig = reflex.command_signature(command)
+                if sig:
+                    dense = reflex.densify_latched(ws_root, sig)
+            except Exception:  # fail-open: reflex densify lookup must not block emission gate
+                dense = False
+        gate_dec = gate_policy.resolve_gate(
+            ws_root,
+            base_bytes=raw_cap,
+            explicit_cap=explicit_cap,
+            window_pressure_pct=float(
+                policy.get("window_pressure_pct", _WINDOW_PRESSURE_PCT_DEFAULT)
+            ),
+            cmd_str=command or "",
+            tool_name=tool_name,
+            is_error=is_error,
+            dense=dense,
+            verdict_coverage_gate=verdict_opt_in,
+            default_bytes=_MAX_TOOL_OUTPUT_BYTES_DEFAULT,
+        )
+        threshold = gate_dec.threshold_bytes
+        gate_intent = gate_dec.intent
+        gate_direction = gate_dec.direction
+        gate_budget_pct = gate_dec.budget_pct
+        if (
+            gate_dec.verdict_candidate_bytes > 0
+            and gate_dec.verdict_candidate_bytes < size <= threshold
+            and window is None
+            and can_substitute
+            and not is_error
+            and _verdict_digest_covers_all(
+                ws_root, tool_name, stdout, stderr, command, size
+            )
+        ):
+            threshold = gate_dec.verdict_candidate_bytes
+            gate_direction = "verdict_lowered"
+            coverage_complete = True
+    except Exception:  # fail-open: unified gate policy falls back to configured threshold
+        pass
+
+    _GATE_STATS["raw"] = size
+    _GATE_STATS["threshold"] = threshold
+    _GATE_STATS["decision"] = "pass"
+    _GATE_STATS["intent"] = gate_intent
+    _GATE_STATS["direction"] = gate_direction
     try:
         read_delta_text, _read_recorded = _try_read_delta(
             payload,
@@ -8085,6 +8175,19 @@ def _emission_gate(payload: dict[str, Any], flavor: str, reserve: int = 0) -> st
                 )
             except Exception:
                 pass
+        gate_policy.record_gate_event(
+            ws_root,
+            tool=tool_name,
+            intent=gate_intent,
+            raw_bytes=size,
+            threshold_bytes=threshold,
+            digest_bytes=None,
+            is_error=is_error,
+            budget_pct=gate_budget_pct,
+            direction=gate_direction,
+            coverage_complete=coverage_complete,
+            decision="pass",
+        )
         return None  # under budget → byte-identical pass-through
 
     # -- phase 3: over budget. From here None would mean "emit everything
@@ -8104,17 +8207,55 @@ def _emission_gate(payload: dict[str, Any], flavor: str, reserve: int = 0) -> st
                 pass
             _GATE_STATS["window"] = (value, note)
             _GATE_STATS["decision"] = "window_fitted"
+            gate_policy.record_gate_event(
+                ws_root,
+                tool=tool_name,
+                intent=gate_intent,
+                raw_bytes=size,
+                threshold_bytes=threshold,
+                digest_bytes=delivered,
+                is_error=is_error,
+                budget_pct=gate_budget_pct,
+                direction=gate_direction,
+                coverage_complete=coverage_complete,
+                decision="window_fitted",
+            )
             return note
         # Not even one whole line fits (one enormous line): the ordinary
         # digest below, of the file's text, with its handle.
     try:
         # Lazy: only pay the Store/digest import cost on the over-budget path.
+        from ctx import task_context
         from ctx.digest import digest_output
         from ctx.store import Store
         from ctx.workspace import resolve_workspace
 
         ws = resolve_workspace(ws_root or ".")
         store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
+        tool_input = payload.get("tool_input") or payload.get("toolInput") or {}
+        if not isinstance(tool_input, dict):
+            tool_input = {}
+        micro_intent = ""
+        focus_ctx: str | None = None
+        try:
+            micro_intent = task_context.extract_tool_intent(
+                tool_name, tool_input, command=command or ""
+            )
+            focus_ctx = task_context.current_focus_context(
+                str(ws.root), tool_intent=micro_intent
+            )
+            if gate_intent == "read":
+                tfiles = tuple(
+                    str(tool_input.get(k))
+                    for k in ("file_path", "filePath", "path", "TargetFile", "AbsolutePath")
+                    if isinstance(tool_input.get(k), str) and tool_input.get(k)
+                )
+                if tfiles or micro_intent:
+                    task_context.note_working_set(
+                        str(ws.root), files=tfiles, intent=micro_intent
+                    )
+        except Exception:  # fail-open: live micro-intent focus extraction must not block digest
+            focus_ctx = None
         _GATE_STATS.pop("handle", None)
         text, _short = digest_output(
             store,
@@ -8132,6 +8273,7 @@ def _emission_gate(payload: dict[str, Any], flavor: str, reserve: int = 0) -> st
             # A live delivery: [picker] mode shadow/model may consult the
             # decision endpoint here (never by default).
             picker=True,
+            focus=focus_ctx,
         )
         if not isinstance(text, str) or not text.strip():
             raise ValueError("digest produced no text")
@@ -8171,6 +8313,20 @@ def _emission_gate(payload: dict[str, Any], flavor: str, reserve: int = 0) -> st
         if host_note:
             text = text.rstrip("\n") + host_note
         _GATE_STATS["decision"] = "replaced" if can_substitute else "captured"
+        gate_policy.record_gate_event(
+            ws_root,
+            tool=tool_name,
+            intent=gate_intent,
+            raw_bytes=size,
+            threshold_bytes=threshold,
+            digest_bytes=len(text.encode("utf-8")),
+            is_error=is_error,
+            budget_pct=gate_budget_pct,
+            direction=gate_direction,
+            coverage_complete=coverage_complete,
+            decision=_GATE_STATS["decision"],
+            ref=f"run:{_short}" if isinstance(_short, str) and _short else None,
+        )
         return text if can_substitute else None
     except Exception as exc:
         _note_guard_failure(ws_root, op="emission_gate", stage="digest", exc=exc)

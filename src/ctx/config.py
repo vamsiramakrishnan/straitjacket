@@ -75,6 +75,10 @@ class Budgets:
     # its list of other distinct messages, measured after redaction. The
     # accounting line and the closing sentence ride outside the cap.
     evidence_map_bytes: int = 1500
+    # Opt-in coverage-gated verdict lowering: when True, passing verdict
+    # commands (tests/builds/lints) below 16 KiB may digest down to 6 KiB
+    # only if a structured profile attests 100% coverage with zero omissions.
+    verdict_coverage_gate: bool = False
 
 
 @dataclass(frozen=True)

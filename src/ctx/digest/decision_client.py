@@ -154,12 +154,20 @@ class DecisionClient:
             raise PickerError("malformed answer")
         return doc
 
-    def score(self, intent: str, command: str, candidates: list[str]) -> tuple[list[float], int | None]:
+    def score(
+        self,
+        intent: str,
+        command: str,
+        candidates: list[str],
+        *,
+        question: str | None = None,
+    ) -> tuple[list[float], int | None]:
         key = os.environ.get(self.key_env) if self.key_env else None
         if not key:
             raise PickerError("missing key")
         ids = [f"m{i:03d}" for i in range(len(candidates))]
         allowed_ids = frozenset(ids)
+        prompt_q = question.strip() + "\n" if isinstance(question, str) and question.strip() else QUESTION
         score_tags = ("untrusted_command", "untrusted_intent", "untrusted_excerpt")
         safe_cmd = wrap_untrusted(
             "untrusted_command",
@@ -192,7 +200,7 @@ class DecisionClient:
                 qid: {
                     "type": "noul",
                     "instructions": (
-                        QUESTION
+                        prompt_q
                         + "\n"
                         + wrap_untrusted(
                             "untrusted_excerpt",

@@ -48,6 +48,7 @@ PRIVATE_LEDGERS = frozenset({
     "steering-decisions.jsonl", "q-dry.json", "q-dry.jsonl", "ccperm-cache.json",
     # Holds the workspace's absolute path and the learned command signatures.
     "guard-policy-cache.json",
+    "working-set.json",
 })
 
 _PRIVATE_DIRS: dict[str, str] = {}
@@ -76,7 +77,7 @@ def _is_private(name: str) -> bool:
     if name in PRIVATE_LEDGERS:
         return True
     # Atomic-write temp names: `reflex.json.<pid>.<rand>`.
-    return name.startswith(("reflex.json.", "guard-policy-cache.json."))
+    return name.startswith(("reflex.json.", "guard-policy-cache.json.", "working-set.json."))
 
 
 def global_config_path() -> str:

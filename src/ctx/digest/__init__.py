@@ -415,16 +415,19 @@ def render_run_digest(
                 ctx = alt_ctx
                 profile, reason = alt_profile, alt_reason
 
-    # Resolve automatic hints only for the generic selector. Structured profiles
-    # retain their existing behavior; explicit focus (including "") always wins.
-    if focus is None and profile.version == "text/v1":
-        from ctx.task_context import current_query
+    # Resolve automatic hints for text and structured exploration profiles.
+    # Explicit focus (including "") always wins and disables auto-focus.
+    if focus is None and profile.version in ("text/v1", "search/v1", "json/v1", "jsonl/v1"):
+        from ctx.task_context import current_focus_context
 
-        focus = current_query()
+        focus = current_focus_context(ws.root)
         if focus:
             focused = DigestContext.load(store, ws, manifest, focus=focus)
-            focused.dense, focused.plan, focused.picker = ctx.dense, ctx.plan, ctx.picker
+            focused.dense, focused.plan = ctx.dense, ctx.plan
+            focused.picker = _picker_run(ws, focused, focus) if picker else None
             ctx = focused
+            if focused.picker is not None:
+                run = focused.picker
 
     # Clip helpers (textutil.clip_redacting) honour the workspace policy:
     # redaction off means no clip is ever blanked.
@@ -644,6 +647,7 @@ def digest_output(
     contained: bool = True,
     producer: str | None = None,
     picker: bool = False,
+    focus: str | None = None,
 ) -> tuple[str, str]:
     """Digest an already-produced tool result (not a shell capture).
 
@@ -673,7 +677,7 @@ def digest_output(
         store, ws, tool_name, stdout, stderr, is_error=is_error, argv=argv
     )
 
-    digest, final = render_run_digest(store, ws, manifest, focus=None,
+    digest, final = render_run_digest(store, ws, manifest, focus=focus,
                                       contained=contained, producer=producer,
                                       picker=picker)
     short = short_id(final.get("id", ""))

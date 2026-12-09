@@ -154,8 +154,13 @@ def cmd_run(ws, ns) -> int:
         # fits the inline budget reaches the transcript verbatim, so the digest
         # is stored and addressable but never emitted — record it as raw->raw
         # rather than booking a saving the model never received.
+        import shlex as _shlex
+
         passthrough = bool(getattr(ns, "passthrough", False))
-        verbatim = passthrough and _passthrough_fits(ws, capture.manifest)
+        cmd_for_gate = command[0] if ns.shell else _shlex.join(command)
+        verbatim = passthrough and _passthrough_fits(
+            ws, capture.manifest, cmd_str=cmd_for_gate, dense=dense
+        )
         digest, manifest = render_run_digest(
             store, ws, capture.manifest, focus=ns.focus, dense=dense,
             contained=not verbatim, record_delivery=not verbatim, picker=not verbatim,
@@ -207,25 +212,40 @@ def _native_exit(manifest: dict) -> int:
     return native_exit_status(manifest["result"])
 
 
-def _passthrough_fits(ws, manifest: dict) -> bool:
+def _passthrough_fits(ws, manifest: dict, *, cmd_str: str = "", dense: bool = False) -> bool:
     """Can this capture be emitted as the shell would have, byte for byte?
-    Text streams only, nothing timed out, and the whole output inside the
-    inline budget — the same bound the emission gate uses for a native tool
-    result, so passthrough never lets more into the transcript than a plain
-    Bash call would."""
+    Uses :func:`ctx.gate_policy.resolve_gate` so ``ctx run --passthrough``
+    shares the same raise thresholds and shadow-price pressure as the emission gate."""
     try:
+        from ctx.gate_policy import resolve_gate
+
         streams = manifest["streams"]
         total = sum(int(s["bytes"]) for s in streams.values())
-        if total > ws.config.budgets.max_inline_bytes:
-            return False
         if any(manifest["result"].get(k) for k in ("timedOut", "cancelled", "outputLimited")):
             return False
-        if sum(int(s["lines"]) for s in streams.values()) > ws.config.budgets.max_inline_lines:
-            return False
-        return not any(
+        if any(
             str(s.get("mediaType", "")).startswith("application/octet-stream")
             for s in streams.values() if int(s["bytes"])
+        ):
+            return False
+        budgets = ws.config.budgets
+        exit_code = manifest["result"].get("exitCode")
+        is_error = exit_code is not None and exit_code != 0
+        dec = resolve_gate(
+            getattr(ws, "root", None),
+            base_bytes=int(budgets.max_inline_bytes),
+            base_lines=int(budgets.max_inline_lines),
+            result_tokens=int(budgets.result_tokens),
+            window_pressure_pct=float(budgets.window_pressure_pct),
+            cmd_str=cmd_str,
+            is_error=is_error,
+            dense=dense,
         )
+        if total > dec.threshold_bytes:
+            return False
+        if sum(int(s["lines"]) for s in streams.values()) > dec.threshold_lines:
+            return False
+        return True
     except Exception:
         return False
 

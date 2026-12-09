@@ -37,6 +37,7 @@ def test_default_policy_matches_typed_config():
     assert pol["session_read_budget_bytes"] == cfg.budgets.session_read_budget_bytes
     assert pol["window_pressure_pct"] == cfg.budgets.window_pressure_pct
     assert pol["max_tool_output_bytes"] == cfg.budgets.max_tool_output_bytes
+    assert pol["verdict_coverage_gate"] == cfg.budgets.verdict_coverage_gate
 
     assert pol["engagement_mode"] == cfg.engagement.mode
     assert pol["engagement_activate_after"] == cfg.engagement.activate_after_calls
@@ -60,6 +61,7 @@ def test_typed_config_models_every_key_the_hot_path_reads(tmp_path):
             [budgets]
             max_inline_bytes = 32768
             window_pressure_pct = 80
+            verdict_coverage_gate = true
 
             [engagement]
             emission_nudge_tokens = 12345
@@ -76,6 +78,7 @@ def test_typed_config_models_every_key_the_hot_path_reads(tmp_path):
     assert cfg.guard.read_diff_dedup is False
     assert cfg.guard.allow_commands == ("mytool", "safebin")
     assert cfg.guard.deny_commands == ("dangerbin",)
+    assert cfg.budgets.verdict_coverage_gate is True
     assert cfg.engagement.emission_nudge_tokens == 12345
 
     # And they match what the hot-path parser reads from the same file.
@@ -88,4 +91,5 @@ def test_typed_config_models_every_key_the_hot_path_reads(tmp_path):
     assert list(pol["deny_commands"]) == list(cfg.guard.deny_commands)
     assert pol["max_inline_bytes"] == cfg.budgets.max_inline_bytes
     assert pol["window_pressure_pct"] == cfg.budgets.window_pressure_pct
+    assert pol["verdict_coverage_gate"] == cfg.budgets.verdict_coverage_gate
     assert pol["emission_nudge_tokens"] == cfg.engagement.emission_nudge_tokens

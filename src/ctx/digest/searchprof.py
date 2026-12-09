@@ -100,26 +100,82 @@ class SearchProfile(Profile):
         if len(by_file) > 8:
             body.append(f"  … +{fmt_int(len(by_file) - 8)} more files")
 
-        # Top matches verbatim with coordinates, then a span to the rest.
+        # Lift real confined matches to symbol-anchored call-site cards; fall back
+        # to verbatim top matches when paths are synthetic (not on disk).
+        from ctx.digest.callsite import format_callsite_cards, lift_search_matches
+
+        cards, role_counts = lift_search_matches(ctx, matches, max_cards=24)
         shown = 0
-        body.append("top matches:")
-        for f, line, content, _stdout_line in matches[:8]:
-            body.append(f"  {short_path(f)}:{line}: {clip_redacting(content.strip(), 120)}")
-            shown += 1
-        if len(matches) > 8:
-            # Real stdout coordinates, covering EVERY remaining match. The
-            # old window stopped 200 matches in while the text beside it
-            # claimed all of them -- the count and the address disagreeing
-            # about the same set. A span is a coordinate range, not a
-            # payload: widening it costs nothing to mint, and `ctx get
-            # --span` bounds its own emission.
-            sid = ctx.mint_span(
-                ctx.stdout, "region", a=matches[8][3], b=matches[-1][3]
-            )
-            tag = f" · span {sid}" if sid else ""
+        if cards:
+            ordered_roles = [
+                f"{role}:{role_counts[role]}"
+                for role in ("definition", "call", "reference", "test", "import")
+                if role_counts.get(role, 0) > 0
+            ]
+            if ordered_roles:
+                body.append("  roles (exact): " + " · ".join(ordered_roles))
+            display_cards = cards[:8]
+            if getattr(ctx, "picker", None) is not None and len(cards) > 8:
+                from ctx.digest.picker import UnitCandidate
+
+                cands = [
+                    UnitCandidate(
+                        unit_id=f"{c.rel_path}:{c.line}",
+                        label=f"{c.role} {c.symbol or c.rel_path}",
+                        text="\n".join(
+                            [f"{c.role} {c.rel_path}:{c.line} {c.symbol} {c.signature}"] + list(c.snippet)
+                        ),
+                        heuristic_score=c.score,
+                    )
+                    for c in cards
+                ]
+                picked = ctx.picker.rerank_units(
+                    cands,
+                    top_k=8,
+                    question="Is this code search call site a direct answer to the engineer's task?",
+                )
+                by_id = {f"{c.rel_path}:{c.line}": c for c in cards}
+                reranked_cards = [by_id[u.unit_id] for u in picked if u.unit_id in by_id]
+                if reranked_cards:
+                    display_cards = reranked_cards[:8]
+            shown = len(display_cards)
             body.append(
-                f"  … +{fmt_int(len(matches) - 8)} more matches{tag}"
+                f"call sites (top {fmt_int(shown)} of {fmt_int(len(matches))}):"
             )
+            body.extend(format_callsite_cards(display_cards))
+            if len(matches) > shown:
+                shown_stdout = {c.stdout_line for c in display_cards}
+                rest_lines = [m[3] for m in matches if m[3] not in shown_stdout] or [
+                    matches[min(shown, len(matches) - 1)][3],
+                    matches[-1][3],
+                ]
+                sid = ctx.mint_span(
+                    ctx.stdout, "region", a=min(rest_lines), b=max(rest_lines)
+                )
+                tag = f" · span {sid}" if sid else ""
+                body.append(
+                    f"  … +{fmt_int(len(matches) - shown)} more matches{tag}"
+                )
+        else:
+            # Top matches verbatim with coordinates, then a span to the rest.
+            body.append("top matches:")
+            for f, line, content, _stdout_line in matches[:8]:
+                body.append(f"  {short_path(f)}:{line}: {clip_redacting(content.strip(), 120)}")
+                shown += 1
+            if len(matches) > 8:
+                # Real stdout coordinates, covering EVERY remaining match. The
+                # old window stopped 200 matches in while the text beside it
+                # claimed all of them -- the count and the address disagreeing
+                # about the same set. A span is a coordinate range, not a
+                # payload: widening it costs nothing to mint, and `ctx get
+                # --span` bounds its own emission.
+                sid = ctx.mint_span(
+                    ctx.stdout, "region", a=matches[8][3], b=matches[-1][3]
+                )
+                tag = f" · span {sid}" if sid else ""
+                body.append(
+                    f"  … +{fmt_int(len(matches) - 8)} more matches{tag}"
+                )
 
         rid = "run:PENDING"
         # Suggest narrowing by the most-hit file, or the full slice.

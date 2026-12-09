@@ -38,34 +38,133 @@ KERNEL_FAMILIES = frozenset({"harness"})  # always revealed
 _MAX_BACKEND_RESULT_BYTES = 16384  # cap proxied backend output (input+output containment)
 
 
-def _bound_result(result: dict[str, Any], max_bytes: int = _MAX_BACKEND_RESULT_BYTES) -> dict[str, Any]:
+def _digest_backend_text(
+    text: str,
+    raw_len: int,
+    max_bytes: int,
+    *,
+    ws_root: Path | str,
+    tool_name: str,
+    is_error: bool,
+    gate_decision: Any = None,
+) -> str | None:
+    """Persist ``text`` losslessly and return a bounded digest + gateway note."""
+    from ctx.digest import digest_output
+    from ctx.store import Store
+    from ctx.workspace import resolve_workspace
+
+    ws = resolve_workspace(str(ws_root))
+    store = Store(
+        ws.workspace_id,
+        retention_days=ws.config.store.retention_days,
+        workspace_root=ws.root,
+    )
+    try:
+        digest, short = digest_output(
+            store,
+            ws,
+            tool_name,
+            text,
+            "",
+            is_error=is_error,
+            contained=True,
+            picker=True,
+        )
+    finally:
+        store.close()
+    if not isinstance(digest, str) or not digest.strip():
+        return None
+    try:
+        from ctx.gate_policy import record_gate_event
+
+        record_gate_event(
+            ws.root,
+            tool=tool_name,
+            intent=getattr(gate_decision, "intent", "standard"),
+            raw_bytes=raw_len,
+            threshold_bytes=max_bytes,
+            digest_bytes=len(digest.encode("utf-8")),
+            is_error=is_error,
+            budget_pct=getattr(gate_decision, "budget_pct", None),
+            direction=getattr(gate_decision, "direction", "default"),
+            coverage_complete=None,
+            decision="gateway_digested",
+            ref=f"run:{short}" if short else None,
+        )
+    except (OSError, ValueError, TypeError):
+        pass
+    note = (
+        f"\n[ctx-gateway: backend output bounded ({raw_len:,} B -> "
+        "stored losslessly; retrieve via handle above)]"
+    )
+    combined = digest.rstrip("\n") + note
+    if len(combined.encode("utf-8")) <= max_bytes:
+        return combined
+    footer = f"\nnext: ctx get run:{short}#stdout" + note if short else note
+    budget = max(0, max_bytes - len(footer.encode("utf-8")))
+    body_part = clip_redacting(digest, budget)
+    while body_part and len((body_part + footer).encode("utf-8")) > max_bytes:
+        body_part = clip_redacting(body_part, max(0, len(body_part) - 32))
+    out = (body_part + footer).lstrip("\n")
+    if len(out.encode("utf-8")) <= max_bytes:
+        return out
+    return clip_redacting(footer.lstrip("\n"), max_bytes)
+
+
+def _bound_result(
+    result: dict[str, Any],
+    max_bytes: int = _MAX_BACKEND_RESULT_BYTES,
+    *,
+    ws_root: Path | str | None = None,
+    tool_name: str = "mcp_gateway",
+    gate_decision: Any = None,
+) -> dict[str, Any]:
     """The gateway is the input-side boundary, but a proxied backend can still
-    return a flood — so bound its text content here, composing capability
-    containment with output containment. An oversized text block is truncated
-    with an honest note; structured/binary blocks pass through."""
+    return a flood — so persist oversized text content losslessly and emit a
+    bounded digest with a working ``ctx get`` handle when a workspace store is
+    available. Falls back to bounded head-clipping when store/ws is unavailable."""
     if not isinstance(result, dict) or not isinstance(result.get("content"), list):
         return result
+    is_error = bool(result.get("isError"))
     out_blocks = []
     for block in result["content"]:
         if (isinstance(block, dict) and block.get("type") == "text"
                 and isinstance(block.get("text"), str)):
             raw = block["text"].encode("utf-8")
             if len(raw) > max_bytes:
-                # The note is part of the output, so it comes OUT of the
-                # budget rather than being added on top of it. Appending it
-                # to a slice already at max_bytes made the block that
-                # announces a 16,384-byte cap the thing that exceeded it --
-                # a bound whose own disclosure broke it.
-                note = (
-                    f"\n[ctx-gateway: backend output bounded to {max_bytes:,} of "
-                    f"{len(raw):,} bytes — the gateway caps proxied floods]"
-                )
-                room = max(0, max_bytes - len(note.encode("utf-8")))
-                shown = len(raw[:room].decode("utf-8", "ignore"))
-                head = clip_redacting(raw[: room + 4096].decode("utf-8", "ignore"), shown)
-                block = {**block, "text": head + note}
+                digested = None
+                if ws_root is not None:
+                    try:
+                        digested = _digest_backend_text(
+                            block["text"],
+                            len(raw),
+                            max_bytes,
+                            ws_root=ws_root,
+                            tool_name=tool_name,
+                            is_error=is_error,
+                            gate_decision=gate_decision,
+                        )
+                    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                        digested = None
+                if digested is not None:
+                    block = {**block, "text": digested}
+                else:
+                    # The note is part of the output, so it comes OUT of the
+                    # budget rather than being added on top of it. Appending it
+                    # to a slice already at max_bytes made the block that
+                    # announces a 16,384-byte cap the thing that exceeded it --
+                    # a bound whose own disclosure broke it.
+                    note = (
+                        f"\n[ctx-gateway: backend output bounded to {max_bytes:,} of "
+                        f"{len(raw):,} bytes — the gateway caps proxied floods]"
+                    )
+                    room = max(0, max_bytes - len(note.encode("utf-8")))
+                    shown = len(raw[:room].decode("utf-8", "ignore"))
+                    head = clip_redacting(raw[: room + 4096].decode("utf-8", "ignore"), shown)
+                    block = {**block, "text": head + note}
         out_blocks.append(block)
     return {**result, "content": out_blocks}
+
 
 
 # ------------------------------------------------------------ backend client
@@ -642,7 +741,32 @@ class Gateway:
             if not self._visible(server, tool):
                 return self._text(f"{server} is hidden; surface_reveal "
                                   f"'{self.family_of.get(server)}' first"), False
-            return _bound_result(self._backend(server).call(tool, arguments)), False
+            raw_res = self._backend(server).call(tool, arguments)
+            max_b = _MAX_BACKEND_RESULT_BYTES
+            gate_dec = None
+            try:
+                from ctx.config import load_config
+                from ctx.gate_policy import resolve_gate
+
+                b = load_config(self.ws_root).budgets
+                gate_dec = resolve_gate(
+                    self.ws_root,
+                    base_bytes=int(b.max_tool_output_bytes),
+                    window_pressure_pct=float(b.window_pressure_pct),
+                    tool_name=f"mcp__{server}__{tool}",
+                    is_error=bool(isinstance(raw_res, dict) and raw_res.get("isError")),
+                    default_bytes=_MAX_BACKEND_RESULT_BYTES,
+                )
+                max_b = gate_dec.threshold_bytes
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                max_b = _MAX_BACKEND_RESULT_BYTES
+            return _bound_result(
+                raw_res,
+                max_bytes=max_b,
+                ws_root=self.ws_root,
+                tool_name=f"mcp__{server}__{tool}",
+                gate_decision=gate_dec,
+            ), False
         return self._text(f"unknown tool {name!r}"), False
 
     def _index_result(self) -> dict[str, Any]:

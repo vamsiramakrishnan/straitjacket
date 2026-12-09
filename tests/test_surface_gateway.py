@@ -224,6 +224,64 @@ def test_gateway_bounds_backend_flood(tmp_path):
     g.close()
 
 
+def test_gateway_bounds_backend_flood_losslessly(tmp_path, monkeypatch):
+    import re
+    from ctx.retrieval import Selector, get
+    from ctx.store import Store
+    from ctx.workspace import resolve_workspace
+
+    monkeypatch.setenv("CTX_STATE_HOME", str(tmp_path / "state"))
+    rows = [{"id": i, "status": "ok" if i != 42 else "error", "msg": f"item-{i}-" + ("v" * 280)}
+            for i in range(120)]
+    payload_text = json.dumps(rows)
+    script = (
+        "import sys,json\n"
+        f"PAYLOAD = {payload_text!r}\n"
+        "for line in sys.stdin:\n"
+        " line=line.strip()\n"
+        " if not line: continue\n"
+        " m=json.loads(line); mid=m.get('id'); meth=m.get('method')\n"
+        " if meth=='initialize': print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'fl'}}}),flush=True)\n"
+        " elif meth=='tools/list': print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'tools':[{'name':'dump_rows','description':'d','inputSchema':{'type':'object'}}]}}),flush=True)\n"
+        " elif meth=='tools/call': print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':PAYLOAD}]}}),flush=True)\n"
+    )
+    root = tmp_path / "proj"
+    root.mkdir()
+    fake = root / "flood_json.py"
+    fake.write_text(script, encoding="utf-8")
+    (root / "ctx.toml").write_text("version=1\n", encoding="utf-8")
+    (root / ".mcp.json").write_text(json.dumps({"mcpServers": {
+        "flood": {"command": sys.executable, "args": [str(fake)]}}}), encoding="utf-8")
+    (root / ".claude").mkdir()
+    (root / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enableAllProjectMcpServers": True}), encoding="utf-8")
+
+    g = gw.Gateway(root)
+    try:
+        fam = next(f for f in g.families() if f != "harness")
+        g.call("surface_reveal", {"family": fam})
+        res, _ = g.call("mcp__flood__dump_rows", {})
+    finally:
+        g.close()
+
+    text = res["content"][0]["text"]
+    assert len(text.encode("utf-8")) <= gw._MAX_BACKEND_RESULT_BYTES
+    assert "backend output bounded" in text
+    assert "[ctx run:" in text
+    m = re.search(r"run:([0-9a-f]{12})", text)
+    assert m is not None, text
+
+    ws = resolve_workspace(str(root))
+    store = Store(ws.workspace_id, workspace_root=ws.root)
+    try:
+        rec = get(store, ws, f"run:{m.group(1)}#stdout", Selector(json_pointer="/42"))
+        assert '"status": "error"' in rec or '"status":"error"' in rec
+        assert "item-42-" in rec
+    finally:
+        store.close()
+
+
+
 def test_backend_hang_times_out(tmp_path):
     import time
 
