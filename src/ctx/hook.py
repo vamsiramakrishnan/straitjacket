@@ -6913,6 +6913,31 @@ def _try_read_delta(
     try:
         if target.stat().st_size > MAX_SNAPSHOT_BYTES:
             return None, False
+    except OSError:
+        return None, False
+
+    session_id = _hook_session_id(payload)
+    ledger = SessionReadLedger(ws.root, session_id=session_id, ws=ws)
+    if over_budget:
+        entry = ledger.get_entry(rel)
+        if entry is None:
+            return None, False
+        if int(entry.get("editCountSinceRead", 0)) <= 0:
+            ranges = entry.get("ranges") or []
+            if end_line is not None:
+                covered = any(
+                    isinstance(r, (list, tuple))
+                    and len(r) == 2
+                    and int(r[0]) <= start_line
+                    and int(r[1]) >= end_line
+                    for r in ranges
+                )
+                if not covered:
+                    return None, False
+            elif not ranges:
+                return None, False
+
+    try:
         raw_bytes = target.read_bytes()
     except OSError:
         return None, False
@@ -6930,8 +6955,6 @@ def _try_read_delta(
     if seen_text.splitlines() != disk_lines[start_line - 1 : eff_end]:
         return None, False
 
-    session_id = _hook_session_id(payload)
-    ledger = SessionReadLedger(ws.root, session_id=session_id, ws=ws)
     if over_budget:
         entry = ledger.get_entry(rel)
         if entry is None:
@@ -6946,8 +6969,6 @@ def _try_read_delta(
         )
         if not covered and int(entry.get("editCountSinceRead", 0)) <= 0:
             return None, False
-
-    import hashlib
 
     store = Store(
         ws.workspace_id,

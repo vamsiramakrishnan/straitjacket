@@ -36,7 +36,6 @@ def _caller_cwd(ws, ns) -> str | None:
 
 
 def cmd_run(ws, ns) -> int:
-    from ctx.digest import render_run_digest
     from ctx.execution import ExecutionError, run_capture
     from ctx.store import Store
     from ctx.textutil import short_id
@@ -113,58 +112,65 @@ def cmd_run(ws, ns) -> int:
         # a plain digest, never a failed run.
         sig = None
         dense = False
-        try:
-            import shlex
+        import shlex
 
+        cmd_for_gate = command[0] if ns.shell else shlex.join(command)
+        try:
             from ctx import reflex
 
-            cmd_str = command[0] if ns.shell else shlex.join(command)
-            sig = reflex.command_signature(cmd_str)
+            sig = reflex.command_signature(cmd_for_gate)
             if sig:
-                dense = reflex.check_command(ws.root, cmd_str) == "densify" or (
+                dense = reflex.check_command(ws.root, cmd_for_gate) == "densify" or (
                     reflex.densify_latched(ws.root, sig)
                 )
         except Exception:
             sig, dense = None, False
 
-        # EDC phase 4: resolve the delivery plan and hand it to the renderer
-        # when the digest layer accepts it (duck-typed `plan=` kwarg; absent →
-        # legacy rendering, byte-identical by construction). The render-time
-        # plan uses the digest base budget; the emission backstop re-resolves
-        # with the actual zero-hop marker in `_emit_run_digest`.
-        render_kwargs = {}
-        try:
-            import inspect
-
-            if "plan" in inspect.signature(render_run_digest).parameters:
-                outcome = (
-                    "success" if capture.manifest["result"]["exitCode"] == 0 else "failure"
-                )
-                render_kwargs["plan"] = _delivery_plan(
-                    ws,
-                    outcome=outcome,
-                    family="run",
-                    base_tokens=ws.config.budgets.digest_tokens,
-                    signature=sig,
-                )
-        except Exception:
-            render_kwargs = {}
-
         # `--passthrough` (the hook rewrite's mode): output that is complete and
-        # fits the inline budget reaches the transcript verbatim, so the digest
-        # is stored and addressable but never emitted — record it as raw->raw
-        # rather than booking a saving the model never received.
-        import shlex as _shlex
-
+        # fits the inline budget reaches the transcript verbatim, so finalize
+        # the manifest and emit directly without rendering or importing digest
+        # profiles unless `--focus` is requested.
         passthrough = bool(getattr(ns, "passthrough", False))
-        cmd_for_gate = command[0] if ns.shell else _shlex.join(command)
         verbatim = passthrough and _passthrough_fits(
             ws, capture.manifest, cmd_str=cmd_for_gate, dense=dense
+        )
+        note = None
+        if ns.shell:
+            from ctx._proc import capture_shell_choice
+
+            note = capture_shell_choice()[1]
+        if verbatim and not ns.focus:
+            import hashlib
+            from ctx import POLICY_VERSION
+            from ctx.execution import focus_hash, update_manifest_digest
+
+            streams = capture.manifest["streams"]
+            raw_sig = f"{streams['stdout']['blob']}:{streams['stderr']['blob']}".encode("utf-8")
+            digest_meta = {
+                "profile": "passthrough/v1",
+                "policy": POLICY_VERSION,
+                "focusHash": focus_hash(None),
+                "bytesHash": "sha256:" + hashlib.sha256(raw_sig).hexdigest(),
+            }
+            _, manifest = update_manifest_digest(store, capture.manifest, digest_meta)
+            return _emit_passthrough(ws, store, manifest, note=note)
+
+        from ctx.digest import render_run_digest
+
+        outcome = (
+            "success" if capture.manifest["result"]["exitCode"] == 0 else "failure"
+        )
+        plan = _delivery_plan(
+            ws,
+            outcome=outcome,
+            family="run",
+            base_tokens=ws.config.budgets.digest_tokens,
+            signature=sig,
         )
         digest, manifest = render_run_digest(
             store, ws, capture.manifest, focus=ns.focus, dense=dense,
             contained=not verbatim, record_delivery=not verbatim, picker=not verbatim,
-            **render_kwargs
+            plan=plan,
         )
         # A digest that omitted content is an intervention (hypothesis: the model
         # uses the digest, not a re-run). Record it so the reflex arc can score
@@ -186,11 +192,6 @@ def cmd_run(ws, ns) -> int:
             from ctx.reflex import DENSIFY_HEADER
 
             digest = DENSIFY_HEADER + "\n" + digest
-        note = None
-        if ns.shell:
-            from ctx._proc import capture_shell_choice
-
-            note = capture_shell_choice()[1]
         if verbatim:
             return _emit_passthrough(ws, store, manifest, note=note)
         if note:

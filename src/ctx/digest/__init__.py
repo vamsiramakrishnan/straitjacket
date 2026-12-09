@@ -12,35 +12,10 @@ import functools
 import hashlib
 from typing import Any
 
+from importlib import import_module
+
 from ctx import POLICY_VERSION
 from ctx.digest.base import DigestContext, Profile, from_intake, result_status
-from ctx.digest.binprof import BinaryProfile
-from ctx.digest.capped import CappedProfile
-from ctx.digest.cfgprof import ConfigProfile
-from ctx.digest.commprof import CommProfile
-from ctx.digest.containerprof import ArchiveProfile, OoxmlProfile, SqliteProfile
-from ctx.digest.delimprof import DelimitedDataProfile
-from ctx.digest.intakeprof import ChunkMapProfile
-from ctx.digest.jsonprof import JsonLinesProfile, JsonProfile
-from ctx.digest.lintprof import LintProfile
-from ctx.digest.markupprof import MarkupProfile
-from ctx.digest.mdprof import MarkdownProfile
-from ctx.digest.nbprof import NotebookProfile
-from ctx.digest.searchprof import SearchProfile
-from ctx.digest.logprof import LogTemplateProfile
-from ctx.digest.moreprofs import (
-    BuildProfile,
-    CargoTestProfile,
-    GitDiffProfile,
-    GoTestProfile,
-    JestProfile,
-    UnittestProfile,
-)
-from ctx.digest.pytestprof import PytestProfile
-from ctx.digest.tableprof import TableProfile
-from ctx.digest.traceprof import StackTraceProfile
-from ctx.digest.udiffprof import UnifiedDiffProfile
-from ctx.digest.text import TextProfile
 from ctx.execution import focus_hash, update_manifest_digest
 from ctx.store import Store
 from ctx.textutil import (
@@ -52,66 +27,88 @@ from ctx.textutil import (
 )
 from ctx.workspace import Workspace
 
-# Fixed probe order — first match wins; text/v1 always matches last.
-_PROFILES: tuple[Profile, ...] = (
-    BinaryProfile(),  # magic-byte binary (image/pdf/…) before any text profile;
-    #                   declines valid inspectable containers to the 3 profiles below
-    OoxmlProfile(),  # .docx / .xlsx / .xlsm / .pptx / .odt / .ods / .odp / .epub
-    SqliteProfile(),  # .sqlite / .db read-only schema + row counts
-    ArchiveProfile(),  # .zip / .whl / .jar / .tar / .tar.gz / .gz safe VFS tree
-    PytestProfile(),
-    GoTestProfile(),
-    CargoTestProfile(),  # shape-anchored on 'test result:' — compile-error
-    #                      runs decline here and fall to Lint/Build below
-    UnittestProfile(),  # 'Ran N tests' + OK/FAILED — vanilla unittest and
-    #                     Django runtests.py (SWE-bench mine, 2026-07-19)
-    JestProfile(),
-    GitDiffProfile(),
-    UnifiedDiffProfile(),  # intake-only (from_intake): a plain ---/+++/@@ diff.
-    #                        After the anchored runners and gitdiff/v1, before the
-    #                        loose file:line shapes (lint/search/build)
-    StackTraceProfile(),  # intake-only: a paste dominated by trace structure.
-    #                       Same slot for the same reason: frames carry file:line
-    #                       and severity words the lint/search profiles would claim
-    LintProfile(),  # before Build/LogTemplate: both would misclaim lint shapes
-    SearchProfile(),  # grep/rg file:line:content — AFTER Lint: diagnostics
-    #                   (which share the shape but carry severity tokens) win first
-    BuildProfile(),
-    JsonLinesProfile(),
-    NotebookProfile(),  # Jupyter .ipynb notebooks — BEFORE JsonProfile (valid JSON)
-    JsonProfile(),
-    MarkupProfile(),  # HTML, SVG, RSS/Atom, and XML — BEFORE Delimited (inline JS/CSS `;` looks delimited)
-    DelimitedDataProfile(),  # CSV/TSV/;/| found from field-count structure
-    #                          (tool results, command output, and intake). After
-    #                          JSON/JSON-lines (a JSONL payload has a consistent
-    #                          comma count too), before table and log profiles,
-    #                          which would claim numeric/level-word CSVs
-    TableProfile(),  # caps-header aligned tables (docker/kubectl family);
-    #                  strict header rule keeps logs and prose out
-    CommProfile(),  # EML, MBOX, ICS, VCF, SRT/VTT (before logs so VTT timestamps aren't templated)
-    LogTemplateProfile(),
-    MarkdownProfile(),  # structured Markdown documents (ATX headings / YAML
-    #                     frontmatter) across tool output, commands, and intake;
-    #                     strictly declines source files with `#` comments
-    ConfigProfile(),  # YAML, TOML, INI, HCL/Terraform, SQL, Protobuf, GraphQL
-    ChunkMapProfile(),  # intake-only (from_intake): large pasted/attached
-    #                     text that text/v1 cannot inline gets a chunk table;
-    #                     never matches command output
-    TextProfile(),
+# Fixed probe order — (module, class_name, version, has_extract).
+# First match wins; text/v1 always matches last.
+_PROFILE_SPECS: tuple[tuple[str, str, str, bool], ...] = (
+    ("ctx.digest.binprof", "BinaryProfile", "binary/v1", False),  # magic-byte binary before any text profile
+    ("ctx.digest.containerprof", "OoxmlProfile", "ooxml/v1", False),  # .docx / .xlsx / .xlsm / .pptx / .odt / .ods / .odp / .epub
+    ("ctx.digest.containerprof", "SqliteProfile", "sqlite/v1", False),  # .sqlite / .db read-only schema + row counts
+    ("ctx.digest.containerprof", "ArchiveProfile", "archive/v1", False),  # .zip / .whl / .jar / .tar / .tar.gz / .gz safe VFS tree
+    ("ctx.digest.pytestprof", "PytestProfile", "pytest/v1", True),
+    ("ctx.digest.moreprofs", "GoTestProfile", "gotest/v2", True),
+    ("ctx.digest.moreprofs", "CargoTestProfile", "cargotest/v1", True),  # shape-anchored on 'test result:'
+    ("ctx.digest.moreprofs", "UnittestProfile", "unittest/v1", True),  # 'Ran N tests' + OK/FAILED
+    ("ctx.digest.moreprofs", "JestProfile", "jest/v1", True),
+    ("ctx.digest.moreprofs", "GitDiffProfile", "gitdiff/v1", False),
+    ("ctx.digest.udiffprof", "UnifiedDiffProfile", "udiff/v1", False),  # intake-only: plain ---/+++/@@ diff
+    ("ctx.digest.traceprof", "StackTraceProfile", "trace/v1", False),  # intake-only: trace structure
+    ("ctx.digest.lintprof", "LintProfile", "lint/v1", False),  # before Build/LogTemplate
+    ("ctx.digest.searchprof", "SearchProfile", "search/v1", False),  # grep/rg file:line:content
+    ("ctx.digest.moreprofs", "BuildProfile", "build/v1", False),
+    ("ctx.digest.jsonprof", "JsonLinesProfile", "jsonl/v1", False),
+    ("ctx.digest.nbprof", "NotebookProfile", "notebook/v1", False),  # BEFORE JsonProfile
+    ("ctx.digest.jsonprof", "JsonProfile", "json/v1", False),
+    ("ctx.digest.markupprof", "MarkupProfile", "markup/v1", False),  # HTML, SVG, RSS/Atom, XML
+    ("ctx.digest.delimprof", "DelimitedDataProfile", "delimited/v1", False),  # CSV/TSV/;/|
+    ("ctx.digest.tableprof", "TableProfile", "table/v1", False),  # docker/kubectl aligned tables
+    ("ctx.digest.commprof", "CommProfile", "comm/v1", False),  # EML, MBOX, ICS, VCF, SRT/VTT
+    ("ctx.digest.logprof", "LogTemplateProfile", "logtemplate/v1", False),
+    ("ctx.digest.mdprof", "MarkdownProfile", "markdown/v1", False),
+    ("ctx.digest.cfgprof", "ConfigProfile", "config/v1", False),
+    ("ctx.digest.intakeprof", "ChunkMapProfile", "chunkmap/v1", False),  # intake-only
+    ("ctx.digest.text", "TextProfile", "text/v1", False),
 )
 
 
-#: A capture that passed the cap is described by capped/v1 alone (its
-#: structured profile would number lines by position in the stored part).
-#: Kept out of _PROFILES so the extractor epoch of every other capture is
-#: unchanged.
-_CAPPED = CappedProfile()
+class _LazyProfiles:
+    """Lazy sequence instantiating each digest profile module only when probed."""
+
+    def __init__(self, specs: tuple[tuple[str, str, str, bool], ...]) -> None:
+        self._specs = specs
+        self._instances: list[Profile | None] = [None] * len(specs)
+
+    def __len__(self) -> int:
+        return len(self._specs)
+
+    def __getitem__(self, index: int) -> Profile:
+        n = len(self._specs)
+        if index < 0:
+            index += n
+        if not 0 <= index < n:
+            raise IndexError(index)
+        inst = self._instances[index]
+        if inst is None:
+            mod_name, cls_name, _ver, _ext = self._specs[index]
+            cls = getattr(import_module(mod_name), cls_name)
+            inst = cls()
+            self._instances[index] = inst
+        return inst
+
+    def __iter__(self):
+        for i in range(len(self._specs)):
+            yield self[i]
+
+
+_PROFILES = _LazyProfiles(_PROFILE_SPECS)
+
+_CAPPED_INSTANCE: Profile | None = None
+
+
+def _capped_profile() -> Profile:
+    """Lazy loader for CappedProfile (kept out of _PROFILES for extractor_epoch)."""
+    global _CAPPED_INSTANCE
+    if _CAPPED_INSTANCE is None:
+        from ctx.digest.capped import CappedProfile
+
+        _CAPPED_INSTANCE = CappedProfile()
+    return _CAPPED_INSTANCE
 
 
 def detect_profile(ctx: DigestContext) -> tuple[Profile, str]:
-    reason = _CAPPED.detect(ctx)
+    capped = _capped_profile()
+    reason = capped.detect(ctx)
     if reason:
-        return _CAPPED, reason
+        return capped, reason
     for profile in _PROFILES:
         reason = profile.detect(ctx)
         if reason:
@@ -211,8 +208,8 @@ def extractor_epoch() -> str:
     every day after. Deriving it means the invalidation cannot be forgotten.
     """
     parts = sorted(
-        f"{p.version}:{int(type(p).extract is not Profile.extract)}"
-        for p in _PROFILES
+        f"{version}:{int(has_extract)}"
+        for _mod, _cls, version, has_extract in _PROFILE_SPECS
     )
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:12]
 
