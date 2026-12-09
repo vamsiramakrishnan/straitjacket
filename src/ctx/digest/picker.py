@@ -34,9 +34,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 LEDGER = "picker.jsonl"
 SCHEMA = "ctx.picker/v1"
@@ -47,6 +48,61 @@ QUESTION = (
     "Is this excerpt the root cause that answers the engineer's question "
     "(not a warning, a retry that recovered, or an unrelated error)?\n"
 )
+_MAX_CONCURRENT_SHADOW = 8
+_SHADOW_LOCK = threading.Lock()
+_SHADOW_THREADS: list[threading.Thread] = []
+
+
+def flush_shadow_tasks(timeout: float = 5.0) -> None:
+    """Wait for background shadow picker evaluations up to ``timeout`` seconds."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        with _SHADOW_LOCK:
+            pending = [t for t in _SHADOW_THREADS if t.is_alive()]
+        if not pending:
+            return
+        for t in pending:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return
+            t.join(timeout=rem)
+
+
+def _spawn_shadow_task(fn: Callable[[], None]) -> bool:
+    """Launch ``fn`` in a daemon thread when active shadow tasks < ``_MAX_CONCURRENT_SHADOW``."""
+    with _SHADOW_LOCK:
+        _SHADOW_THREADS[:] = [t for t in _SHADOW_THREADS if t.is_alive()]
+        if len(_SHADOW_THREADS) >= _MAX_CONCURRENT_SHADOW:
+            return False
+
+        def _runner() -> None:
+            try:
+                fn()
+            finally:
+                cur = threading.current_thread()
+                with _SHADOW_LOCK:
+                    _SHADOW_THREADS[:] = [
+                        t for t in _SHADOW_THREADS if t is not cur and t.is_alive()
+                    ]
+
+        t = threading.Thread(target=_runner, name="ctx-picker-shadow", daemon=True)
+        _SHADOW_THREADS.append(t)
+        t.start()
+        return True
+
+
+def _write_ledger_record(ws_root: Any, record: dict[str, Any]) -> None:
+    try:
+        from ctx.sessiondir import session_reads_dir
+
+        d = session_reads_dir(ws_root)
+        os.makedirs(d, exist_ok=True)
+        line = json.dumps(record, sort_keys=True) + "\n"
+        with _SHADOW_LOCK:
+            with open(os.path.join(d, LEDGER), "a", encoding="utf-8") as fh:
+                fh.write(line)
+    except Exception:
+        pass
 
 
 class Scorer(Protocol):
@@ -123,6 +179,7 @@ class PickerRun:
         self.record: dict[str, Any] | None = None
         self.model_used = False
         self.scores_hash: str | None = None
+        self._shadow_job: Callable[[str], None] | None = None
 
     # -- the decision -----------------------------------------------------
     def candidates(self, emap: Any) -> tuple[list[int], list[str]]:
@@ -151,6 +208,7 @@ class PickerRun:
 
     def choose(self, emap: Any, k: int) -> tuple[list[int] | None, dict[int, str] | None]:
         """(expansion order, labels) for the render; (None, None) = local."""
+        self._shadow_job = None
         mode = self.policy.mode
         local_pick = list(range(min(k, len(emap.messages))))
         if mode not in ("shadow", "model"):
@@ -168,58 +226,84 @@ class PickerRun:
             }
             return None, None
         idx, texts = self.candidates(emap)
+        cand_refs = [_ref(emap.messages[i]) for i in idx]
+        all_refs = [_ref(m) for m in emap.messages]
         rec: dict[str, Any] = {
             "schema": SCHEMA, "ts": round(time.time(), 3), "mode": mode, "handle": None,
             "candidates": len(idx), "messages": len(emap.messages),
-            "local_order": [_ref(emap.messages[i]) for i in idx],
+            "local_order": cand_refs,
             "scores": None, "model_order": None,
             "local_expanded": [_ref(emap.messages[i]) for i in local_pick],
             "expanded": None, "latency_ms": None, "tokens": None, "error": None,
             "model": str(self.policy.model),
         }
         self.record = rec
-        t0 = time.perf_counter()
-        scores: list[float] | None = None
-        try:
-            if not idx:
-                raise PickerError("no candidates")
-            scorer = self.scorer
-            if scorer is None:
-                from ctx.digest.decision_client import DecisionClient
+        threshold = float(self.policy.threshold)
+        policy = self.policy
+        ws_root = self.ws_root
+        scorer_arg = self.scorer
+        command = _redacted(self.command, INTENT_CHARS)
+        intent = intent_line(self.command, self.focus)
 
-                scorer = DecisionClient(self.policy)
-            command = _redacted(self.command, INTENT_CHARS)
-            got, tokens = scorer.score(intent_line(self.command, self.focus), command, texts)
-            if (not isinstance(got, list) or len(got) != len(idx)
-                    or not all(isinstance(s, (int, float)) and not isinstance(s, bool)
-                               and 0.0 <= float(s) <= 1.0 for s in got)):
-                raise PickerError("malformed answer")
-            scores = [float(s) for s in got]
-            rec["tokens"] = tokens if isinstance(tokens, int) else None
-        except Exception as exc:  # noqa: BLE001 -- fail open, by contract
-            rec["error"] = _category(exc)
-            _note_failure(self.ws_root, rec["error"])
-        rec["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
-        if scores is None:
+        def _evaluate(target_rec: dict[str, Any]) -> tuple[list[int] | None, dict[int, str] | None]:
+            t0 = time.perf_counter()
+            scores: list[float] | None = None
+            try:
+                if not idx:
+                    raise PickerError("no candidates")
+                scorer = scorer_arg
+                if scorer is None:
+                    from ctx.digest.decision_client import DecisionClient
+
+                    scorer = DecisionClient(policy)
+                got, tokens = scorer.score(intent, command, texts)
+                if (not isinstance(got, list) or len(got) != len(idx)
+                        or not all(isinstance(s, (int, float)) and not isinstance(s, bool)
+                                   and 0.0 <= float(s) <= 1.0 for s in got)):
+                    raise PickerError("malformed answer")
+                scores = [float(s) for s in got]
+                target_rec["tokens"] = tokens if isinstance(tokens, int) else None
+            except Exception as exc:  # noqa: BLE001 -- fail open, by contract
+                target_rec["error"] = _category(exc)
+                _note_failure(ws_root, target_rec["error"])
+            target_rec["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+            if scores is None:
+                target_rec["expanded"] = target_rec["local_expanded"]
+                return None, None
+            target_rec["scores"] = [round(s, 4) for s in scores]
+            ranked = sorted(range(len(idx)), key=lambda j: (-scores[j], j))
+            model_pick = [idx[j] for j in ranked if scores[j] >= threshold][:k]
+            target_rec["model_order"] = [cand_refs[j] for j in ranked]
+            labels: dict[int, str] = {}
+            order = list(model_pick)
+            for i in model_pick:
+                labels[i] = f"the question (p={scores[idx.index(i)]:.2f})"
+            for i in range(len(all_refs)):
+                if len(order) >= k:
+                    break
+                if i not in order:
+                    order.append(i)
+                    labels[i] = "the local rule"
+            target_rec["model_expanded"] = [all_refs[i] for i in order]
+            if mode != "model":
+                target_rec["expanded"] = target_rec["local_expanded"]
+                return None, None
+            return order, labels
+
+        if mode == "shadow" and ws_root is not None:
             rec["expanded"] = rec["local_expanded"]
+
+            def _deferred(handle: str) -> None:
+                target_rec = dict(rec)
+                target_rec["handle"] = handle
+                _evaluate(target_rec)
+                _write_ledger_record(ws_root, target_rec)
+
+            self._shadow_job = _deferred
             return None, None
-        rec["scores"] = [round(s, 4) for s in scores]
-        ranked = sorted(range(len(idx)), key=lambda j: (-scores[j], j))
-        model_pick = [idx[j] for j in ranked if scores[j] >= float(self.policy.threshold)][:k]
-        rec["model_order"] = [_ref(emap.messages[idx[j]]) for j in ranked]
-        labels: dict[int, str] = {}
-        order = list(model_pick)
-        for i in model_pick:
-            labels[i] = f"the question (p={scores[idx.index(i)]:.2f})"
-        for i in range(len(emap.messages)):
-            if len(order) >= k:
-                break
-            if i not in order:
-                order.append(i)
-                labels[i] = "the local rule"
-        rec["model_expanded"] = [_ref(emap.messages[i]) for i in order]
-        if mode != "model":
-            rec["expanded"] = rec["local_expanded"]
+
+        order, labels = _evaluate(rec)
+        if order is None:
             return None, None
         self.model_used = True
         self.scores_hash = hashlib.sha256(
@@ -235,6 +319,7 @@ class PickerRun:
         question: str | None = None,
     ) -> list[UnitCandidate]:
         """Rerank normalized structural candidates only when heuristic ordering is ambiguous."""
+        self._shadow_job = None
         mode = getattr(self.policy, "mode", "local")
         local_slice = list(candidates[:top_k])
         local_refs = [c.unit_id for c in candidates[:24]]
@@ -279,6 +364,7 @@ class PickerRun:
             pool.append(cand)
             texts.append(snippet)
 
+        pool_ids = [c.unit_id for c in pool]
         rec: dict[str, Any] = {
             "schema": SCHEMA,
             "ts": round(time.time(), 3),
@@ -286,7 +372,7 @@ class PickerRun:
             "handle": None,
             "candidates": len(pool),
             "messages": len(candidates),
-            "local_order": [c.unit_id for c in pool],
+            "local_order": pool_ids,
             "scores": None,
             "model_order": None,
             "local_expanded": local_exp,
@@ -297,86 +383,109 @@ class PickerRun:
             "model": str(getattr(self.policy, "model", "")),
         }
         self.record = rec
-        t0 = time.perf_counter()
-        scores: list[float] | None = None
-        try:
-            if not pool:
-                raise PickerError("no candidates")
-            scorer = self.scorer
-            if scorer is None:
-                from ctx.digest.decision_client import DecisionClient
+        policy = self.policy
+        ws_root = self.ws_root
+        scorer_arg = self.scorer
+        command = _redacted(self.command, INTENT_CHARS)
+        intent = intent_line(self.command, self.focus)
 
-                scorer = DecisionClient(self.policy)
-            command = _redacted(self.command, INTENT_CHARS)
-            intent = intent_line(self.command, self.focus)
-            accepts_question = False
-            if question is not None:
-                try:
-                    import inspect
+        def _evaluate(target_rec: dict[str, Any]) -> list[int] | None:
+            t0 = time.perf_counter()
+            scores: list[float] | None = None
+            try:
+                if not pool_ids:
+                    raise PickerError("no candidates")
+                scorer = scorer_arg
+                if scorer is None:
+                    from ctx.digest.decision_client import DecisionClient
 
-                    sig = inspect.signature(scorer.score)
-                    accepts_question = (
-                        "question" in sig.parameters
-                        or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD
-                            for p in sig.parameters.values()
+                    scorer = DecisionClient(policy)
+                accepts_question = False
+                if question is not None:
+                    try:
+                        import inspect
+
+                        sig = inspect.signature(scorer.score)
+                        accepts_question = (
+                            "question" in sig.parameters
+                            or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in sig.parameters.values()
+                            )
                         )
+                    except (TypeError, ValueError, AttributeError):
+                        accepts_question = False
+                if accepts_question and question is not None:
+                    got, tokens = scorer.score(intent, command, texts, question=question)  # type: ignore[call-arg]
+                else:
+                    got, tokens = scorer.score(intent, command, texts)
+                if (
+                    not isinstance(got, list)
+                    or len(got) != len(pool_ids)
+                    or not all(
+                        isinstance(s, (int, float))
+                        and not isinstance(s, bool)
+                        and 0.0 <= float(s) <= 1.0
+                        for s in got
                     )
-                except (TypeError, ValueError, AttributeError):
-                    accepts_question = False
-            if accepts_question and question is not None:
-                got, tokens = scorer.score(intent, command, texts, question=question)  # type: ignore[call-arg]
-            else:
-                got, tokens = scorer.score(intent, command, texts)
-            if (
-                not isinstance(got, list)
-                or len(got) != len(pool)
-                or not all(
-                    isinstance(s, (int, float))
-                    and not isinstance(s, bool)
-                    and 0.0 <= float(s) <= 1.0
-                    for s in got
-                )
-            ):
-                raise PickerError("malformed answer")
-            scores = [float(s) for s in got]
-            rec["tokens"] = tokens if isinstance(tokens, int) else None
-        except (PickerError, OSError, ValueError, TypeError, KeyError, LookupError, AttributeError, RuntimeError) as exc:  # noqa: BLE001 -- fail open, by contract
-            rec["error"] = _category(exc)
-            _note_failure(self.ws_root, rec["error"])
-        rec["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
-        if scores is None:
+                ):
+                    raise PickerError("malformed answer")
+                scores = [float(s) for s in got]
+                target_rec["tokens"] = tokens if isinstance(tokens, int) else None
+            except (PickerError, OSError, ValueError, TypeError, KeyError, LookupError, AttributeError, RuntimeError) as exc:  # noqa: BLE001 -- fail open, by contract
+                target_rec["error"] = _category(exc)
+                _note_failure(ws_root, target_rec["error"])
+            target_rec["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+            if scores is None:
+                target_rec["expanded"] = local_exp
+                return None
+            target_rec["scores"] = [round(s, 4) for s in scores]
+            ranked_idx = sorted(range(len(pool_ids)), key=lambda j: (-scores[j], j))
+            picked_idx = ranked_idx[:top_k]
+            target_rec["model_order"] = [pool_ids[j] for j in ranked_idx]
+            target_rec["model_expanded"] = [pool_ids[j] for j in picked_idx]
+            if mode != "model":
+                target_rec["expanded"] = local_exp
+                return None
+            return picked_idx
+
+        if mode == "shadow" and ws_root is not None:
             rec["expanded"] = local_exp
+
+            def _deferred_rerank(handle: str) -> None:
+                target_rec = dict(rec)
+                target_rec["handle"] = handle
+                _evaluate(target_rec)
+                _write_ledger_record(ws_root, target_rec)
+
+            self._shadow_job = _deferred_rerank
             return local_slice
-        rec["scores"] = [round(s, 4) for s in scores]
-        ranked_idx = sorted(range(len(pool)), key=lambda j: (-scores[j], j))
-        reranked = [pool[j] for j in ranked_idx][:top_k]
-        rec["model_order"] = [pool[j].unit_id for j in ranked_idx]
-        rec["model_expanded"] = [c.unit_id for c in reranked]
-        if mode != "model":
-            rec["expanded"] = local_exp
+
+        picked_idx = _evaluate(rec)
+        if picked_idx is None:
             return local_slice
         self.model_used = True
         self.scores_hash = hashlib.sha256(
             json.dumps([rec["local_order"], rec["scores"]]).encode("utf-8")
         ).hexdigest()[:12]
         rec["expanded"] = rec["model_expanded"]
-        return reranked
+        return [pool[j] for j in picked_idx]
 
     def finish(self, handle: str) -> None:
         """Write the ledger record once the digest's handle is known."""
         if self.record is None or not self.ws_root:
             return
         self.record["handle"] = handle
-        try:
-            from ctx.sessiondir import session_reads_dir
-
-            d = session_reads_dir(self.ws_root)
-            os.makedirs(d, exist_ok=True)
-            with open(os.path.join(d, LEDGER), "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(self.record, sort_keys=True) + "\n")
-        except Exception:
-            pass
+        job = self._shadow_job
+        self._shadow_job = None
+        if job is not None:
+            ws_root = self.ws_root
+            fallback = dict(self.record)
+            if not _spawn_shadow_task(lambda: job(handle)):
+                fallback["error"] = "shadow_busy"
+                _write_ledger_record(ws_root, fallback)
+            return
+        _write_ledger_record(self.ws_root, self.record)
 
 
 def _category(exc: BaseException) -> str:
@@ -407,6 +516,7 @@ def _note_failure(ws_root: Any, category: str) -> None:
 
 
 def read_ledger(ws_root: Any) -> list[dict[str, Any]]:
+    flush_shadow_tasks()
     from ctx.sessiondir import session_reads_dir
 
     rows: list[dict[str, Any]] = []

@@ -6672,6 +6672,8 @@ def _capture_pre_edit_baselines(
     paths = _edit_target_paths(payload)
     if not paths:
         return
+    import time
+
     from ctx.edit_delta import capture_pre_edit
     from ctx.store import Store
     from ctx.workspace import resolve_workspace
@@ -6697,15 +6699,17 @@ def _capture_pre_edit_baselines(
         retention_days=ws.config.store.retention_days,
         workspace_root=ws.root,
     )
+    deadline = time.monotonic() + 0.6
     try:
         for p in paths:
+            rem = deadline - time.monotonic()
             capture_pre_edit(
                 ws.root,
                 p,
                 session_id=session_id,
                 store=store,
                 ws=ws,
-                lsp_timeout=0.25 if diag_on else 0.0,
+                lsp_timeout=min(0.25, rem) if (diag_on and rem > 0.05) else 0.0,
                 old_text=old_hint,
                 new_text=new_hint,
             )
@@ -6766,39 +6770,46 @@ def _post_edit_delta_context(payload: dict[str, Any], flavor: str) -> str | None
         retention_days=ws.config.store.retention_days,
         workspace_root=ws.root,
     )
+    def _record_ledger_only(target_rels: list[str]) -> None:
+        ledger = SessionReadLedger(ws.root, session_id=session_id, ws=ws)
+        for rel in target_rels:
+            target = ws.root / rel
+            if not target.is_file():
+                continue
+            try:
+                if target.stat().st_size > MAX_SNAPSHOT_BYTES:
+                    continue
+                after_bytes = target.read_bytes()
+            except OSError:
+                continue
+            after_sha = hashlib.sha256(after_bytes).hexdigest()
+            after_blob_ref = "blob:" + store.put_blob(after_bytes)
+            total_lines = (
+                len(after_bytes.decode("utf-8", "replace").splitlines())
+                if b"\x00" not in after_bytes[:8192]
+                else 0
+            )
+            ledger.note_edit(
+                rel,
+                after_sha256=after_sha,
+                after_blob_ref=after_blob_ref,
+                total_lines=total_lines,
+                ws=ws,
+            )
+
     notes: list[str] = []
     try:
         if not diag_on:
-            ledger = SessionReadLedger(ws.root, session_id=session_id, ws=ws)
-            for rel in rels:
-                target = ws.root / rel
-                if not target.is_file():
-                    continue
-                try:
-                    if target.stat().st_size > MAX_SNAPSHOT_BYTES:
-                        continue
-                    after_bytes = target.read_bytes()
-                except OSError:
-                    continue
-                after_sha = hashlib.sha256(after_bytes).hexdigest()
-                after_blob_ref = "blob:" + store.put_blob(after_bytes)
-                total_lines = (
-                    len(after_bytes.decode("utf-8", "replace").splitlines())
-                    if b"\x00" not in after_bytes[:8192]
-                    else 0
-                )
-                ledger.note_edit(
-                    rel,
-                    after_sha256=after_sha,
-                    after_blob_ref=after_blob_ref,
-                    total_lines=total_lines,
-                    ws=ws,
-                )
+            _record_ledger_only(rels)
             return None
 
         deadline = time.monotonic() + 1.2
-        for rel in rels:
-            rem = max(0.15, deadline - time.monotonic())
+        for idx, rel in enumerate(rels):
+            rem = deadline - time.monotonic()
+            if rem <= 0.05:
+                if dedup_on:
+                    _record_ledger_only(rels[idx:])
+                break
             res = consume_post_edit(
                 ws.root,
                 rel,

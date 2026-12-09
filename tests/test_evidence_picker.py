@@ -145,6 +145,9 @@ def _run(workspace_dir, picker=True):
 
 
 def _ledger(workspace_dir) -> list[dict]:
+    from ctx.digest import picker
+
+    picker.flush_shadow_tasks()
     p = workspace_dir / ".ctx-session-reads" / "picker.jsonl"
     return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
 
@@ -217,9 +220,9 @@ def test_shadow_delivers_the_local_digest_and_records_both(state_home, workspace
     local, local_id = _run(workspace_dir)
     _config(workspace_dir, "shadow", stub.url)
     shadow, shadow_id = _run(workspace_dir)
-    assert len(stub.requests) == 1
     assert shadow == local and shadow_id == local_id
     rec = _ledger(workspace_dir)[-1]
+    assert len(stub.requests) == 1
     assert set(rec) >= {"schema", "ts", "mode", "handle", "candidates", "messages", "local_order",
                         "scores", "model_order", "local_expanded", "expanded", "latency_ms",
                         "tokens", "error", "model"}
