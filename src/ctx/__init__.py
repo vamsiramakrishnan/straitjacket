@@ -1,6 +1,6 @@
 """straitjacket / ctx-harness: local context containment for coding agents."""
 
-__version__ = "1.3.3"
+__version__ = "1.4.0"
 
 POLICY_VERSION = "default/v1"
 
