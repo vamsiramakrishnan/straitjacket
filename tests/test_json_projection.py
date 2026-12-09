@@ -99,12 +99,15 @@ def test_jsonl_uses_tabular_projection_with_line_addresses(state_home, workspace
     records = _ci_records(25)
     raw = "\n".join(json.dumps(r) for r in records) + "\n"
 
+    from ctx.digest import evidence_map
+
     dig, _ = digest_output(store, ws, "Bash", raw, argv=["cat", "events.jsonl"])
     assert "profile=jsonl/v1" in dig
     assert "constant:" in dig
     assert "columns omitted (noise):" in dig
     # Rows are 1-indexed lines for JSONL: index 17 -> line 18!
     assert "--lines 18:18" in dig
+    assert evidence_map.map_supported(dig)
 
 
 def test_simple_uniform_3_col_json_preserves_head_rendering(state_home, workspace_dir) -> None:

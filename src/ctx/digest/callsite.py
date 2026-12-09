@@ -263,8 +263,12 @@ def _warm_callgraph_neighbors(
 def _build_snippet(lines: list[str], line_no: int, *, radius: int = 1) -> tuple[str, ...]:
     if not lines or line_no < 1 or line_no > len(lines):
         return ()
-    start = max(1, line_no - radius)
-    end = min(len(lines), line_no + radius)
+    from ctx import bounds
+
+    window = bounds.span(line_no - radius, line_no + radius, len(lines))
+    if window is None:
+        return ()
+    start, end = window
     out: list[str] = []
     for ln in range(start, end + 1):
         marker = ">" if ln == line_no else " "

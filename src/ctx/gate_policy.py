@@ -423,8 +423,8 @@ def resolve_gate(
         if pressure_mode == "step":
             eff_b, eff_l = min(base_b, FLOOD_CAP_BYTES), min(base_l, FLOOD_CAP_LINES)
         else:
-            eff_b = max(1, int(base_b * factor))
-            eff_l = max(1, int(base_l * factor))
+            eff_b = (int(base_b * factor) or 1) if base_b > 0 and factor > 0 else 0
+            eff_l = (int(base_l * factor) or 1) if base_l > 0 and factor > 0 else 0
         return GateDecision(
             threshold_bytes=eff_b,
             threshold_lines=eff_l,

@@ -515,7 +515,7 @@ class PytestProfile(Profile):
                     loci_text = "\n".join(loci)
                     if len(loci_text.encode("utf-8")) + 1 <= rem:
                         text_out = text_out + "\n" + loci_text
-                    elif rem > 160:
+                    elif rem > EVIDENCE_LINE_CHARS:
                         one = hydrate_failure_loci(ctx, graph, max_loci=1)
                         one_text = "\n".join(one)
                         if one and len(one_text.encode("utf-8")) + 1 <= rem:

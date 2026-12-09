@@ -452,30 +452,44 @@ class JsonLinesProfile(Profile):
             f"ctx search {rid} '<pattern>' --context 1",
             f"ctx get {rid}#stdout --records 1:20",
         ]
-        if _should_render_table(parsed_rows, ctx):
+        spans = ctx.focus_spans()
+        shown = 0
+        for stream, a, b, sample in spans:
+            summary.append(f"  focus {stream}:L{a}-L{b}: {sample}")
+            shown += 1
+        # Wide record streams without log levels (e.g. NDJSON API/CI rows) keep
+        # tabular projection above any evidence map; level-bearing log streams
+        # stay compact and let the evidence map own error accounting.
+        tab: list[str] = []
+        if not levels and _should_render_table(parsed_rows, ctx):
             tab = _render_tabular_records(
                 parsed_rows, None, rid, ctx, line_numbers=row_lines
             )
+        emap = self.evidence_map(ctx, above=summary + tab)
+        if emap is not None:
+            map_lines, map_next, r = emap
+            total = ctx.stdout.lines + ctx.stderr.lines
+            shown_spans = (
+                (r.windows or 1)
+                if not tab
+                else max(r.windows or 1, min(len(parsed_rows), _TABLE_ROWS))
+            )
+            return "\n".join(
+                ctx.header_lines() + summary + tab + map_lines
+                + self.coverage_lines(ctx, shown_spans, max(0, total - r.excerpt_lines))
+                + self.next_lines(ctx, map_next + suggestions[1:])
+            )
+        if not tab and _should_render_table(parsed_rows, ctx):
+            tab = _render_tabular_records(
+                parsed_rows, None, rid, ctx, line_numbers=row_lines
+            )
+        if tab:
             return "\n".join(
                 ctx.header_lines()
                 + summary
                 + tab
                 + self.coverage_lines(ctx, min(len(parsed_rows), _TABLE_ROWS))
                 + self.next_lines(ctx, suggestions)
-            )
-        spans = ctx.focus_spans()
-        shown = 0
-        for stream, a, b, sample in spans:
-            summary.append(f"  focus {stream}:L{a}-L{b}: {sample}")
-            shown += 1
-        emap = self.evidence_map(ctx, above=summary)
-        if emap is not None:
-            map_lines, map_next, r = emap
-            total = ctx.stdout.lines + ctx.stderr.lines
-            return "\n".join(
-                ctx.header_lines() + summary + map_lines
-                + self.coverage_lines(ctx, r.windows or 1, max(0, total - r.excerpt_lines))
-                + self.next_lines(ctx, map_next + suggestions[1:])
             )
         return "\n".join(
             ctx.header_lines() + summary + self.coverage_lines(ctx, shown or 1) + self.next_lines(ctx, suggestions)
