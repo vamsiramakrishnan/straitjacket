@@ -151,6 +151,197 @@ def _valid_changed_paths(value) -> list[str] | None:
     return None
 
 
+_CONFIG_FILENAMES = frozenset({
+    ".gitignore", ".ctxignore", "ctx.toml", "pyproject.toml",
+    "setup.py", "setup.cfg", "tsconfig.json", "jsconfig.json",
+    "package.json", "Cargo.toml", "go.mod", "go.sum",
+})
+_MAX_INOTIFY_DIRS = 4096
+_MAX_JOURNAL_DIRTY = 2048
+_INOTIFY_HEADER = struct.Struct("iIII")
+
+
+def _load_inotify_libc():
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.inotify_init1.argtypes = [ctypes.c_int]
+        libc.inotify_init1.restype = ctypes.c_int
+        libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        libc.inotify_add_watch.restype = ctypes.c_int
+        libc.inotify_rm_watch.argtypes = [ctypes.c_int, ctypes.c_int]
+        libc.inotify_rm_watch.restype = ctypes.c_int
+        return libc
+    except (OSError, AttributeError):
+        return None
+
+
+class ChangeJournal:
+    """Bounded workspace change journal for incremental broker refreshes."""
+
+    _IN_MODIFY = 0x00000002
+    _IN_ATTRIB = 0x00000004
+    _IN_CLOSE_WRITE = 0x00000008
+    _IN_MOVED_FROM = 0x00000040
+    _IN_MOVED_TO = 0x00000080
+    _IN_CREATE = 0x00000100
+    _IN_DELETE = 0x00000200
+    _IN_DELETE_SELF = 0x00000400
+    _IN_MOVE_SELF = 0x00000800
+    _IN_Q_OVERFLOW = 0x00004000
+    _IN_IGNORED = 0x00008000
+    _IN_DONT_FOLLOW = 0x02000000
+    _IN_ISDIR = 0x40000000
+    _WATCH_MASK = (
+        _IN_MODIFY | _IN_ATTRIB | _IN_CLOSE_WRITE
+        | _IN_MOVED_FROM | _IN_MOVED_TO | _IN_CREATE | _IN_DELETE
+        | _IN_DELETE_SELF | _IN_MOVE_SELF | _IN_DONT_FOLLOW
+    )
+    _DIR_TRIGGER_MASK = _IN_CREATE | _IN_DELETE | _IN_MOVED_FROM | _IN_MOVED_TO
+    _IN_NONBLOCK = getattr(os, "O_NONBLOCK", 0o4000)
+    _IN_CLOEXEC = getattr(os, "O_CLOEXEC", 0o2000000)
+
+    def __init__(self, root: Path) -> None:
+        self.root = root.resolve()
+        self._libc = _load_inotify_libc()
+        self._fd: int | None = None
+        self._wd_to_rel: dict[int, str] = {}
+        self._dir_to_wd: dict[str, int] = {}
+        self._dirty: set[str] = set()
+        self.needs_full_refresh = True
+        self.watching = False
+        if self._libc is not None:
+            fd = int(self._libc.inotify_init1(self._IN_NONBLOCK | self._IN_CLOEXEC))
+            if fd >= 0:
+                self._fd = fd
+                self.watching = True
+
+    def close(self) -> None:
+        fd = self._fd
+        self._fd = None
+        self.watching = False
+        self._wd_to_rel.clear()
+        self._dir_to_wd.clear()
+        self._dirty.clear()
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _add_dir(self, directory: Path) -> bool:
+        if self._fd is None or self._libc is None:
+            return False
+        if directory.is_symlink() or not directory.is_dir():
+            return True
+        try:
+            resolved = directory.resolve()
+            rel = resolved.relative_to(self.root).as_posix()
+        except (OSError, ValueError):
+            return False
+        if rel == ".":
+            rel = ""
+        if rel in self._dir_to_wd:
+            return True
+        if len(self._dir_to_wd) >= _MAX_INOTIFY_DIRS:
+            return False
+        wd = int(self._libc.inotify_add_watch(
+            self._fd, os.fsencode(resolved), self._WATCH_MASK
+        ))
+        if wd < 0:
+            return False
+        self._dir_to_wd[rel] = wd
+        self._wd_to_rel[wd] = rel
+        return True
+
+    def seed_and_reset(self, directories: set[Path]) -> None:
+        """Register watches for non-excluded directories after a full scan."""
+        self._consume_events()
+        self._dirty.clear()
+        if self._fd is None:
+            self.watching = False
+            self.needs_full_refresh = True
+            return
+        candidates: set[Path] = {self.root}
+        for d in directories:
+            cur = d
+            while cur.is_relative_to(self.root):
+                candidates.add(cur)
+                if cur == self.root:
+                    break
+                cur = cur.parent
+        ok = True
+        for d in sorted(candidates):
+            if not self._add_dir(d):
+                ok = False
+                break
+        self._consume_events()
+        self._dirty.clear()
+        self.watching = ok
+        self.needs_full_refresh = not ok
+
+    def _consume_events(self) -> None:
+        if self._fd is None:
+            self.needs_full_refresh = True
+            return
+        while True:
+            try:
+                buf = os.read(self._fd, 65536)
+            except BlockingIOError:
+                break
+            except OSError:
+                self.watching = False
+                self.needs_full_refresh = True
+                break
+            if not buf:
+                break
+            pos = 0
+            mv = memoryview(buf)
+            total = len(buf)
+            while pos + _INOTIFY_HEADER.size <= total:
+                wd, mask, _cookie, length = _INOTIFY_HEADER.unpack_from(mv, pos)
+                end = min(total, pos + _INOTIFY_HEADER.size + length)
+                raw_name = bytes(mv[pos + _INOTIFY_HEADER.size : end])
+                pos = end
+                name = raw_name.split(b"\x00", 1)[0].decode("utf-8", "surrogateescape")
+                if mask & self._IN_Q_OVERFLOW:
+                    self.needs_full_refresh = True
+                    continue
+                base_rel = self._wd_to_rel.get(wd)
+                if mask & self._IN_IGNORED:
+                    self._wd_to_rel.pop(wd, None)
+                    if base_rel is not None:
+                        self._dir_to_wd.pop(base_rel, None)
+                    self.needs_full_refresh = True
+                    continue
+                if mask & (self._IN_DELETE_SELF | self._IN_MOVE_SELF):
+                    self.needs_full_refresh = True
+                    continue
+                if (mask & self._IN_ISDIR) and (mask & self._DIR_TRIGGER_MASK):
+                    self.needs_full_refresh = True
+                    continue
+                if name in _CONFIG_FILENAMES:
+                    self.needs_full_refresh = True
+                    continue
+                if base_rel is not None and name:
+                    rel = f"{base_rel}/{name}" if base_rel else name
+                    self._dirty.add(rel)
+                    if len(self._dirty) > _MAX_JOURNAL_DIRTY:
+                        self.needs_full_refresh = True
+
+    def drain(self) -> tuple[set[str], bool]:
+        """Drain pending filesystem events; return (dirty_rel_paths, needs_full_refresh)."""
+        if not self.watching:
+            return set(), True
+        self._consume_events()
+        dirty = set(self._dirty)
+        self._dirty.clear()
+        return dirty, self.needs_full_refresh
+
+
 def _uri_is_symlink(uri: str) -> bool:
     if not uri.startswith("file://"):
         return False
@@ -613,17 +804,28 @@ def dispatch(client: Client, request: dict) -> dict:
         cached_before = pre_refresh_cached
 
     # Refresh documents already known to this server before answering a new query.
-    changed_paths = _valid_changed_paths(request.get('changed_paths'))
-    if changed_paths is not None:
-        target_uris: set[str] = set()
-        for raw in changed_paths:
+    journal_changed = request.get('_journal_changed_paths')
+    target_uris: set[str] = set()
+    if isinstance(journal_changed, list):
+        for raw in journal_changed:
+            if not isinstance(raw, str) or not raw:
+                continue
             try:
                 target_uris.add(ws.confine(raw, must_exist=False).as_uri())
             except WorkspaceError:
                 continue
         refresh_uris = [u for u in list(client.documents) if u in target_uris]
     else:
-        refresh_uris = list(client.documents)
+        changed_paths = _valid_changed_paths(request.get('changed_paths'))
+        if changed_paths is not None:
+            for raw in changed_paths:
+                try:
+                    target_uris.add(ws.confine(raw, must_exist=False).as_uri())
+                except WorkspaceError:
+                    continue
+            refresh_uris = [u for u in list(client.documents) if u in target_uris]
+        else:
+            refresh_uris = list(client.documents)
 
     for open_uri in refresh_uris:
         opened = _rel_of(open_uri, client.root)
@@ -632,7 +834,16 @@ def dispatch(client: Client, request: dict) -> dict:
         else:
             client.close_uri(open_uri)
 
-    uri = client.open(rel, language_for(rel) or '', pre_snapshot=pre_refresh_cached)
+    trust_target = (
+        isinstance(journal_changed, list)
+        and resolved.as_uri() not in target_uris
+    )
+    uri = client.open(
+        rel,
+        language_for(rel) or '',
+        pre_snapshot=pre_refresh_cached,
+        trust_stats=trust_target,
+    )
     if operation in {"diagnostics", "actions"}:
         tainted_ver = client._tainted_versions.get(uri)
         if tainted_ver is not None and client.documents.get(uri, (0, ''))[0] <= tainted_ver:
@@ -839,7 +1050,12 @@ def dispatch(client: Client, request: dict) -> dict:
             'versions': {u: v for u, (v, _) in client.documents.items()}}
 
 
-def _refresh_project(client: Client, previous: dict | None) -> dict:
+def _refresh_project(
+    client: Client,
+    previous: dict | None,
+    *,
+    journal: ChangeJournal | None = None,
+) -> dict:
     from ctx.workspace import resolve_workspace
 
     ws = resolve_workspace(str(client.root))
@@ -847,12 +1063,15 @@ def _refresh_project(client: Client, previous: dict | None) -> dict:
     if len(files) > 20000:
         raise LspError('workspace exceeds the 20000-file persistent LSP watch limit')
     current = {}
+    watched_dirs: set[Path] = {ws.root.resolve()} if journal is not None else set()
     for name in files:
         path = ws.confine(name, must_exist=True)
         if _is_excluded(ws, name, ws.relativize(path)):
             continue
         stat = path.stat()
         current[path.as_uri()] = (stat.st_mtime_ns, stat.st_size)
+        if journal is not None:
+            watched_dirs.add(path.parent)
     if previous is not None:
         events = [{'uri': uri, 'type': 1 if uri not in previous else 2}
                   for uri, value in current.items() if previous.get(uri) != value]
@@ -861,6 +1080,8 @@ def _refresh_project(client: Client, previous: dict | None) -> dict:
             client.diagnostics.clear()
             client._diagnosed.clear()
             client.notify('workspace/didChangeWatchedFiles', {'changes': events})
+    if journal is not None:
+        journal.seed_and_reset(watched_dirs)
     return current
 
 
@@ -1120,13 +1341,14 @@ def serve(address: Path, root: Path, argv: list[str], *, eager: bool = False) ->
     client = None
     project = None
     bound = False
+    journal = ChangeJournal(root)
     pid_file = address.with_suffix('.warm.pid')
     idle = min(600, max(.2, float(os.environ.get('CTX_LSP_IDLE_S', '120'))))
     try:
         if eager:
             try:
                 client = Client(argv, root, timeout=DEFAULT_TIMEOUT_S).__enter__()
-                project = _refresh_project(client, None)
+                project = _refresh_project(client, None, journal=journal)
             except (LspError, OSError, ValueError):
                 return
         with socket.socket(socket.AF_UNIX) as listener:
@@ -1170,23 +1392,46 @@ def serve(address: Path, root: Path, argv: list[str], *, eager: bool = False) ->
                                 project = None
                             client.timeout = timeout
                             if operation not in {'cached_diagnostics', 'shadow_diagnostics'}:
-                                changed_paths = _valid_changed_paths(payload.get('changed_paths'))
-                                if project is not None and changed_paths is not None:
-                                    project = _refresh_project_targeted(client, project, changed_paths)
+                                explicit_changed = _valid_changed_paths(payload.get('changed_paths'))
+                                effective_changed: list[str] | None = None
+                                if project is None:
+                                    project = _refresh_project(client, None, journal=journal)
                                 else:
-                                    project = _refresh_project(client, project)
+                                    dirty, needs_full = journal.drain()
+                                    if not needs_full and explicit_changed is not None:
+                                        merged = list(dict.fromkeys([*explicit_changed, *sorted(dirty)]))
+                                        if merged:
+                                            project = _refresh_project_targeted(client, project, merged)
+                                        effective_changed = merged
+                                    elif not needs_full and journal.watching:
+                                        if dirty:
+                                            merged = sorted(dirty)
+                                            project = _refresh_project_targeted(client, project, merged)
+                                            effective_changed = merged
+                                        else:
+                                            effective_changed = []
+                                    elif not journal.watching and explicit_changed is not None:
+                                        project = _refresh_project_targeted(client, project, explicit_changed)
+                                        effective_changed = explicit_changed
+                                    else:
+                                        project = _refresh_project(client, project, journal=journal)
+                                if effective_changed is not None:
+                                    payload = dict(payload)
+                                    payload['_journal_changed_paths'] = effective_changed
                             result = dispatch(client, payload)
                         _send(sock, result)
                     except (LspError, OSError, ValueError, KeyError, TypeError) as exc:
                         if client is not None:
                             client.close()
                             client = None
+                            project = None
                         try:
                             _send(sock, {'error': str(exc)})
                         except OSError:
                             pass
                 last = time.monotonic()
     finally:
+        journal.close()
         if client is not None:
             client.__exit__()
         if bound:

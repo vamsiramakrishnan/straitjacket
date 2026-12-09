@@ -324,11 +324,15 @@ class Client:
         self._seq = 0
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._resp_lock = threading.Lock()
+        self._waiters: dict[int, threading.Event] = {}
+        self._diag_cond = threading.Condition(self._state_lock)
         self._responses: dict[int, dict[str, Any]] = {}
         self._reader: threading.Thread | None = None
         self._dead = threading.Event()
         self._diagnosed: set[str] = set()
         self.documents: dict[str, tuple[int, str]] = {}
+        self._doc_stats: dict[str, tuple[int, int]] = {}
         self.diagnostics: dict[str, dict] = {}
         self._previous_diagnostics: dict[str, dict] = {}
         self._pre_change_caller_diagnostics: dict[str, dict[str, dict[str, Any]]] = {}
@@ -407,12 +411,16 @@ class Client:
             # rust-analyzer can answer empty results while loading the crate
             # graph. Its status extension gives a bounded readiness signal.
             deadline = time.monotonic() + self.timeout
-            while time.monotonic() < deadline and not self._dead.is_set():
-                if self._server_status and self._server_status.get('quiescent'):
-                    break
-                time.sleep(0.02)
-            else:
-                raise LspError('rust-analyzer did not finish loading the workspace')
+            with self._state_lock:
+                while not self._dead.is_set():
+                    if self._server_status and self._server_status.get('quiescent'):
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise LspError('rust-analyzer did not finish loading the workspace')
+                    self._diag_cond.wait(rem)
+                else:
+                    raise LspError('rust-analyzer did not finish loading the workspace')
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -465,6 +473,11 @@ class Client:
                 self._proc = None
                 self._group_pid = None
                 self._dead.set()
+                with self._resp_lock:
+                    for ev in self._waiters.values():
+                        ev.set()
+                with self._state_lock:
+                    self._diag_cond.notify_all()
                 if self._cancel_write is not None:
                     self._cancel_write.close()
                     self._cancel_write = None
@@ -539,6 +552,11 @@ class Client:
                             self._read_messages(out)
         finally:
             self._dead.set()
+            with self._resp_lock:
+                for ev in self._waiters.values():
+                    ev.set()
+            with self._state_lock:
+                self._diag_cond.notify_all()
 
     def _read_messages(self, out) -> None:
         try:
@@ -564,11 +582,18 @@ class Client:
                 except ValueError:
                     continue
                 if isinstance(msg, dict) and "id" in msg and ("result" in msg or "error" in msg):
-                    if msg["id"] == self._seq:
-                        self._responses[int(msg["id"])] = msg
+                    rid_msg = int(msg["id"])
+                    with self._resp_lock:
+                        if rid_msg == self._seq or rid_msg in self._waiters:
+                            self._responses[rid_msg] = msg
+                            waiter = self._waiters.get(rid_msg)
+                            if waiter is not None:
+                                waiter.set()
                 elif isinstance(msg, dict) and msg.get('method') == 'experimental/serverStatus':
                     if isinstance(msg.get('params'), dict):
-                        self._server_status = msg['params']
+                        with self._state_lock:
+                            self._server_status = msg['params']
+                            self._diag_cond.notify_all()
                 elif isinstance(msg, dict) and msg.get("method") == "textDocument/publishDiagnostics":
                     params = msg.get("params") or {}
                     uri = str(params.get("uri") or "")
@@ -585,6 +610,7 @@ class Client:
                             elif pub_ver is None or (type(pub_ver) is int and pub_ver >= doc[0]):
                                 self._diagnosed.add(uri)
                                 self.diagnostics[uri] = params
+                                self._diag_cond.notify_all()
                 elif isinstance(msg, dict) and "id" in msg and "method" in msg:
                     # A server→client request: answer so the server never
                     # blocks on us. workspace/configuration wants one entry
@@ -609,17 +635,35 @@ class Client:
         rid = self._seq
         budget = float(explicit(timeout, self.timeout))  # type: ignore[arg-type]
         deadline = time.monotonic() + budget
-        self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}, timeout=budget)
-        while time.monotonic() < deadline:
-            msg = self._responses.pop(rid, None)
-            if msg is not None:
-                if "error" in msg:
-                    err = msg["error"] or {}
-                    raise LspError(f"{method}: {err.get('message', 'error')}")
-                return msg.get("result")
-            if self._dead.is_set() and rid not in self._responses:
-                raise LspError(f"{self.argv[0]} exited before answering {method}")
-            time.sleep(0.01)
+        waiter = threading.Event()
+        with self._resp_lock:
+            self._waiters[rid] = waiter
+        try:
+            self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}, timeout=budget)
+            while True:
+                with self._resp_lock:
+                    msg = self._responses.pop(rid, None)
+                if msg is not None:
+                    if "error" in msg:
+                        err = msg["error"] or {}
+                        raise LspError(f"{method}: {err.get('message', 'error')}")
+                    return msg.get("result")
+                if self._dead.is_set():
+                    with self._resp_lock:
+                        msg = self._responses.pop(rid, None)
+                    if msg is not None:
+                        if "error" in msg:
+                            err = msg["error"] or {}
+                            raise LspError(f"{method}: {err.get('message', 'error')}")
+                        return msg.get("result")
+                    raise LspError(f"{self.argv[0]} exited before answering {method}")
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                waiter.wait(rem)
+        finally:
+            with self._resp_lock:
+                self._waiters.pop(rid, None)
         raise LspError(f"{method}: no answer from {self.argv[0]} within {budget:g}s")
 
     # ------------------------------------------------------------- documents
@@ -670,6 +714,7 @@ class Client:
         """Close ``uri`` on the server (if open) and purge all client state for it."""
         with self._state_lock:
             was_open = self.documents.pop(uri, None) is not None
+            self._doc_stats.pop(uri, None)
             self.diagnostics.pop(uri, None)
             self._previous_diagnostics.pop(uri, None)
             self._diagnosed.discard(uri)
@@ -681,6 +726,7 @@ class Client:
                 self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
         finally:
             with self._state_lock:
+                self._doc_stats.pop(uri, None)
                 self.diagnostics.pop(uri, None)
                 self._previous_diagnostics.pop(uri, None)
                 self._diagnosed.discard(uri)
@@ -739,6 +785,7 @@ class Client:
             self._document_seq += 1
             version = self._document_seq
             self.documents[uri] = (version, text)
+            self._doc_stats.pop(uri, None)
             self._tainted_versions.pop(uri, None)
         if previous and not force_reopen:
             if kind == 2:
@@ -766,8 +813,12 @@ class Client:
         if wait_settle:
             budget = self.timeout if timeout is None else float(timeout)
             deadline = time.monotonic() + min(budget, max(0, settle_seconds()))
-            while time.monotonic() < deadline and uri not in self._diagnosed and not self._dead.is_set():
-                time.sleep(0.02)
+            with self._state_lock:
+                while uri not in self._diagnosed and not self._dead.is_set():
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._diag_cond.wait(rem)
         return uri, version
 
     def open(
@@ -778,12 +829,31 @@ class Client:
         wait_settle: bool = True,
         force_reopen: bool = False,
         pre_snapshot: dict[str, dict[str, Any] | None] | None = None,
+        trust_stats: bool = False,
     ) -> str:
         path = (self.root / rel).resolve()
         if not path.is_relative_to(self.root) or not path.is_file():
             raise LspError("document must be a file inside the workspace")
-        if path.stat().st_size > 2 * 1024 * 1024:
+        st = path.stat()
+        if st.st_size > 2 * 1024 * 1024:
             raise LspError("document exceeds the 2 MiB LSP limit")
+        sig = (st.st_mtime_ns, st.st_size)
+        uri = path.as_uri()
+        if (
+            not force_reopen
+            and uri in self.documents
+            and self._doc_stats.get(uri) == sig
+            and (trust_stats or (time.time_ns() - st.st_mtime_ns) > 50_000_000)
+        ):
+            if wait_settle and uri not in self._diagnosed:
+                deadline = time.monotonic() + min(float(self.timeout), max(0, settle_seconds()))
+                with self._state_lock:
+                    while uri not in self._diagnosed and not self._dead.is_set():
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        self._diag_cond.wait(rem)
+            return uri
         text = path.read_bytes().decode("utf-8")
         uri, _ = self.open_text(
             path,
@@ -793,6 +863,8 @@ class Client:
             force_reopen=force_reopen,
             pre_snapshot=pre_snapshot,
         )
+        with self._state_lock:
+            self._doc_stats[uri] = sig
         return uri
 
     def reopen(self, rel: str, language: str, *, wait_settle: bool = False) -> str:
