@@ -30,6 +30,7 @@ REQUIRED_FILES = {
     "ctx/data/native-hooks/dsh.mjs",
     "ctx/_prompt_safety.py",
     "ctx/acp.py",
+    "ctx/daemon.py",
     "ctx/containers.py",
     "ctx/deliverables.py",
     "ctx/digest/cfgprof.py",

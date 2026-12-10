@@ -21,6 +21,7 @@ from ctx.native_hooks import render as render_native_hook
 REPO = Path(__file__).resolve().parent.parent
 SRC = str(REPO / "src")
 CTX_CLIENT = REPO / "native" / "ctx-client" / "target" / "release" / "ctx-client"
+REQUIRE_NATIVE = os.environ.get("CTX_REQUIRE_NATIVE") == "1"
 
 
 def _sub_env(state_dir: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -157,7 +158,7 @@ def test_daemon_lifecycle_socket_perms_and_operations(tmp_path):
         run_resp = daemon.request({
             "op": "run",
             "cwd": str(ws.root),
-            "argv": ["--workspace", str(ws.root), "run", "--passthrough", "--", "/usr/bin/printf", "hello-daemon\n"],
+            "argv": ["--workspace", str(ws.root), "run", "--passthrough", "--", shutil.which("printf") or "/usr/bin/printf", "hello-daemon\n"],
         }, socket_path=sock_path)
         assert run_resp["ok"] is True
         assert run_resp["exit_code"] == 0
@@ -173,7 +174,9 @@ def test_daemon_lifecycle_socket_perms_and_operations(tmp_path):
 
 
 def test_rust_ctx_client_parity_unicode_and_fallback(tmp_path):
-    assert CTX_CLIENT.is_file(), f"missing compiled binary: {CTX_CLIENT}"
+    if not CTX_CLIENT.is_file() and not REQUIRE_NATIVE:
+        pytest.skip("native ctx-client not built (cargo build --release --manifest-path native/ctx-client/Cargo.toml)")
+    assert CTX_CLIENT.is_file(), f"CTX_REQUIRE_NATIVE=1 but missing compiled binary: {CTX_CLIENT}"
     ws = make_ws(tmp_path)
     sock_dir = tmp_path / "sockdir"
     sock_dir.mkdir(mode=0o700)
