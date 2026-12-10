@@ -26,6 +26,7 @@ from ctx.textutil import sanitize_for_model
 from ctx.worktree_isolation import PersistentWorktree, clean_git_root, preflight_patch, apply_patches, WorktreePatch
 
 OPERATORS = ("evidence.discover", "evidence.search", "evidence.read", "semantic.map", "probe.run")
+_BATCHABLE_OPERATORS = frozenset({"evidence.discover", "evidence.search", "evidence.read"})
 VERSION = "ctx.investigation-policy/v1"
 
 
@@ -334,6 +335,78 @@ def run(ws, store, task_id, *, worker=None, retry_failed=False):
                         state.update(status="inconclusive", phase="complete", stop_reason=action["reason"])
                     elif action["action"] == "repair":
                         _prepare_repair(rt, task_ws, spec, state, action)
+                    elif action["action"] == "batch":
+                        raw_items = action["operations"]
+                        validated: list[tuple[str, dict]] = []
+                        for idx, entry in enumerate(raw_items):
+                            op_name = entry["op"]
+                            op_args = dict(entry["args"])
+                            if op_name not in _BATCHABLE_OPERATORS:
+                                raise InvestigationError(f"batch item {idx} operation {op_name!r} is not batchable")
+                            err = OPS[op_name].check_args(op_args)
+                            if err:
+                                raise OpError(err)
+                            validated.append((op_name, op_args))
+                        from ctx.store import Store
+
+                        worker_evidences: list[EvidenceAccess] = []
+                        batch_items: list[dict] = []
+                        for idx, (op_name, op_args) in enumerate(validated):
+                            w_ev = replace(access, allowed_refs=set(access.allowed_refs))
+                            worker_evidences.append(w_ev)
+
+                            def _make_fn(
+                                name: str = op_name,
+                                args: dict = op_args,
+                                ev: EvidenceAccess = w_ev,
+                                item_idx: int = idx,
+                            ):
+                                def _call(timeout: float) -> dict:
+                                    w_store = Store(
+                                        store.workspace_id,
+                                        state_root=store.location.root,
+                                        retention_days=getattr(store, "retention_days", 30),
+                                        workspace_root=getattr(store, "workspace_root", None),
+                                    )
+                                    w_store.location = store.location
+                                    try:
+                                        w_pc = replace(
+                                            pc,
+                                            store=w_store,
+                                            evidence=ev,
+                                            runtime=None,
+                                            generation=state["fingerprint"],
+                                            timeout=timeout,
+                                        )
+                                        return invoke_operation(
+                                            w_pc,
+                                            name,
+                                            dict(args),
+                                            key=f"round/{state['round']}/batch/{item_idx}",
+                                        )
+                                    finally:
+                                        w_store.close()
+
+                                return _call
+
+                            batch_items.append(
+                                {
+                                    "key": f"round/{state['round']}/batch/{idx}",
+                                    "op": op_name,
+                                    "request": {
+                                        "args": op_args,
+                                        "input": None,
+                                        "generation": state["fingerprint"],
+                                    },
+                                    "fn": _make_fn(),
+                                }
+                            )
+                        batch_results = rt.perform_batch(batch_items)
+                        for w_ev in worker_evidences:
+                            access.allowed_refs.update(w_ev.allowed_refs)
+                        _assert_current(task_ws, lease, spec, state)
+                        for (op_name, _op_args), result in zip(validated, batch_results):
+                            _record(rt, state, access, op_name, result)
                     else:
                         name, args = action["op"], dict(action["args"])
                         if name not in OPERATORS:

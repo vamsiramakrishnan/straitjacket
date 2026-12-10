@@ -289,12 +289,95 @@ def execute_plan(
     )
     started = clock()
 
+    import concurrent.futures as _cf
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    from dataclasses import replace as _replace
+    import re as _re
+    import time as _time
+
+    _WALL_MAX_WORKERS = 4
+
+    def _guard_dep(when: str | None) -> str | None:
+        if not when:
+            return None
+        match = _re.match(r"^\s*(?:steps\.)?([A-Za-z_][A-Za-z0-9_-]*)\s*\.", when)
+        return match.group(1) if match else None
+
+    def _plan_waves(steps, ops):
+        waves = []
+        i = 0
+        n = len(steps)
+        while i < n:
+            first = steps[i]
+            first_spec = ops[first.op]
+            if (
+                first_spec.klass != "observe"
+                or first.foreach is not None
+                or first.on_error == "fail"
+            ):
+                waves.append([first])
+                i += 1
+                continue
+            wave = [first]
+            wave_ids = {first.id}
+            j = i + 1
+            while j < n:
+                nxt = steps[j]
+                nxt_spec = ops[nxt.op]
+                if (
+                    nxt_spec.klass != "observe"
+                    or nxt.foreach is not None
+                    or nxt.on_error == "fail"
+                ):
+                    break
+                deps = set(nxt.upstream())
+                gdep = _guard_dep(nxt.when)
+                if gdep is not None:
+                    deps.add(gdep)
+                if deps & wave_ids:
+                    break
+                if nxt.when is not None and any(
+                    _re.search(
+                        rf"(?<![A-Za-z0-9_-]){_re.escape(wid)}(?![A-Za-z0-9_-])",
+                        nxt.when,
+                    )
+                    for wid in wave_ids
+                ):
+                    break
+                wave.append(nxt)
+                wave_ids.add(nxt.id)
+                j += 1
+            waves.append(wave)
+            i = j
+        return waves
+
+    def _open_worker_store(main_store):
+        from ctx.store import Store as _Store
+
+        loc = getattr(main_store, "location", None)
+        w_store = _Store(
+            main_store.workspace_id,
+            state_root=loc.root if loc is not None else None,
+            retention_days=getattr(main_store, "retention_days", 30),
+            workspace_root=getattr(main_store, "workspace_root", None),
+        )
+        if loc is not None:
+            w_store.location = loc
+        return w_store
+
+    _parallel_store_ok = (
+        runtime is None
+        and getattr(store, "workspace_id", None) is not None
+        and clock is _time.monotonic
+    )
+
     results: dict[str, dict[str, Any]] = {}  # node id -> executed payload + status
     node_meta: dict[str, dict[str, Any]] = {}  # node id -> blob/status/reason/duration
     dead: set[str] = set()  # ids whose dependents must be skipped
     halted = False
 
-    for step in plan.steps:
+    def _preflight(step):
+        nonlocal halted
         spec = plan_ops.OPS[step.op]
         entry: dict[str, Any] = {"op": step.op, "status": "ok", "reason": None}
         node_meta[step.id] = entry
@@ -302,7 +385,7 @@ def execute_plan(
         if halted:
             entry.update(status="skipped", reason="plan_halted")
             dead.add(step.id)
-            continue
+            return None
         upstream_dead = [u for u in step.upstream() if u in dead]
         if upstream_dead:
             up = upstream_dead[0]
@@ -313,21 +396,21 @@ def execute_plan(
             )
             entry.update(status="skipped", reason=reason, detail=up)
             dead.add(step.id)
-            continue
+            return None
         if clock() - started > wall_budget:
             entry.update(status="skipped", reason="budget_wall_exhausted")
             dead.add(step.id)
-            continue
+            return None
         if step.when is not None:
             verdict, note = _eval_when(step.when, results)
             if verdict is None:
                 entry.update(status="skipped", reason="guard_undecidable", detail=note)
                 dead.add(step.id)
-                continue
+                return None
             if not verdict:
                 entry.update(status="skipped", reason="guard_not_met", detail=note)
                 dead.add(step.id)
-                continue
+                return None
 
         effective_missing = step.on_missing or spec.on_missing_default
         if spec.probe_available is not None and not spec.probe_available():
@@ -337,7 +420,7 @@ def execute_plan(
                     detail=spec.engine_hint or spec.name,
                 )
                 dead.add(step.id)
-                continue
+                return None
             if effective_missing == "fail":
                 # Validation rejects this combination statically; reaching it
                 # means the engine vanished between validate and execute.
@@ -345,7 +428,7 @@ def execute_plan(
                 dead.add(step.id)
                 if step.on_error == "fail":
                     halted = True
-                continue
+                return None
             # degrade: the op's own fallback chain handles it.
 
         inp = results.get(step.input) if step.input else None
@@ -366,13 +449,30 @@ def execute_plan(
                                                key=f"{plan_blob}/{step.id}", cached=doc)
                     results[step.id] = {**doc, "status": "ok"}
                     entry.update(blob=hit, cached=True)
-                    continue
+                    return None
                 except Exception as exc:
                     from ctx.task_runtime import ExecutionPaused
                     if isinstance(exc, ExecutionPaused):
                         raise
                     pass  # fall through to live execution
+        return (step, spec, entry, inp, cache_key)
 
+    def _commit_step(step, entry, cache_key, out):
+        doc = {
+            "format": NODE_SCHEMA,
+            "plan": plan_blob[:12],
+            "node": step.id,
+            "op": step.op,
+            **{k: out[k] for k in ("kind", "rows", "omitted", "meta", "artifacts")},
+        }
+        blob_id = store.put_blob(canonical_json(doc))
+        if cache_key is not None:
+            _cache_put(store, cache_key, blob_id)
+        results[step.id] = {**doc, "status": "ok"}
+        entry.update(blob=blob_id)
+
+    def _run_sequential(step, spec, entry, inp, cache_key):
+        nonlocal halted
         t0 = clock()
         try:
             if step.foreach is not None and inp is not None:
@@ -382,14 +482,60 @@ def execute_plan(
                 metas: list[dict[str, Any]] = []
                 artifacts: dict[str, str] = {}
                 kind = spec.output_kind
-                for item in values:
-                    part = invoke_operation(pc, step.op, _subst_item(step.args, item), inp,
-                                            key=f"{plan_blob}/{step.id}/{len(metas)}")
-                    rows.extend(part.get("rows") or [])
-                    omitted += int(part.get("omitted") or 0)
-                    metas.append(part.get("meta") or {})
-                    artifacts.update(part.get("artifacts") or {})
-                    kind = part.get("kind") or kind
+                if spec.klass == "observe" and len(values) > 1 and _parallel_store_ok:
+                    def _run_foreach_one(idx_item):
+                        idx, item = idx_item
+                        w_store = _open_worker_store(store)
+                        try:
+                            w_ev = (
+                                _replace(pc.evidence, allowed_refs=set(pc.evidence.allowed_refs))
+                                if pc.evidence is not None
+                                else None
+                            )
+                            w_pc = _replace(pc, store=w_store, evidence=w_ev)
+                            part = invoke_operation(
+                                w_pc,
+                                step.op,
+                                _subst_item(step.args, item),
+                                inp,
+                                key=f"{plan_blob}/{step.id}/{idx}",
+                            )
+                            return part, w_ev
+                        finally:
+                            w_store.close()
+
+                    cap = _WALL_MAX_WORKERS if len(values) > _WALL_MAX_WORKERS else len(values)
+                    with _TPE(max_workers=cap) as pool:
+                        futs = [pool.submit(_run_foreach_one, (idx, item)) for idx, item in enumerate(values)]
+                        _cf.wait(futs)
+                    first_err = None
+                    for fut in futs:
+                        err = fut.exception()
+                        if err is not None:
+                            if not isinstance(err, Exception):
+                                raise err
+                            if first_err is None:
+                                first_err = err
+                    if first_err is not None:
+                        raise first_err
+                    for fut in futs:
+                        part, w_ev = fut.result()
+                        if w_ev is not None and pc.evidence is not None:
+                            pc.evidence.allowed_refs.update(w_ev.allowed_refs)
+                        rows.extend(part.get("rows") or [])
+                        omitted += int(part.get("omitted") or 0)
+                        metas.append(part.get("meta") or {})
+                        artifacts.update(part.get("artifacts") or {})
+                        kind = part.get("kind") or kind
+                else:
+                    for item in values:
+                        part = invoke_operation(pc, step.op, _subst_item(step.args, item), inp,
+                                                key=f"{plan_blob}/{step.id}/{len(metas)}")
+                        rows.extend(part.get("rows") or [])
+                        omitted += int(part.get("omitted") or 0)
+                        metas.append(part.get("meta") or {})
+                        artifacts.update(part.get("artifacts") or {})
+                        kind = part.get("kind") or kind
                 engines = sorted({str(m.get("engine")) for m in metas if m.get("engine")})
                 out = plan_ops.payload(
                     kind, rows, omitted=omitted,
@@ -410,22 +556,70 @@ def execute_plan(
             dead.add(step.id)
             if step.on_error == "fail":
                 halted = True
-            continue
+            return
         finally:
             entry["duration_s"] = round(clock() - t0, 3)  # operational trace only
+        _commit_step(step, entry, cache_key, out)
 
-        doc = {
-            "format": NODE_SCHEMA,
-            "plan": plan_blob[:12],
-            "node": step.id,
-            "op": step.op,
-            **{k: out[k] for k in ("kind", "rows", "omitted", "meta", "artifacts")},
-        }
-        blob_id = store.put_blob(canonical_json(doc))
-        if cache_key is not None:
-            _cache_put(store, cache_key, blob_id)
-        results[step.id] = {**doc, "status": "ok"}
-        entry.update(blob=blob_id)
+    for wave in (_plan_waves(plan.steps, plan_ops.OPS) if _parallel_store_ok else [[s] for s in plan.steps]):
+        runnable = []
+        for step in wave:
+            prepared = _preflight(step)
+            if prepared is not None:
+                runnable.append(prepared)
+        if not runnable:
+            continue
+        if len(runnable) == 1 or not _parallel_store_ok:
+            for item in runnable:
+                _run_sequential(*item)
+            continue
+
+        durations = [0.0] * len(runnable)
+
+        def _run_wave_one(idx: int, step, spec, inp):
+            s_t0 = clock()
+            w_store = _open_worker_store(store)
+            try:
+                w_ev = (
+                    _replace(pc.evidence, allowed_refs=set(pc.evidence.allowed_refs))
+                    if pc.evidence is not None
+                    else None
+                )
+                w_pc = _replace(pc, store=w_store, evidence=w_ev)
+                out = invoke_operation(w_pc, step.op, dict(step.args), inp,
+                                       key=f"{plan_blob}/{step.id}")
+                if len(out["rows"]) > spec.row_cap:
+                    out["omitted"] += len(out["rows"]) - spec.row_cap
+                    out["rows"] = out["rows"][: spec.row_cap]
+                return out, w_ev
+            finally:
+                durations[idx] = round(clock() - s_t0, 3)
+                w_store.close()
+
+        cap = _WALL_MAX_WORKERS if len(runnable) > _WALL_MAX_WORKERS else len(runnable)
+        with _TPE(max_workers=cap) as pool:
+            futs = [
+                pool.submit(_run_wave_one, idx, step, spec, inp)
+                for idx, (step, spec, _entry, inp, _ck) in enumerate(runnable)
+            ]
+            _cf.wait(futs)
+
+        for idx, ((step, spec, entry, _inp, cache_key), fut) in enumerate(zip(runnable, futs)):
+            entry["duration_s"] = durations[idx]
+            e = fut.exception()
+            if e is not None:
+                from ctx.task_runtime import ExecutionPaused
+                if isinstance(e, ExecutionPaused) or not isinstance(e, Exception):
+                    raise e
+                entry.update(status="error", reason=type(e).__name__, detail=str(e)[:200])
+                dead.add(step.id)
+                if step.on_error == "fail":
+                    halted = True
+                continue
+            out, w_ev = fut.result()
+            if w_ev is not None and pc.evidence is not None:
+                pc.evidence.allowed_refs.update(w_ev.allowed_refs)
+            _commit_step(step, entry, cache_key, out)
 
     if node_rows is not None:
         # Realized rows per ok node: declared OpSpec.provides are estimates;

@@ -312,6 +312,154 @@ class TaskRuntime:
             ledger.append(self.ws.root, row, durable=True)
             self.retain()
 
+    def perform_batch(
+        self,
+        items: list[dict],
+        *,
+        max_workers: int = 4,
+    ) -> list[dict]:
+        """Durably reserve, run concurrently, and record a batch of observe operations."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._require_active()
+        if not items:
+            return []
+
+        state = self.state().operations
+        results: list[dict | None] = [None] * len(items)
+        pending_indices: list[int] = []
+        signatures: list[str] = []
+        op_keys: list[str] = []
+        seen_keys: set[str] = set()
+        priors: list[list[dict]] = []
+        raw_timeouts: list[float] = []
+
+        for i, item in enumerate(items):
+            kind = item.get("kind", "observe")
+            if kind != "observe":
+                raise ValueError("perform_batch supports observe operations only")
+            timeout = self.limits.call_seconds if item.get("timeout") is None else item["timeout"]
+            if (
+                isinstance(timeout, bool)
+                or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout)
+                or timeout <= 0
+            ):
+                raise ValueError("operation timeout must be a positive finite number")
+            raw_timeouts.append(float(timeout))
+            sig = hashlib.sha256(
+                canonical_json({"op": item["op"], "request": item["request"]})
+            ).hexdigest()
+            op_key = self.namespace + "/" + item["key"]
+            if op_key in seen_keys:
+                raise ValueError("duplicate operation key in batch")
+            seen_keys.add(op_key)
+            prior = [a for a in state.values() if a["key"] == op_key]
+            replayed = False
+            for a in prior:
+                if a["signature"] != sig:
+                    raise ValueError("operation key reused with different inputs")
+                if a["status"] == "done":
+                    results[i] = read(self.store, a["result"])
+                    replayed = True
+                    break
+            if not replayed:
+                if prior and not self.retry_failed:
+                    self.pause("retry_requires_explicit_request")
+                pending_indices.append(i)
+            signatures.append(sig)
+            op_keys.append(op_key)
+            priors.append(prior)
+
+        if not pending_indices:
+            return [r for r in results if r is not None]
+
+        if self.cancelled():
+            self.pause("cancelled")
+        remaining = self.remaining()
+        if remaining <= 0:
+            self.pause("wall_budget")
+        usage = self.totals()
+        if usage["steps"] + len(pending_indices) > self.limits.max_steps:
+            self.pause("step_budget")
+
+        pending_rows: dict[int, tuple[dict, str, float]] = {}
+        for i in pending_indices:
+            item = items[i]
+            eff_t = min(raw_timeouts[i], remaining)
+            req_ref = publish(self.store, item["request"])
+            row = {
+                "schema": ledger.OPERATION_SCHEMA,
+                "task_id": self.task_id,
+                "operation_id": hashlib.sha256(
+                    (op_keys[i] + str(len(priors[i]))).encode()
+                ).hexdigest(),
+                "key": op_keys[i],
+                "op": item["op"],
+                "kind": "observe",
+                "signature": signatures[i],
+                "status": "running",
+                "request": req_ref,
+                "reserved_seconds": eff_t,
+                "reserved_cost_usd": 0,
+                "reserved_tokens": 0,
+            }
+            ledger.append(self.ws.root, row, durable=True)
+            pending_rows[i] = (row, req_ref, eff_t)
+        self.retain()
+
+        durations = [0.0] * len(items)
+
+        def _run_one(idx: int) -> OperationResult:
+            fn = items[idx]["fn"]
+            eff_t = pending_rows[idx][2]
+            started = time.monotonic()
+            try:
+                returned = fn(eff_t)
+                outcome = returned if isinstance(returned, OperationResult) else OperationResult(returned)
+                if not isinstance(outcome.value, dict):
+                    raise TypeError("operations return an artifact object")
+                return outcome
+            finally:
+                durations[idx] = round(time.monotonic() - started, 6)
+
+        import concurrent.futures
+
+        cap = max_workers if max_workers > 0 else 1
+        workers = cap if len(pending_indices) > cap else len(pending_indices)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_run_one, idx) for idx in pending_indices]
+            concurrent.futures.wait(futs)
+
+        first_exc: Exception | None = None
+        first_base: BaseException | None = None
+        for idx, fut in zip(pending_indices, futs):
+            row, req_ref, _ = pending_rows[idx]
+            row["elapsed_seconds"] = durations[idx]
+            err = fut.exception()
+            if isinstance(err, Exception):
+                row.update(status="failed", error=type(err).__name__)
+                if first_exc is None:
+                    first_exc = err
+            elif err is not None:
+                row.update(status="uncertain")
+                if first_base is None:
+                    first_base = err
+            else:
+                outcome = fut.result()
+                result = outcome.value
+                ref = publish(self.store, result, evidence=[req_ref])
+                row.update(status="done" if outcome.succeeded else "failed", result=ref)
+                results[idx] = result
+            ledger.append(self.ws.root, row, durable=True)
+        self.retain()
+
+        if first_base is not None:
+            raise first_base
+        if first_exc is not None:
+            raise first_exc
+        return [r for r in results if r is not None]
+
     def model_worker(self, worker, *, namespace, validate=None):
         """Wrap any JSON worker with this root allowance, including semantic maps."""
         from ctx.semantic.worker import WorkerResult
