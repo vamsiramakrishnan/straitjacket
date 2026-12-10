@@ -88,8 +88,19 @@ class _LazyProfiles:
         for i in range(len(self._specs)):
             yield self[i]
 
+    def __add__(self, other: Any) -> tuple[Profile, ...]:
+        if isinstance(other, (tuple, list, _LazyProfiles)):
+            return tuple(self) + tuple(other)
+        return NotImplemented
 
-_PROFILES = _LazyProfiles(_PROFILE_SPECS)
+    def __radd__(self, other: Any) -> tuple[Profile, ...]:
+        if isinstance(other, (tuple, list, _LazyProfiles)):
+            return tuple(other) + tuple(self)
+        return NotImplemented
+
+
+_PROFILES: Any = _LazyProfiles(_PROFILE_SPECS)
+_DEFAULT_PROFILES = _PROFILES
 
 _CAPPED_INSTANCE: Profile | None = None
 
@@ -207,10 +218,16 @@ def extractor_epoch() -> str:
     the bump is remembered on the day the extractor is written and forgotten
     every day after. Deriving it means the invalidation cannot be forgotten.
     """
-    parts = sorted(
-        f"{version}:{int(has_extract)}"
-        for _mod, _cls, version, has_extract in _PROFILE_SPECS
-    )
+    if _PROFILES is _DEFAULT_PROFILES:
+        parts = sorted(
+            f"{version}:{int(has_extract)}"
+            for _mod, _cls, version, has_extract in _PROFILE_SPECS
+        )
+    else:
+        parts = sorted(
+            f"{p.version}:{int(type(p).extract is not Profile.extract)}"
+            for p in _PROFILES
+        )
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:12]
 
 

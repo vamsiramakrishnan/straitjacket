@@ -7094,6 +7094,8 @@ def _try_read_delta(
         if not covered and int(entry.get("editCountSinceRead", 0)) <= 0:
             return None, False
 
+    import hashlib
+
     store = Store(
         ws.workspace_id,
         retention_days=ws.config.store.retention_days,

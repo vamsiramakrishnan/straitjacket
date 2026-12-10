@@ -154,7 +154,13 @@ def test_change_journal_tracks_dirty_files_and_invalidates_on_config_or_dir(tmp_
         journal.seed_and_reset({ws.resolve(), pkg.resolve()})
         assert journal.drain() == (set(), False)
 
-        # Creating a subdirectory forces full reconciliation so new dirs get watched.
+        # Ignored internal/scratch directories must not force full reconciliation.
+        (ws / ".ctx-session-reads").mkdir()
+        (ws / "__pycache__").mkdir()
+        _dirty_ign, full_ign = journal.drain()
+        assert full_ign is False
+
+        # Creating a source subdirectory forces full reconciliation so new dirs get watched.
         (pkg / "nested").mkdir()
         _dirty3, full3 = journal.drain()
         assert full3 is True

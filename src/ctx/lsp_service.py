@@ -156,6 +156,10 @@ _CONFIG_FILENAMES = frozenset({
     "setup.py", "setup.cfg", "tsconfig.json", "jsconfig.json",
     "package.json", "Cargo.toml", "go.mod", "go.sum",
 })
+_IGNORED_JOURNAL_DIRS = frozenset({
+    ".ctx-session-reads", ".git", "__pycache__", ".pytest_cache",
+    ".mypy_cache", ".ruff_cache", ".venv", "node_modules",
+})
 _MAX_INOTIFY_DIRS = 4096
 _MAX_JOURNAL_DIRTY = 2048
 _INOTIFY_HEADER = struct.Struct("iIII")
@@ -321,6 +325,8 @@ class ChangeJournal:
                     self.needs_full_refresh = True
                     continue
                 if (mask & self._IN_ISDIR) and (mask & self._DIR_TRIGGER_MASK):
+                    if name in _IGNORED_JOURNAL_DIRS:
+                        continue
                     self.needs_full_refresh = True
                     continue
                 if name in _CONFIG_FILENAMES:
@@ -1398,11 +1404,17 @@ def serve(address: Path, root: Path, argv: list[str], *, eager: bool = False) ->
                                     project = _refresh_project(client, None, journal=journal)
                                 else:
                                     dirty, needs_full = journal.drain()
-                                    if not needs_full and explicit_changed is not None:
-                                        merged = list(dict.fromkeys([*explicit_changed, *sorted(dirty)]))
+                                    if explicit_changed is not None:
+                                        merged = (
+                                            list(dict.fromkeys([*explicit_changed, *sorted(dirty)]))
+                                            if journal.watching and dirty
+                                            else explicit_changed
+                                        )
                                         if merged:
                                             project = _refresh_project_targeted(client, project, merged)
                                         effective_changed = merged
+                                        if needs_full:
+                                            journal.needs_full_refresh = True
                                     elif not needs_full and journal.watching:
                                         if dirty:
                                             merged = sorted(dirty)
@@ -1410,9 +1422,6 @@ def serve(address: Path, root: Path, argv: list[str], *, eager: bool = False) ->
                                             effective_changed = merged
                                         else:
                                             effective_changed = []
-                                    elif not journal.watching and explicit_changed is not None:
-                                        project = _refresh_project_targeted(client, project, explicit_changed)
-                                        effective_changed = explicit_changed
                                     else:
                                         project = _refresh_project(client, project, journal=journal)
                                 if effective_changed is not None:
