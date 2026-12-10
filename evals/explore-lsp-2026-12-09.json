@@ -1,49 +1,49 @@
 {
   "schema": "ctx.explore-lsp-eval/v1",
-  "generated_at_utc": "2026-12-10T05:50:24Z",
+  "generated_at_utc": "2026-12-10T09:21:11Z",
   "scope": "deterministic local replay with tests/fake_lsp_server.py over real ctx.lsp_service and hook._run_post_tool_use; no live LLM calls, turn counts, or billing claims",
   "agent_turns": null,
   "provider_cost": null,
   "source_sha256": {
     "lsp.py": "312d1cbddf5665fcf538c014e3243e6f31dc7d4505ce3a23bb020436689674eb",
     "lsp_service.py": "da7becf60c3dcec839e5d075f30ae94f549a6bca8eb2df8247405b1bb6784bfa",
-    "explore_lsp.py": "7d9d821b4608ac195ef92a8a4684f60de837413242e5d45024f3898ff0943717",
+    "explore_lsp.py": "600bc59015e6d8ec9c35d800978c089bc25b1d929bff66f57466a9f12965e8c4",
     "hook.py": "695ecf6f6ff466b9be754b5472dadf656cfb608f3856e3df8cb16b23d86989e4",
     "config.py": "7a64bd29a00642c65dd5d278333d72e1c8c1d2c77737e4f160aa8359c8464820"
   },
   "measurements": {
     "arm_a_cold_read_warmup": {
       "n": 10,
-      "min_ms": 120.165,
-      "p50_ms": 146.272,
-      "p95_ms": 187.693,
-      "max_ms": 200.698,
+      "min_ms": 78.305,
+      "p50_ms": 140.748,
+      "p95_ms": 155.908,
+      "max_ms": 156.866,
       "emitted_bytes_max": 0,
-      "sample0_background_ready_ms": 269.535
+      "sample0_background_ready_ms": 230.661
     },
     "arm_b_explore_symbol_vs_3rpcs": {
       "baseline_3_rpcs": {
         "n": 20,
-        "min_ms": 20.127,
-        "p50_ms": 21.531,
-        "p95_ms": 34.981,
-        "max_ms": 36.195
+        "min_ms": 21.086,
+        "p50_ms": 22.258,
+        "p95_ms": 26.47,
+        "max_ms": 30.396
       },
       "explore_symbol_1_rpc": {
         "n": 20,
-        "min_ms": 10.689,
-        "p50_ms": 11.41,
-        "p95_ms": 21.907,
-        "max_ms": 22.378
+        "min_ms": 11.6,
+        "p50_ms": 12.106,
+        "p95_ms": 12.992,
+        "max_ms": 16.543
       },
-      "p50_speedup_x": 1.89
+      "p50_speedup_x": 1.84
     },
     "arm_c_warm_grep_hook": {
       "n": 20,
-      "min_ms": 26.515,
-      "p50_ms": 28.459,
-      "p95_ms": 33.318,
-      "max_ms": 36.028,
+      "min_ms": 27.927,
+      "p50_ms": 29.914,
+      "p95_ms": 41.741,
+      "max_ms": 46.108,
       "card_bytes": 143,
       "card_tokens_est": 35,
       "raw_grep_lines": 6,
@@ -54,18 +54,18 @@
     "arm_d_zero_bloat_steady_state": {
       "warm_clean_read": {
         "n": 20,
-        "min_ms": 33.538,
-        "p50_ms": 38.548,
-        "p95_ms": 64.619,
-        "max_ms": 81.88,
+        "min_ms": 32.989,
+        "p50_ms": 37.519,
+        "p95_ms": 43.793,
+        "max_ms": 87.791,
         "emitted_bytes": 0
       },
       "duplicate_grep_dedup": {
         "n": 20,
-        "min_ms": 5.319,
-        "p50_ms": 5.514,
-        "p95_ms": 5.853,
-        "max_ms": 5.9,
+        "min_ms": 5.093,
+        "p50_ms": 5.363,
+        "p95_ms": 7.537,
+        "max_ms": 7.553,
         "emitted_bytes": 0
       }
     }

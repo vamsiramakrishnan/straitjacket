@@ -96,6 +96,7 @@ ALLOWED: dict[str, str] = {
     "lsp_edits.py": (
         "per-file hunk budget floor (an edited file always needs at least 1 hunk)"
     ),
+    "explore_lsp.py": "1-indexed line arithmetic (clamp read start_line >= 1)",
 }
 
 #: file -> why a ``x or DEFAULT`` on a bound-ish name is correct there.

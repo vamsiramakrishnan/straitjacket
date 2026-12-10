@@ -43,6 +43,7 @@ _MAX_FILE_BYTES = 2 * 1024 * 1024
 _MAX_SCAN_FILE_BYTES = 256 * 1024
 _MAX_CONTENT_LINES = 120
 _MAX_SCAN_FILES = 6
+_DEF_PREFIX_LOOKBACK = 128
 _MAX_SCAN_HITS = 24
 _LOCK = threading.Lock()
 
@@ -287,8 +288,8 @@ def _is_def_line(line_text: str, symbol: str) -> bool:
     if m is None:
         return False
     before = line_text[: m.start()]
-    if len(before) > 160:
-        before = before[-160:]
+    if len(before) > _DEF_PREFIX_LOOKBACK:
+        before = before[-_DEF_PREFIX_LOOKBACK:]
     return bool(_DEF_PREFIX_RE.search(before))
 
 

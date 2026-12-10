@@ -1,6 +1,6 @@
 # Automatic Warm-LSP Exploration Enrichment — Local Replay Receipt
 
-Generated: `2026-12-10T05:50:24Z`
+Generated: `2026-12-10T09:21:11Z`
 
 **Scope & Non-Claims:** Model-free deterministic local replay using `tests/fake_lsp_server.py`, real `ctx.lsp_service` Unix socket broker, and real `ctx.hook._run_post_tool_use`. No live language model ran; live task turn counts and provider billing remain `null` and require separate evaluation.
 
@@ -8,12 +8,12 @@ Generated: `2026-12-10T05:50:24Z`
 
 | Arm | Metric | n | p50 | p95 | Output / Disambiguation |
 |---|---|---:|---:|---:|---|
-| A: Cold `Read` warmup | Non-blocking `PostToolUse` | 10 | 146.272 ms | 187.693 ms | 0 B emitted (ready in 269.5 ms) |
-| B: Baseline 3 separate RPCs | `definition` + `hover` + `references` | 20 | 21.531 ms | 34.981 ms | 3 socket round-trips |
-| B: `explore_symbol` single RPC | Combined `def` + `hover` + `refs` | 20 | 11.410 ms | 21.907 ms | **1.89x faster** vs 3 RPCs |
-| C: Warm `Grep` hook end-to-end | Confine + rank + LSP + format | 20 | 28.459 ms | 33.318 ms | 143 B (~35 tok); 2 semantic vs 6 raw grep hits |
-| D: Warm clean `Read` | Cached diagnostics check only | 20 | 38.548 ms | 64.619 ms | 0 B emitted (zero bloat) |
-| D: Duplicate `Grep` | Per-session dedup hit | 20 | 5.514 ms | 5.853 ms | 0 B emitted until edit |
+| A: Cold `Read` warmup | Non-blocking `PostToolUse` | 10 | 140.748 ms | 155.908 ms | 0 B emitted (ready in 230.7 ms) |
+| B: Baseline 3 separate RPCs | `definition` + `hover` + `references` | 20 | 22.258 ms | 26.470 ms | 3 socket round-trips |
+| B: `explore_symbol` single RPC | Combined `def` + `hover` + `refs` | 20 | 12.106 ms | 12.992 ms | **1.84x faster** vs 3 RPCs |
+| C: Warm `Grep` hook end-to-end | Confine + rank + LSP + format | 20 | 29.914 ms | 41.741 ms | 143 B (~35 tok); 2 semantic vs 6 raw grep hits |
+| D: Warm clean `Read` | Cached diagnostics check only | 20 | 37.519 ms | 43.793 ms | 0 B emitted (zero bloat) |
+| D: Duplicate `Grep` | Per-session dedup hit | 20 | 5.363 ms | 7.537 ms | 0 B emitted until edit |
 
 ## Sample Enriched Card
 

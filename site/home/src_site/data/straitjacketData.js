@@ -314,10 +314,10 @@ export const MEASURED_RECEIPTS = [
   {
     workload: 'Warm-LSP exploration enrichment',
     receipt: 'evals/explore-lsp-2026-12-09.md',
-    metric: '1.89× RPC · 28.5 ms',
+    metric: '1.84× RPC · 29.9 ms',
     tone: 'blue',
     detail:
-      'Single-RPC explore_symbol ran 1.89× faster than 3 RPCs (11.4 vs 21.5 ms p50). Warm Grep hook emitted a 143 B card (2 semantic callers vs 6 raw hits) in 28.5 ms p50; cold and clean reads emitted 0 B (model-free replay).',
+      'Single-RPC explore_symbol ran 1.84× faster than 3 RPCs (12.1 vs 22.3 ms p50). Warm Grep hook emitted a 143 B card (2 semantic callers vs 6 raw hits) in 29.9 ms p50; cold and clean reads emitted 0 B (model-free replay).',
   },
   {
     workload: 'DeepSWE · 8 Python tasks · Haiku',

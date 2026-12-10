@@ -150,7 +150,7 @@ See the [Smart LSP & Diff-Only Edit Plane replay](../evals/edit-diff-plane-2026-
 for measured incremental `didChange`, minimal-hunk plan, line-shift diagnostic
 delta, post-edit diff-since-last-read, and epoch-compaction receipts (model-free),
 and the [Automatic Warm-LSP Exploration Enrichment replay](../evals/explore-lsp-2026-12-09.md)
-for background warmup latency, `1.89x` single-RPC `explore_symbol` speedup,
+for background warmup latency, `1.84x` single-RPC `explore_symbol` speedup,
 compact `143 B` card emission, and `0 B` steady-state deduplication.
 
 The replay compares three fresh-server lookups with three reused-server lookups,
