@@ -51,6 +51,7 @@ REQUIRED_FILES = {
     "ctx/mcp_edits.py",
     "ctx/edit_delta.py",
     "ctx/read_delta.py",
+    "ctx/explore_lsp.py",
     "ctx/global_setup.py",
     "ctx/tools_install.py",
     "ctx/commands/tools.py",

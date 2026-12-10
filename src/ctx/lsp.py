@@ -1119,12 +1119,25 @@ def diagnostic_provider(
     return collect
 
 
-def cached_diagnostic_snapshot(root: Path, rel: str, *, timeout: float = 0.25):
+def cached_diagnostic_snapshot(
+    root: Path,
+    rel: str,
+    *,
+    timeout: float = 0.25,
+    warm_background: bool = False,
+):
     """Return a DiagnosticSnapshot from the warm LSP cache, or None without blocking."""
     from ctx.post_edit_diagnostics import DiagnosticSnapshot
 
     try:
-        report = semantic_request(root, rel, 'cached_diagnostics', timeout=timeout, warm_only=True)
+        report = semantic_request(
+            root,
+            rel,
+            'cached_diagnostics',
+            timeout=timeout,
+            warm_only=True,
+            warm_background=warm_background,
+        )
     except (LspError, OSError, ValueError):
         return None
     if not report:
@@ -1138,6 +1151,52 @@ def cached_diagnostic_snapshot(root: Path, rel: str, *, timeout: float = 0.25):
         version=answer.get('version'),
         document_digest=answer.get('digest'),
     )
+
+
+def explore_symbol(
+    root: Path,
+    rel: str,
+    line: int,
+    col: int,
+    *,
+    timeout: float = 0.30,
+    max_refs: int = 6,
+    include_diagnostics: bool = False,
+    warm_only: bool = True,
+    warm_background: bool = True,
+) -> dict | None:
+    """Fetch definition, hover, and bounded references in one broker round-trip."""
+    try:
+        return semantic_request(
+            Path(root),
+            rel,
+            'explore_symbol',
+            line=line,
+            col=col,
+            timeout=timeout,
+            warm_only=warm_only,
+            warm_background=warm_background,
+            max_refs=max_refs,
+            include_diagnostics=include_diagnostics,
+        )
+    except (LspError, OSError, ValueError):
+        if warm_only:
+            return None
+        raise
+
+
+def warm_for_file(root: Path, rel: str) -> bool:
+    """Trigger non-blocking background LSP warmup for ``rel`` if a server exists."""
+    from ctx.lsp_service import ensure_warm_background
+    from ctx.skeleton import language_for
+
+    if os.environ.get("CTX_LSP", "").strip().lower() in {"0", "off", "false", "no"}:
+        return False
+    language = language_for(rel)
+    argv = server_for(language)
+    if argv is None:
+        return False
+    return ensure_warm_background(Path(root), argv, seed_rel=rel)
 
 
 def symbol_position(root: Path, rel: str, symbol: str) -> tuple[int, int] | None:

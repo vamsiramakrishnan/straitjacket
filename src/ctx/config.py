@@ -109,6 +109,8 @@ class Guard:
     post_edit_diagnostics: bool = True
     # Session read ledger + post-edit diff-since-last-read / duplicate-read dedup.
     read_diff_dedup: bool = True
+    # Automatic warm-LSP pre-warming and high-signal enrichment on Read and Grep.
+    exploration_lsp: bool = True
     # NOTE: the guard hot path (ctx.hook._load_guard_policy) re-reads these
     # keys with its own stdlib-only parser for latency. tests/test_config_hook_
     # parity.py pins the two readers so they can never silently drift.
@@ -776,6 +778,10 @@ def load_config(
         read_diff_dedup=_coerce_like(
             gd.read_diff_dedup,
             guard_raw.get("read_diff_dedup", gd.read_diff_dedup),
+        ),
+        exploration_lsp=_coerce_like(
+            gd.exploration_lsp,
+            guard_raw.get("exploration_lsp", gd.exploration_lsp),
         ),
     )
     orchestrate = _pick(raw.get("orchestrate") or {}, OrchestratePolicy)

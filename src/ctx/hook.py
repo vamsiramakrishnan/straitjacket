@@ -711,6 +711,7 @@ def _load_guard_policy(workspace_root: str | None) -> dict[str, Any]:
         "speculative_native": True,
         "post_edit_diagnostics": True,
         "read_diff_dedup": True,
+        "exploration_lsp": True,
         "max_inline_bytes": _MAX_INLINE_BYTES_DEFAULT,
         "max_inline_lines": _MAX_INLINE_LINES_DEFAULT,
         "session_read_budget_bytes": _SESSION_READ_BUDGET_DEFAULT,
@@ -767,7 +768,7 @@ def _load_guard_policy(workspace_root: str | None) -> dict[str, Any]:
     cache_path = session_reads_dir(workspace_root, _POLICY_CACHE_NAME)
     key = _policy_cache_key([path, ppath]) + [
         ["env:unknown_command", default_unknown],
-        ["schema", "v2"],
+        ["schema", "v3"],
     ]
     try:
         with open(cache_path, encoding="utf-8") as fh:
@@ -838,6 +839,11 @@ def _load_guard_policy(workspace_root: str | None) -> dict[str, Any]:
             )
             if isinstance(read_diff, bool):
                 policy["read_diff_dedup"] = read_diff
+            explore_lsp_cfg = guard.get(
+                "exploration_lsp", policy["exploration_lsp"]
+            )
+            if isinstance(explore_lsp_cfg, bool):
+                policy["exploration_lsp"] = explore_lsp_cfg
             policy["max_inline_bytes"] = int(
                 budgets.get("max_inline_bytes", policy["max_inline_bytes"])
             )
@@ -6575,7 +6581,7 @@ def _search_symbol(tool: str, ti: dict[str, Any]) -> str | None:
     # same bare-identifier test the command parser applies to its first
     # positional. A regex or a multi-word phrase is not symbol-tracing.
     if "grep" in tool or "search" in tool:
-        for k in ("pattern", "Pattern", "query", "regex"):
+        for k in ("pattern", "Pattern", "query", "Query", "regex"):
             v = ti.get(k)
             if isinstance(v, str):
                 term = v.strip("'\"")
@@ -6763,6 +6769,14 @@ def _post_edit_diag_enabled(policy: dict[str, Any]) -> bool:
     return bool(policy.get("post_edit_diagnostics", True))
 
 
+_EXPLORE_CODE_EXTS = frozenset({
+    ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".go", ".rs", ".java", ".kt", ".rb", ".php", ".c", ".h",
+    ".cpp", ".cc", ".hpp", ".hh", ".cs", ".swift", ".scala",
+    ".lua", ".sh", ".bash",
+})
+
+
 def _read_diff_dedup_enabled(policy: dict[str, Any]) -> bool:
     if os.environ.get("CTX_READ_DIFF_DEDUP", "").strip().lower() in {
         "0",
@@ -6772,6 +6786,22 @@ def _read_diff_dedup_enabled(policy: dict[str, Any]) -> bool:
     }:
         return False
     return bool(policy.get("read_diff_dedup", True))
+
+
+def _exploration_lsp_enabled(policy: dict[str, Any]) -> bool:
+    if os.environ.get("CTX_LSP", "").strip().lower() in {
+        "0",
+        "off",
+        "false",
+        "no",
+    }:
+        return False
+    env_val = os.environ.get("CTX_EXPLORATION_LSP", "").strip().lower()
+    if env_val in {"0", "off", "false", "no"}:
+        return False
+    if env_val in {"1", "on", "true", "yes"}:
+        return True
+    return bool(policy.get("exploration_lsp", True))
 
 
 def _capture_pre_edit_baselines(
@@ -6830,6 +6860,16 @@ def _capture_pre_edit_baselines(
         store.close()
 
 
+def _bump_explore_edit_epoch(workspace_root: str, session_id: str) -> None:
+    try:
+        if os.path.isfile(session_reads_dir(workspace_root, "explore-lsp.json")):
+            from ctx import explore_lsp
+
+            explore_lsp.bump_edit_epoch(workspace_root, session_id)
+    except Exception:  # fail-open: edit epoch invalidation is advisory
+        pass
+
+
 def _post_edit_delta_context(payload: dict[str, Any], flavor: str) -> str | None:
     """Run post-edit diagnostic delta + 1-hop caller impact on a native edit.
 
@@ -6856,13 +6896,15 @@ def _post_edit_delta_context(payload: dict[str, Any], flavor: str) -> str | None
     workspace_root = _resolve_workspace_root(payload)
     if not workspace_root:
         return None
+    paths = _edit_target_paths(payload)
+    if not paths:
+        return None
+    session_id = _hook_session_id(payload)
+    _bump_explore_edit_epoch(workspace_root, session_id)
     policy = _load_guard_policy(workspace_root)
     diag_on = _post_edit_diag_enabled(policy)
     dedup_on = _read_diff_dedup_enabled(policy)
     if not diag_on and not dedup_on:
-        return None
-    paths = _edit_target_paths(payload)
-    if not paths:
         return None
 
     import hashlib
@@ -6877,7 +6919,6 @@ def _post_edit_delta_context(payload: dict[str, Any], flavor: str) -> str | None
     rels = [r for p in paths if (r := safe_workspace_rel(ws.root, p, ws=ws)) is not None]
     if not rels:
         return None
-    session_id = _hook_session_id(payload)
     store = Store(
         ws.workspace_id,
         retention_days=ws.config.store.retention_days,
@@ -6942,6 +6983,97 @@ def _post_edit_delta_context(payload: dict[str, Any], flavor: str) -> str | None
     if not notes or flavor not in ("claude-code", "codex"):
         return None
     return "\n".join(notes)
+
+
+def _explore_lsp_context(payload: dict[str, Any], flavor: str) -> str | None:
+    """Pre-warm LSP on Read/Grep and inject compact semantic context when warm."""
+    if payload.get("hook_event_name") == "PostToolUseFailure":
+        return None
+    tr = _tool_response(payload)
+    is_error = bool(
+        payload.get("is_error")
+        or payload.get("isError")
+        or (isinstance(tr, dict) and (tr.get("is_error") or tr.get("isError")))
+    )
+    if is_error:
+        return None
+    tool = str(payload.get("tool_name") or payload.get("toolName") or "")
+    if not tool:
+        return None
+    tool_lower = tool.lower()
+    if _gov.is_mcp(tool_lower, payload):
+        return None
+    ti = payload.get("tool_input") or payload.get("toolInput") or {}
+    if not isinstance(ti, dict):
+        return None
+    symbol = _search_symbol(tool_lower, ti)
+    kind = "search" if symbol else _tool_kind(tool, flavor, payload)
+    if not symbol and kind != "read":
+        return None
+
+    path: str | None = None
+    start_line = 1
+    end_line: int | None = None
+    file_dict: dict[str, Any] | None = None
+    if not symbol:
+        path, start_line, end_line, file_dict = _extract_read_coords(payload, tr)
+        if not path or os.path.splitext(path)[1].lower() not in _EXPLORE_CODE_EXTS:
+            return None
+
+    workspace_root = _resolve_workspace_root(payload)
+    if not workspace_root:
+        return None
+    policy = _load_guard_policy(workspace_root)
+    if not _exploration_lsp_enabled(policy):
+        return None
+
+    session_id = _hook_session_id(payload)
+    card: str | None = None
+    if symbol:
+        try:
+            from ctx import task_context
+
+            task_context.note_working_set(workspace_root, symbols=(symbol,))
+        except Exception:  # fail-open: working-set update is advisory
+            pass
+        stdout, _ = _normalize_tool_response(tr)
+        from ctx import explore_lsp
+
+        card = explore_lsp.enrich_grep(
+            workspace_root,
+            symbol,
+            tool_input=ti,
+            tool_response=tr,
+            stdout=stdout,
+            session_id=session_id,
+        )
+    else:
+        assert path is not None
+        content = (
+            file_dict["content"]
+            if file_dict is not None and isinstance(file_dict.get("content"), str)
+            else _normalize_tool_response(tr)[0]
+        )
+        from ctx import explore_lsp
+
+        card = explore_lsp.enrich_read(
+            workspace_root,
+            path,
+            start_line=start_line,
+            end_line=end_line,
+            content=content,
+            session_id=session_id,
+        )
+
+    if not card:
+        return None
+    if flavor in ("claude-code", "codex"):
+        return card
+    if flavor == "antigravity":
+        from ctx import explore_lsp
+
+        explore_lsp.stage_ephemeral(workspace_root, session_id, card)
+    return None
 
 
 def _extract_read_coords(
@@ -8552,6 +8684,17 @@ def _run_session_start(
             advisory = f"{advisory}\n{relay_text}" if advisory else relay_text
     except Exception:
         pass
+    if flavor == "antigravity" and event == "PreInvocation":
+        try:
+            agy_ws = _resolve_workspace_root(payload)
+            if agy_ws and os.path.isfile(session_reads_dir(agy_ws, "explore-lsp.json")):
+                from ctx import explore_lsp
+
+                ephemeral_lsp = explore_lsp.drain_ephemeral(agy_ws, _hook_session_id(payload))
+                if ephemeral_lsp:
+                    advisory = f"{advisory}\n{ephemeral_lsp}" if advisory else ephemeral_lsp
+        except Exception:  # fail-open: Antigravity exploration LSP drain is advisory
+            pass
     if flavor in ("claude-code", "codex"):
         emitted: dict[str, Any] = (
             {"hookSpecificOutput": {"hookEventName": "SessionStart",
@@ -8656,6 +8799,17 @@ def _run_post_tool_use(
         if edit_delta_note:
             nudge = edit_delta_note + ("\n" + nudge if nudge else "")
     except Exception:
+        pass
+    try:
+        # Warm exploration LSP: pre-warms broker on first code Read/Grep and
+        # attaches compact semantic context for high-signal symbol queries.
+        explore_note = _explore_lsp_context(payload, flavor)
+        if explore_note:
+            if nudge and nudge.startswith("CTX_NAV_GOVERNOR:"):
+                nudge = explore_note
+            else:
+                nudge = explore_note + ("\n" + nudge if nudge else "")
+    except Exception:  # fail-open: warm exploration LSP must never block or skip the emission gate
         pass
     # The governance table decides whether this result is gated at all:
     # edits and skills are observed, exempt kinds are left alone, and

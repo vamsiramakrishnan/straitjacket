@@ -29,7 +29,7 @@ _SHADOW_MAX_TOTAL_BYTES = 4 * 1024 * 1024
 _SUPPORTED_OPERATIONS = frozenset({
     'definition', 'references', 'hover', 'diagnostics',
     'rename', 'actions', 'cached_diagnostics', 'caller_diagnostics',
-    'shadow_diagnostics',
+    'shadow_diagnostics', 'explore_symbol',
 })
 
 
@@ -849,6 +849,7 @@ def dispatch(client: Client, request: dict) -> dict:
     uri = client.open(
         rel,
         language_for(rel) or '',
+        wait_settle=(operation != 'explore_symbol'),
         pre_snapshot=pre_refresh_cached,
         trust_stats=trust_target,
     )
@@ -871,6 +872,98 @@ def dispatch(client: Client, request: dict) -> dict:
         answer = client.hover(uri, line, col)
     elif operation == 'diagnostics':
         answer = client.diagnostic_report(uri)
+    elif operation == 'explore_symbol':
+        from ctx.textutil import clip_redacting
+
+        max_refs = request.get('max_refs', 6)
+        if type(max_refs) is not int or not 1 <= max_refs <= 20:
+            raise LspError('explore_symbol max_refs must be an integer between 1 and 20')
+        include_diag = bool(request.get('include_diagnostics', False))
+
+        def _filter_locs(raw_locs: list[dict]) -> list[tuple[str, int, str]]:
+            safe_locs: list[dict] = []
+            for loc in raw_locs:
+                loc_uri = loc.get('uri')
+                if not isinstance(loc_uri, str) or _uri_is_symlink(loc_uri):
+                    continue
+                other_rel = _rel_of(loc_uri, client.root)
+                if other_rel is None:
+                    continue
+                try:
+                    other_path = ws.confine(other_rel, must_exist=True)
+                except WorkspaceError:
+                    continue
+                other_real = ws.relativize(other_path)
+                if other_path.is_symlink() or _is_excluded(ws, other_rel, other_real):
+                    continue
+                safe_locs.append(loc)
+            rows = _sites(safe_locs, client.root)
+            return [row for row in rows if not _is_excluded(ws, row[0])]
+
+        orig_timeout = client.timeout
+        deadline = time.monotonic() + min(orig_timeout, 2.0)
+        definitions: list[tuple[str, int, str]] = []
+        hover_text: str | None = None
+        refs: list[tuple[str, int, str]] = []
+        total_refs = 0
+        ref_files = 0
+        partial = False
+        try:
+            rem = deadline - time.monotonic()
+            if rem > 0.015:
+                client.timeout = rem
+                try:
+                    raw_defs = client.definition(uri, line, col)
+                    definitions = _filter_locs(raw_defs)[:3]
+                except LspError:
+                    if client._dead.is_set():
+                        raise
+                    partial = True
+            else:
+                partial = True
+
+            rem = deadline - time.monotonic()
+            if rem > 0.015:
+                client.timeout = rem
+                try:
+                    raw_hover = client.hover(uri, line, col)
+                    if isinstance(raw_hover, str):
+                        hover_text = clip_redacting(raw_hover, 600)
+                except LspError:
+                    if client._dead.is_set():
+                        raise
+                    partial = True
+            else:
+                partial = True
+
+            rem = deadline - time.monotonic()
+            if rem > 0.015:
+                client.timeout = rem
+                try:
+                    raw_refs = client.references(uri, line, col, include_declaration=False)
+                    filtered_refs = _filter_locs(raw_refs)
+                    total_refs = len(filtered_refs)
+                    ref_files = len({r[0] for r in filtered_refs})
+                    refs = filtered_refs[:max_refs]
+                except LspError:
+                    if client._dead.is_set():
+                        raise
+                    partial = True
+            else:
+                partial = True
+
+            cached_diag = client.cached_diagnostic_report(uri) if include_diag else None
+        finally:
+            client.timeout = orig_timeout
+        answer = {
+            'definitions': definitions,
+            'hover': hover_text,
+            'refs': refs,
+            'total_refs': total_refs,
+            'ref_files': ref_files,
+            'cached_diagnostics': cached_diag,
+            'partial': partial,
+        }
     elif operation == 'caller_diagnostics':
         from ctx.read_delta import safe_workspace_rel
 
@@ -1203,7 +1296,9 @@ def _reap_proc(proc: subprocess.Popen) -> None:
         pass
 
 
-def ensure_warm_background(root: Path, argv: list[str]) -> bool:
+def ensure_warm_background(
+    root: Path, argv: list[str], *, seed_rel: str | None = None
+) -> bool:
     """Non-blocking warm-up: return True if broker is warm or warming, False otherwise."""
     if os.name != 'posix' or os.environ.get('CTX_LSP_REUSE', '').lower() in {'off', '0', 'false'}:
         return False
@@ -1227,11 +1322,14 @@ def ensure_warm_background(root: Path, argv: list[str]) -> bool:
             if _pid_alive(pid_file):
                 return True
             address.unlink(missing_ok=True)
+            cmd = [
+                sys.executable, '-P', '-m', 'ctx.lsp_service',
+                str(address), str(root.resolve()), json.dumps(argv), '--eager',
+            ]
+            if isinstance(seed_rel, str) and seed_rel:
+                cmd.extend(['--seed', seed_rel])
             proc = subprocess.Popen(
-                [
-                    sys.executable, '-P', '-m', 'ctx.lsp_service',
-                    str(address), str(root.resolve()), json.dumps(argv), '--eager',
-                ],
+                cmd,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, start_new_session=True,
                 env=_subprocess_env(),
@@ -1266,7 +1364,10 @@ def request_if_warm(
     except (FileNotFoundError, ConnectionRefusedError):
         sock.close()
         if warm_background:
-            ensure_warm_background(root, argv)
+            raw_rel = payload.get('rel')
+            ensure_warm_background(
+                root, argv, seed_rel=raw_rel if isinstance(raw_rel, str) and raw_rel else None
+            )
         return None
     except BaseException:
         sock.close()
@@ -1345,7 +1446,14 @@ def request(root: Path, argv: list[str], payload: dict, timeout: float) -> dict:
     return result
 
 
-def serve(address: Path, root: Path, argv: list[str], *, eager: bool = False) -> None:
+def serve(
+    address: Path,
+    root: Path,
+    argv: list[str],
+    *,
+    eager: bool = False,
+    seed_rel: str | None = None,
+) -> None:
     client = None
     project = None
     bound = False
@@ -1357,6 +1465,17 @@ def serve(address: Path, root: Path, argv: list[str], *, eager: bool = False) ->
             try:
                 client = Client(argv, root, timeout=DEFAULT_TIMEOUT_S).__enter__()
                 project = _refresh_project(client, None, journal=journal)
+                if isinstance(seed_rel, str) and seed_rel:
+                    from ctx.skeleton import language_for
+
+                    try:
+                        _validate_target(root, seed_rel)
+                        client.timeout = min(DEFAULT_TIMEOUT_S, 2.5)
+                        client.open(seed_rel, language_for(seed_rel) or '', wait_settle=True)
+                    except (LspError, OSError, ValueError):
+                        pass
+                    finally:
+                        client.timeout = DEFAULT_TIMEOUT_S
             except (LspError, OSError, ValueError):
                 return
         with socket.socket(socket.AF_UNIX) as listener:
@@ -1456,9 +1575,16 @@ def serve(address: Path, root: Path, argv: list[str], *, eager: bool = False) ->
 
 
 if __name__ == '__main__':
+    extra = sys.argv[4:]
+    seed_arg: str | None = None
+    if '--seed' in extra:
+        s_idx = extra.index('--seed')
+        if s_idx + 1 < len(extra):
+            seed_arg = extra[s_idx + 1]
     serve(
         Path(sys.argv[1]),
         Path(sys.argv[2]),
         json.loads(sys.argv[3]),
-        eager='--eager' in sys.argv[4:],
+        eager='--eager' in extra,
+        seed_rel=seed_arg,
     )
