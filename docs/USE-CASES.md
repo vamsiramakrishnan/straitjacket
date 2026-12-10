@@ -29,7 +29,13 @@ ctx lsp rename src/example.py:4:7 --new-name better_name --out rename-plan.json
 ctx edit preview rename-plan.json && ctx edit apply rename-plan.json
 ```
 
-[Language servers (LSP)](LSP.md) · [Code search and index coverage](CODE-SEARCH.md).
+With host hooks active (`[guard] exploration_lsp = true`), native `Read`, `Grep`,
+and shell `rg`/`grep` calls pre-warm the workspace LSP in the background and
+automatically attach a compact (`<= 520`-byte) `[ctx lsp:...]` card with exact
+definition, hover signature, and semantic caller sites on warm identifier
+searches. [Language servers (LSP)](LSP.md) ·
+[Automatic exploration enrichment](LSP.md#automatic-exploration-enrichment) ·
+[Code search and index coverage](CODE-SEARCH.md).
 
 Choose the starting point that matches what you know.
 

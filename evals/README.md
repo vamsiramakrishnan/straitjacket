@@ -67,6 +67,7 @@ python evals/edit_format_by_model.py   # anchored vs native edit success, per mo
 python evals/improve_route.py --dry-run  # the hunt/verify/harvest/prove route, priced (live without --dry-run)
 python evals/acciobench_run.py doctor --dataset-root /path/to/CommerceAgentBench
 python evals/acciobench_run.py validate --dataset-root /path/to/CommerceAgentBench --limit 4
+python -m evals.explore_lsp --output evals/explore-lsp-local.json  # warm-LSP exploration enrichment & card sizing (receipt: evals/explore-lsp-2026-12-09.md)
 ```
 
 Others in this class: `evalset_collapse.py`, `corpus_scoped_scan.py`,

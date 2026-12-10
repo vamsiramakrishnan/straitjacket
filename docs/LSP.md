@@ -33,13 +33,17 @@ the TypeScript, Go and Rust combinations listed below.
 ## Reuse and freshness
 
 On POSIX, separate ctx invocations use a private, user-owned Unix socket to reuse
-one server per workspace and configuration. Requests are serialized. Changed
-open files receive versioned incremental UTF-16 `didChange` hunks when the server
+one server per workspace and configuration. Requests are serialized and
+event-driven (`Condition` wait/notify instead of polling loops). Changed open
+files receive versioned incremental UTF-16 `didChange` hunks when the server
 advertises incremental sync (`textDocumentSync.change == 2`, falling back to full
-text for kind `1`). When ctx already knows which files changed (after `ctx edit`
-or a native edit hook), the broker refreshes only those `changed_paths` and
-preserves warm cached diagnostics for untouched files; generic queries still
-refresh the watched project set. Processes expire after 120 idle seconds.
+text for kind `1`). A Linux inotify `ChangeJournal` keeps warm project state
+proportional to changed files (falling back to full reconciliation on overflow,
+ignore/config changes, or subdir edits). When ctx already knows which files
+changed (after `ctx edit` or a native edit hook), the broker refreshes only
+those `changed_paths` and preserves warm cached diagnostics for untouched files;
+generic queries still refresh the watched project set. Processes expire after
+120 idle seconds.
 `CTX_LSP_IDLE_S` sets an idle period capped at 600 seconds. `CTX_LSP_REUSE=off`
 uses one process per call. Non-POSIX systems use that path too.
 
@@ -75,6 +79,31 @@ never called a passing LSP check. Inspect the per-provider receipt: an aggregate
 clean result can reflect the builtin check while another provider is unavailable.
 Diagnostics describe edited files and bounded 1-hop callers, not a complete
 project build. Behavioral verification remains separate with `ctx edit verify`.
+
+## Automatic exploration enrichment
+
+On native `Read`, `Grep`, and shell `rg`/`grep` calls (`[guard] exploration_lsp = true`,
+the default), hooks do not wait until the first edit to start a language server:
+
+1. **Non-blocking warmup:** on the first read or search of a workspace code file
+   with an installed server on `PATH`, the hook triggers background broker warmup
+   (`warm_only=True, warm_background=True`) and emits 0 bytes without blocking.
+2. **Warm symbol enrichment:** once a warm broker is listening, bare-identifier
+   searches (`Grep` or `rg`/`grep`) resolve the highest-signal definition coordinate
+   in workspace-confined code and attach a compact `<= 520`-byte `[ctx lsp:...]`
+   card in `additionalContext` (exact definition, hover type signature, and
+   semantic caller count + top sites, replacing the passive `CTX_NAV_GOVERNOR`
+   nudge). On `Read`, enrichment emits 0 bytes on clean files unless cached LSP
+   diagnostics overlap the read line range or an active working-set symbol is
+   defined in that range.
+3. **Determinism & deduplication:** enrichment never mutates canonical
+   `digest_output` (`run:<id>`), deduplicates per session until an edit bumps
+   the workspace edit epoch (`explore-lsp.json` under private state ledgers),
+   runs within a tight deadline (`CTX_EXPLORE_LSP_BUDGET_MS`, default 300 ms,
+   clamped to 30–800 ms), and can be toggled off via `CTX_EXPLORATION_LSP=0`
+   or `[guard] exploration_lsp = false`. On Antigravity, where `PostToolUse`
+   returns `{}`, the card rides the next `PreInvocation` step once as an
+   `ephemeralMessage`.
 
 ## Rename and code actions
 
@@ -113,12 +142,16 @@ Run the model-free replays:
 ```sh
 python -m evals.lsp_edit_loop --output evals/lsp-edit-loop-local.json
 python -m evals.edit_diff_plane --output evals/edit-diff-plane-local.json
-python -m pytest tests/test_lsp.py tests/test_lsp_edit_loop.py tests/test_lsp_incremental.py -q
+python -m evals.explore_lsp --output evals/explore-lsp-local.json
+python -m pytest tests/test_lsp.py tests/test_lsp_edit_loop.py tests/test_lsp_incremental.py tests/test_explore_lsp.py -q
 ```
 
 See the [Smart LSP & Diff-Only Edit Plane replay](../evals/edit-diff-plane-2026-11-29.md)
 for measured incremental `didChange`, minimal-hunk plan, line-shift diagnostic
-delta, post-edit diff-since-last-read, and epoch-compaction receipts (model-free).
+delta, post-edit diff-since-last-read, and epoch-compaction receipts (model-free),
+and the [Automatic Warm-LSP Exploration Enrichment replay](../evals/explore-lsp-2026-12-09.md)
+for background warmup latency, `1.89x` single-RPC `explore_symbol` speedup,
+compact `143 B` card emission, and `0 B` steady-state deduplication.
 
 The replay compares three fresh-server lookups with three reused-server lookups,
 checks equal answers, introduces an error, then performs and executes a cross-file

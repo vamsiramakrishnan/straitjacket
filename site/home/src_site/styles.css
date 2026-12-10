@@ -1,5 +1,5 @@
 /* ==========================================================================
- * Straitjacket (ctx-harness v1.3.0) — Dieter Rams / Vitsœ 606 / Ulm Stylesheet
+ * Straitjacket (ctx-harness v1.6.0) — Dieter Rams / Vitsœ 606 / Ulm Stylesheet
  * Tier 0 & Tier 1 Design System: Light Ulm Rag Paper (default) + Dark Atelier
  * Zero neon glow, zero drop-shadow blur, zero glassmorphism, 2px chamfer max
  * ========================================================================== */
@@ -1602,8 +1602,8 @@ pre,
 }
 
 .receipt-card:nth-child(1),
-.receipt-card:nth-child(2) {
-  grid-column: span 3;
+.receipt-card:nth-child(2),
+.receipt-card:nth-child(3) {
   border-top: 2px solid var(--accent-cobalt);
 }
 
@@ -1849,7 +1849,8 @@ pre,
 
   .receipt-card,
   .receipt-card:nth-child(1),
-  .receipt-card:nth-child(2) {
+  .receipt-card:nth-child(2),
+  .receipt-card:nth-child(3) {
     grid-column: span 1;
   }
 

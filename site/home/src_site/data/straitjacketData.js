@@ -4,7 +4,7 @@
 // - tests/fixtures/field_needle_main_digest.txt
 // - evals/agentbench/deepswe-2026-09-13.md, RESULTS.md, results/pack_recall.json
 
-export const APP_VERSION = '1.3.0';
+export const APP_VERSION = '1.6.0';
 
 export const EVIDENCE_FATES = [
   {
@@ -310,6 +310,14 @@ export const MEASURED_RECEIPTS = [
     tone: 'green',
     detail:
       '1,452 relocated, 2 verified in place, 466 explicitly refused, 0 wrong content (vs 1,918 silently wrong unanchored).',
+  },
+  {
+    workload: 'Warm-LSP exploration enrichment',
+    receipt: 'evals/explore-lsp-2026-12-09.md',
+    metric: '1.89× RPC · 28.5 ms',
+    tone: 'blue',
+    detail:
+      'Single-RPC explore_symbol ran 1.89× faster than 3 RPCs (11.4 vs 21.5 ms p50). Warm Grep hook emitted a 143 B card (2 semantic callers vs 6 raw hits) in 28.5 ms p50; cold and clean reads emitted 0 B (model-free replay).',
   },
   {
     workload: 'DeepSWE · 8 Python tasks · Haiku',

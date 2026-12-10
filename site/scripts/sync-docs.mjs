@@ -44,7 +44,7 @@ const PAGES = [
   ['NATIVE-AGY-SESSIONS.md', 'guides/native-agy-sessions', 'Run a Gemini model in Antigravity', 'Choose an available model and continue a native Antigravity conversation.'],
   ['ACP.md', 'guides/acp', 'ACP orchestration', 'Configure agent endpoints, permissions, and verified edit tools.'],
   ['EDIT-LOOP.md', 'guides/edit-loop', 'Edit and verify', 'Observed source, anchored edits, verification, and evidence-gated continuation.'],
-  ['LSP.md', 'guides/lsp', 'Language servers (LSP)', 'Cut navigation and refactor turns with reused language servers, fresh diagnostics, and sealed cross-file renames.'],
+  ['LSP.md', 'guides/lsp', 'Language servers (LSP)', 'Cut navigation and refactor turns with automatic warm-LSP exploration enrichment, reused language servers, fresh diagnostics, and sealed cross-file renames.'],
   ['SEMANTIC.md', 'guides/semantic', 'Semantic analysis', 'Explicit model calls over frozen captures, with budgets and resumable findings.'],
   ['TOOL-SDK.md', 'guides/tool-sdk', 'Tool SDK', 'Async capture, typed command status, bounded retrieval and portable captures for embedding harnesses.'],
   // Start here

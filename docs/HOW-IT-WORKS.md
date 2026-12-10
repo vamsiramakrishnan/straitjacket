@@ -86,9 +86,15 @@ ctx edit preview rename-plan.json && ctx edit apply rename-plan.json
 ```
 
 `ctx refs` automatically tries SCIP, then LSP, then Jedi/textual fallback and
-reports which engine answered. Pair LSP with `ctx pack`, `ctx def`, `ctx callers`,
+reports which engine answered. With host hooks enabled (`[guard] exploration_lsp
+= true`), native `Read`, `Grep`, and shell `rg`/`grep` calls also pre-warm the
+workspace LSP in the background and attach compact (`<= 520`-byte) warm symbol
+cards (`def`, hover type, and semantic caller sites) while emitting 0 bytes on
+clean reads and repeats. Pair LSP with `ctx pack`, `ctx def`, `ctx callers`,
 and `ctx seq` to resolve structure and run known command batches in fewer
-round trips. [Language servers (LSP)](LSP.md) · [Code search](CODE-SEARCH.md).
+round trips. [Language servers (LSP)](LSP.md) ·
+[Automatic exploration enrichment](LSP.md#automatic-exploration-enrichment) ·
+[Code search](CODE-SEARCH.md).
 
 ## Delay context compaction and preserve prompt prefixes
 

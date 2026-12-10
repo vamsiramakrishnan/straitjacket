@@ -22,7 +22,7 @@ transcript lean so sessions stay sharp longer.
   <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="assets/agents/dsh.svg" width="36" height="36" alt="DeepSeek Harness" title="DeepSeek Harness"></a>
 </p>
 
-Python 3.11+ · `ctx-harness` v1.5.0 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
+Python 3.11+ · `ctx-harness` v1.6.0 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
 
 **Why without lossy compression matters:** on a [20,001-line log replay](evals/cache-ab-2026-11-23.md),
 head-and-tail truncation cuts the output to 1,219 tokens and silently drops a
@@ -63,7 +63,7 @@ discarded middle. To connect your coding harness, run `ctx setup` and then
 | Goal | How Straitjacket helps | Start here |
 |---|---|---|
 | **Cut wasteful token spend** | Capture huge logs and test runs once on disk, keep prompt prefixes stable, and trim unused skill/MCP schemas from every turn | [How it works](docs/HOW-IT-WORKS.md) · [Capability surface](docs/CAPABILITY-SURFACE.md) |
-| **Reduce turns with LSP** | Query reused language servers for hover, references, fresh diagnostics, and sealed cross-file renames instead of grep-read-edit loops | [Language servers (LSP)](docs/LSP.md) · [Code search](docs/CODE-SEARCH.md) |
+| **Reduce turns with LSP** | Pre-warm language servers on `Read`/`Grep`, attach compact warm symbol cards automatically, and query hover, references, fresh diagnostics, and sealed cross-file renames | [Language servers (LSP)](docs/LSP.md) · [Code search](docs/CODE-SEARCH.md) |
 | **Delay context compaction** | Keep raw floods out of the transcript, defer dead per-turn schemas, and optionally offload aging tool results into frozen lossless epochs | [Lossless rescue](docs/LOSSLESS-RESCUE.md) · [Prompt prefixes](docs/QUERY-AWARE-SELECTION.md) |
 | **Keep every byte recoverable** | Never truncate silently or summarize away details; every omitted region keeps an exact handle (and anchored `repo:` spans follow edits) | [Why straitjacket](docs/WHY-STRAITJACKET.md) · [Anchored addresses](docs/ANCHORS.md) |
 | **Delegate across harnesses** | Route steps across Claude Code, Codex, Antigravity, OpenCode, Hermes, OMP, and DSH over ACP using handles instead of full transcripts | [ACP setup](docs/ACP.md) · [Worker routing](docs/ROUTING.md) |
@@ -128,6 +128,12 @@ ctx edit preview rename-plan.json
 ctx edit apply rename-plan.json
 ```
 
+- **Automatic exploration enrichment:** with host hooks active (`[guard]
+  exploration_lsp = true`), native `Read`, `Grep`, and shell `rg`/`grep` calls
+  pre-warm the workspace LSP in the background and attach a compact (`<= 520`-byte)
+  `[ctx lsp:...]` card in `additionalContext` (definition, hover type signature,
+  and semantic caller sites) once a warm server is listening, while emitting 0 bytes
+  on clean reads and duplicate queries.
 - **Broad language registry:** built-in server definitions for Python,
   TypeScript/JavaScript, Go, Rust, C/C++, C#, Java, Kotlin, Lua, PHP, Ruby,
   Scala, shell, and Swift (with CI/local replay verified on Pyright,
@@ -208,6 +214,7 @@ natively.
 |---|---|
 | [20,001-line log fixture, replayed November 23](evals/cache-ab-2026-11-23.md) | The raw log took 302,628 o200k_base tokens. The canonical digest took 531; actual counts were 531–537 as opaque run handles changed. It retained the quiet event at line 14,238, preserved the captured bytes exactly, and retrieved an omitted control line. No model ran. |
 | [9-file cross-file Python refactor, LSP vs. explicit edits](evals/lsp-edit-comparison-2026-10-29.md) | Controlled model-free replay (3 repeats): LSP semantic rename cut scripted tool calls from 14 to 7, saved 18.7% tool-result tokens (4,295 → 3,491) and 589 argument tokens vs. discovery/read/explicit edits, and left 3 unrelated same-name files untouched. Live agent turns and billing require separate measurement. |
+| [Automatic warm-LSP exploration enrichment, local replay](evals/explore-lsp-2026-12-09.md) | Deterministic model-free local replay: single-RPC `explore_symbol` ran 1.89× faster than 3 separate RPCs (11.4 ms vs 21.5 ms p50); warm `Grep` hook ran in 28.5 ms p50 emitting a 143 B card (2 semantic callers vs 6 raw grep lines); cold `Read` warmup, clean `Read`, and duplicate `Grep` emitted 0 B. No model ran. |
 | [Source ranges after edits](evals/anchor-drift-2026-08-20.md) | Across 1,920 lookups, anchored ranges relocated 1,452 times, verified in place twice, refused 466 times, and returned the wrong content zero times. |
 | [Finding files on 14 DeepSWE tasks](evals/agentbench/results/pack_recall.json) | Among the top eight suggestions, `ctx pack` found 54.0% of existing files touched by the reference fix on average. Ranking by grep count found 42.9%. Grep found at least one relevant file on all 14 tasks, the pack on 12. |
 | [Three live canary tasks, one run per arm](evals/agentbench/RESULTS.md) | Both arms solved 3/3. With the wrapper, median cache hit rate rose from 96.5% to 97.5% and total cost rose from $0.67 to $0.92. Small, already-bounded outputs are often cheaper natively. |

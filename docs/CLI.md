@@ -497,7 +497,13 @@ definitions answer to one name, every one of them is listed before the results
 The skeleton (`ctx stats repo:<file>`) says *where* symbols are, from a parser.
 A language server says what a name at a position *means*: its definition across
 files, every reference to it, its type and signature. `ctx lsp` is a bounded
-JSON-RPC client over stdio for any server on `PATH`, one process per call.
+JSON-RPC client over stdio that reuses one server per workspace over a private
+Unix socket on POSIX (`CTX_LSP_REUSE=off` uses one process per call). With
+`[guard] exploration_lsp = true`, native `Read`, `Grep`, and shell `rg`/`grep`
+hooks pre-warm that broker and attach compact warm symbol cards automatically;
+see [Automatic exploration enrichment](LSP.md#automatic-exploration-enrichment).
+(An optional resident `ctx daemon serve` socket daemon and `native/ctx-client`
+launcher also eliminate Python startup on repeated hook and `ctx run` calls.)
 
 ```bash
 ctx lsp def   src/app.py:42:13            # definition of the name at line 42, col 13 (1-based)

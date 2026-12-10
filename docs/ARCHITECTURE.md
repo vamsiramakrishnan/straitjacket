@@ -67,6 +67,7 @@ No behavioural signal may weaken anything here.
 | `surface_launch.py` | The launch-time surface plan `ctx wrap claude --surface` applies through ephemeral channels, and its `ctx.surface.wrap/v1` receipt. |
 | `safegit.py` | Hardened git runner: disables hooks/fsmonitor/pager/textconv/ext-diff/signature-verifiers/promisor-transports, scrubs repo-steering `GIT_*` env vars, and refuses repository-local executable config keys (`filter.*`, `merge.*.driver`, `core.sshCommand`, including `config.worktree`) before matching verbs unless `CTX_GIT_TRUST_LOCAL_CONFIG=1` is set. |
 | `prune.py` | `ctx prune` / `ctx setup --prune`: the audit's recommended disclosure levels applied as a decision at setup time (kernel and L0/L1 stay, L2+ deferred), compiled into each host's minimal config through `surface_profiles`, with a receipt of tokens per turn before and after. Never deletes. |
+| `gate_policy.py` | Shared stdlib-only payload-aware gating across `hook`, `toolresult`, `execute`, and `surface_gateway` (widening caps up to 24–32 KiB for failing outputs/projections/starvation while never widening explicit caps or lowering direct reads). |
 
 ## Execution — running and capturing work
 
@@ -91,6 +92,7 @@ No behavioural signal may weaken anything here.
 | `commands/` | One module per verb family holding the command bodies. The table maps a command to a module *name*, so an invocation imports only the family it needs — and every dependency stays inside the function that uses it, for the same reason. |
 | `config.py` | Repository policy: committed `ctx.toml` plus hard defaults (SPEC §13). See [Configuration](CONFIGURATION.md). |
 | `statusline.py` | Host-neutral status-line rendering. |
+| `daemon.py` | Resident `AF_UNIX` hook/command daemon with pre-warmed fast and heavy worker lanes paired with zero-dependency Rust launcher `native/ctx-client`. |
 
 ## Derivation — producing repository facts
 
@@ -105,6 +107,7 @@ No behavioural signal may weaken anything here.
 | `repomap.py` | The ranked repository map (damped-PageRank over the reference graph). |
 | `astgrep.py`, `semgrep_engine.py` | Structural- and semantic-search engine tiers behind logical plan ops. |
 | `scip_ingest.py`, `_vendor/scip_pb2.py` | Opportunistic SCIP cross-reference ingestion; degrades to none if absent. |
+| `lsp.py`, `lsp_service.py`, `explore_lsp.py` | Reused per-workspace LSP broker with Linux inotify `ChangeJournal`, single-roundtrip `explore_symbol`, and automatic warm-LSP exploration enrichment on native `Read`/`Grep`/`rg`. |
 
 ## Evidence — extracting typed findings
 
@@ -120,6 +123,7 @@ This is the plane most contributions touch. The flow is
 | `digest/__init__.py` | The **profile registry** (`_PROFILES`) and `detect_profile` / `render_run_digest`. |
 | `digest/pytestprof.py` | The pytest profile (pass path `pytest/v1`; census failures `pytest/v2`) — the reference EDC instance. |
 | `digest/lintprof.py`, `logprof.py`, `jsonprof.py`, `tableprof.py`, `searchprof.py`, `moreprofs.py` | Profiles for diagnostics, logs, JSON/JSONL, tables, search results, and go/cargo/jest/git-diff families. |
+| `digest/callsite.py` | Confined AST call-site search lifting (with warm callgraph neighbor lookup) and pytest failure-locus hydration. |
 | `digest/text.py` | The generic text profile — the universal deterministic fallback (`text/v1`). |
 | `digest/chunkmap.py`, `digest/intakeprof.py` | The chunk map (`chunkmap/v1`): an intake-only table of contents for large text, and the paging that lists every chunk. |
 | `digest/traceprof.py`, `delimprof.py`, `udiffprof.py`, `shapeutil.py` | Intake-only views for a pasted stack trace (`trace/v1`), delimited table (`delimited/v1`) and plain unified diff (`udiff/v1`), and the shared quoting and fitting they use. |
@@ -162,9 +166,12 @@ This is the plane most contributions touch. The flow is
 
 ## The native hook
 
-`native/` holds an optional Rust implementation of the PreToolUse hook (~3 ms
-vs ~29 ms for Python), parity-tested against `hook.py`. It's an accelerator, not
-a requirement — the Python hook ships the same decision on every code path.
+`native/` holds `native/ctx-client` (a zero-dependency Rust launcher that talks
+to the resident `ctx daemon serve` Unix socket with transparent CLI fallback) and
+`native/ctx-hook-native` (an optional Rust implementation of the PostToolUse
+shim, ~3 ms vs ~29 ms for Python, parity-tested against `hook.py`). Both are
+accelerators, not requirements — the Python hook ships the same decision on
+every code path.
 
 ---
 
