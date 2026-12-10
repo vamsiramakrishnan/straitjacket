@@ -156,8 +156,10 @@ _CONFIG_FILENAMES = frozenset({
     "setup.py", "setup.cfg", "tsconfig.json", "jsconfig.json",
     "package.json", "Cargo.toml", "go.mod", "go.sum",
 })
+from ctx.sessiondir import LEDGER_DIR_NAME
+
 _IGNORED_JOURNAL_DIRS = frozenset({
-    ".ctx-session-reads", ".git", "__pycache__", ".pytest_cache",
+    LEDGER_DIR_NAME, ".git", "__pycache__", ".pytest_cache",
     ".mypy_cache", ".ruff_cache", ".venv", "node_modules",
 })
 _MAX_INOTIFY_DIRS = 4096
