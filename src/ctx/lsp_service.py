@@ -764,6 +764,8 @@ def _dispatch_shadow_diagnostics(client: Client, request: dict) -> dict:
             if restore_error is None:
                 restore_error = exc
 
+        if client._proc is not None and client._proc.poll() is not None:
+            client._dead.set()
         if restore_error is not None or client._dead.is_set():
             raise LspError('shadow overlay restore failed') from restore_error
 

@@ -431,8 +431,8 @@ def test_shadow_restore_failure_raises_lsp_error_directly(project, monkeypatch):
 def test_shadow_restore_failure_tears_down_broker_client_and_recovers(
     state_home, workspace_dir, monkeypatch, tmp_path
 ):
-    # Wrapper LSP server that dies immediately after publishing diagnostics for "CRASH_ON_SHADOW",
-    # causing restore in finally: to see a dead server and trigger broker teardown (client = None).
+    # Wrapper LSP server that exits immediately upon receiving "CRASH_ON_SHADOW", so diagnostic_report
+    # wakes on EOF and finally: deterministically observes a dead server without publishDiagnostics race.
     crash_server = tmp_path / "crash_lsp.py"
     crash_server.write_text(
         textwrap.dedent(
@@ -484,10 +484,10 @@ def test_shadow_restore_failure_tears_down_broker_client_and_recovers(
                     text = params["contentChanges"][-1]["text"]
                     opened[td["uri"]] = text
                     versions[td["uri"]] = td["version"]
-                    write({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
-                           "params": {"uri": td["uri"], "version": td["version"], "diagnostics": []}})
                     if "CRASH_ON_SHADOW" in text:
                         os._exit(1)
+                    write({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+                           "params": {"uri": td["uri"], "version": td["version"], "diagnostics": []}})
                 elif method == "shutdown":
                     write({"jsonrpc": "2.0", "id": rid, "result": None})
                 elif method == "exit":
