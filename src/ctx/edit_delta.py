@@ -181,8 +181,17 @@ def _snapshot_from_json(doc: Any) -> DiagnosticSnapshot | None:
     )
 
 
-def _atomic_write_bytes(path: Path, data: bytes, *, prefix: str = ".edit-delta-") -> None:
-    atomic_write(path, data, prefix=prefix, mode=0o600)
+def _atomic_write_bytes(
+    path: Path, data: bytes, *, prefix: str = ".edit-delta-", fsync: bool = True
+) -> None:
+    atomic_write(
+        path,
+        data,
+        prefix=prefix,
+        mode=0o600,
+        fsync_file=fsync,
+        fsync_directory=fsync,
+    )
 
 
 def _baseline_index_path(workspace_root: Path, session_id: str) -> Path:
@@ -253,7 +262,7 @@ def _save_baseline_index(workspace_root: Path, path: Path, state: dict[str, Any]
         )
         + b"\n"
     )
-    _atomic_write_bytes(path, payload, prefix=".edit-baselines-")
+    _atomic_write_bytes(path, payload, prefix=".edit-baselines-", fsync=False)
     if evicted:
         _prune_orphan_baseline_blobs(workspace_root)
 

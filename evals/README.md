@@ -68,6 +68,9 @@ python evals/improve_route.py --dry-run  # the hunt/verify/harvest/prove route, 
 python evals/acciobench_run.py doctor --dataset-root /path/to/CommerceAgentBench
 python evals/acciobench_run.py validate --dataset-root /path/to/CommerceAgentBench --limit 4
 python -m evals.explore_lsp --output evals/explore-lsp-local.json  # warm-LSP exploration enrichment & card sizing (receipt: evals/explore-lsp-2026-12-09.md)
+python evals/v17_perf_bench.py --samples 10                    # N=10 in-proc hook, daemon CLI, exact JSON, SessionStart Pyright benchmark (receipt: evals/v17-perf-2026-12-10.md)
+python evals/antigravity_v16_ab.py                             # 4-scenario Antigravity SDK v1.6.0 A/B baseline (receipt: evals/antigravity-v16-ab-2026-12-10.md)
+python evals/antigravity_v17_ab.py                             # 6-scenario Antigravity SDK v1.7.0 A/B benchmark (receipt: evals/antigravity-v17-ab-2026-12-10.md)
 ```
 
 Others in this class: `evalset_collapse.py`, `corpus_scoped_scan.py`,
@@ -199,6 +202,10 @@ The dated `*.md` and `*.json` files are frozen receipts — each names its
 fixture/corpus, the baseline and treatment, the constants chosen before the run,
 and the results including failures and reversals, not only wins. When you cite a
 number in the docs, link its receipt here.
+
+- [`v17-perf-2026-12-10.md`](v17-perf-2026-12-10.md) ([`JSON`](v17-perf-2026-12-10.json)) — `N = 10` local latency & fidelity microbenchmark (`3.635 ms` p50 `PostToolUse` Read, `5.13×–23.75×` daemon CLI speedups, exact 800-row JSON digest, `SessionStart` Pyright warmup & caller-impact delta).
+- [`antigravity-v17-ab-2026-12-10.md`](antigravity-v17-ab-2026-12-10.md) ([`JSON`](antigravity-v17-ab-2026-12-10.json)) — 6-scenario live Antigravity SDK (`gemini-4-hydrogen`) A/B evaluation (`large_repo_bugfix`, `code_review`, `json_audit`, `lsp_refactor`, `quiet_flood`, `small_surgical`).
+- [`antigravity-v16-ab-2026-12-10.md`](antigravity-v16-ab-2026-12-10.md) ([`JSON`](antigravity-v16-ab-2026-12-10.json)) — 4-scenario live Antigravity SDK `v1.6.0` A/B baseline.
 
 ## Adding an eval for a new claim
 

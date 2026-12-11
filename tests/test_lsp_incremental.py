@@ -1033,4 +1033,22 @@ def test_caller_diagnostics_extra_callers_checks_valid_and_drops_unsafe(project,
     assert len(callers[0]["after"]["items"]) == 1
 
 
+def test_broker_survives_early_client_disconnect(project):
+    """Regression: closing the client socket before reading the reply must not close the warm LSP server."""
+    import socket as _socket
 
+    ws, _ = project
+    argv = [sys.executable, str(FAKE)]
+    first = lsp.semantic_request(ws.root, "mod.py", "explore_symbol", line=1, col=5, timeout=2.0)
+    first_pid = first["pid"]
+    assert isinstance(first_pid, int) and first_pid > 0
+
+    address = lsp_service._address(ws.root, argv)
+    with _socket.socket(_socket.AF_UNIX) as cli:
+        cli.connect(str(address))
+        lsp_service._send(cli, {"operation": "explore_symbol", "rel": "mod.py", "line": 1, "col": 5, "timeout": 1.0})
+    # Socket is now closed immediately while/before the broker replies.
+    time.sleep(0.1)
+
+    second = lsp.semantic_request(ws.root, "mod.py", "diagnostics", timeout=2.0)
+    assert second["pid"] == first_pid

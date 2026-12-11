@@ -3,7 +3,7 @@
 `site/public/index.html`, with `site/public/assets/` and `site/public/icons/`, is the home page of the documentation
 site, served at `/straitjacket/`. It is a scroll-driven, pure procedural Three.js page inspired by Dieter Rams
 (Vitsœ 606 Universal Shelving System, Braun SK 4 / T3, and Braun Atelier R4 / Ulm School drafting plates) that shows
-how Straitjacket (`ctx-harness v1.6.0`) works. The documentation's own landing page is at `/straitjacket/docs/`
+how Straitjacket (`ctx-harness v1.7.0`) works. The documentation's own landing page is at `/straitjacket/docs/`
 (`site/src/content/docs/docs.mdx`), and every other page stays at its address.
 
 ## Design & provenance

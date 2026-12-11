@@ -54,9 +54,12 @@ def ws(tmp_path):
     return d
 
 
-def test_oversized_read_reason_carries_price_and_menu(ws):
+def test_oversized_read_reason_carries_price_and_menu(ws, monkeypatch):
     from ctx.hook import classify
 
+    # Host ctags without tree-sitter indexes every `x = 1` as a variable symbol,
+    # short-circuiting before the non-skeleton _price_note/_outline_hint path.
+    monkeypatch.setenv("CTX_NO_CTAGS", "1")
     big = ws / "big.py"
     big.write_text("x = 1\n" * 20000, encoding="utf-8")  # 120 KB ≈ 30k tok
     payload = {

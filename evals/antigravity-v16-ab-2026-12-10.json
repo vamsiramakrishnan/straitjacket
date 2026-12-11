@@ -1,0 +1,779 @@
+{
+  "meta": {
+    "date": "2026-12-10",
+    "model": "gemini-4-hydrogen",
+    "ag_sdk_version": "0.1.24",
+    "ctx_version": "1.6.0",
+    "git_sha": "991567c",
+    "python_version": "3.12.16",
+    "pyright_path": "/opt/nvm/current/bin/pyright-langserver",
+    "scenarios": [
+      "quiet_flood",
+      "json_audit",
+      "lsp_refactor",
+      "small_surgical"
+    ],
+    "repeats": 1
+  },
+  "results": [
+    {
+      "scenario": "quiet_flood",
+      "arm": "naive",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "tests/run_checks.py exited 0 and canary routing verified",
+      "wall_s": 16.515,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 313383,
+      "delivered_tool_bytes": 313418,
+      "tool_bytes_saved": -35,
+      "tool_bytes_saved_pct": -0.01,
+      "billed_prompt_tokens": 210428,
+      "billed_cached_tokens": 154096,
+      "billed_uncached_input_tokens": 56332,
+      "billed_output_tokens": 753,
+      "billed_thoughts_tokens": 278,
+      "billed_total_tokens": 211459,
+      "cost_usd": 0.103788,
+      "shell_calls": 5,
+      "read_calls": 3,
+      "grep_calls": 0,
+      "edit_calls": 1,
+      "ctx_query_calls": 0,
+      "total_tool_calls": 9,
+      "digest_hits": 0,
+      "passthrough_hits": 0,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "lsp_brokers_cleaned": 0,
+      "calls": [
+        {
+          "tool": "shell",
+          "raw_bytes": 153657,
+          "delivered_bytes": 153664,
+          "note": "exit=1",
+          "latency_ms": 346.15
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 564,
+          "delivered_bytes": 564,
+          "note": "src/app/router.py:1-250",
+          "latency_ms": 0.42
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 2956,
+          "delivered_bytes": 2963,
+          "note": "exit=0",
+          "latency_ms": 329.71
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 1565,
+          "delivered_bytes": 1565,
+          "note": "tests/run_checks.py:1-100",
+          "latency_ms": 0.39
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 171,
+          "delivered_bytes": 178,
+          "note": "exit=0",
+          "latency_ms": 342.19
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 25,
+          "delivered_bytes": 25,
+          "note": "src/app/router.py",
+          "latency_ms": 0.52
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 153582,
+          "delivered_bytes": 153589,
+          "note": "exit=0",
+          "latency_ms": 339.65
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 389,
+          "delivered_bytes": 396,
+          "note": "exit=0",
+          "latency_ms": 334.06
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 474,
+          "delivered_bytes": 474,
+          "note": "src/app/router.py:1-20",
+          "latency_ms": 0.38
+        }
+      ],
+      "final_excerpt": "Fixed [`select_backend`](file:///tmp/ag-v16-quiet_flood-naive-fo6bwo7q/repo/src/app/router.py#L4-L14) in [src/app/router.py](file:///tmp/ag-v16-quiet_flood-naive-fo6bwo7q/repo/src/app/router.py) to return `\"canary-pool\"` instead of `\"legacy-pool\"` when `mode == \"canary\"` (fixing `test_canary_routing` `[ERR_CANARY_POOL_7X]`).\n\nRe-ran `python3 tests/run_checks.py` ([tests/run_checks.py](file:///tmp/ag-v16-quiet_flood-naive-fo6bwo7q/repo/tests/run_checks.py)): exited `0` with `1500 passed in 0.39s`",
+      "repeat": 1
+    },
+    {
+      "scenario": "quiet_flood",
+      "arm": "sj",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "tests/run_checks.py exited 0 and canary routing verified",
+      "wall_s": 9.512,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 308110,
+      "delivered_tool_bytes": 3275,
+      "tool_bytes_saved": 304835,
+      "tool_bytes_saved_pct": 98.94,
+      "billed_prompt_tokens": 23812,
+      "billed_cached_tokens": 9864,
+      "billed_uncached_input_tokens": 13948,
+      "billed_output_tokens": 553,
+      "billed_thoughts_tokens": 325,
+      "billed_total_tokens": 24690,
+      "cost_usd": 0.028247,
+      "shell_calls": 2,
+      "read_calls": 1,
+      "grep_calls": 0,
+      "edit_calls": 1,
+      "ctx_query_calls": 1,
+      "total_tool_calls": 5,
+      "digest_hits": 2,
+      "passthrough_hits": 0,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "lsp_brokers_cleaned": 1,
+      "calls": [
+        {
+          "tool": "shell",
+          "raw_bytes": 153657,
+          "delivered_bytes": 1401,
+          "note": "digest exit=1",
+          "latency_ms": 826.45
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 564,
+          "delivered_bytes": 564,
+          "note": "src/app/router.py:1-250",
+          "latency_ms": 105.88
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 25,
+          "delivered_bytes": 25,
+          "note": "src/app/router.py",
+          "latency_ms": 112.15
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 153582,
+          "delivered_bytes": 1003,
+          "note": "digest exit=0",
+          "latency_ms": 906.66
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 282,
+          "delivered_bytes": 282,
+          "note": "get",
+          "latency_ms": 222.65
+        }
+      ],
+      "final_excerpt": "Fixed the canary routing bug in [`select_backend`](file:///tmp/ag-v16-quiet_flood-sj-_ic8e8_1/repo/src/app/router.py#L4-L14) in [router.py](file:///tmp/ag-v16-quiet_flood-sj-_ic8e8_1/repo/src/app/router.py):\n\n- **Failure**: `tests/test_router.py::test_canary_routing` failed because `mode == \"canary\"` returned `\"legacy-pool\"` instead of `\"canary-pool\"`.\n- **Fix**: Updated `mode == \"canary\"` in [`select_backend`](file:///tmp/ag-v16-quiet_flood-sj-_ic8e8_1/repo/src/app/router.py#L8-L9) to return `\"",
+      "repeat": 1
+    },
+    {
+      "scenario": "json_audit",
+      "arm": "naive",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "Extracted exact 2 critical CVE findings",
+      "wall_s": 11.827,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 200748,
+      "delivered_tool_bytes": 200769,
+      "tool_bytes_saved": -21,
+      "tool_bytes_saved_pct": -0.01,
+      "billed_prompt_tokens": 61601,
+      "billed_cached_tokens": 37613,
+      "billed_uncached_input_tokens": 23988,
+      "billed_output_tokens": 454,
+      "billed_thoughts_tokens": 330,
+      "billed_total_tokens": 62385,
+      "cost_usd": 0.044683,
+      "shell_calls": 3,
+      "read_calls": 0,
+      "grep_calls": 0,
+      "edit_calls": 0,
+      "ctx_query_calls": 0,
+      "total_tool_calls": 3,
+      "digest_hits": 0,
+      "passthrough_hits": 0,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "lsp_brokers_cleaned": 0,
+      "calls": [
+        {
+          "tool": "shell",
+          "raw_bytes": 200389,
+          "delivered_bytes": 200396,
+          "note": "exit=0",
+          "latency_ms": 341.8
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 217,
+          "delivered_bytes": 224,
+          "note": "exit=0",
+          "latency_ms": 376.89
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 142,
+          "delivered_bytes": 149,
+          "note": "exit=0",
+          "latency_ms": 350.25
+        }
+      ],
+      "final_excerpt": "[\n  {\n    \"package\": \"nimbus-crypto\",\n    \"cve_id\": \"CVE-2026-41092\",\n    \"remediation_version\": \"4.12.3\"\n  },\n  {\n    \"package\": \"zephyr-xml\",\n    \"cve_id\": \"CVE-2026-50817\",\n    \"remediation_version\": \"2.9.1\"\n  }\n]",
+      "repeat": 1
+    },
+    {
+      "scenario": "json_audit",
+      "arm": "sj",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "Extracted exact 2 critical CVE findings",
+      "wall_s": 11.616,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 201302,
+      "delivered_tool_bytes": 2338,
+      "tool_bytes_saved": 198964,
+      "tool_bytes_saved_pct": 98.84,
+      "billed_prompt_tokens": 17476,
+      "billed_cached_tokens": 6699,
+      "billed_uncached_input_tokens": 10777,
+      "billed_output_tokens": 357,
+      "billed_thoughts_tokens": 426,
+      "billed_total_tokens": 18259,
+      "cost_usd": 0.02254,
+      "shell_calls": 1,
+      "read_calls": 0,
+      "grep_calls": 0,
+      "edit_calls": 0,
+      "ctx_query_calls": 3,
+      "total_tool_calls": 4,
+      "digest_hits": 1,
+      "passthrough_hits": 0,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "lsp_brokers_cleaned": 0,
+      "calls": [
+        {
+          "tool": "shell",
+          "raw_bytes": 200389,
+          "delivered_bytes": 1425,
+          "note": "digest exit=0",
+          "latency_ms": 873.9
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 271,
+          "delivered_bytes": 271,
+          "note": "search",
+          "latency_ms": 230.39
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 321,
+          "delivered_bytes": 321,
+          "note": "get",
+          "latency_ms": 239.39
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 321,
+          "delivered_bytes": 321,
+          "note": "get",
+          "latency_ms": 211.63
+        }
+      ],
+      "final_excerpt": "[\n  {\n    \"package\": \"nimbus-crypto\",\n    \"cve_id\": \"CVE-2026-41092\",\n    \"remediation_version\": \"4.12.3\"\n  },\n  {\n    \"package\": \"zephyr-xml\",\n    \"cve_id\": \"CVE-2026-50817\",\n    \"remediation_version\": \"2.9.1\"\n  }\n]",
+      "repeat": 1
+    },
+    {
+      "scenario": "lsp_refactor",
+      "arm": "naive",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "All 4 callers and required discount_bps behavior verified",
+      "wall_s": 31.886,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 10250,
+      "delivered_tool_bytes": 10278,
+      "tool_bytes_saved": -28,
+      "tool_bytes_saved_pct": -0.27,
+      "billed_prompt_tokens": 69759,
+      "billed_cached_tokens": 45011,
+      "billed_uncached_input_tokens": 24748,
+      "billed_output_tokens": 3154,
+      "billed_thoughts_tokens": 1545,
+      "billed_total_tokens": 74458,
+      "cost_usd": 0.07574,
+      "shell_calls": 4,
+      "read_calls": 10,
+      "grep_calls": 1,
+      "edit_calls": 6,
+      "ctx_query_calls": 0,
+      "total_tool_calls": 21,
+      "digest_hits": 0,
+      "passthrough_hits": 0,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "lsp_brokers_cleaned": 0,
+      "calls": [
+        {
+          "tool": "read_code",
+          "raw_bytes": 596,
+          "delivered_bytes": 596,
+          "note": "src/billing/pricing.py:1-250",
+          "latency_ms": 0.42
+        },
+        {
+          "tool": "grep_code",
+          "raw_bytes": 5304,
+          "delivered_bytes": 5304,
+          "note": "hits=61",
+          "latency_ms": 10.15
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 1016,
+          "delivered_bytes": 1016,
+          "note": "tests/test_billing.py:1-250",
+          "latency_ms": 0.41
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 243,
+          "delivered_bytes": 243,
+          "note": "src/billing/checkout.py:1-250",
+          "latency_ms": 0.38
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 242,
+          "delivered_bytes": 242,
+          "note": "src/billing/webhooks.py:1-250",
+          "latency_ms": 0.36
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 225,
+          "delivered_bytes": 225,
+          "note": "src/billing/cli.py:1-250",
+          "latency_ms": 0.42
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 281,
+          "delivered_bytes": 281,
+          "note": "src/billing/invoices.py:1-250",
+          "latency_ms": 0.36
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 192,
+          "delivered_bytes": 199,
+          "note": "exit=0",
+          "latency_ms": 48.99
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 0,
+          "delivered_bytes": 0,
+          "note": "src/billing/__init__.py:1-250",
+          "latency_ms": 0.42
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 0,
+          "delivered_bytes": 0,
+          "note": "src/__init__.py:1-250",
+          "latency_ms": 0.34
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 30,
+          "delivered_bytes": 30,
+          "note": "src/billing/pricing.py",
+          "latency_ms": 0.73
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 31,
+          "delivered_bytes": 31,
+          "note": "src/billing/checkout.py",
+          "latency_ms": 0.56
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 31,
+          "delivered_bytes": 31,
+          "note": "src/billing/webhooks.py",
+          "latency_ms": 0.57
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 26,
+          "delivered_bytes": 26,
+          "note": "src/billing/cli.py",
+          "latency_ms": 0.59
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 31,
+          "delivered_bytes": 31,
+          "note": "src/billing/invoices.py",
+          "latency_ms": 0.6
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 29,
+          "delivered_bytes": 29,
+          "note": "tests/test_billing.py",
+          "latency_ms": 0.62
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 24,
+          "delivered_bytes": 31,
+          "note": "exit=0",
+          "latency_ms": 342.21
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 25,
+          "delivered_bytes": 32,
+          "note": "exit=0",
+          "latency_ms": 313.98
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 0,
+          "delivered_bytes": 7,
+          "note": "exit=0",
+          "latency_ms": 47.55
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 813,
+          "delivered_bytes": 813,
+          "note": "src/billing/pricing.py:1-250",
+          "latency_ms": 0.44
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 1111,
+          "delivered_bytes": 1111,
+          "note": "tests/test_billing.py:1-250",
+          "latency_ms": 0.44
+        }
+      ],
+      "final_excerpt": "Updated [`calculate_invoice_total`](file:///tmp/ag-v16-lsp_refactor-naive-mp_7bq6n/repo/src/billing/pricing.py#L4-L20), all Python callers, and the billing tests:\n\n### Changes\n- **[src/billing/pricing.py](file:///tmp/ag-v16-lsp_refactor-naive-mp_7bq6n/repo/src/billing/pricing.py)**: Added required keyword-only `discount_bps: int` after `tax_rate_bps` (before `currency`), validated `0 <= discount_bps <= 10_000` (raising `ValueError` otherwise), computed `discounted = subtotal_cents - ((subtotal_c",
+      "repeat": 1
+    },
+    {
+      "scenario": "lsp_refactor",
+      "arm": "sj",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "All 4 callers and required discount_bps behavior verified",
+      "wall_s": 24.916,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 8591,
+      "delivered_tool_bytes": 10709,
+      "tool_bytes_saved": -2118,
+      "tool_bytes_saved_pct": -24.65,
+      "billed_prompt_tokens": 39883,
+      "billed_cached_tokens": 24226,
+      "billed_uncached_input_tokens": 15657,
+      "billed_output_tokens": 2652,
+      "billed_thoughts_tokens": 1322,
+      "billed_total_tokens": 43857,
+      "cost_usd": 0.055107,
+      "shell_calls": 1,
+      "read_calls": 6,
+      "grep_calls": 2,
+      "edit_calls": 6,
+      "ctx_query_calls": 0,
+      "total_tool_calls": 15,
+      "digest_hits": 0,
+      "passthrough_hits": 1,
+      "lsp_cards_emitted": 1,
+      "edit_delta_notes_emitted": 6,
+      "read_dedup_notes_emitted": 0,
+      "lsp_brokers_cleaned": 1,
+      "calls": [
+        {
+          "tool": "read_code",
+          "raw_bytes": 596,
+          "delivered_bytes": 596,
+          "note": "src/billing/pricing.py:1-250",
+          "latency_ms": 64.57
+        },
+        {
+          "tool": "grep_code",
+          "raw_bytes": 5304,
+          "delivered_bytes": 5304,
+          "note": "hits=61",
+          "latency_ms": 104.87
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 1016,
+          "delivered_bytes": 1016,
+          "note": "tests/test_billing.py:1-250",
+          "latency_ms": 74.52
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 243,
+          "delivered_bytes": 243,
+          "note": "src/billing/checkout.py:1-250",
+          "latency_ms": 54.13
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 242,
+          "delivered_bytes": 242,
+          "note": "src/billing/webhooks.py:1-250",
+          "latency_ms": 51.41
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 225,
+          "delivered_bytes": 225,
+          "note": "src/billing/cli.py:1-250",
+          "latency_ms": 54.28
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 281,
+          "delivered_bytes": 281,
+          "note": "src/billing/invoices.py:1-250",
+          "latency_ms": 56.82
+        },
+        {
+          "tool": "grep_code",
+          "raw_bytes": 482,
+          "delivered_bytes": 699,
+          "note": "hits=6 lsp",
+          "latency_ms": 53.5
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 30,
+          "delivered_bytes": 859,
+          "note": "src/billing/pricing.py edit_delta",
+          "latency_ms": 592.85
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 31,
+          "delivered_bytes": 240,
+          "note": "src/billing/checkout.py edit_delta",
+          "latency_ms": 391.19
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 31,
+          "delivered_bytes": 240,
+          "note": "src/billing/webhooks.py edit_delta",
+          "latency_ms": 390.35
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 26,
+          "delivered_bytes": 225,
+          "note": "src/billing/cli.py edit_delta",
+          "latency_ms": 418.61
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 31,
+          "delivered_bytes": 240,
+          "note": "src/billing/invoices.py edit_delta",
+          "latency_ms": 408.82
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 29,
+          "delivered_bytes": 235,
+          "note": "tests/test_billing.py edit_delta",
+          "latency_ms": 420.92
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 24,
+          "delivered_bytes": 64,
+          "note": "passthrough exit=0",
+          "latency_ms": 763.08
+        }
+      ],
+      "final_excerpt": "Updated [`calculate_invoice_total`](file:///tmp/ag-v16-lsp_refactor-sj-yszxiuc_/repo/src/billing/pricing.py#L4-L19) and all repository callers:\n\n- **[`src/billing/pricing.py`](file:///tmp/ag-v16-lsp_refactor-sj-yszxiuc_/repo/src/billing/pricing.py)**: Added required keyword-only parameter `discount_bps: int` after `tax_rate_bps` (before `currency`), validated `0 <= discount_bps <= 10_000` (raising `ValueError` otherwise), and updated the computation to:\n  - `discounted = subtotal_cents - ((subto",
+      "repeat": 1
+    },
+    {
+      "scenario": "small_surgical",
+      "arm": "naive",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "tests/test_math.py exited 0",
+      "wall_s": 8.265,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 467,
+      "delivered_tool_bytes": 474,
+      "tool_bytes_saved": -7,
+      "tool_bytes_saved_pct": -1.5,
+      "billed_prompt_tokens": 14192,
+      "billed_cached_tokens": 4120,
+      "billed_uncached_input_tokens": 10072,
+      "billed_output_tokens": 438,
+      "billed_thoughts_tokens": 117,
+      "billed_total_tokens": 14747,
+      "cost_usd": 0.019579,
+      "shell_calls": 1,
+      "read_calls": 2,
+      "grep_calls": 0,
+      "edit_calls": 1,
+      "ctx_query_calls": 0,
+      "total_tool_calls": 4,
+      "digest_hits": 0,
+      "passthrough_hits": 0,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "lsp_brokers_cleaned": 0,
+      "calls": [
+        {
+          "tool": "read_code",
+          "raw_bytes": 93,
+          "delivered_bytes": 93,
+          "note": "src/math_ops.py:1-250",
+          "latency_ms": 0.63
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 326,
+          "delivered_bytes": 326,
+          "note": "tests/test_math.py:1-250",
+          "latency_ms": 0.34
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 23,
+          "delivered_bytes": 23,
+          "note": "src/math_ops.py",
+          "latency_ms": 0.54
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 25,
+          "delivered_bytes": 32,
+          "note": "exit=0",
+          "latency_ms": 343.05
+        }
+      ],
+      "final_excerpt": "Fixed [`add_numbers`](file:///tmp/ag-v16-small_surgical-naive-mvr7yex7/repo/src/math_ops.py#L4-L5) in [src/math_ops.py](file:///tmp/ag-v16-small_surgical-naive-mvr7yex7/repo/src/math_ops.py) to return `a + b` instead of `a - b`.\n\nVerified by running `python3 tests/test_math.py` against [tests/test_math.py](file:///tmp/ag-v16-small_surgical-naive-mvr7yex7/repo/tests/test_math.py), which exited with `0` (`ALL 2 MATH CHECKS PASSED`).",
+      "repeat": 1
+    },
+    {
+      "scenario": "small_surgical",
+      "arm": "sj",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "tests/test_math.py exited 0",
+      "wall_s": 14.731,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 467,
+      "delivered_tool_bytes": 507,
+      "tool_bytes_saved": -40,
+      "tool_bytes_saved_pct": -8.57,
+      "billed_prompt_tokens": 15453,
+      "billed_cached_tokens": 5076,
+      "billed_uncached_input_tokens": 10377,
+      "billed_output_tokens": 399,
+      "billed_thoughts_tokens": 93,
+      "billed_total_tokens": 15945,
+      "cost_usd": 0.019636,
+      "shell_calls": 1,
+      "read_calls": 2,
+      "grep_calls": 0,
+      "edit_calls": 1,
+      "ctx_query_calls": 0,
+      "total_tool_calls": 4,
+      "digest_hits": 0,
+      "passthrough_hits": 1,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "lsp_brokers_cleaned": 1,
+      "calls": [
+        {
+          "tool": "read_code",
+          "raw_bytes": 93,
+          "delivered_bytes": 93,
+          "note": "src/math_ops.py:1-250",
+          "latency_ms": 76.73
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 326,
+          "delivered_bytes": 326,
+          "note": "tests/test_math.py:1-250",
+          "latency_ms": 52.11
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 23,
+          "delivered_bytes": 23,
+          "note": "src/math_ops.py",
+          "latency_ms": 90.75
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 25,
+          "delivered_bytes": 65,
+          "note": "passthrough exit=0",
+          "latency_ms": 601.62
+        }
+      ],
+      "final_excerpt": "Fixed [`add_numbers`](file:///tmp/ag-v16-small_surgical-sj-ngzem5s1/repo/src/math_ops.py#L4-L5) in [src/math_ops.py](file:///tmp/ag-v16-small_surgical-sj-ngzem5s1/repo/src/math_ops.py) to return `a + b` instead of `a - b`.\n\nRan `python3 tests/test_math.py` on [tests/test_math.py](file:///tmp/ag-v16-small_surgical-sj-ngzem5s1/repo/tests/test_math.py): exited `0` (`ALL 2 MATH CHECKS PASSED`).",
+      "repeat": 1
+    }
+  ]
+}

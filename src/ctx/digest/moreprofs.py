@@ -631,32 +631,70 @@ class GitDiffProfile(Profile):
 
     def render(self, ctx: DigestContext) -> str:
         text = ctx.stdout.text
-        files = re.findall(r"^diff --git a/(\S+) b/\S+", text, re.MULTILINE)
-        adds = sum(1 for ln in text.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
-        dels = sum(1 for ln in text.splitlines() if ln.startswith("-") and not ln.startswith("---"))
+        raw_lines = text.splitlines()
+        adds = 0
+        dels = 0
+        file_spans: list[tuple[str, int, int, int, int]] = []
+        current_path: str | None = None
+        start_ln = 1
+        f_adds = 0
+        f_dels = 0
+        for lineno, ln in enumerate(raw_lines, start=1):
+            m = re.match(r"^diff --git a/(\S+) b/\S+", ln)
+            if m:
+                if current_path is not None:
+                    file_spans.append((current_path, start_ln, lineno - 1, f_adds, f_dels))
+                current_path = m.group(1)
+                start_ln = lineno
+                f_adds = 0
+                f_dels = 0
+            elif current_path is not None:
+                if ln.startswith("+") and not ln.startswith("+++"):
+                    f_adds += 1
+                    adds += 1
+                elif ln.startswith("-") and not ln.startswith("---"):
+                    f_dels += 1
+                    dels += 1
+            else:
+                if ln.startswith("+") and not ln.startswith("+++"):
+                    adds += 1
+                elif ln.startswith("-") and not ln.startswith("---"):
+                    dels += 1
+        if current_path is not None:
+            file_spans.append((current_path, start_ln, len(raw_lines), f_adds, f_dels))
+
         commits = re.findall(r"^commit ([0-9a-f]{7,40})", text, re.MULTILINE)
         summary = ["summary:"]
         if commits:
             summary.append(f"  commits (exact): {fmt_int(len(commits))} · first {commits[0][:12]} · last {commits[-1][:12]}")
-        if files:
-            summary.append(f"  files changed (exact): {fmt_int(len(files))} · +{fmt_int(adds)} · -{fmt_int(dels)}")
-            per_file: Counter[str] = Counter()
-            current = None
-            for ln in text.splitlines():
-                m = re.match(r"^diff --git a/(\S+)", ln)
-                if m:
-                    current = m.group(1)
-                elif current and (ln.startswith("+") or ln.startswith("-")) and not ln.startswith(("+++", "---")):
-                    per_file[current] += 1
-            summary.append("  largest changes:")
-            for path, n in sorted(per_file.most_common(4)):
-                summary.append(f"    {path}  ±{n}")
+        if file_spans:
+            summary.append(f"  files changed (exact): {fmt_int(len(file_spans))} · +{fmt_int(adds)} · -{fmt_int(dels)}")
+            if len(file_spans) <= 24:
+                summary.append(f"  files (exact, {len(file_spans)}/{len(file_spans)} shown):")
+                for path, s_ln, e_ln, fa, fd in file_spans:
+                    safe_path = clip_redacting(" ".join(path.split()), 120)
+                    summary.append(f"    L{s_ln}-L{e_ln}: {safe_path} (+{fa}/-{fd})")
+            else:
+                ranked = sorted(file_spans, key=lambda row: (-(row[3] + row[4]), row[0]))[:16]
+                summary.append("  largest changes:")
+                for path, s_ln, e_ln, fa, fd in ranked:
+                    safe_path = clip_redacting(" ".join(path.split()), 120)
+                    summary.append(f"    L{s_ln}-L{e_ln}: {safe_path} (+{fa}/-{fd})")
+                summary.append(f"    … +{fmt_int(len(file_spans) - 16)} more files")
         elif not commits:
             summary.append("  no diff hunks or commits parsed")
         rid = "run:PENDING"
+        next_cmds = (
+            [
+                f"ctx get {rid}#stdout --lines {file_spans[0][1]}:{file_spans[0][2]}",
+                f"ctx search {rid} 'diff --git' --context 0",
+            ]
+            if file_spans
+            else [f"ctx search {rid} 'diff --git' --context 0"]
+        )
         return "\n".join(
             ctx.header_lines()
             + summary
-            + self.coverage_lines(ctx, min(4, len(files)) or 1)
-            + self.next_lines(ctx, [f"ctx search {rid} 'diff --git' --context 0"])
+            + self.coverage_lines(ctx, min(len(file_spans), 24) or 1)
+            + self.next_lines(ctx, next_cmds)
         )

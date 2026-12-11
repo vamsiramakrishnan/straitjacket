@@ -7,7 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
-const SOCKET_TIMEOUT_SECS: u64 = 15;
+const HOOK_SOCKET_TIMEOUT_SECS: u64 = 15;
+const RUN_SOCKET_TIMEOUT_SECS: u64 = 120;
 const AUTOSTART_TIMEOUT_MS: u64 = 2500;
 
 fn write_json_str(out: &mut String, s: &str) {
@@ -136,22 +137,41 @@ fn decode_json_string(s: &str) -> Option<(String, &str)> {
     None
 }
 
-fn parse_hook_response(resp_json: &str) -> Option<(i32, String)> {
-    let ok_val = find_key_value_pos(resp_json, "ok")?;
-    if !ok_val.starts_with("true") {
-        return None;
-    }
-    let exit_code = find_key_value_pos(resp_json, "exit_code")
+fn parse_exit_code(resp_json: &str) -> i32 {
+    find_key_value_pos(resp_json, "exit_code")
         .and_then(|rest| {
             let end = rest
                 .find(|c: char| !c.is_ascii_digit() && c != '-')
                 .unwrap_or(rest.len());
             rest[..end].parse::<i32>().ok()
         })
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn parse_hook_response(resp_json: &str) -> Option<(i32, String)> {
+    let ok_val = find_key_value_pos(resp_json, "ok")?;
+    if !ok_val.starts_with("true") {
+        return None;
+    }
+    let exit_code = parse_exit_code(resp_json);
     let stdout_val = find_key_value_pos(resp_json, "stdout")?;
     let (stdout, _) = decode_json_string(stdout_val)?;
     Some((exit_code, stdout))
+}
+
+fn parse_run_response(resp_json: &str) -> Option<(i32, String, String)> {
+    let ok_val = find_key_value_pos(resp_json, "ok")?;
+    if !ok_val.starts_with("true") {
+        return None;
+    }
+    let exit_code = parse_exit_code(resp_json);
+    let stdout = find_key_value_pos(resp_json, "stdout")
+        .and_then(|v| decode_json_string(v).map(|(s, _)| s))
+        .unwrap_or_default();
+    let stderr = find_key_value_pos(resp_json, "stderr")
+        .and_then(|v| decode_json_string(v).map(|(s, _)| s))
+        .unwrap_or_default();
+    Some((exit_code, stdout, stderr))
 }
 
 fn ctx_cmd_parts() -> Vec<String> {
@@ -219,33 +239,16 @@ fn connect_with_autostart(sock_path: &PathBuf) -> Option<UnixStream> {
     None
 }
 
-fn try_daemon_hook(
-    sock_path: &PathBuf,
-    flavor: &str,
-    stage: &str,
-    cwd: &str,
-    payload_raw: &str,
-) -> Option<(i32, String)> {
-    let mut stream = connect_with_autostart(sock_path)?;
-    let timeout = Some(Duration::from_secs(SOCKET_TIMEOUT_SECS));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
-
-    let mut body = String::with_capacity(payload_raw.len() + 128);
-    body.push_str("{\"op\":\"hook\",\"flavor\":");
-    write_json_str(&mut body, flavor);
-    body.push_str(",\"stage\":");
-    write_json_str(&mut body, stage);
-    body.push_str(",\"cwd\":");
-    write_json_str(&mut body, cwd);
-    body.push_str(",\"payload_raw\":");
-    write_json_str(&mut body, payload_raw);
-    body.push('}');
-
+fn send_daemon_frame(sock_path: &PathBuf, body: &str, timeout_secs: u64) -> Option<String> {
     let body_bytes = body.as_bytes();
     if body_bytes.len() > MAX_FRAME {
         return None;
     }
+    let mut stream = connect_with_autostart(sock_path)?;
+    let timeout = Some(Duration::from_secs(timeout_secs));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+
     let header = (body_bytes.len() as u32).to_be_bytes();
     if stream.write_all(&header).is_err() || stream.write_all(body_bytes).is_err() {
         return None;
@@ -264,11 +267,56 @@ fn try_daemon_hook(
     if stream.read_exact(&mut resp_buf).is_err() {
         return None;
     }
-    let resp_str = String::from_utf8(resp_buf).ok()?;
+    String::from_utf8(resp_buf).ok()
+}
+
+fn try_daemon_hook(
+    sock_path: &PathBuf,
+    flavor: &str,
+    stage: &str,
+    cwd: &str,
+    payload_raw: &str,
+) -> Option<(i32, String)> {
+    let mut body = String::with_capacity(payload_raw.len() + 128);
+    body.push_str("{\"op\":\"hook\",\"flavor\":");
+    write_json_str(&mut body, flavor);
+    body.push_str(",\"stage\":");
+    write_json_str(&mut body, stage);
+    body.push_str(",\"cwd\":");
+    write_json_str(&mut body, cwd);
+    body.push_str(",\"payload_raw\":");
+    write_json_str(&mut body, payload_raw);
+    body.push('}');
+
+    let resp_str = send_daemon_frame(sock_path, &body, HOOK_SOCKET_TIMEOUT_SECS)?;
     parse_hook_response(&resp_str)
 }
 
-fn run_fallback(args: &[String], stdin_bytes: &[u8]) -> i32 {
+fn try_daemon_run(sock_path: &PathBuf, argv: &[String], cwd: &str) -> Option<(i32, String, String)> {
+    let mut body = String::with_capacity(256);
+    body.push_str("{\"op\":\"run\",\"cwd\":");
+    write_json_str(&mut body, cwd);
+    body.push_str(",\"argv\":[");
+    for (idx, arg) in argv.iter().enumerate() {
+        if idx > 0 {
+            body.push(',');
+        }
+        write_json_str(&mut body, arg);
+    }
+    body.push_str("]}");
+
+    let resp_str = send_daemon_frame(sock_path, &body, RUN_SOCKET_TIMEOUT_SECS)?;
+    parse_run_response(&resp_str)
+}
+
+fn is_daemon_routed_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "run" | "get" | "search" | "stats" | "diff" | "map" | "code" | "graph"
+    )
+}
+
+fn run_fallback_piped(args: &[String], stdin_bytes: &[u8]) -> i32 {
     let parts = ctx_cmd_parts();
     let Some((prog, prefix_args)) = parts.split_first() else {
         return 1;
@@ -286,6 +334,23 @@ fn run_fallback(args: &[String], stdin_bytes: &[u8]) -> i32 {
         let _ = stdin.write_all(stdin_bytes);
     }
     match child.wait() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(_) => 1,
+    }
+}
+
+fn run_fallback_inherit(args: &[String]) -> i32 {
+    let parts = ctx_cmd_parts();
+    let Some((prog, prefix_args)) = parts.split_first() else {
+        return 1;
+    };
+    let mut cmd = Command::new(prog);
+    cmd.args(prefix_args)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    match cmd.status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(_) => 1,
     }
@@ -318,29 +383,56 @@ fn main() {
         }
     }
 
-    let mut stdin_bytes = Vec::new();
-    let _ = io::stdin().read_to_end(&mut stdin_bytes);
-
     let hook_args: Option<(&str, &str)> = match pos.as_slice() {
         [cmd, flavor, stage] if cmd == "hook" => Some((flavor.as_str(), stage.as_str())),
         _ => None,
     };
 
-    if let (Some(sock_path), Some((flavor, stage))) = (&socket_opt, hook_args) {
-        if let Ok(payload_raw) = std::str::from_utf8(&stdin_bytes) {
+    if let Some((flavor, stage)) = hook_args {
+        let mut stdin_bytes = Vec::new();
+        let _ = io::stdin().read_to_end(&mut stdin_bytes);
+        if let Some(sock_path) = &socket_opt {
+            if let Ok(payload_raw) = std::str::from_utf8(&stdin_bytes) {
+                let cwd = env::current_dir()
+                    .ok()
+                    .and_then(|p| p.to_str().map(ToOwned::to_owned))
+                    .unwrap_or_default();
+                if let Some((code, stdout)) =
+                    try_daemon_hook(sock_path, flavor, stage, &cwd, payload_raw)
+                {
+                    let mut out = io::stdout().lock();
+                    let _ = out.write_all(stdout.as_bytes());
+                    let _ = out.flush();
+                    std::process::exit(code);
+                }
+            }
+        }
+        let exit_code = run_fallback_piped(&pos, &stdin_bytes);
+        std::process::exit(exit_code);
+    }
+
+    if let (Some(sock_path), Some(cmd_name)) = (&socket_opt, pos.first().map(String::as_str)) {
+        if is_daemon_routed_cmd(cmd_name) {
             let cwd = env::current_dir()
                 .ok()
                 .and_then(|p| p.to_str().map(ToOwned::to_owned))
                 .unwrap_or_default();
-            if let Some((code, stdout)) = try_daemon_hook(sock_path, flavor, stage, &cwd, payload_raw) {
-                let mut out = io::stdout().lock();
-                let _ = out.write_all(stdout.as_bytes());
-                let _ = out.flush();
+            if let Some((code, stdout, stderr)) = try_daemon_run(sock_path, &pos, &cwd) {
+                if !stderr.is_empty() {
+                    let mut err = io::stderr().lock();
+                    let _ = err.write_all(stderr.as_bytes());
+                    let _ = err.flush();
+                }
+                if !stdout.is_empty() {
+                    let mut out = io::stdout().lock();
+                    let _ = out.write_all(stdout.as_bytes());
+                    let _ = out.flush();
+                }
                 std::process::exit(code);
             }
         }
     }
 
-    let exit_code = run_fallback(&pos, &stdin_bytes);
+    let exit_code = run_fallback_inherit(&pos);
     std::process::exit(exit_code);
 }

@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -322,4 +323,104 @@ assert.ok(post.content[0].text.length < large.length);
     finally:
         daemon.stop_daemon(socket_path=sock_path)
         if proc.poll() is None:
+            proc.wait(timeout=5.0)
+
+
+def test_rust_ctx_client_cli_run_get_search_parity_and_fallback(tmp_path):
+    if not CTX_CLIENT.is_file() and not REQUIRE_NATIVE:
+        pytest.skip("native ctx-client not built (cargo build --release --manifest-path native/ctx-client/Cargo.toml)")
+    assert CTX_CLIENT.is_file(), f"CTX_REQUIRE_NATIVE=1 but missing compiled binary: {CTX_CLIENT}"
+    ws = make_ws(tmp_path)
+    (ws.root / "ctx.toml").write_text("version = 1\n", encoding="utf-8")
+    (ws.root / "emit_noise.py").write_text(
+        "for i in range(600):\n"
+        "    print(f'ok line {i:04d} padding padding padding padding padding')\n"
+        "print('FAILED NEEDLE_Z9K2 assertion mismatch')\n",
+        encoding="utf-8",
+    )
+    sock_dir = tmp_path / "sockdir"
+    sock_dir.mkdir(mode=0o700)
+    sock_path = sock_dir / "cli_run.sock"
+    state_dir = tmp_path / "state"
+    env = _sub_env(state_dir, {
+        "CTX_DAEMON_SOCKET": str(sock_path),
+        "CTX_PYTHON_BIN": sys.executable,
+    })
+
+    proc = subprocess.Popen(
+        [sys.executable, "-P", "-m", "ctx", "daemon", "serve", "--socket", str(sock_path), "--idle-seconds", "30"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                if daemon.request({"op": "ping"}, socket_path=sock_path, timeout=0.5).get("ok"):
+                    break
+            except (OSError, daemon.DaemonError):
+                time.sleep(0.01)
+
+        # 1. Small passthrough command preserves exact stdout & non-zero exit code without hanging stdin.
+        pt = subprocess.run(
+            [str(CTX_CLIENT), "--socket", str(sock_path), "run", "--passthrough", "--shell", "--", "printf 'hello-daemon\\n'"],
+            capture_output=True, text=True, env=env, cwd=str(ws.root), timeout=10,
+        )
+        assert pt.returncode == 0
+        assert "hello-daemon" in pt.stdout
+        assert "[ctx run:" in pt.stdout
+
+        nz = subprocess.run(
+            [str(CTX_CLIENT), "--socket", str(sock_path), "run", "--passthrough", "--shell", "--", "echo err-out >&2; exit 7"],
+            capture_output=True, text=True, env=env, cwd=str(ws.root), timeout=10,
+        )
+        assert nz.returncode == 7
+        assert "err-out" in nz.stdout or "err-out" in nz.stderr
+
+        # 2. Large noisy run -> digest + ctx search + ctx get all through ctx-client -> daemon.
+        dig_res = subprocess.run(
+            [str(CTX_CLIENT), "--socket", str(sock_path), "run", "--passthrough", "--shell", "--", f"{sys.executable} emit_noise.py"],
+            capture_output=True, text=True, env=env, cwd=str(ws.root), timeout=15,
+        )
+        assert dig_res.returncode == 0
+        assert "profile=" in dig_res.stdout
+        m = re.search(r"run:([0-9a-f]{6,64})", dig_res.stdout)
+        assert m is not None, dig_res.stdout
+        rid = m.group(1)
+
+        sr_res = subprocess.run(
+            [str(CTX_CLIENT), "--socket", str(sock_path), "search", f"run:{rid}#stdout", "NEEDLE_Z9K2"],
+            capture_output=True, text=True, env=env, cwd=str(ws.root), timeout=10,
+        )
+        assert sr_res.returncode == 0
+        assert "NEEDLE_Z9K2" in sr_res.stdout
+
+        gt_res = subprocess.run(
+            [str(CTX_CLIENT), "--socket", str(sock_path), "get", f"run:{rid}#stdout", "--lines", "600:601"],
+            capture_output=True, text=True, env=env, cwd=str(ws.root), timeout=10,
+        )
+        assert gt_res.returncode == 0
+        assert "NEEDLE_Z9K2" in gt_res.stdout
+
+        # 3. Prove daemon actually handled heavy requests (not subprocess fallback).
+        stats = daemon.request({"op": "ping"}, socket_path=sock_path, timeout=1.0)
+        assert stats["heavy_served"] >= 5
+
+        daemon.stop_daemon(socket_path=sock_path)
+        proc.wait(timeout=5.0)
+
+        # 4. Verify transparent fallback for `run` when socket is missing and autostart disabled.
+        missing = sock_dir / "missing_run.sock"
+        fb_env = dict(env, CTX_DAEMON_NO_AUTOSTART="1")
+        fb = subprocess.run(
+            [str(CTX_CLIENT), "--socket", str(missing), "run", "--passthrough", "--shell", "--", "printf 'fallback-ok\\n'"],
+            capture_output=True, text=True, env=fb_env, cwd=str(ws.root), timeout=10,
+        )
+        assert fb.returncode == 0
+        assert "fallback-ok" in fb.stdout
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
             proc.wait(timeout=5.0)

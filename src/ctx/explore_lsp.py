@@ -7,7 +7,7 @@ This module sits outside the canonical digest path: it never alters
 1. Triggers non-blocking background LSP warmup on the first code read or grep so
    the broker is warm before the agent edits.
 2. When a warm broker is already listening, enriches bare-identifier searches
-   and focused/diagnostic reads via compact sideband cards (<= 520 bytes) with
+   and focused/diagnostic reads via compact sideband cards (<= 760 bytes) with
    strict per-session deduplication invalidated on workspace edits.
 3. Emits 0 bytes on clean reads, non-identifier queries, missing servers, or
    repeated unchanged lookups.
@@ -28,13 +28,13 @@ from typing import Any
 
 from ctx import lsp, task_context
 from ctx.read_delta import _default_redaction, safe_workspace_rel
-from ctx.sessiondir import session_reads_dir
+from ctx.sessiondir import LEDGER_DIR_NAME, session_reads_dir
 from ctx.skeleton import language_for
 from ctx.textutil import clip_redacting, sanitize_for_model
 from ctx.workspace import Workspace, WorkspaceError, resolve_workspace
 
 LEDGER_FILENAME = "explore-lsp.json"
-MAX_CARD_BYTES = 520
+MAX_CARD_BYTES = 760
 DEFAULT_BUDGET_S = 0.30
 DEDUP_TTL_S = 1800.0
 MAX_DEDUP_ENTRIES = 128
@@ -46,10 +46,20 @@ _MAX_SCAN_FILES = 6
 _DEF_PREFIX_LOOKBACK = 128
 _MAX_SCAN_HITS = 24
 _LOCK = threading.Lock()
+_WARM_PRIORITY_SUBDIRS = ("src", "lib", "pkg", "app", ".")
+_WARM_SKIP_DIRS = frozenset({
+    ".git", "node_modules", ".venv", "venv", "__pycache__", ".ctx",
+    LEDGER_DIR_NAME, "dist", "build", "target", ".tox", ".mypy_cache",
+    ".pytest_cache", ".ruff_cache",
+})
+_WARM_SCAN_CAP = 200
 
 _DISABLED_VALUES = frozenset({"0", "off", "false", "no"})
 _GREP_LINE_RE = re.compile(r"^(.+?):(\d+):(?:\d+:)?(.*)$")
 _LINE_ONLY_RE = re.compile(r"^(\d+):(.*)$")
+_IMPORT_LINE_RE = re.compile(
+    r"^\s*(?:from\s+\S+\s+import\b|import\s+\S+|use\s+\S+|require\(|#include\b)"
+)
 _DEF_PREFIX_RE = re.compile(
     r"(?:^|\s)(?:"
     r"(?:async\s+)?def"
@@ -305,6 +315,8 @@ def _is_test_path(rel: str) -> bool:
 
 
 def _safe_code_rel(ws: Workspace, raw_path: str) -> tuple[str, Path] | None:
+    if language_for(raw_path) is None:
+        return None
     rel = safe_workspace_rel(ws.root, raw_path, ws=ws)
     if rel is None or language_for(rel) is None:
         return None
@@ -649,12 +661,56 @@ def _format_symbol_card(
         lines.append(f"def: {d_rel}:{d_line}")
 
     if caller_refs:
-        sites: list[str] = []
-        for row in caller_refs[:4]:
-            sites.append(f"{row[0]}:{int(row[1])}")
+        non_imports: list[Any] = []
+        imports: list[Any] = []
+        for row in caller_refs:
+            raw_line_txt = str(row[2]) if len(row) > 2 else ""
+            if raw_line_txt and _IMPORT_LINE_RE.match(raw_line_txt):
+                imports.append(row)
+            else:
+                non_imports.append(row)
+
+        selected_refs: list[Any] = []
+        seen_files: set[str] = set()
+        used_coords: set[tuple[str, int]] = set()
+        for bucket in (non_imports, imports):
+            for row in bucket:
+                coord = (str(row[0]), int(row[1]))
+                if coord[0] not in seen_files:
+                    seen_files.add(coord[0])
+                    used_coords.add(coord)
+                    selected_refs.append(row)
+                    if len(selected_refs) >= 6:
+                        break
+            if len(selected_refs) >= 6:
+                break
+        if len(selected_refs) < 6:
+            for bucket in (non_imports, imports):
+                for row in bucket:
+                    coord = (str(row[0]), int(row[1]))
+                    if coord not in used_coords:
+                        used_coords.add(coord)
+                        selected_refs.append(row)
+                        if len(selected_refs) >= 6:
+                            break
+                if len(selected_refs) >= 6:
+                    break
+
+        sites = [f"{row[0]}:{int(row[1])}" for row in selected_refs]
         shown = len(sites)
         more = f", +{adj_total - shown} more" if adj_total > shown else ""
         lines.append(f"refs: {adj_total} semantic ({adj_files} files): {', '.join(sites)}{more}")
+        snip_count = 0
+        for row in selected_refs:
+            if snip_count >= 4:
+                break
+            if len(row) > 2:
+                raw_snip = " ".join(str(row[2]).split())
+                if raw_snip and not _IMPORT_LINE_RE.match(raw_snip):
+                    clipped = _sanitize_clip(raw_snip, 88, redaction_policy)
+                    if clipped:
+                        lines.append(f"  {row[0]}:{int(row[1])}: {clipped}")
+                        snip_count += 1
     elif adj_total == 0 and (sig or has_cross_def):
         lines.append("refs: 0 semantic callers")
 
@@ -662,6 +718,84 @@ def _format_symbol_card(
 
 
 # ------------------------------------------------------------------ public API
+def warm_workspace(ws_root: str) -> bool:
+    """Trigger non-blocking background LSP warmup for the first workspace code file."""
+    if not ws_root or lsp_env_disabled():
+        return False
+    try:
+        ws = resolve_workspace(ws_root)
+    except (WorkspaceError, OSError, ValueError):
+        return False
+
+    cache_key = (
+        str(ws.root),
+        os.environ.get("CTX_LSP", ""),
+        os.environ.get("CTX_LSP_SERVERS", ""),
+    )
+    if not isinstance(getattr(warm_workspace, "_seeds", None), dict):
+        warm_workspace._seeds = {}  # type: ignore[attr-defined]
+    seeds: dict[tuple[str, str, str], str] = warm_workspace._seeds  # type: ignore[attr-defined]
+    cached_rel = seeds.get(cache_key)
+    if cached_rel is not None and (ws.root / cached_rel).is_file():
+        return lsp.warm_for_file(ws.root, cached_rel)
+
+    scanned = 0
+    chosen_rel: str | None = None
+    fallback_rel: str | None = None
+    for sub in _WARM_PRIORITY_SUBDIRS:
+        start_dir = ws.root if sub == "." else (ws.root / sub)
+        if not start_dir.is_dir() or start_dir.is_symlink():
+            continue
+        for dirpath, dirnames, filenames in os.walk(start_dir, followlinks=False):
+            dp = Path(dirpath)
+            rel_dir = "." if dp == ws.root else dp.relative_to(ws.root).as_posix()
+            # Keep priority subdirs scanned once even when walking '.' later.
+            dirnames[:] = sorted(
+                dn
+                for dn in dirnames
+                if dn not in _WARM_SKIP_DIRS
+                and not (dp / dn).is_symlink()
+                and not (rel_dir == "." and sub == "." and dn in ("src", "lib", "pkg", "app"))
+                and not ws.is_ignored((dp / dn).relative_to(ws.root).as_posix())
+            )
+            for fname in sorted(filenames):
+                scanned += 1
+                if scanned > _WARM_SCAN_CAP:
+                    break
+                fpath = dp / fname
+                if fpath.is_symlink():
+                    continue
+                rel = fpath.relative_to(ws.root).as_posix()
+                if ws.is_ignored(rel):
+                    continue
+                lang = language_for(rel)
+                if lang and lsp.server_for(lang) is not None:
+                    try:
+                        st = fpath.stat()
+                    except OSError:
+                        continue
+                    if st.st_size > 0 and fname != "__init__.py":
+                        chosen_rel = rel
+                        break
+                    if fallback_rel is None:
+                        fallback_rel = rel
+            if chosen_rel is not None or scanned > _WARM_SCAN_CAP:
+                break
+        if chosen_rel is not None or scanned > _WARM_SCAN_CAP:
+            break
+
+    if chosen_rel is None:
+        chosen_rel = fallback_rel
+    if chosen_rel is None:
+        return False
+    started = lsp.warm_for_file(ws.root, chosen_rel)
+    if started:
+        if len(seeds) >= 64:
+            seeds.clear()
+        seeds[cache_key] = chosen_rel
+    return started
+
+
 def enrich_grep(
     ws_root: str,
     symbol: str,
@@ -696,7 +830,7 @@ def enrich_grep(
         hit.line,
         hit.col,
         timeout=budget,
-        max_refs=6,
+        max_refs=20,
         include_diagnostics=False,
         warm_only=True,
         warm_background=True,
@@ -864,7 +998,7 @@ def enrich_read(
                     found_coord[0],
                     found_coord[1],
                     timeout=sym_rem,
-                    max_refs=5,
+                    max_refs=12,
                     include_diagnostics=False,
                     warm_only=True,
                     warm_background=False,

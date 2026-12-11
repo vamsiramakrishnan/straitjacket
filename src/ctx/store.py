@@ -135,7 +135,34 @@ class StoreLocation:
 
 _STORE_POLICIES: dict[tuple[str, str], tuple[Path, str]] = {}
 _STORE_LOCATIONS: dict[tuple[str, str], StoreLocation] = {}
+# Maps cache key -> (requested_backend, state_root_str, probed_dir, dir_mode, probe_fn)
+_STORE_LOCATION_META: dict[tuple[str, str], tuple[str, str, Path, int | None, Any]] = {}
 _FALLBACK_MARKER = "store-backend.json"
+
+
+def _location_cache_valid(
+    key: tuple[str, str],
+    backend: str,
+    resolved_root: Path | None = None,
+) -> bool:
+    loc = _STORE_LOCATIONS.get(key)
+    meta = _STORE_LOCATION_META.get(key)
+    if loc is None or meta is None:
+        return False
+    prev_backend, prev_state_root, probed_dir, prev_mode, prev_probe_fn = meta
+    if prev_backend != backend or prev_probe_fn is not _probe_writable:
+        return False
+    cur_state_root = str(default_state_root())
+    if loc.backend == "user-state":
+        if cur_state_root != prev_state_root:
+            return False
+        if resolved_root is not None and _marker_requests_fallback(resolved_root):
+            return False
+    try:
+        cur_mode = probed_dir.stat().st_mode
+    except OSError:
+        return False
+    return cur_mode == prev_mode
 
 
 def register_workspace_store(workspace_id: str, workspace_root: Path, backend: str) -> None:
@@ -146,15 +173,17 @@ def register_workspace_store(workspace_id: str, workspace_root: Path, backend: s
     workspace-local fallback so future processes keep resolving run handles.
     """
 
-    # Always invalidate the process-local choice for this (workspace_id, root):
-    # test runners, embedded hosts, and long-lived MCP servers can change
-    # CTX_STATE_HOME between independent workspace resolutions while retaining
-    # the same stable workspace id, AND multiple worktrees of one repo share a
-    # workspace_id without colliding on [store] backend = "local".
+    # Invalidate cached location whenever backend policy, state root, sticky
+    # fallback marker, target directory mode, or test probe patch changed;
+    # otherwise keep the validated location so repeated Store() calls do not
+    # pay mkstemp+fsync on every tool hook.
     resolved = workspace_root.resolve()
     key = (workspace_id, str(resolved))
-    _STORE_LOCATIONS.pop(key, None)
+    if not _location_cache_valid(key, backend, resolved):
+        _STORE_LOCATIONS.pop(key, None)
+        _STORE_LOCATION_META.pop(key, None)
     _STORE_LOCATIONS.pop((workspace_id, ""), None)
+    _STORE_LOCATION_META.pop((workspace_id, ""), None)
     # Re-insert so insertion order reflects the most recent registration for
     # legacy callers that omit workspace_root.
     _STORE_POLICIES.pop(key, None)
@@ -221,34 +250,58 @@ def _resolve_store_location(
         matching_keys = [k for k in _STORE_POLICIES if k[0] == workspace_id]
         key = matching_keys[-1] if matching_keys else (workspace_id, "")
 
+    policy = _STORE_POLICIES.get(key)
     cached = _STORE_LOCATIONS.get(key)
     if cached is not None:
-        return cached
+        if policy is None:
+            meta = _STORE_LOCATION_META.get(key)
+            if meta is None or (
+                cached.backend == "user-state" and str(default_state_root()) == meta[1]
+            ):
+                return cached
+        elif _location_cache_valid(key, policy[1], policy[0]):
+            return cached
+        _STORE_LOCATIONS.pop(key, None)
+        _STORE_LOCATION_META.pop(key, None)
 
-    policy = _STORE_POLICIES.get(key)
     if policy is None:
         if workspace_root is not None:
             policy = (workspace_root.resolve(), "user-state")
         else:
-            location = StoreLocation(default_state_root(), "user-state", "user-state")
+            state_root = default_state_root()
+            location = StoreLocation(state_root, "user-state", "user-state")
             _STORE_LOCATIONS[key] = location
+            _STORE_LOCATION_META[key] = (
+                "user-state",
+                str(state_root),
+                state_root,
+                None,
+                _probe_writable,
+            )
             return location
 
     resolved_root, requested = policy
     local_root = _workspace_store_root(resolved_root)
     local_workspace_root = local_root / "workspaces" / workspace_id
+    state_root_snapshot = str(default_state_root())
+    probe_fn = _probe_writable
+    probed_dir: Path
     if requested == "local":
         _probe_writable(local_workspace_root)
+        probed_dir = local_workspace_root
         location = StoreLocation(local_root, "workspace-local", requested)
     elif _marker_requests_fallback(resolved_root):
         _probe_writable(local_workspace_root)
+        probed_dir = local_workspace_root
         location = StoreLocation(
             local_root, "workspace-local-fallback", requested, sticky=True
         )
     else:
-        user_root = default_state_root()
+        user_root = Path(state_root_snapshot)
+        user_ws_root = user_root / "workspaces" / workspace_id
         try:
-            _probe_writable(user_root / "workspaces" / workspace_id)
+            _probe_writable(user_ws_root)
+            probed_dir = user_ws_root
             location = StoreLocation(user_root, "user-state", requested)
         except OSError as user_state_error:
             try:
@@ -260,9 +313,21 @@ def _resolve_store_location(
                     f"both failed ({type(user_state_error).__name__}, "
                     f"{type(local_error).__name__})"
                 ) from local_error
+            probed_dir = local_workspace_root
             location = StoreLocation(local_root, "workspace-local-fallback", requested)
 
+    try:
+        probed_mode: int | None = probed_dir.stat().st_mode
+    except OSError:
+        probed_mode = None
     _STORE_LOCATIONS[key] = location
+    _STORE_LOCATION_META[key] = (
+        requested,
+        state_root_snapshot,
+        probed_dir,
+        probed_mode,
+        probe_fn,
+    )
     return location
 
 

@@ -4,7 +4,7 @@
 // - tests/fixtures/field_needle_main_digest.txt
 // - evals/agentbench/deepswe-2026-09-13.md, RESULTS.md, results/pack_recall.json
 
-export const APP_VERSION = '1.6.0';
+export const APP_VERSION = '1.7.0';
 
 export const EVIDENCE_FATES = [
   {
@@ -310,6 +310,22 @@ export const MEASURED_RECEIPTS = [
     tone: 'green',
     detail:
       '1,452 relocated, 2 verified in place, 466 explicitly refused, 0 wrong content (vs 1,918 silently wrong unanchored).',
+  },
+  {
+    workload: 'Antigravity SDK · 6 scenarios (v1.7.0)',
+    receipt: 'evals/antigravity-v17-ab-2026-12-10.md',
+    metric: '-45.4% tokens · -24.8% cost',
+    tone: 'green',
+    detail:
+      '6/6 passed on both arms (gemini-4-hydrogen, n=1): delivered bytes fell 404,079 → 91,458 B (-77.4%), billed tokens 711,239 → 388,661 (-45.4%), cost $0.40679 → $0.30606 (-24.8%); won 6/6 scenarios including large_repo_bugfix (-52.0% tokens) and code_review (-23.6%).',
+  },
+  {
+    workload: 'v1.7.0 hot-path & daemon CLI (N=10)',
+    receipt: 'evals/v17-perf-2026-12-10.md',
+    metric: '3.6 ms hook · 23.75× search',
+    tone: 'blue',
+    detail:
+      'Warm PostToolUse Read hit 3.635 ms p50 (7.46× vs v1.6.0); ctx-client daemon reached 11.2 ms get (20.21×) and 9.8 ms search (23.75×); 800-row JSON exact table digested 85,541 → 1,193 B in 44.0 ms p50.',
   },
   {
     workload: 'Warm-LSP exploration enrichment',

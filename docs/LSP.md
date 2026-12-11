@@ -82,22 +82,28 @@ project build. Behavioral verification remains separate with `ctx edit verify`.
 
 ## Automatic exploration enrichment
 
-On native `Read`, `Grep`, and shell `rg`/`grep` calls (`[guard] exploration_lsp = true`,
-the default), hooks do not wait until the first edit to start a language server:
+On `SessionStart` and native `Read`, `Grep`, and shell `rg`/`grep` calls
+(`[guard] exploration_lsp = true`, the default), hooks do not wait until the
+first edit to start a language server:
 
-1. **Non-blocking warmup:** on the first read or search of a workspace code file
-   with an installed server on `PATH`, the hook triggers background broker warmup
-   (`warm_only=True, warm_background=True`) and emits 0 bytes without blocking.
+1. **Non-blocking warmup:** at `SessionStart` (selecting a non-empty,
+   non-`__init__.py` workspace source file) or on the first read/search of a
+   workspace code file with an installed server on `PATH`, the hook triggers
+   background broker warmup (`warm_only=True, warm_background=True`) and emits
+   0 bytes without blocking.
 2. **Warm symbol enrichment:** once a warm broker is listening, bare-identifier
    searches (`Grep` or `rg`/`grep`) resolve the highest-signal definition coordinate
-   in workspace-confined code and attach a compact `<= 520`-byte `[ctx lsp:...]`
+   in workspace-confined code and attach a compact `<= 760`-byte `[ctx lsp:...]`
    card in `additionalContext` (exact definition, hover type signature, and
-   semantic caller count + top sites, replacing the passive `CTX_NAV_GOVERNOR`
-   nudge). On `Read`, enrichment emits 0 bytes on clean files unless cached LSP
-   diagnostics overlap the read line range or an active working-set symbol is
-   defined in that range.
-3. **Determinism & deduplication:** enrichment never mutates canonical
-   `digest_output` (`run:<id>`), deduplicates per session until an edit bumps
+   semantic caller count + non-import caller snippets across up to 6 caller files,
+   replacing the passive `CTX_NAV_GOVERNOR` nudge). On `Read`, enrichment emits 0
+   bytes on clean files unless cached LSP diagnostics overlap the read line range
+   or an active working-set symbol is defined in that range.
+3. **Determinism, condition waits & deduplication:** enrichment never mutates canonical
+   `digest_output` (`run:<id>`), uses `threading.Condition` waits instead of
+   polling in `diagnostic_report`, pipelines caller-diagnostic checks, keeps
+   the warm LSP client alive across client disconnects or soft RPC timeouts while
+   honoring per-request deadlines, deduplicates per session until an edit bumps
    the workspace edit epoch (`explore-lsp.json` under private state ledgers),
    runs within a tight deadline (`CTX_EXPLORE_LSP_BUDGET_MS`, default 300 ms,
    clamped to 30–800 ms), and can be toggled off via `CTX_EXPLORATION_LSP=0`
@@ -149,9 +155,12 @@ python -m pytest tests/test_lsp.py tests/test_lsp_edit_loop.py tests/test_lsp_in
 See the [Smart LSP & Diff-Only Edit Plane replay](../evals/edit-diff-plane-2026-11-29.md)
 for measured incremental `didChange`, minimal-hunk plan, line-shift diagnostic
 delta, post-edit diff-since-last-read, and epoch-compaction receipts (model-free),
-and the [Automatic Warm-LSP Exploration Enrichment replay](../evals/explore-lsp-2026-12-09.md)
+the [Automatic Warm-LSP Exploration Enrichment replay](../evals/explore-lsp-2026-12-09.md)
 for background warmup latency, `1.84x` single-RPC `explore_symbol` speedup,
-compact `143 B` card emission, and `0 B` steady-state deduplication.
+compact `143 B` card emission, and `0 B` steady-state deduplication, plus the
+[v1.7.0 local N=10 microbenchmark](../evals/v17-perf-2026-12-10.md) (`52.47 ms`
+first warm grep with `555 B` snippet card; `362.94 ms` post-edit caller-impact
+delta) and the [6-scenario live Antigravity SDK A/B](../evals/antigravity-v17-ab-2026-12-10.md).
 
 The replay compares three fresh-server lookups with three reused-server lookups,
 checks equal answers, introduces an error, then performs and executes a cross-file

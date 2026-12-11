@@ -672,3 +672,81 @@ def test_benchmark_recent_runs_query(state_home, tmp_path):
     legacy.close()
 
     assert results["before (objects_kind)"] == results["after (composite)"]
+
+
+def test_store_location_cache_skips_repeat_probes_and_invalidates(tmp_path, monkeypatch):
+    """Repeated resolve_workspace + Store() calls reuse validated StoreLocation
+    without re-probing disk, while CTX_STATE_HOME/chmod changes invalidate cleanly."""
+    import ctx.store as store_module
+    from ctx.workspace import resolve_workspace
+
+    ws_dir = tmp_path / "repo"
+    ws_dir.mkdir()
+    (ws_dir / "ctx.toml").write_text("version = 1\n", encoding="utf-8")
+    s1 = tmp_path / "state-1"
+    s2 = tmp_path / "state-2"
+    monkeypatch.setenv("CTX_STATE_HOME", str(s1))
+    store_module._STORE_POLICIES.clear()
+    store_module._STORE_LOCATIONS.clear()
+    store_module._STORE_LOCATION_META.clear()
+
+    probes = 0
+    real_probe = store_module._probe_writable
+
+    def counting_probe(root: Path) -> None:
+        nonlocal probes
+        probes += 1
+        real_probe(root)
+
+    monkeypatch.setattr(store_module, "_probe_writable", counting_probe)
+
+    for _ in range(5):
+        ws = resolve_workspace(str(ws_dir))
+        st = Store(ws.workspace_id, workspace_root=ws.root)
+        st.close()
+    assert probes == 1
+
+    # Changing CTX_STATE_HOME forces a fresh probe onto state-2.
+    monkeypatch.setenv("CTX_STATE_HOME", str(s2))
+    ws2 = resolve_workspace(str(ws_dir))
+    st2 = Store(ws2.workspace_id, workspace_root=ws2.root)
+    assert st2.location.root == s2
+    st2.close()
+    assert probes == 2
+
+    # Tightening permissions on the probed directory invalidates the cache and falls back cleanly.
+    probed_dir = s2 / "workspaces" / ws2.workspace_id
+    probed_dir.chmod(0o555)
+    try:
+        ws3 = resolve_workspace(str(ws_dir))
+        st3 = Store(ws3.workspace_id, workspace_root=ws3.root)
+        try:
+            assert st3.location.backend == "workspace-local-fallback"
+        finally:
+            st3.close()
+    finally:
+        probed_dir.chmod(0o755)
+    assert probes >= 3
+
+
+def test_read_ledger_skips_fsync_while_preserving_atomic_replace(tmp_path, monkeypatch):
+    """Advisory SessionReadLedger persists cleanly without calling os.fsync."""
+    import os
+    from ctx.read_delta import SessionReadLedger
+
+    ws_dir = tmp_path / "repo"
+    ws_dir.mkdir()
+    (ws_dir / "mod.py").write_text("x = 1\n", encoding="utf-8")
+
+    fsync_calls = 0
+
+    def count_fsync(_fd: int) -> None:
+        nonlocal fsync_calls
+        fsync_calls += 1
+
+    monkeypatch.setattr(os, "fsync", count_fsync)
+    ledger = SessionReadLedger(ws_dir, session_id="perf-no-fsync")
+    entry = ledger.record_read("mod.py", sha256="a" * 64, blob_ref=None, total_lines=1)
+    assert entry is not None
+    assert fsync_calls == 0
+    assert ledger.get_entry("mod.py") is not None

@@ -919,16 +919,19 @@ class Client:
                 return {"items": items, "version": version,
                         "digest": hashlib.sha256(text.encode()).hexdigest(), "fresh": True}
         deadline = time.monotonic() + budget
-        while time.monotonic() < deadline and not self._dead.is_set():
-            with self._state_lock:
+        with self._state_lock:
+            while not self._dead.is_set():
                 report = self.diagnostics.get(uri)
-            if report and report.get("version") == version:
-                return {"items": list(report.get("diagnostics", [])), "version": version,
-                        "digest": hashlib.sha256(text.encode()).hexdigest(), "fresh": True}
-            if report and report.get("version") is None:
-                return {"items": list(report.get("diagnostics", [])), "fresh": False,
-                        "reason": "server omitted diagnostic version"}
-            time.sleep(0.02)
+                if report and report.get("version") == version:
+                    return {"items": list(report.get("diagnostics", [])), "version": version,
+                            "digest": hashlib.sha256(text.encode()).hexdigest(), "fresh": True}
+                if report and report.get("version") is None:
+                    return {"items": list(report.get("diagnostics", [])), "fresh": False,
+                            "reason": "server omitted diagnostic version"}
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._diag_cond.wait(rem)
         return {"items": [], "fresh": False, "reason": "no current diagnostic report"}
 
     # --------------------------------------------------------------- queries

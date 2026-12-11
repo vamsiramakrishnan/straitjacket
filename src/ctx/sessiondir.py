@@ -236,6 +236,9 @@ def ensure_private_dir(path: str) -> None:
     os.makedirs(parent, mode=0o700, exist_ok=True)
 
 
+_GITIGNORE_VERIFIED: set[str] = set()
+
+
 def ensure_ledger_gitignore(workspace_root) -> None:
     """Ensure ``<workspace>/.ctx-session-reads/.gitignore`` ignores bookkeeping
     files when writing inside the workspace (no-op under private-ledger mode)."""
@@ -243,11 +246,16 @@ def ensure_ledger_gitignore(workspace_root) -> None:
         return
     try:
         ledger_root = os.path.join(str(workspace_root), LEDGER_DIR_NAME)
+        if ledger_root in _GITIGNORE_VERIFIED and os.path.isdir(ledger_root):
+            return
         gi = os.path.join(ledger_root, ".gitignore")
         if not os.path.exists(gi):
             os.makedirs(ledger_root, exist_ok=True)
             with open(gi, "w", encoding="utf-8") as fh:
                 fh.write("*\n")
+        if len(_GITIGNORE_VERIFIED) >= 256:
+            _GITIGNORE_VERIFIED.clear()
+        _GITIGNORE_VERIFIED.add(ledger_root)
     except OSError:
         pass
 

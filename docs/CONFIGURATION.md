@@ -243,7 +243,7 @@ before it runs.
 | `speculative_native` | `true` | Applies only where ctx rewrites a command at birth. Lets one explicitly named pytest node run without the `ctx run` wrapper while the session is passive and that signature has not flooded; the PostToolUse gate still captures any result over `max_tool_output_bytes`. Under the default `steering` on Claude Code and Codex no shell command is rewritten, so there is nothing for it to skip. |
 | `post_edit_diagnostics` | `true` | Runs builtin + warm-only LSP diagnostic deltas and 1-hop caller impact checks on native edits (`CTX_POST_EDIT_DIAGNOSTICS=0` overrides). |
 | `read_diff_dedup` | `true` | Tracks session file reads and projects lossless unified diffs on overlapping re-reads (`CTX_READ_DIFF_DEDUP=0` overrides). |
-| `exploration_lsp` | `true` | Pre-warms warm LSP on native `Read`/`Grep` and injects compact (`<= 520` B) warm-LSP cards in `additionalContext` on high-signal symbol searches or in-range cached diagnostics (`CTX_EXPLORATION_LSP=0` overrides; `CTX_EXPLORE_LSP_BUDGET_MS` defaults to `300`, clamped `30`–`800` ms; clean reads emit 0 B). |
+| `exploration_lsp` | `true` | Pre-warms warm LSP at `SessionStart` and on native `Read`/`Grep`, and injects compact (`<= 760` B) warm-LSP cards with non-import caller snippets in `additionalContext` on high-signal symbol searches or in-range cached diagnostics (`CTX_EXPLORATION_LSP=0` overrides; `CTX_EXPLORE_LSP_BUDGET_MS` defaults to `300`, clamped `30`–`800` ms; clean reads emit 0 B). |
 
 ### `steering`: what happens to a shell command
 

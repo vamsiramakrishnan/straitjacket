@@ -399,7 +399,14 @@ def _atomic_write_json(path: Path, doc: dict[str, Any]) -> None:
         )
         + b"\n"
     )
-    atomic_write(path, payload, prefix=".read-ledger-", mode=0o600)
+    atomic_write(
+        path,
+        payload,
+        prefix=".read-ledger-",
+        mode=0o600,
+        fsync_file=False,
+        fsync_directory=False,
+    )
 
 
 class SessionReadLedger:
@@ -454,8 +461,18 @@ class SessionReadLedger:
         ensure_ledger_gitignore(self.workspace_root)
         _atomic_write_json(self._path, state)
 
-    def get_entry(self, rel: str, *, ws: Any = None) -> dict[str, Any] | None:
-        safe_rel = safe_workspace_rel(self.workspace_root, rel, ws=ws or self._ws)
+    def get_entry(
+        self,
+        rel: str,
+        *,
+        ws: Any = None,
+        safe_rel_validated: bool = False,
+    ) -> dict[str, Any] | None:
+        safe_rel = (
+            rel
+            if safe_rel_validated
+            else safe_workspace_rel(self.workspace_root, rel, ws=ws or self._ws)
+        )
         if safe_rel is None:
             return None
         state = self._load()
@@ -472,9 +489,14 @@ class SessionReadLedger:
         start_line: int = 1,
         end_line: int | None = None,
         ws: Any = None,
+        safe_rel_validated: bool = False,
     ) -> dict[str, Any] | None:
         """Record that the session observed ``[start_line, end_line]`` of ``rel``."""
-        safe_rel = safe_workspace_rel(self.workspace_root, rel, ws=ws or self._ws)
+        safe_rel = (
+            rel
+            if safe_rel_validated
+            else safe_workspace_rel(self.workspace_root, rel, ws=ws or self._ws)
+        )
         if safe_rel is None:
             return None
         norm_sha = _norm_sha(sha256)
@@ -524,10 +546,15 @@ class SessionReadLedger:
         after_blob_ref: str | None = None,
         total_lines: int | None = None,
         ws: Any = None,
+        safe_rel_validated: bool = False,
     ) -> dict[str, Any] | None:
         """Record that ``rel`` was edited, incrementing ``editCountSinceRead``
         while preserving ``lastReadBlobRef`` for the next read-diff."""
-        safe_rel = safe_workspace_rel(self.workspace_root, rel, ws=ws or self._ws)
+        safe_rel = (
+            rel
+            if safe_rel_validated
+            else safe_workspace_rel(self.workspace_root, rel, ws=ws or self._ws)
+        )
         if safe_rel is None:
             return None
         norm_before_sha = _norm_sha(before_sha256)
@@ -598,6 +625,7 @@ class SessionReadLedger:
         unchanged_min_bytes: int = DEFAULT_UNCHANGED_MIN_BYTES,
         record_on_miss: bool = True,
         record_on_hit: bool = True,
+        safe_rel_validated: bool = False,
     ) -> ReadDeltaResult | None:
         """Project an overlapping re-read as a lossless diff or unchanged pointer.
 
@@ -610,7 +638,7 @@ class SessionReadLedger:
         should pass ``record_on_hit=False`` / ``record_on_miss=False`` and
         record the actual delivered span themselves).
         """
-        safe_rel = safe_workspace_rel(ws.root, rel, ws=ws)
+        safe_rel = rel if safe_rel_validated else safe_workspace_rel(ws.root, rel, ws=ws)
         if safe_rel is None:
             return None
 
@@ -771,6 +799,7 @@ class SessionReadLedger:
                 start_line=s_line,
                 end_line=e_line,
                 ws=ws,
+                safe_rel_validated=True,
             )
         return result
 

@@ -1,0 +1,1458 @@
+{
+  "meta": {
+    "date": "2026-12-10",
+    "model": "gemini-4-hydrogen",
+    "ag_sdk_version": "0.1.24",
+    "ctx_version": "1.6.0",
+    "git_sha": "991567c",
+    "python_version": "3.12.16",
+    "pyright_path": "/opt/nvm/current/bin/pyright-langserver",
+    "ctx_client": "/home/antigravity/vamsiramakrishnan/straitjacket/native/ctx-client/target/release/ctx-client",
+    "scenarios": [
+      "large_repo_bugfix",
+      "code_review",
+      "json_audit",
+      "lsp_refactor",
+      "quiet_flood",
+      "small_surgical"
+    ],
+    "repeats": 1
+  },
+  "results": [
+    {
+      "scenario": "large_repo_bugfix",
+      "arm": "naive",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "580/580 suite + direct edge invariants passed",
+      "wall_s": 32.328,
+      "local_tool_ms": 1696.57,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 154956,
+      "delivered_tool_bytes": 154984,
+      "tool_bytes_saved": -28,
+      "tool_bytes_saved_pct": -0.02,
+      "billed_prompt_tokens": 227535,
+      "billed_cached_tokens": 184349,
+      "billed_uncached_input_tokens": 43186,
+      "billed_output_tokens": 1912,
+      "billed_thoughts_tokens": 865,
+      "billed_total_tokens": 230312,
+      "cost_usd": 0.099433,
+      "shell_calls": 4,
+      "read_calls": 6,
+      "grep_calls": 3,
+      "edit_calls": 1,
+      "ctx_query_calls": 0,
+      "total_tool_calls": 14,
+      "digest_hits": 0,
+      "passthrough_hits": 0,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "daemon_used": false,
+      "daemon_reqs_served": 0,
+      "session_start_warmed": false,
+      "lsp_brokers_cleaned": 0,
+      "calls": [
+        {
+          "tool": "shell",
+          "raw_bytes": 136818,
+          "delivered_bytes": 136825,
+          "note": "exit=1",
+          "latency_ms": 413.83
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 410,
+          "delivered_bytes": 417,
+          "note": "exit=0",
+          "latency_ms": 411.49
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 4326,
+          "delivered_bytes": 4326,
+          "note": "tests/run_suite.py:1-250",
+          "latency_ms": 0.51
+        },
+        {
+          "tool": "grep_code",
+          "raw_bytes": 4355,
+          "delivered_bytes": 4355,
+          "note": "hits=35",
+          "latency_ms": 11.75
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 1646,
+          "delivered_bytes": 1646,
+          "note": "src/commerce/refunds/calculator.py:1-250",
+          "latency_ms": 0.51
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 951,
+          "delivered_bytes": 951,
+          "note": "src/commerce/orders/models.py:1-250",
+          "latency_ms": 0.51
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 487,
+          "delivered_bytes": 487,
+          "note": "src/commerce/payments/settlement.py:1-250",
+          "latency_ms": 0.44
+        },
+        {
+          "tool": "grep_code",
+          "raw_bytes": 766,
+          "delivered_bytes": 766,
+          "note": "hits=8",
+          "latency_ms": 12.83
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 407,
+          "delivered_bytes": 407,
+          "note": "src/commerce/refunds/proration.py:1-100",
+          "latency_ms": 0.39
+        },
+        {
+          "tool": "grep_code",
+          "raw_bytes": 898,
+          "delivered_bytes": 898,
+          "note": "hits=10",
+          "latency_ms": 10.49
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 42,
+          "delivered_bytes": 42,
+          "note": "src/commerce/refunds/calculator.py",
+          "latency_ms": 1.59
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 2165,
+          "delivered_bytes": 2172,
+          "note": "exit=0",
+          "latency_ms": 423.35
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 54,
+          "delivered_bytes": 61,
+          "note": "exit=0",
+          "latency_ms": 408.46
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 1631,
+          "delivered_bytes": 1631,
+          "note": "src/commerce/refunds/calculator.py:1-60",
+          "latency_ms": 0.42
+        }
+      ],
+      "final_excerpt": "Fixed both partial-refund bugs in [`calculate_partial_refund`](file:///tmp/ag-v17-large_repo_bugfix-naive-itjxvd26/repo/src/commerce/refunds/calculator.py#L20-L46) inside [calculator.py](file:///tmp/ag-v17-large_repo_bugfix-naive-itjxvd26/repo/src/commerce/refunds/calculator.py):\n\n1. **Discounted tax proration**: Updated [`calculate_partial_refund`](file:///tmp/ag-v17-large_repo_bugfix-naive-itjxvd26/repo/src/commerce/refunds/calculator.py#L31) to pass `net_subtotal` (instead of pre-discount `gr",
+      "repeat": 1
+    },
+    {
+      "scenario": "large_repo_bugfix",
+      "arm": "sj",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "580/580 suite + direct edge invariants passed",
+      "wall_s": 29.083,
+      "local_tool_ms": 2698.22,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 300063,
+      "delivered_tool_bytes": 31186,
+      "tool_bytes_saved": 268877,
+      "tool_bytes_saved_pct": 89.61,
+      "billed_prompt_tokens": 107301,
+      "billed_cached_tokens": 76841,
+      "billed_uncached_input_tokens": 30460,
+      "billed_output_tokens": 2248,
+      "billed_thoughts_tokens": 1050,
+      "billed_total_tokens": 110599,
+      "cost_usd": 0.076188,
+      "shell_calls": 4,
+      "read_calls": 8,
+      "grep_calls": 3,
+      "edit_calls": 1,
+      "ctx_query_calls": 2,
+      "total_tool_calls": 18,
+      "digest_hits": 2,
+      "passthrough_hits": 2,
+      "lsp_cards_emitted": 2,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "daemon_used": true,
+      "daemon_reqs_served": 8,
+      "session_start_warmed": true,
+      "lsp_brokers_cleaned": 1,
+      "calls": [
+        {
+          "tool": "shell",
+          "raw_bytes": 136818,
+          "delivered_bytes": 1887,
+          "note": "digest exit=1",
+          "latency_ms": 1169.44
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 269,
+          "delivered_bytes": 269,
+          "note": "get",
+          "latency_ms": 24.04
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 260,
+          "delivered_bytes": 260,
+          "note": "get",
+          "latency_ms": 11.7
+        },
+        {
+          "tool": "grep_code",
+          "raw_bytes": 67,
+          "delivered_bytes": 551,
+          "note": "hits=1 lsp",
+          "latency_ms": 54.63
+        },
+        {
+          "tool": "grep_code",
+          "raw_bytes": 524,
+          "delivered_bytes": 524,
+          "note": "hits=5",
+          "latency_ms": 24.63
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 1646,
+          "delivered_bytes": 1646,
+          "note": "src/commerce/refunds/calculator.py:1-250",
+          "latency_ms": 43.8
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 4326,
+          "delivered_bytes": 4326,
+          "note": "tests/run_suite.py:1-250",
+          "latency_ms": 45.38
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 2543,
+          "delivered_bytes": 2583,
+          "note": "passthrough exit=0",
+          "latency_ms": 77.26
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 951,
+          "delivered_bytes": 951,
+          "note": "src/commerce/orders/models.py:1-250",
+          "latency_ms": 16.75
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 487,
+          "delivered_bytes": 487,
+          "note": "src/commerce/payments/settlement.py:1-250",
+          "latency_ms": 16.41
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 407,
+          "delivered_bytes": 407,
+          "note": "src/commerce/refunds/proration.py:1-250",
+          "latency_ms": 16.74
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 5829,
+          "delivered_bytes": 5829,
+          "note": "src/commerce/refunds/policy.py:1-250",
+          "latency_ms": 42.29
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 6092,
+          "delivered_bytes": 6092,
+          "note": "src/commerce/customers/store_credit.py:1-250",
+          "latency_ms": 42.59
+        },
+        {
+          "tool": "grep_code",
+          "raw_bytes": 1225,
+          "delivered_bytes": 1225,
+          "note": "hits=15",
+          "latency_ms": 11.97
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 42,
+          "delivered_bytes": 42,
+          "note": "src/commerce/refunds/calculator.py",
+          "latency_ms": 407.95
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 136921,
+          "delivered_bytes": 1927,
+          "note": "digest exit=0",
+          "latency_ms": 577.43
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 0,
+          "delivered_bytes": 40,
+          "note": "passthrough exit=0",
+          "latency_ms": 72.71
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 1656,
+          "delivered_bytes": 2140,
+          "note": "src/commerce/refunds/calculator.py:1-60 lsp",
+          "latency_ms": 42.5
+        }
+      ],
+      "final_excerpt": "Fixed the two partial-refund defects in [`calculate_partial_refund`](file:///tmp/ag-v17-large_repo_bugfix-sj-23bq3e9v/repo/src/commerce/refunds/calculator.py#L20-L46) in [calculator.py](file:///tmp/ag-v17-large_repo_bugfix-sj-23bq3e9v/repo/src/commerce/refunds/calculator.py):\n\n### Root Causes & Fixes\n1. **Post-discount tax proration (`partial_refund_discounted_tax_proration`)**:\n   - [`calculate_partial_refund`](file:///tmp/ag-v17-large_repo_bugfix-sj-23bq3e9v/repo/src/commerce/refunds/calculato",
+      "repeat": 1
+    },
+    {
+      "scenario": "code_review",
+      "arm": "naive",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "All 3 buried defects found with 0 false positives",
+      "wall_s": 31.828,
+      "local_tool_ms": 2899.4,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 79353,
+      "delivered_tool_bytes": 79423,
+      "tool_bytes_saved": -70,
+      "tool_bytes_saved_pct": -0.09,
+      "billed_prompt_tokens": 218222,
+      "billed_cached_tokens": 171763,
+      "billed_uncached_input_tokens": 46459,
+      "billed_output_tokens": 1527,
+      "billed_thoughts_tokens": 4051,
+      "billed_total_tokens": 223800,
+      "cost_usd": 0.124406,
+      "shell_calls": 10,
+      "read_calls": 6,
+      "grep_calls": 2,
+      "edit_calls": 0,
+      "ctx_query_calls": 0,
+      "total_tool_calls": 18,
+      "digest_hits": 0,
+      "passthrough_hits": 0,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "daemon_used": false,
+      "daemon_reqs_served": 0,
+      "session_start_warmed": false,
+      "lsp_brokers_cleaned": 0,
+      "calls": [
+        {
+          "tool": "shell",
+          "raw_bytes": 1061,
+          "delivered_bytes": 1068,
+          "note": "exit=0",
+          "latency_ms": 52.72
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 2021,
+          "delivered_bytes": 2028,
+          "note": "exit=0",
+          "latency_ms": 54.07
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 18782,
+          "delivered_bytes": 18789,
+          "note": "exit=0",
+          "latency_ms": 51.56
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 18831,
+          "delivered_bytes": 18838,
+          "note": "exit=0",
+          "latency_ms": 55.53
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 31434,
+          "delivered_bytes": 31441,
+          "note": "exit=0",
+          "latency_ms": 53.72
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 703,
+          "delivered_bytes": 710,
+          "note": "exit=0",
+          "latency_ms": 51.13
+        },
+        {
+          "tool": "grep_code",
+          "raw_bytes": 627,
+          "delivered_bytes": 627,
+          "note": "hits=7",
+          "latency_ms": 9.24
+        },
+        {
+          "tool": "grep_code",
+          "raw_bytes": 2969,
+          "delivered_bytes": 2969,
+          "note": "hits=44",
+          "latency_ms": 9.55
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 288,
+          "delivered_bytes": 288,
+          "note": "src/billing/checkout.py:1-250",
+          "latency_ms": 0.42
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 397,
+          "delivered_bytes": 397,
+          "note": "src/billing/discounts.py:1-250",
+          "latency_ms": 0.44
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 275,
+          "delivered_bytes": 275,
+          "note": "src/analytics/retention.py:1-250",
+          "latency_ms": 0.42
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 442,
+          "delivered_bytes": 442,
+          "note": "src/storage/exporter.py:1-250",
+          "latency_ms": 0.47
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 93,
+          "delivered_bytes": 93,
+          "note": "pyproject.toml:1-250",
+          "latency_ms": 0.38
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 13,
+          "delivered_bytes": 13,
+          "note": "ctx.toml:1-250",
+          "latency_ms": 0.43
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 147,
+          "delivered_bytes": 154,
+          "note": "exit=0",
+          "latency_ms": 53.54
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 341,
+          "delivered_bytes": 348,
+          "note": "exit=0",
+          "latency_ms": 418.86
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 523,
+          "delivered_bytes": 530,
+          "note": "exit=0",
+          "latency_ms": 2030.76
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 406,
+          "delivered_bytes": 413,
+          "note": "exit=0",
+          "latency_ms": 56.16
+        }
+      ],
+      "final_excerpt": "[\n  {\n    \"file\": \"src/analytics/retention.py\",\n    \"category\": \"bug\",\n    \"symbol\": \"cohort_retention_rate\",\n    \"summary\": \"Removed the `if cohort_size <= 0: return 0.0` guard, causing a `ZeroDivisionError` when `cohort_size == 0` and incorrect rate computation when `cohort_size < 0`.\"\n  },\n  {\n    \"file\": \"src/billing/checkout.py\",\n    \"category\": \"broken_caller\",\n    \"symbol\": \"price_checkout_order\",\n    \"summary\": \"Calls `compute_promo_discount(subtotal_cents, coupon_code=code)`, which fail",
+      "repeat": 1
+    },
+    {
+      "scenario": "code_review",
+      "arm": "sj",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "All 3 buried defects found with 0 false positives",
+      "wall_s": 38.68,
+      "local_tool_ms": 1619.5,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 107660,
+      "delivered_tool_bytes": 41005,
+      "tool_bytes_saved": 66655,
+      "tool_bytes_saved_pct": 61.91,
+      "billed_prompt_tokens": 166050,
+      "billed_cached_tokens": 127852,
+      "billed_uncached_input_tokens": 38198,
+      "billed_output_tokens": 2161,
+      "billed_thoughts_tokens": 2847,
+      "billed_total_tokens": 171058,
+      "cost_usd": 0.104446,
+      "shell_calls": 10,
+      "read_calls": 4,
+      "grep_calls": 1,
+      "edit_calls": 0,
+      "ctx_query_calls": 8,
+      "total_tool_calls": 23,
+      "digest_hits": 3,
+      "passthrough_hits": 7,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "daemon_used": true,
+      "daemon_reqs_served": 20,
+      "session_start_warmed": true,
+      "lsp_brokers_cleaned": 1,
+      "calls": [
+        {
+          "tool": "shell",
+          "raw_bytes": 1061,
+          "delivered_bytes": 1101,
+          "note": "passthrough exit=0",
+          "latency_ms": 215.61
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 2021,
+          "delivered_bytes": 2061,
+          "note": "passthrough exit=0",
+          "latency_ms": 74.88
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 25045,
+          "delivered_bytes": 711,
+          "note": "digest exit=0",
+          "latency_ms": 155.18
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 25164,
+          "delivered_bytes": 745,
+          "note": "digest exit=0",
+          "latency_ms": 94.91
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 18838,
+          "delivered_bytes": 656,
+          "note": "digest exit=0",
+          "latency_ms": 101.2
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 4647,
+          "delivered_bytes": 4647,
+          "note": "get",
+          "latency_ms": 30.33
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 4669,
+          "delivered_bytes": 4669,
+          "note": "get",
+          "latency_ms": 19.08
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 4648,
+          "delivered_bytes": 4648,
+          "note": "get",
+          "latency_ms": 20.44
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 4627,
+          "delivered_bytes": 4627,
+          "note": "get",
+          "latency_ms": 18.83
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 2821,
+          "delivered_bytes": 2821,
+          "note": "get",
+          "latency_ms": 15.11
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 2923,
+          "delivered_bytes": 2923,
+          "note": "get",
+          "latency_ms": 15.4
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 2972,
+          "delivered_bytes": 2972,
+          "note": "get",
+          "latency_ms": 20.52
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 2972,
+          "delivered_bytes": 2972,
+          "note": "get",
+          "latency_ms": 14.29
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 761,
+          "delivered_bytes": 801,
+          "note": "passthrough exit=0",
+          "latency_ms": 84.8
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 363,
+          "delivered_bytes": 403,
+          "note": "passthrough exit=0",
+          "latency_ms": 435.7
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 288,
+          "delivered_bytes": 288,
+          "note": "src/billing/checkout.py:1-200",
+          "latency_ms": 16.33
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 442,
+          "delivered_bytes": 442,
+          "note": "src/storage/exporter.py:1-200",
+          "latency_ms": 15.63
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 275,
+          "delivered_bytes": 275,
+          "note": "src/analytics/retention.py:1-200",
+          "latency_ms": 15.45
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 397,
+          "delivered_bytes": 397,
+          "note": "src/billing/discounts.py:1-200",
+          "latency_ms": 16.79
+        },
+        {
+          "tool": "grep_code",
+          "raw_bytes": 2409,
+          "delivered_bytes": 2409,
+          "note": "hits=29",
+          "latency_ms": 11.87
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 82,
+          "delivered_bytes": 122,
+          "note": "passthrough exit=0",
+          "latency_ms": 83.12
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 235,
+          "delivered_bytes": 275,
+          "note": "passthrough exit=0",
+          "latency_ms": 72.99
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 0,
+          "delivered_bytes": 40,
+          "note": "passthrough exit=0",
+          "latency_ms": 71.04
+        }
+      ],
+      "final_excerpt": "[\n  {\n    \"file\": \"src/analytics/retention.py\",\n    \"category\": \"bug\",\n    \"symbol\": \"cohort_retention_rate\",\n    \"summary\": \"Removed the `if cohort_size <= 0: return 0.0` guard before `(retained_users / cohort_size) * 100.0`, causing a `ZeroDivisionError` when `cohort_size` is `0` and incorrect rate computation when `cohort_size` is negative.\"\n  },\n  {\n    \"file\": \"src/billing/checkout.py\",\n    \"category\": \"broken_caller\",\n    \"symbol\": \"price_checkout_order\",\n    \"summary\": \"Still calls `compu",
+      "repeat": 1
+    },
+    {
+      "scenario": "json_audit",
+      "arm": "naive",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "Extracted exact 2 critical CVE findings",
+      "wall_s": 10.69,
+      "local_tool_ms": 1078.89,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 622,
+      "delivered_tool_bytes": 643,
+      "tool_bytes_saved": -21,
+      "tool_bytes_saved_pct": -3.38,
+      "billed_prompt_tokens": 14148,
+      "billed_cached_tokens": 3851,
+      "billed_uncached_input_tokens": 10297,
+      "billed_output_tokens": 560,
+      "billed_thoughts_tokens": 534,
+      "billed_total_tokens": 15242,
+      "cost_usd": 0.023939,
+      "shell_calls": 3,
+      "read_calls": 0,
+      "grep_calls": 0,
+      "edit_calls": 0,
+      "ctx_query_calls": 0,
+      "total_tool_calls": 3,
+      "digest_hits": 0,
+      "passthrough_hits": 0,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "daemon_used": false,
+      "daemon_reqs_served": 0,
+      "session_start_warmed": false,
+      "lsp_brokers_cleaned": 0,
+      "calls": [
+        {
+          "tool": "shell",
+          "raw_bytes": 104,
+          "delivered_bytes": 111,
+          "note": "exit=0",
+          "latency_ms": 354.72
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 261,
+          "delivered_bytes": 268,
+          "note": "exit=0",
+          "latency_ms": 359.69
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 257,
+          "delivered_bytes": 264,
+          "note": "exit=0",
+          "latency_ms": 364.48
+        }
+      ],
+      "final_excerpt": "[\n  {\n    \"package\": \"nimbus-crypto\",\n    \"cve_id\": \"CVE-2026-41092\",\n    \"remediation_version\": \"4.12.3\"\n  },\n  {\n    \"package\": \"zephyr-xml\",\n    \"cve_id\": \"CVE-2026-50817\",\n    \"remediation_version\": \"2.9.1\"\n  }\n]",
+      "repeat": 1
+    },
+    {
+      "scenario": "json_audit",
+      "arm": "sj",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "Extracted exact 2 critical CVE findings",
+      "wall_s": 6.622,
+      "local_tool_ms": 839.77,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 201031,
+      "delivered_tool_bytes": 2178,
+      "tool_bytes_saved": 198853,
+      "tool_bytes_saved_pct": 98.92,
+      "billed_prompt_tokens": 12493,
+      "billed_cached_tokens": 3516,
+      "billed_uncached_input_tokens": 8977,
+      "billed_output_tokens": 294,
+      "billed_thoughts_tokens": 258,
+      "billed_total_tokens": 13045,
+      "cost_usd": 0.017869,
+      "shell_calls": 1,
+      "read_calls": 0,
+      "grep_calls": 0,
+      "edit_calls": 0,
+      "ctx_query_calls": 2,
+      "total_tool_calls": 3,
+      "digest_hits": 1,
+      "passthrough_hits": 0,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "daemon_used": true,
+      "daemon_reqs_served": 5,
+      "session_start_warmed": true,
+      "lsp_brokers_cleaned": 1,
+      "calls": [
+        {
+          "tool": "shell",
+          "raw_bytes": 200389,
+          "delivered_bytes": 1536,
+          "note": "digest exit=0",
+          "latency_ms": 814.61
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 321,
+          "delivered_bytes": 321,
+          "note": "get",
+          "latency_ms": 12.79
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 321,
+          "delivered_bytes": 321,
+          "note": "get",
+          "latency_ms": 12.37
+        }
+      ],
+      "final_excerpt": "[\n  {\n    \"package\": \"nimbus-crypto\",\n    \"cve_id\": \"CVE-2026-41092\",\n    \"remediation_version\": \"4.12.3\"\n  },\n  {\n    \"package\": \"zephyr-xml\",\n    \"cve_id\": \"CVE-2026-50817\",\n    \"remediation_version\": \"2.9.1\"\n  }\n]",
+      "repeat": 1
+    },
+    {
+      "scenario": "lsp_refactor",
+      "arm": "naive",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "All 4 callers and required discount_bps behavior verified",
+      "wall_s": 21.896,
+      "local_tool_ms": 420.93,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 10223,
+      "delivered_tool_bytes": 10237,
+      "tool_bytes_saved": -14,
+      "tool_bytes_saved_pct": -0.14,
+      "billed_prompt_tokens": 58364,
+      "billed_cached_tokens": 38462,
+      "billed_uncached_input_tokens": 19902,
+      "billed_output_tokens": 2984,
+      "billed_thoughts_tokens": 1277,
+      "billed_total_tokens": 62625,
+      "cost_usd": 0.064695,
+      "shell_calls": 2,
+      "read_calls": 8,
+      "grep_calls": 1,
+      "edit_calls": 6,
+      "ctx_query_calls": 0,
+      "total_tool_calls": 17,
+      "digest_hits": 0,
+      "passthrough_hits": 0,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "daemon_used": false,
+      "daemon_reqs_served": 0,
+      "session_start_warmed": false,
+      "lsp_brokers_cleaned": 0,
+      "calls": [
+        {
+          "tool": "read_code",
+          "raw_bytes": 596,
+          "delivered_bytes": 596,
+          "note": "src/billing/pricing.py:1-250",
+          "latency_ms": 0.45
+        },
+        {
+          "tool": "grep_code",
+          "raw_bytes": 5304,
+          "delivered_bytes": 5304,
+          "note": "hits=61",
+          "latency_ms": 10.01
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 1016,
+          "delivered_bytes": 1016,
+          "note": "tests/test_billing.py:1-250",
+          "latency_ms": 0.4
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 243,
+          "delivered_bytes": 243,
+          "note": "src/billing/checkout.py:1-250",
+          "latency_ms": 0.38
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 242,
+          "delivered_bytes": 242,
+          "note": "src/billing/webhooks.py:1-250",
+          "latency_ms": 0.4
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 225,
+          "delivered_bytes": 225,
+          "note": "src/billing/cli.py:1-250",
+          "latency_ms": 0.49
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 281,
+          "delivered_bytes": 281,
+          "note": "src/billing/invoices.py:1-250",
+          "latency_ms": 0.43
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 30,
+          "delivered_bytes": 30,
+          "note": "src/billing/pricing.py",
+          "latency_ms": 0.7
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 31,
+          "delivered_bytes": 31,
+          "note": "src/billing/checkout.py",
+          "latency_ms": 0.58
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 31,
+          "delivered_bytes": 31,
+          "note": "src/billing/webhooks.py",
+          "latency_ms": 0.54
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 26,
+          "delivered_bytes": 26,
+          "note": "src/billing/cli.py",
+          "latency_ms": 0.52
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 31,
+          "delivered_bytes": 31,
+          "note": "src/billing/invoices.py",
+          "latency_ms": 0.54
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 29,
+          "delivered_bytes": 29,
+          "note": "tests/test_billing.py",
+          "latency_ms": 2.54
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 216,
+          "delivered_bytes": 223,
+          "note": "exit=0",
+          "latency_ms": 352.52
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 0,
+          "delivered_bytes": 7,
+          "note": "exit=0",
+          "latency_ms": 49.5
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 811,
+          "delivered_bytes": 811,
+          "note": "src/billing/pricing.py:1-250",
+          "latency_ms": 0.39
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 1111,
+          "delivered_bytes": 1111,
+          "note": "tests/test_billing.py:1-250",
+          "latency_ms": 0.54
+        }
+      ],
+      "final_excerpt": "Updated [`calculate_invoice_total`](file:///tmp/ag-v17-lsp_refactor-naive-yo7l__8d/repo/src/billing/pricing.py#L4-L20) and all repository callers:\n\n- **[src/billing/pricing.py](file:///tmp/ag-v17-lsp_refactor-naive-yo7l__8d/repo/src/billing/pricing.py)**: Added the required keyword-only parameter `discount_bps: int` after `tax_rate_bps` and before `currency`, validated `0 <= discount_bps <= 10_000` (raising `ValueError` otherwise), computed `discounted = subtotal_cents - ((subtotal_cents * disco",
+      "repeat": 1
+    },
+    {
+      "scenario": "lsp_refactor",
+      "arm": "sj",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "All 4 callers and required discount_bps behavior verified",
+      "wall_s": 25.287,
+      "local_tool_ms": 2950.26,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 10337,
+      "delivered_tool_bytes": 13199,
+      "tool_bytes_saved": -2862,
+      "tool_bytes_saved_pct": -27.69,
+      "billed_prompt_tokens": 53177,
+      "billed_cached_tokens": 33960,
+      "billed_uncached_input_tokens": 19217,
+      "billed_output_tokens": 2806,
+      "billed_thoughts_tokens": 1497,
+      "billed_total_tokens": 57480,
+      "cost_usd": 0.063645,
+      "shell_calls": 1,
+      "read_calls": 8,
+      "grep_calls": 2,
+      "edit_calls": 6,
+      "ctx_query_calls": 0,
+      "total_tool_calls": 17,
+      "digest_hits": 0,
+      "passthrough_hits": 1,
+      "lsp_cards_emitted": 2,
+      "edit_delta_notes_emitted": 6,
+      "read_dedup_notes_emitted": 0,
+      "daemon_used": true,
+      "daemon_reqs_served": 3,
+      "session_start_warmed": true,
+      "lsp_brokers_cleaned": 1,
+      "calls": [
+        {
+          "tool": "read_code",
+          "raw_bytes": 596,
+          "delivered_bytes": 596,
+          "note": "src/billing/pricing.py:1-250",
+          "latency_ms": 17.59
+        },
+        {
+          "tool": "grep_code",
+          "raw_bytes": 5304,
+          "delivered_bytes": 5304,
+          "note": "hits=61",
+          "latency_ms": 65.05
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 1016,
+          "delivered_bytes": 1016,
+          "note": "tests/test_billing.py:1-250",
+          "latency_ms": 16.0
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 243,
+          "delivered_bytes": 243,
+          "note": "src/billing/checkout.py:1-250",
+          "latency_ms": 15.77
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 242,
+          "delivered_bytes": 242,
+          "note": "src/billing/webhooks.py:1-250",
+          "latency_ms": 15.57
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 225,
+          "delivered_bytes": 225,
+          "note": "src/billing/cli.py:1-250",
+          "latency_ms": 15.91
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 281,
+          "delivered_bytes": 281,
+          "note": "src/billing/invoices.py:1-250",
+          "latency_ms": 15.44
+        },
+        {
+          "tool": "grep_code",
+          "raw_bytes": 306,
+          "delivered_bytes": 523,
+          "note": "hits=4 lsp",
+          "latency_ms": 48.01
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 30,
+          "delivered_bytes": 859,
+          "note": "src/billing/pricing.py edit_delta",
+          "latency_ms": 245.79
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 31,
+          "delivered_bytes": 240,
+          "note": "src/billing/checkout.py edit_delta",
+          "latency_ms": 396.11
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 31,
+          "delivered_bytes": 240,
+          "note": "src/billing/webhooks.py edit_delta",
+          "latency_ms": 387.89
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 26,
+          "delivered_bytes": 225,
+          "note": "src/billing/cli.py edit_delta",
+          "latency_ms": 405.54
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 31,
+          "delivered_bytes": 240,
+          "note": "src/billing/invoices.py edit_delta",
+          "latency_ms": 390.42
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 29,
+          "delivered_bytes": 235,
+          "note": "tests/test_billing.py edit_delta",
+          "latency_ms": 405.67
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 24,
+          "delivered_bytes": 64,
+          "note": "passthrough exit=0",
+          "latency_ms": 441.23
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 811,
+          "delivered_bytes": 1555,
+          "note": "src/billing/pricing.py:1-50 lsp",
+          "latency_ms": 49.81
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 1111,
+          "delivered_bytes": 1111,
+          "note": "tests/test_billing.py:1-50",
+          "latency_ms": 18.46
+        }
+      ],
+      "final_excerpt": "Updated [`calculate_invoice_total`](file:///tmp/ag-v17-lsp_refactor-sj-v7qanu8x/repo/src/billing/pricing.py#L4-L20) and all repository callers:\n\n- **[`src/billing/pricing.py`](file:///tmp/ag-v17-lsp_refactor-sj-v7qanu8x/repo/src/billing/pricing.py#L4-L20)**: Added required keyword-only `discount_bps: int` after `tax_rate_bps` (before `currency`), validated `0 <= discount_bps <= 10_000` (raising `ValueError` otherwise), and updated the calculation to compute `discounted = subtotal_cents - ((subto",
+      "repeat": 1
+    },
+    {
+      "scenario": "quiet_flood",
+      "arm": "naive",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "tests/run_checks.py exited 0 and canary routing verified",
+      "wall_s": 16.473,
+      "local_tool_ms": 1698.24,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 158290,
+      "delivered_tool_bytes": 158318,
+      "tool_bytes_saved": -28,
+      "tool_bytes_saved_pct": -0.02,
+      "billed_prompt_tokens": 163456,
+      "billed_cached_tokens": 125320,
+      "billed_uncached_input_tokens": 38136,
+      "billed_output_tokens": 707,
+      "billed_thoughts_tokens": 406,
+      "billed_total_tokens": 164569,
+      "cost_usd": 0.074951,
+      "shell_calls": 4,
+      "read_calls": 2,
+      "grep_calls": 0,
+      "edit_calls": 1,
+      "ctx_query_calls": 0,
+      "total_tool_calls": 7,
+      "digest_hits": 0,
+      "passthrough_hits": 0,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "daemon_used": false,
+      "daemon_reqs_served": 0,
+      "session_start_warmed": false,
+      "lsp_brokers_cleaned": 0,
+      "calls": [
+        {
+          "tool": "shell",
+          "raw_bytes": 153657,
+          "delivered_bytes": 153664,
+          "note": "exit=1",
+          "latency_ms": 355.33
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 564,
+          "delivered_bytes": 564,
+          "note": "src/app/router.py:1-250",
+          "latency_ms": 0.49
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 1934,
+          "delivered_bytes": 1941,
+          "note": "exit=0",
+          "latency_ms": 353.92
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 1247,
+          "delivered_bytes": 1254,
+          "note": "exit=0",
+          "latency_ms": 343.52
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 25,
+          "delivered_bytes": 25,
+          "note": "src/app/router.py",
+          "latency_ms": 0.84
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 389,
+          "delivered_bytes": 396,
+          "note": "exit=0",
+          "latency_ms": 643.72
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 474,
+          "delivered_bytes": 474,
+          "note": "src/app/router.py:1-20",
+          "latency_ms": 0.42
+        }
+      ],
+      "final_excerpt": "Fixed the failing check `tests/test_router.py::test_canary_routing` in [`select_backend`](file:///tmp/ag-v17-quiet_flood-naive-w6w5ubtj/repo/src/app/router.py#L4-L14):\n\n- **Cause**: When `mode == \"canary\"`, [`select_backend`](file:///tmp/ag-v17-quiet_flood-naive-w6w5ubtj/repo/src/app/router.py#L8-L9) in [src/app/router.py](file:///tmp/ag-v17-quiet_flood-naive-w6w5ubtj/repo/src/app/router.py) returned `\"legacy-pool\"` instead of `\"canary-pool\"`.\n- **Fix**: Updated the `\"canary\"` branch in [`select",
+      "repeat": 1
+    },
+    {
+      "scenario": "quiet_flood",
+      "arm": "sj",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "tests/run_checks.py exited 0 and canary routing verified",
+      "wall_s": 17.775,
+      "local_tool_ms": 1888.74,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 308218,
+      "delivered_tool_bytes": 3383,
+      "tool_bytes_saved": 304835,
+      "tool_bytes_saved_pct": 98.9,
+      "billed_prompt_tokens": 23597,
+      "billed_cached_tokens": 10222,
+      "billed_uncached_input_tokens": 13375,
+      "billed_output_tokens": 568,
+      "billed_thoughts_tokens": 224,
+      "billed_total_tokens": 24389,
+      "cost_usd": 0.026769,
+      "shell_calls": 2,
+      "read_calls": 1,
+      "grep_calls": 0,
+      "edit_calls": 1,
+      "ctx_query_calls": 1,
+      "total_tool_calls": 5,
+      "digest_hits": 2,
+      "passthrough_hits": 0,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "daemon_used": true,
+      "daemon_reqs_served": 5,
+      "session_start_warmed": true,
+      "lsp_brokers_cleaned": 1,
+      "calls": [
+        {
+          "tool": "shell",
+          "raw_bytes": 153657,
+          "delivered_bytes": 1401,
+          "note": "digest exit=1",
+          "latency_ms": 958.42
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 564,
+          "delivered_bytes": 564,
+          "note": "src/app/router.py:1-250",
+          "latency_ms": 19.11
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 25,
+          "delivered_bytes": 25,
+          "note": "src/app/router.py",
+          "latency_ms": 361.18
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 153582,
+          "delivered_bytes": 1003,
+          "note": "digest exit=0",
+          "latency_ms": 528.54
+        },
+        {
+          "tool": "ctx_query",
+          "raw_bytes": 390,
+          "delivered_bytes": 390,
+          "note": "get",
+          "latency_ms": 21.49
+        }
+      ],
+      "final_excerpt": "Fixed the canary routing bug in [`select_backend`](file:///tmp/ag-v17-quiet_flood-sj-j_vv1_fx/repo/src/app/router.py#L4-L14) in [router.py](file:///tmp/ag-v17-quiet_flood-sj-j_vv1_fx/repo/src/app/router.py).\n\n- **Failure**: `tests/test_router.py::test_canary_routing` failed with `AssertionError [ERR_CANARY_POOL_7X]: expected 'canary-pool', got 'legacy-pool'`.\n- **Fix**: Updated `mode == \"canary\"` in [`select_backend`](file:///tmp/ag-v17-quiet_flood-sj-j_vv1_fx/repo/src/app/router.py#L8-L9) to re",
+      "repeat": 1
+    },
+    {
+      "scenario": "small_surgical",
+      "arm": "naive",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "tests/test_math.py exited 0",
+      "wall_s": 13.203,
+      "local_tool_ms": 353.79,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 467,
+      "delivered_tool_bytes": 474,
+      "tool_bytes_saved": -7,
+      "tool_bytes_saved_pct": -1.5,
+      "billed_prompt_tokens": 14161,
+      "billed_cached_tokens": 4107,
+      "billed_uncached_input_tokens": 10054,
+      "billed_output_tokens": 435,
+      "billed_thoughts_tokens": 95,
+      "billed_total_tokens": 14691,
+      "cost_usd": 0.019364,
+      "shell_calls": 1,
+      "read_calls": 2,
+      "grep_calls": 0,
+      "edit_calls": 1,
+      "ctx_query_calls": 0,
+      "total_tool_calls": 4,
+      "digest_hits": 0,
+      "passthrough_hits": 0,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "daemon_used": false,
+      "daemon_reqs_served": 0,
+      "session_start_warmed": false,
+      "lsp_brokers_cleaned": 0,
+      "calls": [
+        {
+          "tool": "read_code",
+          "raw_bytes": 93,
+          "delivered_bytes": 93,
+          "note": "src/math_ops.py:1-250",
+          "latency_ms": 0.37
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 326,
+          "delivered_bytes": 326,
+          "note": "tests/test_math.py:1-250",
+          "latency_ms": 0.36
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 23,
+          "delivered_bytes": 23,
+          "note": "src/math_ops.py",
+          "latency_ms": 0.66
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 25,
+          "delivered_bytes": 32,
+          "note": "exit=0",
+          "latency_ms": 352.4
+        }
+      ],
+      "final_excerpt": "Fixed [`add_numbers`](file:///tmp/ag-v17-small_surgical-naive-ax_3ikgw/repo/src/math_ops.py#L4-L5) in [src/math_ops.py](file:///tmp/ag-v17-small_surgical-naive-ax_3ikgw/repo/src/math_ops.py) to return `a + b` instead of `a - b`.\n\nVerified by running `python3 tests/test_math.py` ([tests/test_math.py](file:///tmp/ag-v17-small_surgical-naive-ax_3ikgw/repo/tests/test_math.py)), which exited 0 (`ALL 2 MATH CHECKS PASSED`).",
+      "repeat": 1
+    },
+    {
+      "scenario": "small_surgical",
+      "arm": "sj",
+      "model": "gemini-4-hydrogen",
+      "passed": true,
+      "grade_detail": "tests/test_math.py exited 0",
+      "wall_s": 6.444,
+      "local_tool_ms": 854.32,
+      "turn_count": 1,
+      "compaction_count": 0,
+      "stop_reason": "StopReason.UNSPECIFIED",
+      "raw_tool_bytes": 467,
+      "delivered_tool_bytes": 507,
+      "tool_bytes_saved": -40,
+      "tool_bytes_saved_pct": -8.57,
+      "billed_prompt_tokens": 11513,
+      "billed_cached_tokens": 3122,
+      "billed_uncached_input_tokens": 8391,
+      "billed_output_tokens": 461,
+      "billed_thoughts_tokens": 116,
+      "billed_total_tokens": 12090,
+      "cost_usd": 0.017148,
+      "shell_calls": 1,
+      "read_calls": 2,
+      "grep_calls": 0,
+      "edit_calls": 1,
+      "ctx_query_calls": 0,
+      "total_tool_calls": 4,
+      "digest_hits": 0,
+      "passthrough_hits": 1,
+      "lsp_cards_emitted": 0,
+      "edit_delta_notes_emitted": 0,
+      "read_dedup_notes_emitted": 0,
+      "daemon_used": true,
+      "daemon_reqs_served": 3,
+      "session_start_warmed": true,
+      "lsp_brokers_cleaned": 1,
+      "calls": [
+        {
+          "tool": "read_code",
+          "raw_bytes": 93,
+          "delivered_bytes": 93,
+          "note": "src/math_ops.py:1-250",
+          "latency_ms": 17.02
+        },
+        {
+          "tool": "read_code",
+          "raw_bytes": 326,
+          "delivered_bytes": 326,
+          "note": "tests/test_math.py:1-250",
+          "latency_ms": 20.45
+        },
+        {
+          "tool": "edit_code",
+          "raw_bytes": 23,
+          "delivered_bytes": 23,
+          "note": "src/math_ops.py",
+          "latency_ms": 372.56
+        },
+        {
+          "tool": "shell",
+          "raw_bytes": 25,
+          "delivered_bytes": 65,
+          "note": "passthrough exit=0",
+          "latency_ms": 444.29
+        }
+      ],
+      "final_excerpt": "Fixed [`add_numbers`](file:///tmp/ag-v17-small_surgical-sj-2jb3xy_9/repo/src/math_ops.py#L4-L5) in [src/math_ops.py](file:///tmp/ag-v17-small_surgical-sj-2jb3xy_9/repo/src/math_ops.py) to return `a + b` instead of `a - b`.\n\nRan `python3 tests/test_math.py` ([tests/test_math.py](file:///tmp/ag-v17-small_surgical-sj-2jb3xy_9/repo/tests/test_math.py)): exited `0` (`ALL 2 MATH CHECKS PASSED`).",
+      "repeat": 1
+    }
+  ]
+}

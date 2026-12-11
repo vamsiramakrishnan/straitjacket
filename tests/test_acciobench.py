@@ -522,6 +522,25 @@ def test_resolve_ctx_bin_and_select_tasks(tmp_path: Path) -> None:
         select_tasks(ds_root, tasks=["nonexistent-task"])
 
 
+def test_resolve_ctx_bin_prefers_symlinked_venv_over_base_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_bin = tmp_path / "base" / "bin"
+    base_py = _write_executable(base_bin / "python3.12", "#!/bin/sh\nexit 0\n")
+    _write_executable(base_bin / "ctx", "#!/bin/sh\necho base\n")
+
+    venv_dir = tmp_path / "venv"
+    venv_bin = venv_dir / "bin"
+    venv_bin.mkdir(parents=True)
+    venv_py = venv_bin / "python"
+    venv_py.symlink_to(base_py)
+    venv_ctx = _write_executable(venv_bin / "ctx", "#!/bin/sh\necho venv\n")
+
+    monkeypatch.setattr(sys, "executable", str(venv_py))
+    monkeypatch.setattr(sys, "prefix", str(venv_dir))
+    assert resolve_ctx_bin() == venv_ctx
+
+
 # ---------------------------------------------------------------------------
 # 3. Sandbox: Symlink Staging, Port Isolation, Grading & Fast PGID Teardown
 # ---------------------------------------------------------------------------

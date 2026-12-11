@@ -738,3 +738,108 @@ def test_compact_hover_multiline_pyright_signature_and_self_def_exclusion():
     assert "(function) def add_scaled(a: int, b: int, factor: int = 2) -> int" in card
     assert "refs: 1 semantic (1 files): pkg/caller.py:2" in card
     assert "pkg/mathops.py:1\nrefs" not in card and "pkg/caller.py:2, pkg/mathops.py:1" not in card
+    assert "  pkg/caller.py:2: RES = add_scaled(3, 4)" in card
+
+
+def test_session_start_triggers_nonblocking_lsp_warmup_with_zero_bloat(ws):
+    res = _run_hook(
+        "pre_invocation",
+        {"cwd": str(ws), "session_id": "s-session-warm"},
+        flavor="claude-code",
+    )
+    assert res == {"continue": True}
+    _wait_warm(ws, "src/mod.py")
+
+
+def test_symbol_card_prioritizes_non_import_call_sites_and_snippets():
+    hit = explore_lsp.GrepHit(
+        rel="pkg/api.py", line=1, col=5, text="def compute_fee(amount: int) -> int:",
+        is_def_like=True, is_test=False, is_comment=False,
+    )
+    card = explore_lsp._format_symbol_card(
+        "pyright-langserver",
+        "compute_fee",
+        hit,
+        {
+            "definitions": [("pkg/api.py", 1, "def compute_fee(amount: int) -> int:")],
+            "hover": "(function) def compute_fee(amount: int) -> int",
+            "refs": [
+                ("pkg/a.py", 1, "from pkg.api import compute_fee"),
+                ("pkg/a.py", 9, "return compute_fee(total)"),
+                ("pkg/b.py", 1, "from pkg.api import compute_fee"),
+                ("pkg/b.py", 12, "fee = compute_fee(subtotal)"),
+                ("pkg/c.py", 1, "from pkg.api import compute_fee"),
+                ("pkg/c.py", 8, "out = compute_fee(500)"),
+            ],
+            "total_refs": 6,
+            "ref_files": 3,
+        },
+    )
+    assert card is not None
+    assert len(card.encode("utf-8")) <= explore_lsp.MAX_CARD_BYTES
+    assert "refs: 6 semantic (3 files): pkg/a.py:9, pkg/b.py:12, pkg/c.py:8" in card
+    assert "  pkg/a.py:9: return compute_fee(total)" in card
+    assert "  pkg/b.py:12: fee = compute_fee(subtotal)" in card
+    assert "  pkg/c.py:8: out = compute_fee(500)" in card
+
+
+def test_warm_workspace_prefers_nonempty_code_over_empty_init(tmp_path, monkeypatch):
+    monkeypatch.setenv("CTX_LSP", "1")
+    monkeypatch.delenv("CTX_EXPLORATION_LSP", raising=False)
+    monkeypatch.delenv("CTX_LSP_REUSE", raising=False)
+
+    ws_a = tmp_path / "with_code"
+    (ws_a / "src" / "pkg").mkdir(parents=True)
+    (ws_a / "ctx.toml").write_text("version = 1\n", encoding="utf-8")
+    (ws_a / "src" / "__init__.py").write_text("", encoding="utf-8")
+    (ws_a / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws_a / "src" / "pkg" / "core.py").write_text("def f() -> int:\n    return 1\n", encoding="utf-8")
+
+    ws_b = tmp_path / "only_init"
+    (ws_b / "src").mkdir(parents=True)
+    (ws_b / "ctx.toml").write_text("version = 1\n", encoding="utf-8")
+    (ws_b / "src" / "__init__.py").write_text("", encoding="utf-8")
+
+    seeded: list[tuple[Path, str]] = []
+    monkeypatch.setattr(explore_lsp.lsp, "server_for", lambda lang: ["fake-lsp"] if lang == "python" else None)
+    monkeypatch.setattr(explore_lsp.lsp, "warm_for_file", lambda root, rel: seeded.append((Path(root), rel)) or True)
+
+    assert explore_lsp.warm_workspace(ws_a) is True
+    assert explore_lsp.warm_workspace(ws_b) is True
+    assert seeded == [(ws_a.resolve(), "src/pkg/core.py"), (ws_b.resolve(), "src/__init__.py")]
+
+
+def test_symbol_card_includes_five_distinct_callers_and_fast_skips_non_code(ws, monkeypatch):
+    hit = explore_lsp.GrepHit(
+        rel="pkg/api.py", line=1, col=5, text="def price_item(x: int) -> int:",
+        is_def_like=True, is_test=False, is_comment=False,
+    )
+    refs = []
+    for mod in ("a", "b", "c", "d", "e"):
+        refs.append((f"pkg/{mod}.py", 1, "from pkg.api import price_item"))
+        refs.append((f"pkg/{mod}.py", 8, "return price_item(subtotal)"))
+    card = explore_lsp._format_symbol_card(
+        "pyright-langserver",
+        "price_item",
+        hit,
+        {
+            "definitions": [("pkg/api.py", 1, "def price_item(x: int) -> int:")],
+            "hover": "(function) def price_item(x: int) -> int",
+            "refs": refs,
+            "total_refs": len(refs),
+            "ref_files": 5,
+        },
+    )
+    assert card is not None
+    assert len(card.encode("utf-8")) <= explore_lsp.MAX_CARD_BYTES
+    for mod in ("a", "b", "c", "d", "e"):
+        assert f"pkg/{mod}.py:8" in card
+
+    from ctx.workspace import resolve_workspace
+
+    workspace = resolve_workspace(str(ws))
+    rel_calls: list[str] = []
+
+    monkeypatch.setattr(explore_lsp, "safe_workspace_rel", lambda root, raw_path, ws=None: rel_calls.append(raw_path))
+    assert explore_lsp._safe_code_rel(workspace, "notes/audit_00.md") is None
+    assert rel_calls == []

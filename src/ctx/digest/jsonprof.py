@@ -16,6 +16,7 @@ HEAD_WIDTH = 200  # per-record character cap
 _TABLE_ROWS = 8
 _TABLE_COLS = 6
 _SAMPLE_LIMIT = 500
+_FULL_COUNT_LIMIT = 50_000
 
 _NOISE_COL_RE = re.compile(
     r"(?:^(?:url|href|self|links|_links|etag|node_id|gravatar_id|body_html|sha256|checksum|signature)$|_url$|_html$)",
@@ -132,15 +133,19 @@ def _render_tabular_records(
     ctx: DigestContext,
     *,
     line_numbers: list[int] | None = None,
+    complete_parse: bool = True,
 ) -> list[str]:
     focus_terms = tuple(getattr(ctx, "focus_terms", ()) or ())
-    sample_rows = [r for r in arr[:_SAMPLE_LIMIT] if isinstance(r, dict)]
-    if not sample_rows:
+    all_dict_rows = [r for r in arr if isinstance(r, dict)]
+    if not all_dict_rows:
         return []
+    schema_rows = all_dict_rows[:_SAMPLE_LIMIT]
+    exact_counts = bool(complete_parse and len(all_dict_rows) <= _FULL_COUNT_LIMIT)
+    count_rows = all_dict_rows if len(all_dict_rows) <= _FULL_COUNT_LIMIT else schema_rows
 
     ordered_cols: list[str] = []
     seen_c: set[str] = set()
-    for r in sample_rows:
+    for r in schema_rows:
         for k in r.keys():
             sk = str(k)
             if sk not in seen_c:
@@ -159,13 +164,13 @@ def _render_tabular_records(
     for col in ordered_cols:
         lcol = col.lower()
         col_focused = (lcol in focus_col_set) or any(t in lcol for t in focus_terms)
-        present_vals = [r[col] for r in sample_rows if col in r]
+        present_vals = [r[col] for r in count_rows if col in r]
         scalar_vals = [v for v in present_vals if _is_scalar(v)]
 
-        # Constant short scalar hoisting.
+        # Constant short scalar hoisting across all counted rows.
         if (
-            len(present_vals) == len(sample_rows)
-            and len(scalar_vals) == len(sample_rows)
+            len(present_vals) == len(count_rows)
+            and len(scalar_vals) == len(count_rows)
             and len({_cell_str(v) for v in scalar_vals}) == 1
         ):
             sval = _cell_str(scalar_vals[0])
@@ -180,7 +185,8 @@ def _render_tabular_records(
                 noise_set.add(col)
                 omitted_noise.append(one_line(col))
                 continue
-            str_vals = [v for v in present_vals if isinstance(v, str) and v]
+            schema_present = [r[col] for r in schema_rows if col in r]
+            str_vals = [v for v in schema_present if isinstance(v, str) and v]
             if str_vals:
                 noisy_cnt = sum(
                     1 for sv in str_vals
@@ -198,12 +204,16 @@ def _render_tabular_records(
             lcol in _STATUS_COL_NAMES
             or all(v is None or isinstance(v, (str, bool)) for v in scalar_vals)
         ):
-            counts = Counter(redact_before_transform(_cell_str(v)) for v in scalar_vals)
-            if 2 <= len(counts) <= 8:
-                dist_str = ", ".join(
-                    f"{clip_redacting(k, 24)}:{v}" for k, v in counts.most_common(6)
-                )
-                distributions.append(f"{one_line(col)}={{{dist_str}}}")
+            raw_counts = Counter(_cell_str(v) for v in scalar_vals)
+            if len(raw_counts) <= 16:
+                counts: Counter[str] = Counter()
+                for raw_k, cnt in raw_counts.items():
+                    counts[redact_before_transform(raw_k)] += cnt
+                if 2 <= len(counts) <= 8:
+                    dist_str = ", ".join(
+                        f"{clip_redacting(k, 24)}:{v}" for k, v in counts.most_common(6)
+                    )
+                    distributions.append(f"{one_line(col)}={{{dist_str}}}")
 
     def _col_rank(col: str, orig_pos: int) -> tuple[float, int]:
         lc = col.lower()
@@ -256,9 +266,47 @@ def _render_tabular_records(
     if constants:
         lines.append("constant: " + " · ".join(constants[:8]))
     if distributions:
-        lines.append("distribution: " + " · ".join(distributions[:3]))
+        dist_scope = (
+            f"exact, all {fmt_int(len(count_rows))} rows"
+            if exact_counts
+            else f"sampled first {fmt_int(len(count_rows))} of {fmt_int(len(all_dict_rows))} rows"
+        )
+        lines.append("distribution: " + " · ".join(distributions[:3]) + f" ({dist_scope})")
     if omitted_noise:
         lines.append("columns omitted (noise): " + ", ".join(omitted_noise[:12]))
+
+    total_flagged = sum(1 for neg_sc, _, _ in scored_rows if -neg_sc > 0)
+    shown_flagged = sum(1 for _, _, sc in chosen_rows if sc > 0)
+    if total_flagged > 0:
+        if shown_flagged == total_flagged:
+            all_flagged_complete = not omitted_noise
+            if all_flagged_complete:
+                visible_cols = set(table_cols) | const_set
+                for _idx, rec, sc in chosen_rows:
+                    if sc <= 0:
+                        continue
+                    if not set(rec.keys()).issubset(visible_cols):
+                        all_flagged_complete = False
+                        break
+                    for c in table_cols:
+                        if c in rec:
+                            raw_cell = _cell_str(rec.get(c))
+                            if clip_redacting(raw_cell, 48) != raw_cell:
+                                all_flagged_complete = False
+                                break
+                    if not all_flagged_complete:
+                        break
+            suffix = " (all fields complete in table)" if all_flagged_complete else ""
+            lines.append(
+                f"flagged (exact): {fmt_int(shown_flagged)}/{fmt_int(total_flagged)} "
+                f"matching/anomalous rows shown, 0 omitted{suffix}"
+            )
+        else:
+            omitted_flagged = total_flagged - shown_flagged
+            lines.append(
+                f"flagged (exact): {fmt_int(shown_flagged)}/{fmt_int(total_flagged)} "
+                f"matching/anomalous rows shown ({fmt_int(omitted_flagged)} omitted)"
+            )
 
     addr_col = "line" if line_numbers is not None else "idx"
     lines.append("records (table):")
@@ -366,7 +414,15 @@ class JsonProfile(Profile):
         if dom is not None:
             arr, ptr_prefix = dom
             if _should_render_table(arr, ctx):
-                head.extend(_render_tabular_records(arr, ptr_prefix, rid, ctx))
+                head.extend(
+                    _render_tabular_records(
+                        arr,
+                        ptr_prefix,
+                        rid,
+                        ctx,
+                        complete_parse=bool(ctx.stdout.parsed_fully),
+                    )
+                )
             else:
                 head.append("records (head):")
                 for rec in arr[:HEAD_RECORDS]:
@@ -424,7 +480,7 @@ class JsonLinesProfile(Profile):
                 continue
             if isinstance(obj, dict):
                 key_counter.update(obj.keys())
-                if len(parsed_rows) < _SAMPLE_LIMIT:
+                if len(parsed_rows) < _FULL_COUNT_LIMIT:
                     parsed_rows.append(obj)
                     row_lines.append(idx_line)
                 lvl = obj.get("level") or obj.get("severity")
@@ -463,7 +519,12 @@ class JsonLinesProfile(Profile):
         tab: list[str] = []
         if not levels and _should_render_table(parsed_rows, ctx):
             tab = _render_tabular_records(
-                parsed_rows, None, rid, ctx, line_numbers=row_lines
+                parsed_rows,
+                None,
+                rid,
+                ctx,
+                line_numbers=row_lines,
+                complete_parse=bool(exact and len(parsed_rows) == records),
             )
         emap = self.evidence_map(ctx, above=summary + tab)
         if emap is not None:
@@ -481,7 +542,12 @@ class JsonLinesProfile(Profile):
             )
         if not tab and _should_render_table(parsed_rows, ctx):
             tab = _render_tabular_records(
-                parsed_rows, None, rid, ctx, line_numbers=row_lines
+                parsed_rows,
+                None,
+                rid,
+                ctx,
+                line_numbers=row_lines,
+                complete_parse=bool(exact and len(parsed_rows) == records),
             )
         if tab:
             return "\n".join(

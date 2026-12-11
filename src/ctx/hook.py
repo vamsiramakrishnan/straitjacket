@@ -7175,7 +7175,7 @@ def _try_read_delta(
     session_id = _hook_session_id(payload)
     ledger = SessionReadLedger(ws.root, session_id=session_id, ws=ws)
     if over_budget:
-        entry = ledger.get_entry(rel)
+        entry = ledger.get_entry(rel, safe_rel_validated=True)
         if entry is None:
             return None, False
         if int(entry.get("editCountSinceRead", 0)) <= 0:
@@ -7212,7 +7212,7 @@ def _try_read_delta(
         return None, False
 
     if over_budget:
-        entry = ledger.get_entry(rel)
+        entry = ledger.get_entry(rel, safe_rel_validated=True)
         if entry is None:
             return None, False
         ranges = entry.get("ranges") or []
@@ -7227,6 +7227,30 @@ def _try_read_delta(
             return None, False
 
     import hashlib
+
+    from ctx.read_delta import DEFAULT_MIN_SAVINGS_BYTES, DEFAULT_UNCHANGED_MIN_BYTES
+
+    if not over_budget and len(raw_bytes) < DEFAULT_MIN_SAVINGS_BYTES * 2:
+        return None, False
+
+    raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if not over_budget and len(raw_bytes) < DEFAULT_UNCHANGED_MIN_BYTES:
+        prior = ledger.get_entry(rel, safe_rel_validated=True)
+        if (
+            isinstance(prior, dict)
+            and int(prior.get("editCountSinceRead", 0)) == 0
+            and prior.get("blobRef")
+            and prior.get("lastReadSha256") == raw_sha
+        ):
+            prior_ranges = prior.get("ranges") or []
+            if any(
+                isinstance(r, (list, tuple))
+                and len(r) == 2
+                and int(r[0]) <= start_line
+                and int(r[1]) >= eff_end
+                for r in prior_ranges
+            ):
+                return None, True
 
     store = Store(
         ws.workspace_id,
@@ -7243,6 +7267,7 @@ def _try_read_delta(
             end_line=eff_end,
             record_on_miss=not over_budget,
             record_on_hit=False,
+            safe_rel_validated=True,
         )
     finally:
         store.close()
@@ -7256,6 +7281,7 @@ def _try_read_delta(
             start_line=start_line,
             end_line=eff_end,
             ws=ws,
+            safe_rel_validated=True,
         )
 
     if res is None:
@@ -8671,6 +8697,15 @@ def _run_session_start(
                     probe=sp.probe, host=_RELAY_HOST.get(flavor, flavor))
     except Exception:
         advisory = ""
+    if stage == "session-start" and ws:
+        try:
+            pol = _load_guard_policy(ws)
+            if _exploration_lsp_enabled(pol):
+                from ctx import explore_lsp
+
+                explore_lsp.warm_workspace(ws)
+        except (OSError, ValueError, RuntimeError):
+            pass
     try:
         # A fresh session drains everything, interrupts included: there is no
         # turn in flight to stop, so the backlog is simply what this harness

@@ -1,0 +1,114 @@
+{
+  "meta": {
+    "date": "2026-12-10",
+    "python_version": "3.12.16",
+    "samples": 10,
+    "pyright_path": "/opt/nvm/current/bin/pyright-langserver"
+  },
+  "rows": [
+    {
+      "name": "post_tool_use_read_inproc",
+      "samples": 10,
+      "p50_ms": 3.635,
+      "p95_ms": 4.498,
+      "min_ms": 3.461,
+      "max_ms": 4.498,
+      "extra": {
+        "v16_baseline_ms": 27.1
+      }
+    },
+    {
+      "name": "cli_run_passthrough_cold",
+      "samples": 10,
+      "p50_ms": 288.579,
+      "p95_ms": 332.516,
+      "min_ms": 277.82,
+      "max_ms": 332.516,
+      "extra": {}
+    },
+    {
+      "name": "cli_run_passthrough_daemon",
+      "samples": 10,
+      "p50_ms": 56.262,
+      "p95_ms": 58.534,
+      "min_ms": 52.192,
+      "max_ms": 58.534,
+      "extra": {
+        "speedup_vs_cold": 5.13
+      }
+    },
+    {
+      "name": "cli_get_cold",
+      "samples": 10,
+      "p50_ms": 226.543,
+      "p95_ms": 241.39,
+      "min_ms": 221.905,
+      "max_ms": 241.39,
+      "extra": {}
+    },
+    {
+      "name": "cli_get_daemon",
+      "samples": 10,
+      "p50_ms": 11.212,
+      "p95_ms": 13.176,
+      "min_ms": 9.978,
+      "max_ms": 13.176,
+      "extra": {
+        "speedup_vs_cold": 20.21
+      }
+    },
+    {
+      "name": "cli_search_cold",
+      "samples": 10,
+      "p50_ms": 231.928,
+      "p95_ms": 246.539,
+      "min_ms": 219.264,
+      "max_ms": 246.539,
+      "extra": {}
+    },
+    {
+      "name": "cli_search_daemon",
+      "samples": 10,
+      "p50_ms": 9.765,
+      "p95_ms": 13.848,
+      "min_ms": 9.2,
+      "max_ms": 13.848,
+      "extra": {
+        "speedup_vs_cold": 23.75
+      }
+    },
+    {
+      "name": "json_v1_800row_exact",
+      "samples": 10,
+      "p50_ms": 43.994,
+      "p95_ms": 49.289,
+      "min_ms": 41.557,
+      "max_ms": 49.289,
+      "extra": {
+        "has_exact_800": true,
+        "has_zero_omitted": true,
+        "digest_bytes": 1193,
+        "raw_bytes": 85541
+      }
+    },
+    {
+      "name": "pyright_session_warm_and_edit_delta",
+      "samples": 1,
+      "p50_ms": 362.937,
+      "p95_ms": 362.937,
+      "min_ms": 362.937,
+      "max_ms": 362.937,
+      "extra": {
+        "session_start_ms": 77.85,
+        "broker_ready_ms": 2444.63,
+        "first_grep_ms": 52.47,
+        "first_grep_has_lsp": true,
+        "first_grep_has_snippet": true,
+        "first_grep_card_bytes": 555,
+        "pre_edit_ms": 83.12,
+        "post_edit_delta_ms": 362.94,
+        "caller_impact_detected": true
+      }
+    }
+  ]
+}

@@ -605,9 +605,15 @@ def resolve_ctx_bin(explicit: Path | None = None) -> Path:
         raise FileNotFoundError(f"Explicit ctx executable not found or not executable: {candidate}")
 
     # 1. Sibling `ctx` next to current Python interpreter (handles unactivated venvs).
-    venv_ctx = Path(sys.executable).resolve().parent / "ctx"
-    if venv_ctx.is_file() and os.access(venv_ctx, os.X_OK):
-        return venv_ctx
+    # Check the venv's own bin directory before dereferencing symlinks to a base interpreter.
+    for venv_bin in (
+        Path(os.path.abspath(sys.executable)).parent,
+        Path(sys.prefix) / "bin",
+        Path(sys.executable).resolve().parent,
+    ):
+        venv_ctx = venv_bin / "ctx"
+        if venv_ctx.is_file() and os.access(venv_ctx, os.X_OK):
+            return venv_ctx
 
     # 2. `ctx` on PATH.
     which_ctx = shutil.which("ctx")

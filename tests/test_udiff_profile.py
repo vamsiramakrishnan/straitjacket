@@ -231,3 +231,35 @@ def test_identical_bytes_give_identical_digest_and_address(env):
     a, b = digest_of(env, text), digest_of(env, text)
     assert a.digest == b.digest and a.address == b.address
     assert "\x1b" not in a.digest
+
+
+def test_gitdiff_profile_lists_exact_file_spans_and_caps_above_24(env):
+    from ctx.digest import digest_output
+
+    ws, store = env
+
+    def _make_git_diff(n_files: int) -> str:
+        chunks = []
+        for idx in range(n_files):
+            pad = "\n".join(f"+added_{k} = {k}" for k in range(30))
+            chunks.append(
+                f"diff --git a/pkg/mod_{idx:02d}.py b/pkg/mod_{idx:02d}.py\n"
+                f"index 1111111..2222222 100644\n"
+                f"--- a/pkg/mod_{idx:02d}.py\n"
+                f"+++ b/pkg/mod_{idx:02d}.py\n"
+                f"@@ -1 +1,30 @@\n"
+                f"{pad}\n"
+            )
+        return "".join(chunks)
+
+    d14, _ = digest_output(store, ws, "Bash", _make_git_diff(14), argv=["git", "diff", "base...HEAD"])
+    assert "files changed (exact): 14 · +420 · -0" in d14
+    assert "files (exact, 14/14 shown):" in d14
+    for idx in range(14):
+        assert f"pkg/mod_{idx:02d}.py (+30/-0)" in d14
+    assert re.search(r"L1-L\d+: pkg/mod_00\.py", d14)
+
+    d28, _ = digest_output(store, ws, "Bash", _make_git_diff(28), argv=["git", "diff", "base...HEAD"])
+    assert "files changed (exact): 28 · +840 · -0" in d28
+    assert "largest changes:" in d28
+    assert "… +12 more files" in d28

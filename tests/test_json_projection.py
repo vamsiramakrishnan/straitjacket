@@ -116,3 +116,68 @@ def test_simple_uniform_3_col_json_preserves_head_rendering(state_home, workspac
     simple = json.dumps([{"a": i, "b": f"val_{i}", "z": i % 3} for i in range(15)])
     dig, _ = digest_output(store, ws, "Bash", simple, argv=["echo", "json"])
     assert "records (head):" in dig
+
+
+def test_full_array_exact_distribution_and_zero_omitted_flagged_proof(
+    state_home, workspace_dir
+) -> None:
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    records = _ci_records(800)
+    # Reset anomalies to only two buried past index 500 -> both must appear in exact distribution!
+    for idx, rec in enumerate(records):
+        rec["status"] = "passed"
+        rec["message"] = "all checks completed cleanly"
+        if idx in (387, 694):
+            rec["status"] = "failed"
+            rec["message"] = f"critical fault at {idx}"
+    raw = json.dumps({"jobs": records})
+    dig, _ = digest_output(store, ws, "Bash", raw, argv=["python3", "audit.py"])
+    assert "passed:798" in dig
+    assert "failed:2" in dig
+    assert "(exact, all 800 rows)" in dig
+    assert "flagged (exact): 2/2 matching/anomalous rows shown, 0 omitted" in dig
+    # _ci_records demotes URL/node_id noise columns, so complete-fields claim must NOT appear.
+    assert "(all fields complete in table)" not in dig
+
+    # Compact records with every field fitting unclipped in the table DO emit the complete-fields proof.
+    compact = [
+        {
+            "index": i,
+            "package": "nimbus-crypto" if i == 387 else ("zephyr-xml" if i == 694 else f"pkg-{i:04d}"),
+            "severity": "critical" if i in (387, 694) else "ok",
+            "cve_id": f"CVE-{i}" if i in (387, 694) else None,
+            "remediation_version": "4.12.3" if i in (387, 694) else None,
+        }
+        for i in range(800)
+    ]
+    dig_complete, _ = digest_output(
+        store, ws, "Bash", json.dumps({"packages": compact}), argv=["python3", "audit.py"]
+    )
+    assert "flagged (exact): 2/2 matching/anomalous rows shown, 0 omitted (all fields complete in table)" in dig_complete
+
+    # If a flagged row has a clipped cell value, the complete-fields claim must NOT appear.
+    records_clipped = [
+        {"index": i, "status": "failed" if i == 15 else "passed", "message": "X" * 80 if i == 15 else "ok"}
+        for i in range(30)
+    ]
+    dig_clipped, _ = digest_output(
+        store, ws, "Bash", json.dumps({"jobs": records_clipped}), argv=["python3", "audit.py"]
+    )
+    assert "flagged (exact): 1/1 matching/anomalous rows shown, 0 omitted" in dig_clipped
+    assert "(all fields complete in table)" not in dig_clipped
+
+
+def test_flagged_completeness_reports_omitted_count_above_table_cap(
+    state_home, workspace_dir
+) -> None:
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    records = _ci_records(60)
+    for idx in range(12):
+        records[20 + idx]["status"] = "failed"
+        records[20 + idx]["message"] = f"failure-{idx}"
+    raw = json.dumps({"jobs": records})
+    dig, _ = digest_output(store, ws, "Bash", raw, argv=["python3", "audit.py"])
+    assert "flagged (exact): 8/15 matching/anomalous rows shown (7 omitted)" in dig
+    assert "(all fields complete in table)" not in dig

@@ -41,6 +41,10 @@ _DAEMON_ENV_ALLOWLIST = (
     "CTX_PRIVATE_LEDGERS_ALL",
     "CTX_PRE_INVOCATION_STEP_FORMAT",
     "CTX_ANTIGRAVITY_OVERWRITE_RESULT",
+    "CTX_LSP_IDLE_S",
+    "CTX_LSP",
+    "CTX_LSP_REUSE",
+    "CTX_EXPLORATION_LSP",
     "PYTHONPATH",
 )
 
@@ -111,7 +115,7 @@ def _receive_or_eof(sock: socket.socket) -> dict[str, Any] | None:
 
 
 def _send_frame(sock: socket.socket, value: dict[str, Any]) -> None:
-    data = json.dumps(value, separators=(",", ":")).encode("utf-8")
+    data = json.dumps(value, separators=(",", ":")).encode("utf-8", "replace")
     if len(data) > MAX_MESSAGE:
         raise DaemonError("daemon response exceeds maximum frame size")
     sock.sendall(struct.pack("!I", len(data)) + data)
@@ -238,7 +242,13 @@ class _EngineState:
                             os.chdir(cwd)
                         sys.stdout = out_buf
                         sys.stderr = err_buf
-                        code = int(cli_main(argv))
+                        try:
+                            code = int(cli_main(argv))
+                        except SystemExit as exc:
+                            if isinstance(exc.code, int):
+                                code = exc.code
+                            else:
+                                code = 1 if exc.code else 0
                     finally:
                         sys.stdout = old_out
                         sys.stderr = old_err
@@ -294,6 +304,14 @@ def _prewarm_modules() -> None:
     import ctx.task_context  # noqa: F401
 
 
+def _prewarm_heavy_modules() -> None:
+    import ctx.commands.emit  # noqa: F401
+    import ctx.commands.execute  # noqa: F401
+    import ctx.commands.retrieve  # noqa: F401
+    import ctx.store  # noqa: F401
+    import ctx.workspace  # noqa: F401
+
+
 def serve(
     socket_path: Path | None = None,
     *,
@@ -327,6 +345,11 @@ def serve(
         os.umask(old_umask)
     os.chmod(target, 0o600)
     srv_sock.settimeout(0.5)
+    threading.Thread(
+        target=_prewarm_heavy_modules,
+        name="ctx-daemon-prewarm",
+        daemon=True,
+    ).start()
 
     def _on_signal(_signum: int, _frame: Any) -> None:
         state.stop_event.set()

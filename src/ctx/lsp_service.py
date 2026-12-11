@@ -901,7 +901,11 @@ def dispatch(client: Client, request: dict) -> dict:
             return [row for row in rows if not _is_excluded(ws, row[0])]
 
         orig_timeout = client.timeout
-        deadline = time.monotonic() + min(orig_timeout, 2.0)
+        req_deadline = request.get('_deadline')
+        if isinstance(req_deadline, (int, float)) and not isinstance(req_deadline, bool):
+            deadline = min(float(req_deadline), time.monotonic() + 2.0)
+        else:
+            deadline = time.monotonic() + min(orig_timeout, 2.0)
         definitions: list[tuple[str, int, str]] = []
         hover_text: str | None = None
         refs: list[tuple[str, int, str]] = []
@@ -1070,6 +1074,7 @@ def dispatch(client: Client, request: dict) -> dict:
                         caller_sites[other_real] = set()
                     caller_sites[other_real].update(cand_sites)
 
+            staged_callers: list[tuple[str, str, dict | None]] = []
             for other_rel in sorted(caller_sites):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1092,7 +1097,14 @@ def dispatch(client: Client, request: dict) -> dict:
                     client.open(other_rel, lang, wait_settle=False, force_reopen=True)
                 else:
                     client.open(other_rel, lang, wait_settle=False)
-                after_report = client.diagnostic_report(other_uri)
+                staged_callers.append((other_rel, other_uri, before_report))
+
+            for other_rel, other_uri, before_report in staged_callers:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                client.timeout = max(0.05, remaining)
+                after_report = client.diagnostic_report(other_uri, timeout=max(0.05, remaining))
                 callers.append({
                     'path': other_rel,
                     'sites': sorted(caller_sites[other_rel]),
@@ -1499,12 +1511,20 @@ def serve(
                     sock.settimeout(5)
                     try:
                         payload = _receive_or_eof(sock)
-                        if payload is None:
-                            continue
+                    except OSError:
+                        continue
+                    if payload is None:
+                        continue
+                    req_start = time.monotonic()
+                    operation = None
+                    try:
                         timeout = float(payload['timeout'])
                         if not 0 < timeout <= 120:
                             raise LspError('timeout must be greater than 0 and at most 120 seconds')
                         operation = payload.get('operation')
+                        if operation == 'explore_symbol':
+                            payload = dict(payload)
+                            payload['_deadline'] = req_start + max(0.05, timeout - 0.03)
                         if operation == 'cached_diagnostics' and client is None:
                             _validate_target(root, payload['rel'])
                             result = {
@@ -1549,14 +1569,25 @@ def serve(
                                     payload = dict(payload)
                                     payload['_journal_changed_paths'] = effective_changed
                             result = dispatch(client, payload)
-                        _send(sock, result)
                     except (LspError, OSError, ValueError, KeyError, TypeError) as exc:
-                        if client is not None:
+                        keep_warm = (
+                            isinstance(exc, LspError)
+                            and 'timed out' in str(exc)
+                            and client is not None
+                            and not client._dead.is_set()
+                            and operation != 'shadow_diagnostics'
+                        )
+                        if client is not None and not keep_warm:
                             client.close()
                             client = None
                             project = None
                         try:
                             _send(sock, {'error': str(exc)})
+                        except OSError:
+                            pass
+                    else:
+                        try:
+                            _send(sock, result)
                         except OSError:
                             pass
                 last = time.monotonic()

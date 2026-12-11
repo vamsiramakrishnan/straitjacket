@@ -31,7 +31,7 @@ ctx edit preview rename-plan.json && ctx edit apply rename-plan.json
 
 With host hooks active (`[guard] exploration_lsp = true`), native `Read`, `Grep`,
 and shell `rg`/`grep` calls pre-warm the workspace LSP in the background and
-automatically attach a compact (`<= 520`-byte) `[ctx lsp:...]` card with exact
+automatically attach a compact (`<= 760`-byte) `[ctx lsp:...]` card with exact
 definition, hover signature, and semantic caller sites on warm identifier
 searches. [Language servers (LSP)](LSP.md) ·
 [Automatic exploration enrichment](LSP.md#automatic-exploration-enrichment) ·

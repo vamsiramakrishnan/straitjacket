@@ -22,7 +22,7 @@ transcript lean so sessions stay sharp longer.
   <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="assets/agents/dsh.svg" width="36" height="36" alt="DeepSeek Harness" title="DeepSeek Harness"></a>
 </p>
 
-Python 3.11+ · `ctx-harness` v1.6.0 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
+Python 3.11+ · `ctx-harness` v1.7.0 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
 
 **Why without lossy compression matters:** on a [20,001-line log replay](evals/cache-ab-2026-11-23.md),
 head-and-tail truncation cuts the output to 1,219 tokens and silently drops a
@@ -129,11 +129,12 @@ ctx edit apply rename-plan.json
 ```
 
 - **Automatic exploration enrichment:** with host hooks active (`[guard]
-  exploration_lsp = true`), native `Read`, `Grep`, and shell `rg`/`grep` calls
-  pre-warm the workspace LSP in the background and attach a compact (`<= 520`-byte)
-  `[ctx lsp:...]` card in `additionalContext` (definition, hover type signature,
-  and semantic caller sites) once a warm server is listening, while emitting 0 bytes
-  on clean reads and duplicate queries.
+  exploration_lsp = true`), `SessionStart` and cold code `Read`/`Grep`/shell
+  `rg` calls pre-warm the workspace LSP in the background and attach a compact
+  (`<= 760`-byte) `[ctx lsp:...]` card in `additionalContext` (definition,
+  hover type signature, and non-import semantic caller snippets) once a warm
+  server is listening, while emitting 0 bytes on clean reads and duplicate
+  queries.
 - **Broad language registry:** built-in server definitions for Python,
   TypeScript/JavaScript, Go, Rust, C/C++, C#, Java, Kotlin, Lua, PHP, Ruby,
   Scala, shell, and Swift (with CI/local replay verified on Pyright,
@@ -212,6 +213,8 @@ natively.
 
 | Workload | Observed result |
 |---|---|
+| [6-scenario live Antigravity SDK A/B (`large_repo_bugfix`, `code_review`, `json_audit`, `lsp_refactor`, `quiet_flood`, `small_surgical`), December 10](evals/antigravity-v17-ab-2026-12-10.md) | 6/6 passed on both arms (`gemini-4-hydrogen`, `n = 1` per scenario); Straitjacket cut tool-delivered bytes **404,079 → 91,458 B (-77.4%)**, billed tokens **711,239 → 388,661 (-45.4%)**, and API cost **$0.40679 → $0.30606 (-24.8%)**, winning 6/6 scenarios (`large_repo_bugfix` -52.0% tokens, `code_review` -23.6% tokens). |
+| [v1.7.0 local latency & fidelity microbenchmark (`N = 10`), December 10](evals/v17-perf-2026-12-10.md) | Warm in-process `PostToolUse` Read **3.635 ms p50** (`7.46×` vs `v1.6.0`); resident daemon `ctx-client` **5.13×–23.75×** vs cold (`get` 11.2 ms, `search` 9.8 ms); `json_v1_800row_exact` exact zero-omitted table **44.0 ms p50** (`85,541 → 1,193 B`). |
 | [20,001-line log fixture, replayed November 23](evals/cache-ab-2026-11-23.md) | The raw log took 302,628 o200k_base tokens. The canonical digest took 531; actual counts were 531–537 as opaque run handles changed. It retained the quiet event at line 14,238, preserved the captured bytes exactly, and retrieved an omitted control line. No model ran. |
 | [9-file cross-file Python refactor, LSP vs. explicit edits](evals/lsp-edit-comparison-2026-10-29.md) | Controlled model-free replay (3 repeats): LSP semantic rename cut scripted tool calls from 14 to 7, saved 18.7% tool-result tokens (4,295 → 3,491) and 589 argument tokens vs. discovery/read/explicit edits, and left 3 unrelated same-name files untouched. Live agent turns and billing require separate measurement. |
 | [Automatic warm-LSP exploration enrichment, local replay](evals/explore-lsp-2026-12-09.md) | Deterministic model-free local replay: single-RPC `explore_symbol` ran 1.84× faster than 3 separate RPCs (12.1 ms vs 22.3 ms p50); warm `Grep` hook ran in 29.9 ms p50 emitting a 143 B card (2 semantic callers vs 6 raw grep lines); cold `Read` warmup, clean `Read`, and duplicate `Grep` emitted 0 B. No model ran. |

@@ -66,17 +66,18 @@ def atomic_write(
     suffix: str = "",
     mode: int | None = None,
     encoding: str = "utf-8",
+    fsync_file: bool = True,
     fsync_directory: bool = True,
     temp_path: str | os.PathLike[str] | None = None,
 ) -> None:
     """Atomically write ``data`` (bytes or text) to ``path``.
 
     Writes to a temporary file in ``path``'s parent directory, flushes and
-    ``os.fsync``s the file descriptor, replaces ``path`` via ``os.replace``,
-    and (when ``fsync_directory`` is True) fsyncs the parent directory. On any
-    failure before ``os.replace`` completes, the temporary file is unlinked and
-    the original error is re-raised so the previous generation at ``path``
-    remains intact.
+    (when ``fsync_file`` is True) ``os.fsync``s the file descriptor, replaces
+    ``path`` via ``os.replace``, and (when ``fsync_directory`` is True) fsyncs
+    the parent directory. On any failure before ``os.replace`` completes, the
+    temporary file is unlinked and the original error is re-raised so the
+    previous generation at ``path`` remains intact.
 
     Callers that require a deterministic temp filename (such as a per-thread
     suffix) may pass ``temp_path`` explicitly; otherwise a unique file with
@@ -95,7 +96,8 @@ def atomic_write(
                     _apply_mode(fh.fileno(), tmp, mode)
                 fh.write(payload)
                 fh.flush()
-                os.fsync(fh.fileno())
+                if fsync_file:
+                    os.fsync(fh.fileno())
             os.replace(tmp, target)
             if fsync_directory:
                 fsync_dir(parent)
@@ -117,7 +119,8 @@ def atomic_write(
         with fh:
             fh.write(payload)
             fh.flush()
-            os.fsync(fh.fileno())
+            if fsync_file:
+                os.fsync(fh.fileno())
         os.replace(tmp, target)
         if fsync_directory:
             fsync_dir(parent)
