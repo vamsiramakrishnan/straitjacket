@@ -13,16 +13,16 @@ const { title, tagline, actions } = entry.data.hero ?? {};
       {actions?.map(({ link, text }) => <a class="sj-start" href={link}>{text}</a>)}
     </div>
     <figure class="sj-trace" id="capture-a-failure">
-      <figcaption>Capture and retrieve</figcaption>
+      <figcaption>Why did a successful run serve stale prices?</figcaption>
       <div class="sj-step">
-        <code class="sj-command"><span aria-hidden="true">$ </span>ctx run -- cat corpus.log</code>
-        <samp class="sj-output">[ctx run:8956c843e556 profile=logtemplate/v1]<br />stdout: 20,001 lines · 979.1 KiB</samp>
+        <code class="sj-command"><span aria-hidden="true">$ </span>ctx search "$run#stdout" fallback</code>
+        <samp class="sj-output">L2718: fallback served stale prices</samp>
       </div>
       <div class="sj-step">
-        <code class="sj-command"><span aria-hidden="true">$ </span>ctx get run:8956c843e556#stdout <span class="sj-option">--lines 14238:14238</span></code>
-        <samp class="sj-line"><b>L14238:</b> INFO worker-14 checkout request req-14237 <mark>fell back to legacy gateway after circuit opened</mark></samp>
+        <code class="sj-command"><span aria-hidden="true">$ </span>ctx get "$run#stdout" <span class="sj-option">--lines 2717:2719</span></code>
+        <samp class="sj-line"><b>L2717:</b>{' '}<mark>primary offline</mark><br />L2718: fallback served stale prices<br />L2719: request 2719 ok</samp>
       </div>
-      <a class="sj-source" href="https://github.com/vamsiramakrishnan/straitjacket/blob/main/tests/fixtures/field_needle_main_digest.txt">View the full digest</a>
+      <a class="sj-source" href="/straitjacket/start/getting-started/#run-the-first-capture">Generate the log and save its handle</a>
     </figure>
   </div>
 )}

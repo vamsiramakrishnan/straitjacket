@@ -1,16 +1,17 @@
-# straitjacket
+# Straitjacket
 
-**A context sidecar for coding agents.**
+**Cut context waste. Keep the evidence.**
 
-Cut wasteful token spend, reduce turns with LSP, and delay context compaction —
-without lossy compression.
+Straitjacket is a context sidecar for coding agents. It saves large command
+outputs locally and gives your agent a short digest. Pull up the exact
+failure, trace the callers of a suspect function and compare test runs
+after the fix. Save a checkpoint to resume later or hand the investigation
+to another agent with access to the same evidence.
 
-Straitjacket runs alongside Claude Code, Codex, Antigravity, Hermes, Oh My Pi,
-OpenCode, and DeepSeek Harness. Your harness keeps running the model, handling
-auth, and controlling permissions. Straitjacket stores noisy command output
-locally once, hands the model a compact digest with exact retrieval handles,
-resolves code structure through reused language servers, and keeps the active
-transcript lean so sessions stay sharp longer.
+In the demo, your agent previews ten lines of a 5,000-line log. A search
+finds stale prices on line 2,718. Line 2,717 reveals the primary was offline.
+
+[Try it offline](docs/GETTING-STARTED.md#install) · [Connect your agent](docs/HOST-CAPABILITIES.md)
 
 <p>
   <a href="https://code.claude.com/"><img src="assets/agents/claude.svg" width="36" height="36" alt="Claude Code" title="Claude Code"></a>
@@ -24,93 +25,82 @@ transcript lean so sessions stay sharp longer.
 
 Python 3.11+ · `ctx-harness` v1.7.0 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
 
-**Why without lossy compression matters:** on a [20,001-line log replay](evals/cache-ab-2026-11-23.md),
-head-and-tail truncation cuts the output to 1,219 tokens and silently drops a
-quiet fallback event at line 14,238. Straitjacket reduces 302,628 tokens to a
-531-token canonical digest, keeps line 14,238 intact, stores all captured bytes
-verbatim on disk, and retrieves any omitted line on demand. This local fixture
-measures tool-output delivery. [End-to-end task success and cost need separate measurements](#what-the-measurements-show).
-
 ## Try it on a failing test
 
-In a repository with a pytest suite, run:
+Install the base CLI in your Python environment. From a project that already
+uses pytest, run one suite. This leaves your agent configuration alone.
+Captured output is **local plaintext**, so choose a test without secrets.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/vamsiramakrishnan/straitjacket/main/scripts/install.sh | sh
-# or manually:
-uv tool install 'ctx-harness[full]'   # or: python -m pip install 'ctx-harness[full]'
-ctx setup --global && ctx tools install --auto
+python -m pip install ctx-harness
 ctx run -- pytest -q
 ```
 
-For a long failure, `ctx` stores the full output on disk and returns the failing
-test names, a short digest, and a handle. For a failing test command, the digest
-records the child exit code and `ctx run` returns 3. Search the stored stream
-and pull only the traceback lines you need:
+For a long failure, look for a test name, the exit code and a `run:` handle.
+A failing command normally makes `ctx run` return 3. Copy the actual handle
+into the next block. Use the line number from the search to choose the range.
 
 ```sh
-ctx search run:ba3d1020ee8f#stdout 'AssertionError'
-ctx get run:ba3d1020ee8f#stdout --lines 140:180
+run=run:ba3d1020ee8f
+ctx search "$run#stdout" AssertionError
+ctx get "$run#stdout" --lines 140:180
 ```
 
-Replace the sample handle with the one from your run. The default capture limit
-is 64 MiB per stream; if output crosses it, the digest explicitly identifies the
-discarded middle. To connect your coding harness, run `ctx setup` and then
-`ctx doctor`. [Installation and host setup](docs/GETTING-STARTED.md).
+Use `#stderr` for the other stream. The default limit is 64 MiB per stream.
+Beyond that limit, the digest marks the discarded middle. Only captured
+bytes remain retrievable, subject to redaction and retention.
+
+## When does it help?
+
+- **Noisy output.** On a [20,001-line replay](evals/cache-ab-2026-11-23.md),
+  a head-and-tail preview missed a quiet fallback at line 14,238.
+  Straitjacket kept it in a 531-token canonical digest of a 302,628-token
+  log. A separate lookup recovered an omitted line.
+- **Coding tasks.** In [six paired Antigravity runs](evals/antigravity-v17-ab-2026-12-10.md),
+  both configurations passed 6/6. The sidecar used 45.4% fewer billed tokens
+  overall. One run per scenario cannot establish a higher success rate.
+- **Short answers.** On [three small tasks](evals/agentbench/RESULTS.md),
+  both configurations passed 3/3 and adding the sidecar cost more. Keep
+  short results native when the extra lookup adds nothing.
+
+To connect an agent, run `ctx setup` in the repository, then `ctx doctor`.
+Use `ctx gain` to estimate output kept out of context. Check provider usage
+for billed cost and run the same acceptance tests for both configurations.
+[Compare measurements](#what-the-measurements-show).
 
 ## What the sidecar does
 
-| Goal | How Straitjacket helps | Start here |
+| If your agent spends time on… | Try this | What to check |
 |---|---|---|
-| **Cut wasteful token spend** | Capture huge logs and test runs once on disk, keep prompt prefixes stable, and trim unused skill/MCP schemas from every turn | [How it works](docs/HOW-IT-WORKS.md) · [Capability surface](docs/CAPABILITY-SURFACE.md) |
-| **Reduce turns with LSP** | Pre-warm language servers on `Read`/`Grep`, attach compact warm symbol cards automatically, and query hover, references, fresh diagnostics, and sealed cross-file renames | [Language servers (LSP)](docs/LSP.md) · [Code search](docs/CODE-SEARCH.md) |
-| **Delay context compaction** | Keep raw floods out of the transcript, defer dead per-turn schemas, and optionally offload aging tool results into frozen lossless epochs | [Lossless rescue](docs/LOSSLESS-RESCUE.md) · [Prompt prefixes](docs/QUERY-AWARE-SELECTION.md) |
-| **Keep every byte recoverable** | Never truncate silently or summarize away details; every omitted region keeps an exact handle (and anchored `repo:` spans follow edits) | [Why straitjacket](docs/WHY-STRAITJACKET.md) · [Anchored addresses](docs/ANCHORS.md) |
-| **Delegate across harnesses** | Route steps across Claude Code, Codex, Antigravity, OpenCode, Hermes, OMP, and DSH over ACP using handles instead of full transcripts | [ACP setup](docs/ACP.md) · [Worker routing](docs/ROUTING.md) |
-| **Select a Gemini 4 model** | Discover and select Hydrogen, Neon, Carbon, or Argon in native Antigravity sessions | [Antigravity sessions](docs/NATIVE-AGY-SESSIONS.md) |
+| Rereading test logs | [Capture once and search by handle](docs/HOW-IT-WORKS.md) | Can it quote the failure and the lines leading up to it? |
+| Reading two test logs to find a regression | [Compare saved runs with `ctx diff`](docs/CLI.md#compare-runs-ctx-diff) | Which pytest failures appeared or disappeared? |
+| Searching every file for a caller | [Query definitions, references and diagnostics](docs/LSP.md) | Does the language server cover this project? |
+| Editing code that has moved | [Check a source range by its content hash](docs/ANCHORS.md) | Can the agent recover the intended lines or tell you they changed? |
+| Sending unused tool descriptions every turn | [Inspect your skills and MCP tools](docs/CAPABILITY-SURFACE.md) | Which tools does this task actually need? |
+| Losing earlier results during long sessions | [Save a checkpoint and retrieve older evidence](docs/LOSSLESS-RESCUE.md) | Are the results still available when you resume? |
+| Passing work between agents | [Share checkpoints and handles](docs/HARNESS-COLLABORATION.md) | Can the next worker read the same evidence store? |
 
-## Cut wasteful token spend — without lossy compression
+## Choose what enters the prompt
 
-A bulky test log or build output that lands early in a session is not billed once: it
-stays in the conversation and gets re-read on every turn that follows. Lossy
-compression (head-and-tail truncation, loud-line `ERROR` filters, or LLM
-summarization) trims the byte count by permanently throwing away lines — often
-silently dropping the quiet detail you need next.
+Tool descriptions can consume space even on turns where no tools run.
+Inspect that overhead with `ctx surface inventory`. To defer unused tool
+descriptions in Claude Code, try `ctx wrap claude --surface auto`.
 
-Straitjacket separates **what stays on disk** from **what enters the prompt**:
-
-- **Zero silent loss:** `ctx run` and host hooks persist raw stdout/stderr
-  locally and emit a deterministic, format-aware digest (`pytest`, logs, JSON,
-  linters, diffs, markdown, structured outlines) with exact handles for omitted
-  regions. Pull any omitted line verbatim with `ctx search` and `ctx get`.
-- **Trim dead per-turn schema weight:** unused MCP servers and skill
-  descriptions pad every single request. Run `ctx surface inventory` or
-  `ctx prune` to audit per-turn token overhead, or launch Claude Code with
-  `ctx wrap claude --surface auto` to shorten descriptions for skills your
-  project's history never used. [Skill and tool pruning](docs/CAPABILITY-SURFACE.md).
-- **Keep prompt prefixes cache-friendly:** deterministic local digests keep
-  earlier transcript bytes stable across turns. For custom model clients,
-  `--cache-prefix` places fixed reference material ahead of changing questions
-  and selected excerpts:
+For custom model clients, keep fixed reference text first and append the
+question and selected lines. This lets a provider reuse the prefix.
 
 ```sh
 ctx compress build.log --query 'Which target failed?' --cache-prefix reference.txt
 ```
 
-Send `cache_wrap.prefix` first and `cache_wrap.suffix` second; identical
-reference material yields byte-identical prefixes across questions. Measure real
-usage with `ctx stats --session` and compare runs on task completion, cache
-reads/writes, uncached input, output, and total cost. [Prompt layout](docs/QUERY-AWARE-SELECTION.md) · [Session measurement](docs/HOW-IT-WORKS.md).
+Send `cache_wrap.prefix` followed by `cache_wrap.suffix`. Compare cache
+reads, writes, uncached input and cost with `ctx stats --session`.
+[Prompt layout](docs/QUERY-AWARE-SELECTION.md) · [Session measurement](docs/HOW-IT-WORKS.md).
 
-## Reduce turns intelligently with LSP
+## Check a refactor before editing
 
-Agents waste turns when they navigate code by trial-and-error: recursive grep,
-reading whole files to find one definition, guessing call sites, and applying
-manual multi-file edits that leave stale imports or broken references behind.
-
-Straitjacket connects directly to your installed language servers — no extra
-model or GPU calls — and reuses one server per workspace over a private local
-Unix socket:
+With a [language server](docs/LSP.md) installed, inspect callers and
+diagnostics. Use the path, line and column of a symbol in your repository.
 
 ```sh
 ctx lsp hover src/example.py:4:7
@@ -118,9 +108,7 @@ ctx lsp refs repo:src/example.py:Example.method
 ctx lsp diagnostics src/example.py:1:1
 ```
 
-For multi-file refactors, plan a semantic rename or code action through LSP and
-apply it as a hash-sealed `ctx edit` transaction instead of burning turns
-hunting down every call site by hand:
+For a cross-file rename, review the planned changes before applying them.
 
 ```sh
 ctx lsp rename src/example.py:4:7 --new-name better_name --out rename-plan.json
@@ -128,69 +116,17 @@ ctx edit preview rename-plan.json
 ctx edit apply rename-plan.json
 ```
 
-- **Automatic exploration enrichment:** with host hooks active (`[guard]
-  exploration_lsp = true`), `SessionStart` and cold code `Read`/`Grep`/shell
-  `rg` calls pre-warm the workspace LSP in the background and attach a compact
-  (`<= 760`-byte) `[ctx lsp:...]` card in `additionalContext` (definition,
-  hover type signature, and non-import semantic caller snippets) once a warm
-  server is listening, while emitting 0 bytes on clean reads and duplicate
-  queries.
-- **Broad language registry:** built-in server definitions for Python,
-  TypeScript/JavaScript, Go, Rust, C/C++, C#, Java, Kotlin, Lua, PHP, Ruby,
-  Scala, shell, and Swift (with CI/local replay verified on Pyright,
-  `typescript-language-server`, `gopls`, and `rust-analyzer`, and custom servers
-  supported via `CTX_LSP_SERVERS`).
-- **Fresh post-edit diagnostics:** after a `ctx edit` write, available LSP
-  diagnostics run alongside built-in syntax checks and disclose freshness
-  explicitly rather than treating stale or missing reports as clean.
-- **Layered symbol navigation:** `ctx refs` automatically tries SCIP, then LSP,
-  then Jedi/textual fallback and labels which engine answered. Pair LSP with
-  fast local lookups when you want a starting point or a bounded slice:
-
-```sh
-ctx pack "Where does parse_ref validate a run handle?" --files 3
-ctx search repo: sym:parse_ref
-ctx def repo:src/ctx/refs.py:parse_ref
-ctx refs parse_ref --path src/ctx
-```
-
-When files shift mid-session, content-anchored addresses
-(`--lines 40:52@07407f1c`) relocate moved code automatically and refuse if the
-underlying lines changed — avoiding wasted turns debugging stale line numbers.
-[Language servers (LSP)](docs/LSP.md) · [Code search](docs/CODE-SEARCH.md) · [Investigation workflows](docs/USE-CASES.md).
-
-## Delay context compaction events
-
-Host compaction happens when noisy tool outputs, whole-file reads, and bloated
-tool schemas fill the context window — forcing the host to summarize older turns
-and often busting prompt caches. Straitjacket pushes compaction much further out
-through active, lossless context management:
-
-1. **Keep floods out from turn one:** large command results stay in the local
-   store behind a compact digest, and follow-up `ctx get` reads remain bounded.
-   You carry a few hundred tokens across later turns instead of hundreds of
-   thousands.
-2. **Cut fixed per-turn overhead:** `ctx prune` and
-   `ctx wrap claude --surface auto` keep unused skills and MCP schemas out of
-   every turn's context budget without deleting anything.
-3. **Offload aging tool results without losing them:** mark task boundaries with
-   `ctx checkpoint` or enable opt-in epoch-latched rescue (`--rescue-pct` on the
-   Claude proxy). When the working budget (the context window, at most
-   `CTX_WORKING_BUDGET_TOKENS`, default 200K tokens) fills past the threshold,
-   older oversized tool results are persisted to disk and replaced in one
-   frozen, cache-friendly epoch — freeing runway before host compaction
-   triggers, while keeping every original byte recoverable by handle even after
-   compaction runs.
-
-[Lossless mid-session rescue](docs/LOSSLESS-RESCUE.md) · [How context stays lean](docs/HOW-IT-WORKS.md).
+When code moves, a range such as `--lines 40:52@07407f1c` lets the agent
+check the original content. A matching range can move. If the text changed,
+the lookup refuses to serve a different span. [Code search](docs/CODE-SEARCH.md) · [Investigation workflows](docs/USE-CASES.md).
 
 ## Delegate across harnesses (optional)
 
 When you want different coding agents for exploration, implementation, and
 verification, `ctx orchestrate` routes each step over Agent Client Protocol
-(ACP) and hands workers compact handles and checkpoints instead of forwarding
-entire conversation transcripts. The task ledger tracks attempts and resumes
-interrupted runs; the relay passes live handle updates between peers.
+(ACP) and hands workers compact handles and checkpoints. The task ledger
+tracks attempts and resumes interrupted runs. The relay passes live handle
+updates between peers.
 [ACP setup for all seven harnesses](docs/ACP.md) · [Worker routing](docs/ROUTING.md) · [Task ledger](docs/TASK-LEDGER.md) · [Relay](docs/RELAY.md).
 
 ```sh
@@ -207,13 +143,13 @@ as `gemini-4-hydrogen-high` to `--model` in `ctx collab`.
 
 ## What the measurements show
 
-Straitjacket publishes both delivery measurements and end-to-end agent runs —
-including small-output cases where adding a wrapper cost more than running
-natively.
+Compare a digest with its original log to measure how much text entered
+context. Compare two patches against the same held-out tests to measure
+quality. Only the provider’s usage record tells you what you paid.
 
 | Workload | Observed result |
 |---|---|
-| [6-scenario live Antigravity SDK A/B (`large_repo_bugfix`, `code_review`, `json_audit`, `lsp_refactor`, `quiet_flood`, `small_surgical`), December 10](evals/antigravity-v17-ab-2026-12-10.md) | 6/6 passed on both arms (`gemini-4-hydrogen`, `n = 1` per scenario); Straitjacket cut tool-delivered bytes **404,079 → 91,458 B (-77.4%)**, billed tokens **711,239 → 388,661 (-45.4%)**, and API cost **$0.40679 → $0.30606 (-24.8%)**, winning 6/6 scenarios (`large_repo_bugfix` -52.0% tokens, `code_review` -23.6% tokens). |
+| [6-scenario live Antigravity SDK A/B (`large_repo_bugfix`, `code_review`, `json_audit`, `lsp_refactor`, `quiet_flood`, `small_surgical`), December 10](evals/antigravity-v17-ab-2026-12-10.md) | 6/6 passed on both arms (`gemini-4-hydrogen`, `n = 1` per scenario); Straitjacket cut tool-delivered bytes **404,079 → 91,458 B (-77.4%)**, billed tokens **711,239 → 388,661 (-45.4%)**, and API cost **$0.40679 → $0.30606 (-24.8%)**, reducing billed tokens on all six (`large_repo_bugfix` -52.0% tokens, `code_review` -23.6% tokens). |
 | [v1.7.0 local latency & fidelity microbenchmark (`N = 10`), December 10](evals/v17-perf-2026-12-10.md) | Warm in-process `PostToolUse` Read **3.635 ms p50** (`7.46×` vs `v1.6.0`); resident daemon `ctx-client` **5.13×–23.75×** vs cold (`get` 11.2 ms, `search` 9.8 ms); `json_v1_800row_exact` exact zero-omitted table **44.0 ms p50** (`85,541 → 1,193 B`). |
 | [20,001-line log fixture, replayed November 23](evals/cache-ab-2026-11-23.md) | The raw log took 302,628 o200k_base tokens. The canonical digest took 531; actual counts were 531–537 as opaque run handles changed. It retained the quiet event at line 14,238, preserved the captured bytes exactly, and retrieved an omitted control line. No model ran. |
 | [9-file cross-file Python refactor, LSP vs. explicit edits](evals/lsp-edit-comparison-2026-10-29.md) | Controlled model-free replay (3 repeats): LSP semantic rename cut scripted tool calls from 14 to 7, saved 18.7% tool-result tokens (4,295 → 3,491) and 589 argument tokens vs. discovery/read/explicit edits, and left 3 unrelated same-name files untouched. Live agent turns and billing require separate measurement. |
@@ -225,8 +161,10 @@ natively.
 
 ## Integration and storage
 
-The CLI works in any terminal. Claude Code and Codex can replace oversized
-results after a command runs. Antigravity CLI can rewrite supported calls
+Your host controls the model, credentials and approvals.
+The CLI works in a terminal. Claude Code can replace oversized results after
+a command runs. The Codex adapter supports replacement in contract tests,
+with live confirmation pending. Antigravity CLI can rewrite supported calls
 before execution. Hermes, Oh My Pi, and OpenCode can rewrite arguments and
 replace text results. DeepSeek Harness can gate calls and replace text results.
 The [host matrix](docs/HOST-CAPABILITIES.md) lists version-specific behavior
@@ -252,7 +190,7 @@ pytest
 New mechanisms need deterministic output, explicit degradation, and a named
 evaluation gate. Follow [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Useful first contributions: [add a digest profile for a command you use](docs/WRITING-A-PROFILE.md),
+To contribute, [add a digest profile for a command you use](docs/WRITING-A-PROFILE.md),
 reproduce an output that loses important detail, or add a small-output case
 where the wrapper costs more than it saves. Include the command, expected
 detail, and reproduction steps in an [issue](https://github.com/vamsiramakrishnan/straitjacket/issues/new).
@@ -260,6 +198,6 @@ The [evaluation guide](evals/README.md) shows how to check delivery without a mo
 
 ## Related projects
 
-- [branchyard](https://github.com/vamsiramakrishnan/branchyard). Run coding agents on isolated branches, route turns through AIPlex, and review their changes (exports `sj_run` correlation tags when `ctx` is active).
-- [aiplex](https://github.com/vamsiramakrishnan/aiplex). Multi-tenant team access points, budgets, WIF/STS credentials, shared skills and agents, and prompt-cache/workflow telemetry (`aiplex usage summary --by tag:sj_run`).
-- [anvil](https://github.com/vamsiramakrishnan/anvil). Capability-scoped connector gateway, encrypted credential vault, and lean tool/skill packages for Branchyard and AIPlex.
+- [Branchyard](https://github.com/vamsiramakrishnan/branchyard) runs agents in separate worktrees and exports `sj_run` tags when `ctx` is active. A tag links usage to a run. Reading the log still requires access to its local store.
+- [AIPlex](https://github.com/vamsiramakrishnan/aiplex) applies quotas to requests routed through it. For a tagged run, compare `aiplex usage summary --by tag:sj_run` with `ctx gain`. The first reports routed usage and the second estimates avoided context.
+- [Anvil](https://github.com/vamsiramakrishnan/anvil) limits which connector operations an agent can call. Use `ctx` to inspect long CLI responses from those tools.

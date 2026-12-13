@@ -1,22 +1,16 @@
 # Getting started
 
-Install `ctx` as a context sidecar for your coding agent: capture noisy command
-output on disk without lossy compression, query language servers (LSP) to spend
-fewer turns navigating and refactoring code, and keep your session transcript
-lean to delay compaction. Every `ctx` command also works directly from a
-terminal before you connect a coding agent. For cross-harness delegation, see
-[ACP setup](ACP.md) and [worker routing](ROUTING.md). For Gemini 4 model
-selection, see [native Antigravity sessions](NATIVE-AGY-SESSIONS.md).
+**The run succeeded. Why did it serve stale prices?**
+
+Use Straitjacket, a context sidecar for coding agents, to preview ten lines
+of a 5,000-line log, then search the saved output for the cause.
+This five-minute demo runs offline after installation. It makes no model
+calls and leaves your agent settings alone.
 
 ## Requirements
 
-- Python 3.11 or newer.
-- A local repository.
-- A supported coding-agent host if you want automatic interception.
-
-Host integration is optional. Every `ctx` command also works from a terminal.
-
-`rg`, ctags, tree-sitter, Jedi, SCIP, and Semgrep can improve repository analysis. Capture and retrieval do not depend on them.
+Use Python 3.11 or newer, a POSIX shell and a local Git repository with
+default settings. The base install is enough for this exercise.
 
 ## Know the data boundary
 
@@ -40,81 +34,105 @@ unacceptable.
 
 ## Install
 
-One-line install (auto-detects `uv`, `pipx`, or `python3 -m pip`, installs `ctx-harness[full]`, and runs global setup + companion tool detection):
+Install the base package in a Python environment. Its executable is `ctx`.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/vamsiramakrishnan/straitjacket/main/scripts/install.sh | sh
-# preview first without writing:
-curl -fsSL https://raw.githubusercontent.com/vamsiramakrishnan/straitjacket/main/scripts/install.sh | sh -s -- --dry-run
-```
-
-Or run the two steps manually:
-
-```bash
-uv tool install 'ctx-harness[full]'
-ctx setup --global && ctx tools install --auto
+```sh
+python -m pip install ctx-harness
 ctx --version
 ```
 
-Or install into a Python environment directly:
-
-```bash
-python -m pip install 'ctx-harness[full]'
-# or with pipx:
-pipx install 'ctx-harness[full]'
-```
-
-For development:
-
-```bash
-git clone https://github.com/vamsiramakrishnan/straitjacket.git
-cd straitjacket
-python -m pip install -e '.[dev]'
-pytest
-```
+If you use `uv`, `uv tool install ctx-harness` also works. Leave optional
+analysis tools until you need them.
 
 ## Run the first capture
 
-```bash
-ctx run -- pytest -q
+In a local repository, paste this block. It generates a synthetic price
+service log and records the handle automatically. Keep using the same shell.
+
+```sh
+run=$(ctx run --json -- python -c '
+events = {2717: "primary offline", 2718: "fallback served stale prices"}
+for n in range(1, 5001):
+    print(events.get(n, f"request {n} ok"))' | python -c '
+import json, sys
+receipt = json.load(sys.stdin)
+print(receipt["digest"], file=sys.stderr)
+print(receipt["ref"])')
 ```
 
-For a large test result, the digest identifies failures and provides a retrieval address. An example:
-
-```text
-[ctx run:ba3d1020ee8f profile=pytest/v2]
-exit: 1
-failures: 7
-coverage:
-  identities: 7/7
-  detail shown: 2/7
-next:
-  ctx get run:ba3d1020ee8f#stdout --lines 140:220
-```
-
-The handle in this example represents a run in your local store. Use the ID from your own run. The digest identifies omitted regions and gives retrieval instructions. When a stream crosses the capture limit, the result also identifies the discarded middle.
+The command exits successfully. The digest shows the command that generated
+the fixture and a preview of its output. With the default text profile, the
+preview shows ten lines and marks the omitted middle. A successful exit and
+ten healthy requests leave one question open. **Did the service fall back?**
 
 ## Retrieve and search
 
-Retrieve an exact line range:
-
-```bash
-ctx get run:ba3d1020ee8f#stdout --lines 140:220
+```sh
+ctx search "$run#stdout" fallback
+ctx get "$run#stdout" --lines 2717:2719
 ```
 
-Search the stored output:
+The search locates the fallback at line 2,718. Reading its neighbors shows
+what happened immediately before it.
 
-```bash
-ctx search run:ba3d1020ee8f "MissingTenantError"
+```text
+L2717: primary offline
+L2718: fallback served stale prices
+L2719: request 2719 ok
 ```
 
-Use `#stdout` or `#stderr` to select a stream. Use `--lines`, `--bytes`, or a span address to select a region.
+These lines came from the original run. You can now investigate primary
+availability and stale cache behavior before changing any pricing code.
+Use `#stderr` to inspect the other stream. Large reads return smaller views
+with continuation handles.
 
-Retrieval remains bounded. If the requested region is too large, `ctx get` returns a smaller view with continuation addresses.
+For real work, run `ctx run -- pytest -q` in a project with pytest. Copy its
+`run:` handle and search for a failing test name. By default a command
+failure returns status 3 from `ctx run`. The receipt records the child’s
+actual exit status.
+
+### Follow the failure into your code
+
+In a real project, use the failing function’s name to [find its callers](CODE-SEARCH.md)
+with `ctx callers NAME`. After your edit, capture a second test run.
+Pass both handles to `ctx diff` to see which pytest failures appeared
+or disappeared. Use uncapped runs for this comparison.
+
+Stopping here? [Save a checkpoint](HARNESS-COLLABORATION.md) so a fresh
+session can pick up the investigation with the same evidence.
+
+### Measure the effect on your work
+
+`ctx gain` estimates how much output stayed out of context. To measure
+quality, give the same host and model the same task on clean copies of
+the same commit with and without Straitjacket. Grade each patch with the
+same held-out tests. Track missed failures, time, retrieval calls and
+provider-billed tokens separately. Repeat the comparison. A smaller digest
+alone cannot establish a better fix.
+
+### Add optional tools
+
+Use `python -m pip install 'ctx-harness[full]'` for additional code, graph,
+image and indexing dependencies. Language servers install separately.
+`ctx tools install --auto` installs companion tools for detected languages.
+
+The [installer](https://github.com/vamsiramakrishnan/straitjacket/blob/main/scripts/install.sh)
+also configures supported hosts globally. Preview its actions before
+choosing that wider scope.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vamsiramakrishnan/straitjacket/main/scripts/install.sh | sh -s -- --dry-run
+```
+
+For development, follow the [contributor guide](https://github.com/vamsiramakrishnan/straitjacket/blob/main/CONTRIBUTING.md).
 
 ## Know the host boundary
 
-| Host | Birth-time containment | Oversized result substitution |
+Connect the sidecar only when you want automatic capture. Your coding host
+still controls which commands run and which model receives the result.
+Inspect the [integration options](#configure-the-repository) for your host.
+
+| Host | Before execution | Can it replace a large result? |
 |---|---|---|
 | Claude Code | Output bounded after the command runs; command not rewritten by default (`steering = "rewrite"` captures at birth) | Yes |
 | Codex | Commands run as written under Codex's own approval; rewrites withheld | Implemented and contract-tested; live CLI receipt pending |

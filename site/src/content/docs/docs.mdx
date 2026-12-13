@@ -1,12 +1,12 @@
 ---
 title: Straitjacket documentation
-description: A context sidecar for coding agents. Cut wasteful token spend, reduce turns with LSP, and delay context compaction — without lossy compression.
+description: A context sidecar for coding agents. Search saved output, trace callers, compare test runs and hand off investigations with checkpoints.
 template: splash
 hero:
-  title: A context sidecar for coding agents
-  tagline: Cut wasteful token spend, reduce turns with LSP, and delay context compaction — without lossy compression.
+  title: Cut context waste. Keep the evidence.
+  tagline: Straitjacket is a context sidecar for coding agents. Search the original output, trace a function’s callers and compare test runs after the fix. A checkpoint lets another agent with access to the same evidence pick up where you left off.
   actions:
-    - text: Install the CLI
+    - text: Try a 5,000-line log offline
       link: /straitjacket/start/getting-started/
 ---
 
@@ -14,8 +14,8 @@ import '../../styles/landing.css';
 import { Icon } from '@astrojs/starlight/components';
 
 export const guides = [
-  ['Reduce turns with LSP', 'Pre-warm reused language servers on Read/Grep, attach compact warm symbol cards, and run fresh diagnostics and sealed cross-file renames.', 'guides/lsp'],
-  ['Delay context compaction', 'Keep active transcripts lean and offload aging tool results into frozen lossless epochs.', 'design/lossless-rescue'],
+  ['Check what your agent can capture', 'See which hosts can replace large results and which need to change the command before it runs.', 'guides/host-capabilities'],
+  ['Check a refactor before applying it', 'Ask a language server for callers, diagnostics and a rename plan.', 'guides/lsp'],
   ['Trim unused skills and tools', 'Inspect per-turn token overhead and defer unused MCP servers or skill descriptions.', 'design/capability-surface'],
   ['Find a symbol and its callers', 'Go from a task or symbol name straight to definitions, references, and anchored lines.', 'guides/code-search'],
   ['Reuse a prompt prefix', 'Keep fixed reference text ahead of changing queries and measure cache reads and writes.', 'guides/query-aware-selection'],
@@ -38,18 +38,18 @@ export const guides = [
   </nav>
   <div class="sj-notes">
     <section aria-labelledby="what-the-benchmarks-tell-you">
-      <h2 id="what-the-benchmarks-tell-you">Lean context without lossy compression</h2>
+      <h2 id="what-the-benchmarks-tell-you">What a shorter log buys you</h2>
       <dl class="sj-counts">
         <div><dt>Raw log tokens</dt><dd>302,628</dd></div>
         <div><dt>Digest tokens</dt><dd>531</dd></div>
       </dl>
-      <p>Both counts come from the same 20,001-line log. The digest preserves the quiet fallback at line 14,238 and leaves every omitted line recoverable verbatim by handle.</p>
-      <p>On three small coding tasks, both agents finished all three and the wrapped agent cost more — small, already-bounded outputs are often cheaper natively.</p>
-      <a class="sj-text-link" href="https://github.com/vamsiramakrishnan/straitjacket/blob/main/evals/agentbench/RESULTS.md">Read the benchmark results</a>
+      <p>On a 20,001-line log the digest kept a fallback at line 14,238. A head-and-tail preview lost it. The replay also recovered an omitted line by handle.</p>
+      <p>In six paired Antigravity tasks both configurations passed all six. Straitjacket used 45.4% fewer billed tokens overall. One run per task cannot establish a quality gain. On three smaller tasks the wrapper cost more.</p>
+      <a class="sj-text-link" href="https://github.com/vamsiramakrishnan/straitjacket#what-the-measurements-show">Compare the measurements</a>
     </section>
     <section aria-labelledby="supported-harnesses">
       <h2 id="supported-harnesses">Supported harnesses</h2>
-      <p>Claude Code, Codex, Antigravity, Hermes, Oh My Pi, OpenCode, and DeepSeek Harness.</p>
+      <p>Install <code>ctx-harness</code> and try <code>ctx</code> in a terminal first. Connect the sidecar to Claude Code, Codex, Antigravity, Hermes, Oh My Pi, OpenCode or DeepSeek Harness.</p>
       <a class="sj-text-link" href="/straitjacket/guides/host-capabilities/">Compare host capabilities</a>
     </section>
   </div>
