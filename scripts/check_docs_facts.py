@@ -226,6 +226,24 @@ def main() -> int:
     root = Path.cwd().resolve()
     failures: list[str] = []
 
+    sys.path.insert(0, str(root / "src"))
+    from ctx.capture import command_cap
+    from ctx.config import StorePolicy
+
+    limit = StorePolicy().max_capture_bytes
+    if command_cap(None) != limit or command_cap(limit) != limit:
+        failures.append("store and capture disagree on the default stream limit")
+    size = f"{limit / (1 << 20):g} MiB"
+    for page, claim in (
+        ("README.md", f"default limit is {size} per stream"),
+        ("PYPI.md", f"stream above {size} loses its middle"),
+        ("docs/HOW-IT-WORKS.md", f"{size} per stream by default"),
+        ("docs/CONFIGURATION.md", f"| `max_capture_bytes` | `{limit}` |"),
+        ("docs/CONFIGURATION.md", f"{size} for stdout and {size} for stderr"),
+    ):
+        if claim not in _read(root, page):
+            failures.append(f"{page} must document the capture default ({claim})")
+
     # 1. The top-level README status line must name the current version.
     version = product_version(root)
     readme = _read(root, "README.md")

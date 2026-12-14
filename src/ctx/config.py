@@ -7,6 +7,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from ctx import DEFAULT_CAPTURE_BYTES
+
 # One source of truth for the host-neutral lean-model default (stdlib-only
 # module, no import cycle) so the config default never drifts from the
 # engagement mechanism's own default.
@@ -200,7 +202,7 @@ class StorePolicy:
     # Hard cap on the output bytes a captured command stores per stream
     # (stdout and stderr each; head and tail kept, the middle dropped and
     # counted). See ctx.capture and docs/CONFIGURATION.md.
-    max_capture_bytes: int = 64 * 1024 * 1024
+    max_capture_bytes: int = DEFAULT_CAPTURE_BYTES
 
 
 @dataclass(frozen=True)

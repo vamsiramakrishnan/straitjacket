@@ -23,7 +23,7 @@ finds stale prices on line 2,718. Line 2,717 reveals the primary was offline.
   <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="assets/agents/dsh.svg" width="36" height="36" alt="DeepSeek Harness" title="DeepSeek Harness"></a>
 </p>
 
-Python 3.11+ · `ctx-harness` v1.7.0 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
+Python 3.11+ · `ctx-harness` v1.7.1 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
 
 ## Try it on a failing test
 
@@ -150,7 +150,7 @@ quality. Only the provider’s usage record tells you what you paid.
 | Workload | Observed result |
 |---|---|
 | [6-scenario live Antigravity SDK A/B (`large_repo_bugfix`, `code_review`, `json_audit`, `lsp_refactor`, `quiet_flood`, `small_surgical`), December 10](evals/antigravity-v17-ab-2026-12-10.md) | 6/6 passed on both arms (`gemini-4-hydrogen`, `n = 1` per scenario); Straitjacket cut tool-delivered bytes **404,079 → 91,458 B (-77.4%)**, billed tokens **711,239 → 388,661 (-45.4%)**, and API cost **$0.40679 → $0.30606 (-24.8%)**, reducing billed tokens on all six (`large_repo_bugfix` -52.0% tokens, `code_review` -23.6% tokens). |
-| [v1.7.0 local latency & fidelity microbenchmark (`N = 10`), December 10](evals/v17-perf-2026-12-10.md) | Warm in-process `PostToolUse` Read **3.635 ms p50** (`7.46×` vs `v1.6.0`); resident daemon `ctx-client` **5.13×–23.75×** vs cold (`get` 11.2 ms, `search` 9.8 ms); `json_v1_800row_exact` exact zero-omitted table **44.0 ms p50** (`85,541 → 1,193 B`). |
+| [v1.7.1 local latency & fidelity microbenchmark (`N = 10`), December 10](evals/v17-perf-2026-12-10.md) | Warm in-process `PostToolUse` Read **3.635 ms p50** (`7.46×` vs `v1.6.0`); resident daemon `ctx-client` **5.13×–23.75×** vs cold (`get` 11.2 ms, `search` 9.8 ms); `json_v1_800row_exact` exact zero-omitted table **44.0 ms p50** (`85,541 → 1,193 B`). |
 | [20,001-line log fixture, replayed November 23](evals/cache-ab-2026-11-23.md) | The raw log took 302,628 o200k_base tokens. The canonical digest took 531; actual counts were 531–537 as opaque run handles changed. It retained the quiet event at line 14,238, preserved the captured bytes exactly, and retrieved an omitted control line. No model ran. |
 | [9-file cross-file Python refactor, LSP vs. explicit edits](evals/lsp-edit-comparison-2026-10-29.md) | Controlled model-free replay (3 repeats): LSP semantic rename cut scripted tool calls from 14 to 7, saved 18.7% tool-result tokens (4,295 → 3,491) and 589 argument tokens vs. discovery/read/explicit edits, and left 3 unrelated same-name files untouched. Live agent turns and billing require separate measurement. |
 | [Automatic warm-LSP exploration enrichment, local replay](evals/explore-lsp-2026-12-09.md) | Deterministic model-free local replay: single-RPC `explore_symbol` ran 1.84× faster than 3 separate RPCs (12.1 ms vs 22.3 ms p50); warm `Grep` hook ran in 29.9 ms p50 emitting a 143 B card (2 semantic callers vs 6 raw grep lines); cold `Read` warmup, clean `Read`, and duplicate `Grep` emitted 0 B. No model ran. |
