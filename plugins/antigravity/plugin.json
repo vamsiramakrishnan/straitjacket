@@ -1,5 +1,5 @@
 {
   "name": "ctx-harness",
-  "description": "Repo-aware context artifact harness: routes potentially unbounded command and file output through deterministic digest-plus-handle workflows.",
+  "description": "A context sidecar for coding agents. Search saved output, trace callers, compare test runs and hand off investigations with checkpoints.",
   "version": "0.1.0"
 }

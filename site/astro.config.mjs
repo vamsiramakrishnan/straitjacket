@@ -21,7 +21,7 @@ export default defineConfig({
         Search: './src/components/Search.astro',
       },
       description:
-        'A context sidecar for coding agents. Cut wasteful token spend, reduce turns with LSP, and delay context compaction — without lossy compression.',
+        'A context sidecar for coding agents. Search saved output, trace callers, compare test runs and hand off investigations with checkpoints.',
       social: [
         {
           icon: 'github',

@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Straitjacket (ctx-harness v1.7.0) — Complete Evidence. Bounded Context.</title>
+  <title>Straitjacket — Cut context waste. Keep the evidence.</title>
   <meta
     name="description"
-    content="Straitjacket (ctx-harness v1.7.0) keeps complete command evidence verbatim on disk while coding agents receive a bounded 531-token digest, warm-LSP exploration enrichment, hash-anchored source ranges, and cross-harness ACP routing."
+    content="A context sidecar for coding agents. Search saved output, trace callers, compare test runs and hand off investigations with checkpoints."
   />
   <link rel="icon" type="image/svg+xml" href="./icons/favicon.svg" />
   <link rel="stylesheet" href="./styles.css" />
@@ -19,13 +19,13 @@
   <canvas
     id="stage"
     class="stage-canvas"
-    aria-label="Interactive procedural Three.js visualization of Dieter Rams-inspired Straitjacket instruments: Braun SK 4 Containment Deck, Atelier Vernier Anchor Caliper, and Vitsœ 606 ACP Wall Bus"
+    aria-label="Interactive demonstration of log capture, source references after an edit and agent handoffs"
   ></canvas>
 
   <div id="webgl-fallback" class="webgl-fallback" hidden>
     <div class="fallback-plate">
-      <span class="fallback-tag">STATIC ELEVATION · WEBGL UNAVAILABLE</span>
-      <p>Straitjacket keeps complete evidence on disk and emits a deterministic 531-token digest with exact retrieval coordinates.</p>
+      <span class="fallback-tag">STATIC VIEW · WEBGL UNAVAILABLE</span>
+      <p>A context sidecar for coding agents. Search saved output, trace callers, compare test runs and hand off investigations with checkpoints.</p>
     </div>
   </div>
 
@@ -42,19 +42,19 @@
 
     <nav class="hud-nav" aria-label="Evidence path chapters">
       <a href="#fates" class="nav-chapter" data-jump="#fates" data-chapter="1">
-        <span class="nav-num">01</span><span class="nav-label">Fates</span>
+        <span class="nav-num">01</span><span class="nav-label">Logs</span>
       </a>
       <a href="#gates" class="nav-chapter" data-jump="#gates" data-chapter="2">
-        <span class="nav-num">02</span><span class="nav-label">Gates</span>
+        <span class="nav-num">02</span><span class="nav-label">Capture</span>
       </a>
       <a href="#anchors" class="nav-chapter" data-jump="#anchors" data-chapter="3">
-        <span class="nav-num">03</span><span class="nav-label">Anchors</span>
+        <span class="nav-num">03</span><span class="nav-label">Edits</span>
       </a>
       <a href="#routing" class="nav-chapter" data-jump="#routing" data-chapter="4">
-        <span class="nav-num">04</span><span class="nav-label">ACP</span>
+        <span class="nav-num">04</span><span class="nav-label">Agents</span>
       </a>
       <a href="#receipts" class="nav-chapter" data-jump="#receipts" data-chapter="5">
-        <span class="nav-num">05</span><span class="nav-label">Receipts</span>
+        <span class="nav-num">05</span><span class="nav-label">Results</span>
       </a>
       <a href="./docs/" class="nav-doc-link">Documentation <span aria-hidden="true">&rarr;</span></a>
     </nav>
@@ -80,11 +80,11 @@
     </div>
     <ol class="rail-stops">
       <li><button type="button" data-jump="#hero" data-chapter="0" class="rail-btn is-active" aria-label="Overview">00</button></li>
-      <li><button type="button" data-jump="#fates" data-chapter="1" class="rail-btn" aria-label="01 Evidence Fates">01</button></li>
-      <li><button type="button" data-jump="#gates" data-chapter="2" class="rail-btn" aria-label="02 Four Gates">02</button></li>
-      <li><button type="button" data-jump="#anchors" data-chapter="3" class="rail-btn" aria-label="03 Content Anchors">03</button></li>
-      <li><button type="button" data-jump="#routing" data-chapter="4" class="rail-btn" aria-label="04 ACP Routing">04</button></li>
-      <li><button type="button" data-jump="#receipts" data-chapter="5" class="rail-btn" aria-label="05 Receipts and Quickstart">05</button></li>
+      <li><button type="button" data-jump="#fates" data-chapter="1" class="rail-btn" aria-label="01 Logs">01</button></li>
+      <li><button type="button" data-jump="#gates" data-chapter="2" class="rail-btn" aria-label="02 Capture">02</button></li>
+      <li><button type="button" data-jump="#anchors" data-chapter="3" class="rail-btn" aria-label="03 Edits">03</button></li>
+      <li><button type="button" data-jump="#routing" data-chapter="4" class="rail-btn" aria-label="04 Agents">04</button></li>
+      <li><button type="button" data-jump="#receipts" data-chapter="5" class="rail-btn" aria-label="05 Results and quickstart">05</button></li>
     </ol>
   </aside>
 
@@ -95,23 +95,23 @@
       <div class="hero-pocket">
         <div class="eyebrow">
           <span class="reg-square" aria-hidden="true"></span>
-          <span>PLATE 01 &middot; VITS&OElig; 606 CONTAINMENT ELEVATION &middot; 32&deg; / 26&deg;</span>
+          <span>CONTEXT SIDECAR FOR CODING AGENTS</span>
         </div>
 
         <h1 id="hero-title" class="display-title" tabindex="-1">
-          COMPLETE EVIDENCE.<br />
-          BOUNDED CONTEXT.
+          Cut context waste.<br />
+          Keep the evidence.
         </h1>
 
         <p class="lead">
-          Straitjacket keeps raw command output and repository slices verbatim on disk while your coding agent receives a deterministic 531-token digest. Every omitted line stays bound to an exact, hash-verified retrieval address.
+          Keep large command outputs on disk. Let your agent pull up the exact failure, trace a function’s callers and compare test runs after the fix. Save a checkpoint to pick up the investigation in a fresh session.
         </p>
 
-        <dl class="spec-table" aria-label="Measured verification ledger">
+        <dl class="spec-table" aria-label="Results from three separate evaluations">
           <div class="spec-row">
             <dt class="spec-key">
               <span class="spec-index">01</span>
-              <span class="spec-name">Field-Needle</span>
+              <span class="spec-name">Log digest</span>
             </dt>
             <dd class="spec-val">
               <span class="spec-accent-dot dot-orange" aria-hidden="true"></span>
@@ -121,28 +121,28 @@
           <div class="spec-row">
             <dt class="spec-key">
               <span class="spec-index">02</span>
-              <span class="spec-name">Anchor Drift</span>
+              <span class="spec-name">Wrong spans</span>
             </dt>
             <dd class="spec-val">
               <span class="spec-accent-dot dot-olive" aria-hidden="true"></span>
-              <span>0 / 1,920 wrong</span>
+              <span>0 / 1,920 lookups</span>
             </dd>
           </div>
           <div class="spec-row">
             <dt class="spec-key">
               <span class="spec-index">03</span>
-              <span class="spec-name">Pure Three.js</span>
+              <span class="spec-name">Billed tokens</span>
             </dt>
             <dd class="spec-val">
               <span class="spec-accent-dot dot-cobalt" aria-hidden="true"></span>
-              <span>0 B .glb &middot; Procedural</span>
+              <span>&minus;45.4% (6 tasks)</span>
             </dd>
           </div>
         </dl>
 
         <div class="hero-actions">
           <button type="button" class="btn-primary" data-jump="#fates">
-            Trace the evidence path <span aria-hidden="true">&darr;</span>
+            Compare log previews <span aria-hidden="true">&darr;</span>
           </button>
           <button
             type="button"
@@ -154,17 +154,17 @@
             <span>pip install 'ctx-harness==1.7.0'</span>
             <span class="copy-tag">COPY</span>
           </button>
-          <a href="./docs/" class="hero-doc-link">Documentation <span aria-hidden="true">&rarr;</span></a>
+          <a href="./start/getting-started/" class="hero-doc-link">Try it offline <span aria-hidden="true">&rarr;</span></a>
         </div>
 
         <div class="harness-strip" aria-label="Seven supported coding harnesses">
-          <span class="strip-label">ADDRESSABLE EVIDENCE &middot; PYTHON 3.11+ &middot; APACHE-2.0 &middot; 7 HARNESSES</span>
+          <span class="strip-label">PYTHON 3.11+ &middot; APACHE-2.0 &middot; 7 HARNESSES</span>
           <div class="harness-icons" id="hero-harness-icons"></div>
         </div>
       </div>
 
       <div class="scroll-cue" aria-hidden="true">
-        <span>SCROLL TO ENTER GATE 01</span>
+        <span>SCROLL TO COMPARE LOGS</span>
         <div class="scroll-cue-line"></div>
       </div>
     </section>
@@ -174,11 +174,11 @@
       <div class="panel panel-right">
         <div class="eyebrow">
           <span class="reg-square reg-crimson" aria-hidden="true"></span>
-          <span>01 &middot; EVIDENCE FATES &middot; FIELD-NEEDLE FIXTURE</span>
+          <span>01 &middot; A LOG WITH A QUIET FAILURE</span>
         </div>
-        <h2 class="chapter-title">CONTAIN THE FLOOD.<br />KEEP THE NEEDLE.</h2>
+        <h2 class="chapter-title">CAN YOU SEE<br />THE FALLBACK?</h2>
         <p class="chapter-copy">
-          Inspect the same measured <strong>20,001-line log</strong> (979.1 KiB, quiet failure at line <code>14,238</code>) under three treatments. Toggle an evidence fate to drive the 3D metering bay:
+          In this <strong>20,001-line log</strong>, a preview of the first and last lines misses a fallback at line <code>14,238</code>. Compare that preview with the full output and the 531-token digest.
         </p>
 
         <div class="segmented" id="fates-switcher" role="tablist" aria-label="Evidence treatment mode"></div>
@@ -239,11 +239,11 @@
       <div class="panel panel-left">
         <div class="eyebrow">
           <span class="reg-square reg-cobalt" aria-hidden="true"></span>
-          <span>02 &middot; THE FOUR GATES &amp; DIGEST ANATOMY</span>
+          <span>02 &middot; FROM COMMAND TO DIGEST</span>
         </div>
-        <h2 class="chapter-title">FOUR GATES.<br />ONE ARTIFACT STORE.</h2>
+        <h2 class="chapter-title">WHAT DOES<br />THE AGENT SEE?</h2>
         <p class="chapter-copy">
-          Every byte passes four verifiable checkpoints across the cantilevered containment bays. Select a gate to focus its stage on the 3D elevation:
+          Follow the log from the command to local storage and the agent’s prompt. Select a step to see what the agent can read and how to recover more.
         </p>
 
         <div class="gate-grid" id="gate-selector" role="tablist" aria-label="Four containment gates"></div>
@@ -273,11 +273,11 @@
       <div class="panel panel-left">
         <div class="eyebrow">
           <span class="reg-square reg-olive" aria-hidden="true"></span>
-          <span>03 &middot; CONTENT ANCHORS &middot; THE ADDRESS THAT SURVIVES AN EDIT</span>
+          <span>03 &middot; CHECK A SOURCE REFERENCE</span>
         </div>
-        <h2 class="chapter-title">LINE NUMBERS DRIFT.<br /><span class="accent-olive">CONTENT ANCHORS LOCK.</span></h2>
+        <h2 class="chapter-title">DOES THE CODE<br /><span class="accent-olive">STILL MATCH?</span></h2>
         <p class="chapter-copy">
-          A line number is a position, not an identity. Straitjacket embeds a short content digest inside every <code>repo:</code> selector (<code>--lines 49:51@07407f1c</code>). Simulate an edit to drive the Atelier Vernier Caliper:
+          An edit can move or rewrite the code your agent just read. The hash in <code>--lines 49:51@07407f1c</code> lets Straitjacket check the original text. Try moving the lines, then changing their contents.
         </p>
 
         <div class="segmented segmented-4" id="anchor-switcher" role="tablist" aria-label="Edit drift scenario"></div>
@@ -321,11 +321,11 @@
       <div class="panel panel-right">
         <div class="eyebrow">
           <span class="reg-square reg-cobalt" aria-hidden="true"></span>
-          <span>04 &middot; ACP ORCHESTRATION &middot; TASK LEDGER &middot; RELAY</span>
+          <span>04 &middot; OPTIONAL AGENT HANDOFFS</span>
         </div>
-        <h2 class="chapter-title">ROUTE ACROSS HARNESSES.<br />SHARE CHECKPOINTS, NOT TRANSCRIPTS.</h2>
+        <h2 class="chapter-title">PASS A CHECKPOINT<br />TO ANOTHER AGENT.</h2>
         <p class="chapter-copy">
-          <code>ctx orchestrate</code> assigns each graph node to an installed harness and model tier over Agent Client Protocol (ACP). Workers coordinate through the append-only <strong>Task Ledger</strong> and live <strong>Relay</strong>&mdash;each attempt opens fresh with bounded MCP tools.
+          <code>ctx orchestrate</code> sends a task to an installed agent through the Agent Client Protocol (ACP). A new worker starts with a checkpoint and can inspect the saved evidence it needs.
         </p>
 
         <div class="segmented segmented-2x2" id="route-switcher" role="tablist" aria-label="ACP route preview"></div>
@@ -337,7 +337,7 @@
           </div>
           <ol class="route-steps" id="route-steps"></ol>
           <div class="route-footer">
-            <span>Deterministic steward recovery &middot; Resumable on kill &middot; Zero forwarded transcripts</span>
+            <span>Resume interrupted work &middot; Pass checkpoints between agents</span>
           </div>
         </div>
 
@@ -351,11 +351,11 @@
         <div class="wide-header">
           <div class="eyebrow">
             <span class="reg-square" aria-hidden="true"></span>
-            <span>05 &middot; PREFIX STABILITY &amp; MEASURED RECEIPTS</span>
+            <span>05 &middot; COST AND TASK COMPLETION</span>
           </div>
-          <h2 class="chapter-title">RECEIPTS BEFORE SPECTACLE.</h2>
+          <h2 class="chapter-title">WHEN DOES IT PAY OFF?</h2>
           <p class="chapter-copy wide-copy">
-            Keep repeated reference bytes immutable at the front of the prompt (<code>cache_wrap.prefix</code>) and append only changing questions and selected evidence at the tail (<code>cache_wrap.suffix</code>). Every claim below comes directly from a checked-in evaluation receipt&mdash;including the runs where cost rose or tasks remained unsolved.
+            Compare task outcomes, billed tokens and cost separately. Keep repeated text at the front of the prompt so a provider can reuse it. Cache pricing and extra lookups affect what you actually pay.
           </p>
         </div>
 
@@ -379,7 +379,7 @@
               <span class="reg-square reg-olive" aria-hidden="true"></span>
               <span>TRY IT ON A FAILING TEST</span>
             </div>
-            <h3 class="qs-title">Three commands to contain your next test run.</h3>
+            <h3 class="qs-title">Run a test in a project with pytest. Step 3 opts your agents in.</h3>
             <div class="terminal-stack">
               <button type="button" class="cmd-line" data-copy="python -m pip install 'ctx-harness==1.7.0'">
                 <span class="cmd-step">1</span>
@@ -402,25 +402,25 @@
           <div class="instrument-box provenance-card">
             <div class="eyebrow">
               <span class="reg-square reg-cobalt" aria-hidden="true"></span>
-              <span>PROCEDURAL THREE.JS PROVENANCE &middot; LESS, BUT BETTER</span>
+              <span>BEFORE YOU ENABLE AUTOMATIC CAPTURE</span>
             </div>
-            <h3 class="qs-title">0 B .glb &middot; Pure Procedural Three.js</h3>
+            <h3 class="qs-title">Check your own tasks.</h3>
             <ul class="prov-list">
               <li>
-                <strong>Vits&oelig; 606 Modular Wall &amp; SK 4 Deck</strong>
-                <span>Extruded satin E-tracks, 120-lamella stack, slotted comb, <code>531 tok</code> etched card, 7 ACP cartridges, and 4 mechanical gate switches</span>
+                <strong>Six paired Antigravity tasks</strong>
+                <span>Both setups passed 6/6 once. The sidecar used 45.4% fewer billed tokens overall. This sample cannot show a higher success rate.</span>
               </li>
               <li>
-                <strong>Atelier Vernier Anchor Caliper</strong>
-                <span>E-track mounted metrology beam, 24 instanced line-plates, sliding magnifier carriage, and physical stop-latch</span>
+                <strong>Three small tasks</strong>
+                <span>Both setups passed 3/3. Cost rose from $0.67 to $0.92 with the sidecar. Short results may be cheaper to leave alone.</span>
               </li>
               <li>
-                <strong>21.9 MB &rarr; 0 B external assets</strong>
-                <span>Replaced the legacy 3-file Blender <code>.glb</code> texture pipeline (<code>containment_gate.glb</code>, <code>anchor_caliper.glb</code>, <code>harness_router.glb</code>) with procedural PBR &amp; CanvasTextures</span>
+                <strong>Compare the patch and the bill</strong>
+                <span>Use the same tests on both patches. Compare billed usage separately. <code>ctx gain</code> estimates how much output stayed out of context.</span>
               </li>
             </ul>
             <p class="prov-note">
-              Zero neon, zero bloom, zero external fonts: orthographic architectural lighting, 2&times; silkscreened dial scales, and self-hosted JetBrains Mono.
+              Captured logs are local plaintext. Avoid secrets. By default, streams larger than 64 MiB lose the middle. You can retrieve only retained output.
             </p>
           </div>
         </div>

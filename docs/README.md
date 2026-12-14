@@ -1,10 +1,18 @@
 # Straitjacket documentation
 
-Straitjacket is a context sidecar for coding agents. It cuts wasteful token
-spend, reduces turns with LSP and symbol navigation, and delays context
-compaction — without lossy compression. Raw command outputs stay intact on disk
-while your existing agent works from compact digests and exact retrieval
-handles. Start from a terminal command or connect your host.
+**Cut context waste. Keep the evidence.**
+
+Straitjacket is a context sidecar for coding agents. Search captured
+output, [trace a function’s callers](CODE-SEARCH.md) and [compare test runs](CLI.md#compare-runs-ctx-diff).
+[Save a checkpoint](HARNESS-COLLABORATION.md) so another agent with access
+to the same evidence can continue the investigation.
+
+Install `ctx-harness` and run `ctx`. [Find out why a service returned stale prices](GETTING-STARTED.md#install)
+in a 5,000-line log, then [connect your host](GETTING-STARTED.md#configure-the-repository).
+
+Captured output stays on disk in plaintext. [Review the storage limits](GETTING-STARTED.md#know-the-data-boundary)
+before using real logs. Use the [measured results](../README.md#what-the-measurements-show)
+to distinguish a smaller prompt from a better patch.
 
 | What you want to do | Guide |
 |---|---|

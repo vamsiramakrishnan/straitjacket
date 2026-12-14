@@ -40,7 +40,7 @@ import difflib
 # The pointer word. Chosen once, used everywhere the user can see it.
 HANDLE_METAVAR = "handle"
 
-TAGLINE = "Keep your coding agent's context small: big output is stored whole, the agent sees a short digest."
+TAGLINE = "Cut context waste. Keep the evidence."
 
 # ---------------------------------------------------------------- the surface
 # (group title, [(command, one-line "when would I use this")])
@@ -50,7 +50,7 @@ GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         (
             ("setup", "detect, configure, and verify your coding agents — one command"),
             ("doctor", "check it is working: hooks, storage, which agents are set up"),
-            ("gain", "see what it has kept out of your context, and what that saved"),
+            ("gain", "estimate how much output stayed out of your agent's context"),
         ),
     ),
 )
@@ -62,7 +62,7 @@ AGENT_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         "Capture",
         (
-            ("run", "run a command — every byte is kept, only a short digest is shown"),
+            ("run", "save command output locally and get a digest with a handle"),
             ("py", "run a Python script the same way"),
             ("seq", "run several commands as one step"),
             ("job", "inspect or stop one background run"),
@@ -165,9 +165,9 @@ QUICKSTART = (
     "Getting started:\n"
     "  ctx setup         detect, configure, and verify the agents you have installed\n"
     "\n"
-    "From then on your agent runs the rest itself. Watch the status line in your\n"
-    "agent for `ctx NN%` (window used) and `ctx\u25c7 NNk kept out` (what never\n"
-    "reached the model), or run `ctx gain` any time.\n"
+    "On supported hosts, watch your agent's status line for\n"
+    "`ctx NN%` (window used) and `ctx\u25c7 NNk kept out` (estimated savings).\n"
+    "Run `ctx gain` for details. Check provider usage for actual cost.\n"
 )
 
 def _visible() -> dict[str, str]:
@@ -191,6 +191,9 @@ def render_help(*, show_all: bool = False, width: int = 78) -> str:
     pad = max(len(c) for c in all_commands()) + 2
     out: list[str] = [
         "ctx — " + TAGLINE,
+        "Straitjacket is a context sidecar for coding agents.",
+        "Search saved output, trace callers and compare test runs.",
+        "Save a checkpoint to pick up the investigation later.",
         "",
         "usage: ctx [--workspace PATH] <command> [args]",
         "",
@@ -212,9 +215,9 @@ def render_help(*, show_all: bool = False, width: int = 78) -> str:
             out.append("")
     else:
         out.append(
-            f"That is the whole human surface. The other {len(ADVANCED)} commands are what your"
+            f"Run `ctx help --all` to see the {len(ADVANCED)} other commands your"
         )
-        out.append("agent runs for you once wrapped — see them with:  ctx help --all")
+        out.append("agent runs for you once wrapped.")
         out.append("")
 
     out.append(QUICKSTART)

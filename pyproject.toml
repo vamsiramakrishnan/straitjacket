@@ -5,8 +5,8 @@ build-backend = "hatchling.build"
 [project]
 name = "ctx-harness"
 dynamic = ["version"]
-description = "straitjacket: a context sidecar for coding agents — cut wasteful token spend, reduce turns with LSP, and delay context compaction without lossy compression."
-readme = "README.md"
+description = "A context sidecar for coding agents. Search saved output, trace callers, compare test runs and hand off investigations with checkpoints."
+readme = "PYPI.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
 authors = [{ name = "straitjacket contributors" }]
@@ -25,6 +25,8 @@ classifiers = [
 dependencies = ["pathspec>=0.12"]
 
 [project.urls]
+Documentation = "https://vamsiramakrishnan.github.io/straitjacket/docs/"
+"Getting started" = "https://vamsiramakrishnan.github.io/straitjacket/start/getting-started/"
 Homepage = "https://github.com/vamsiramakrishnan/straitjacket"
 Repository = "https://github.com/vamsiramakrishnan/straitjacket"
 Changelog = "https://github.com/vamsiramakrishnan/straitjacket/blob/main/CHANGELOG.md"
@@ -94,7 +96,7 @@ packages = ["src/ctx"]
 "THIRD_PARTY_NOTICES.md" = "ctx/THIRD_PARTY_NOTICES.md"
 
 [tool.hatch.build.targets.sdist]
-include = ["src/ctx", "plugins", "contrib/ctx-agy", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]
+include = ["src/ctx", "plugins", "contrib/ctx-agy", "README.md", "PYPI.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]
 
 [tool.hatch.version]
 path = "src/ctx/__init__.py"
