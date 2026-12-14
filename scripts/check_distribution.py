@@ -13,6 +13,8 @@ from __future__ import annotations
 import email.parser
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -100,20 +102,51 @@ REQUIRED_SDIST_FILES = {
 }
 
 
-def _run(executable: Path, cwd: Path, *args: str) -> str:
+def _run(executable: Path, cwd: Path, *args: str, expected: int = 0) -> str:
     proc = subprocess.run(
         [str(executable), *args],
         cwd=cwd,
-        env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+        env={
+            **{k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+            "CTX_STATE_HOME": str(cwd / "state"),
+        },
         text=True,
         capture_output=True,
         timeout=30,
     )
-    if proc.returncode != 0:
+    if proc.returncode != expected:
         raise RuntimeError(
             f"{' '.join(args)} failed ({proc.returncode}):\n{proc.stdout}{proc.stderr}"
         )
     return proc.stdout
+
+
+def check_recovery(ctx: Path, python: Path, cwd: Path) -> None:
+    """Replay the README retrieval commands against an actual failed child."""
+    child = (
+        "import sys; print('stderr-only', file=sys.stderr); "
+        "print('\\n'.join('AssertionError: retained' if i == 160 else str(i) "
+        "for i in range(1, 501))); sys.exit(1)"
+    )
+    digest = _run(ctx, cwd, "run", "--", str(python), "-c", child, expected=3)
+    handle = re.search(r"run:[0-9a-f]{12}\b", digest)
+    if not handle:
+        raise RuntimeError(f"missing capture handle in {digest!r}")
+    readme = Path(__file__).resolve().parents[1].joinpath("README.md").read_text("utf-8")
+    block = re.search(r"^run=run:[0-9a-f]+\n(.*?)\n```", readme, re.M | re.S)
+    if not block:
+        raise RuntimeError("missing README recovery example")
+    search, get = [shlex.split(line) for line in block[1].splitlines()]
+    for args, verb in ((search, "search"), (get, "get")):
+        if args[:2] != ["ctx", verb]:
+            raise RuntimeError(f"expected ctx {verb} in the README")
+        result = _run(ctx, cwd, *(a.replace("$run", handle[0]) for a in args[1:]))
+        if "L160: AssertionError: retained" not in result or "stderr-only" in result:
+            raise RuntimeError(f"wrong {verb} evidence: {result!r}")
+    if not all(f"L{i}: {i}" in result for i in (140, 180)) or any(
+        f"L{i}:" in result for i in (139, 181)
+    ):
+        raise RuntimeError(f"wrong line range: {result!r}")
 
 
 def _sdist_version(sdist: Path) -> str:
@@ -185,6 +218,7 @@ def check(wheel: Path, sdist: Path | None = None) -> None:
             if installed.returncode != 0:
                 raise RuntimeError(f"wheel install failed:\n{installed.stderr}")
 
+            check_recovery(ctx, python, clean_root)
             actual = _run(ctx, clean_root, "--version").strip()
             if actual != f"ctx {version}":
                 raise RuntimeError(

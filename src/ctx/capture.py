@@ -36,6 +36,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from ctx import DEFAULT_CAPTURE_BYTES as DEFAULT_CAP
+
 #: Read size per pipe read; also the bound on memory per stream.
 CHUNK = 64 * 1024
 #: How far from a cut the head/tail edge looks for a line break to cut at.
@@ -48,7 +50,6 @@ RUNAWAY_FACTOR = 16
 DESCENDANT_GRACE_S = 1.0
 #: Smallest accepted cap (a smaller configured value is raised to this).
 MIN_CAP = 4096
-DEFAULT_CAP = 64 * 1024 * 1024
 
 
 def command_cap(configured: Any) -> int:

@@ -2,7 +2,7 @@
 
 A command that never stops printing used to be spooled to disk without
 limit. These pin the rule: at most ``[store] max_capture_bytes`` is stored
-per command (half per stream: head and tail, middle dropped and counted),
+per stream (head and tail, middle dropped and counted),
 output is drained past the cap until the command ends or passes 16 x the cap
 (then its process group is killed), counts stay exact, and every retrieval
 verb speaks the original stream's line numbers and refuses the dropped
@@ -12,6 +12,7 @@ middle. Under the cap nothing changes.
 from __future__ import annotations
 
 import os
+import random
 import sys
 import time
 from pathlib import Path
@@ -71,6 +72,17 @@ def test_spool_over_cap_keeps_head_and_tail_with_exact_counts(tmp_path):
     h, t = block["headBytes"], block["tailBytes"]
     assert stored == data[:h] + data[-t:]
     assert block["droppedBytes"] == len(data) - h - t
+    # The OS can split a write anywhere. Reproduce chunk schedules that
+    # cross the head boundary and wrap the ring several times per write.
+    for seed in range(32):
+        rng = random.Random(seed)
+        chunks = []
+        offset = 0
+        while offset < len(data):
+            end = offset + rng.randint(1, CAP)
+            chunks.append(data[offset:end])
+            offset = end
+        assert _spool(tmp_path, 32 * 1024, chunks) == (block, stored), seed
     # Cut on line boundaries: the stored lines are whole original lines.
     assert data[:h].endswith(b"\n") and data[len(data) - t - 1:len(data) - t] == b"\n"
     assert block["headLines"] == data[:h].count(b"\n")

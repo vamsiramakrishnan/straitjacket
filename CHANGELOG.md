@@ -6,6 +6,11 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-15
+
+- Keep the capture limit consistent across configuration, stream handling and installation guides. The default remains 64 MiB per stream.
+- Verify that the installed CLI can recover a failing line using the README commands and preserve the same evidence across different read sizes.
+
 ## [1.7.0] - 2026-12-10
 
 - **Hot-path latency & allocation cuts:** removed synchronous `fsync()` on ephemeral session-read ledgers and edit-baseline indices, cached validated `StoreLocation` entries with mode/policy/state-root invalidation, bounded `_GITIGNORE_VERIFIED` lookups, short-circuited unchanged small re-reads, and skipped `< 1024` B reads in `_try_read_delta` before opening `Store()`. Measured `post_tool_use_read_inproc` at `3.635 ms` p50 (`4.498 ms` p95 vs `27.1 ms` in `v1.6.0` = `7.46×` faster) in [`evals/v17-perf-2026-12-10.md`](evals/v17-perf-2026-12-10.md).
