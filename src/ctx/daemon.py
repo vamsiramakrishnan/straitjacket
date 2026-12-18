@@ -173,7 +173,10 @@ class _EngineState:
             except OSError as exc:
                 sys.stderr.write(f"ctx daemon: store close warning: {exc}\n")
 
-    def execute_request(self, req: dict[str, Any]) -> dict[str, Any]:
+    def execute_request(self, req: dict[str, Any], peer_pid: int | None = None) -> dict[str, Any]:
+        """Serve one request. ``peer_pid`` is the client's process (see
+        :func:`_peer_pid`): a ``ctx run`` it asks for prints its result to
+        that client, which is therefore the job's launcher."""
         op = req.get("op")
         if op == "ping":
             self.record_lane(True)
@@ -231,6 +234,7 @@ class _EngineState:
                 t_start = time.monotonic()
                 queue_ms = (t_start - t_queued) * 1000.0
                 from ctx.cli import main as cli_main
+                from ctx.jobs import launched_for
 
                 out_buf = io.StringIO()
                 err_buf = io.StringIO()
@@ -243,7 +247,8 @@ class _EngineState:
                         sys.stdout = out_buf
                         sys.stderr = err_buf
                         try:
-                            code = int(cli_main(argv))
+                            with launched_for(peer_pid):
+                                code = int(cli_main(argv))
                         except SystemExit as exc:
                             if isinstance(exc.code, int):
                                 code = exc.code
@@ -272,10 +277,24 @@ class _EngineState:
         return {"ok": False, "error": f"unknown op: {op!r}", "exit_code": 2}
 
 
+def _peer_pid(conn: socket.socket) -> int | None:
+    """The pid of the process at the other end of ``conn`` (``SO_PEERCRED``,
+    Linux); None where it cannot be read."""
+    opt = getattr(socket, "SO_PEERCRED", None)
+    if opt is None:
+        return None
+    try:
+        pid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, opt, struct.calcsize("3i")))[0]
+    except (OSError, struct.error):
+        return None
+    return pid if pid > 0 else None
+
+
 def _serve_conn(conn: socket.socket, state: _EngineState) -> None:
     state._worker_local.in_conn_worker = True
     try:
         conn.settimeout(30.0)
+        peer = _peer_pid(conn)
         while not state.stop_event.is_set():
             try:
                 req = _receive_or_eof(conn)
@@ -283,8 +302,17 @@ def _serve_conn(conn: socket.socket, state: _EngineState) -> None:
                 return
             if req is None:
                 return
+            if req.get("op") == "run" and req.get("ack") is True:
+                # Said before the run starts and never after it: a client
+                # that hears nothing (a daemon that stopped, or closed this
+                # connection unread) knows the run never started here and
+                # may run it itself; one that heard this never runs it twice.
+                try:
+                    _send_frame(conn, {"accepted": True})
+                except (DaemonError, OSError):
+                    return
             try:
-                resp = state.execute_request(req)
+                resp = state.execute_request(req, peer_pid=peer)
             except (DaemonError, OSError, ValueError, RuntimeError) as exc:
                 resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "exit_code": 1}
             try:

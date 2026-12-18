@@ -94,6 +94,8 @@ AGENT_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("pack", "where to look first for a task: ranked files, symbols and commits in one page"),
             ("plan", "build, price and run a multi-step evidence plan"),
             ("semantic", "ask a model about selected evidence, with explicit budgets and saved progress"),
+            ("decide", "ask a decision model a yes/no, choice or score question about a log or "
+                       "file (off unless your home config turns it on)"),
             ("index", "build a compiler-grade index so def/refs answer exactly"),
             ("def", "where a symbol is defined"),
             ("refs", "where a symbol is used"),

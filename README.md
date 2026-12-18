@@ -23,7 +23,7 @@ finds stale prices on line 2,718. Line 2,717 reveals the primary was offline.
   <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="assets/agents/dsh.svg" width="36" height="36" alt="DeepSeek Harness" title="DeepSeek Harness"></a>
 </p>
 
-Python 3.11+ · `ctx-harness` v1.8.0 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
+Python 3.11+ · `ctx-harness` v1.9.0 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
 
 ## Try it on a failing test
 

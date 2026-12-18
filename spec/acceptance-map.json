@@ -33,6 +33,28 @@
       "tests/test_atomic_write.py::test_store_manifest_crash_between_write_and_replace_preserves_last_good_generation",
       "tests/test_capture_and_determinism.py::test_atomic_manifests_are_valid_json"
     ],
+    "A-DEC-1": [
+      "tests/test_decider.py::test_a_key_variable_outside_the_fixed_list_keeps_it_off",
+      "tests/test_decider.py::test_a_workspace_ctx_toml_cannot_turn_it_on_or_point_it",
+      "tests/test_decider.py::test_a_workspace_mode_of_false_or_zero_turns_it_off",
+      "tests/test_decider.py::test_an_untrusted_home_file_is_ignored",
+      "tests/test_decider.py::test_ctx_decide_off_exits_2_and_names_the_file",
+      "tests/test_decider.py::test_home_and_xdg_variables_do_not_locate_an_enabling_file",
+      "tests/test_decider.py::test_off_by_default_and_only_the_home_file_turns_it_on",
+      "tests/test_decider.py::test_off_raises_and_sends_nothing",
+      "tests/test_decider.py::test_redaction_is_never_narrowed_by_the_workspace",
+      "tests/test_decider.py::test_the_environment_cannot_raise_off_or_shadow",
+      "tests/test_decider.py::test_the_environment_may_only_disable_lower_or_raise_the_interval",
+      "tests/test_decider.py::test_the_workspace_may_only_disable_lower_or_raise_the_interval",
+      "tests/test_job_wait.py::test_until_with_the_decider_off_or_in_shadow_exits_2_before_waiting"
+    ],
+    "A-DEC-2": [
+      "tests/test_decider.py::test_a_failure_falls_back_to_none_and_is_recorded_once",
+      "tests/test_job_wait.py::test_a_failing_decider_gives_the_bytes_of_a_decider_off_wait",
+      "tests/test_job_wait.py::test_a_failure_stops_asking_for_the_rest_of_that_wait",
+      "tests/test_job_wait.py::test_until_says_when_a_failed_decider_left_it_unjudged",
+      "tests/test_wait_decider_fallback.py::test_every_decider_failure_gives_the_bytes_of_a_decider_off_wait"
+    ],
     "A-DET-1": [
       "tests/test_capture_and_determinism.py::test_digest_byte_identical_across_replays",
       "tests/test_headtail_digest.py::test_flood_digest_byte_identical_across_replays",
@@ -79,6 +101,20 @@
     "A-HOOK-6": [
       "tests/test_no_cwd_shadowing.py::test_installed_claude_hook_never_runs_planted_code",
       "tests/test_workspace_and_plugin.py::test_installer_renders_valid_plugin"
+    ],
+    "A-HOOK-7": [
+      "tests/test_hook_wait_steering.py::test_a_background_shell_command_ends_a_run_of_looks",
+      "tests/test_hook_wait_steering.py::test_a_call_timeout_ctx_cannot_raise_keeps_the_call_as_typed",
+      "tests/test_hook_wait_steering.py::test_a_call_timeout_too_short_for_a_window_is_not_backgrounded",
+      "tests/test_hook_wait_steering.py::test_a_wait_that_sets_its_own_timeout_still_ends_a_run_of_looks",
+      "tests/test_hook_wait_steering.py::test_a_ctx_job_wait_gets_a_timeout_above_its_bound",
+      "tests/test_hook_wait_steering.py::test_codex_withholds_the_rewrite_and_its_advice",
+      "tests/test_hook_wait_steering.py::test_long_runners_background_after_the_slice_with_a_raised_timeout",
+      "tests/test_hook_wait_steering.py::test_only_polls_in_a_row_count",
+      "tests/test_hook_wait_steering.py::test_other_loops_are_left_alone",
+      "tests/test_hook_wait_steering.py::test_sleep_then_poll_becomes_one_wait",
+      "tests/test_hook_wait_steering.py::test_the_host_timeout_is_never_lowered",
+      "tests/test_hook_wait_steering.py::test_the_second_plain_poll_in_a_row_becomes_a_wait"
     ],
     "A-PLAN-1": [
       "tests/test_plan_exec.py::test_validation_rejection_renders_typed_lines",
@@ -143,6 +179,28 @@
     "A-SKL-4": [
       "tests/test_workspace_and_plugin.py::test_doctor_healthy_after_install",
       "tests/test_workspace_and_plugin.py::test_installer_renders_valid_plugin"
+    ],
+    "A-WAIT-1": [
+      "tests/test_decider.py::test_the_job_wait_slice",
+      "tests/test_job_wait.py::test_bound_returns_124_with_a_compact_status_and_new_line_counts",
+      "tests/test_job_wait.py::test_wait_slice_zero_restores_the_unbounded_wait",
+      "tests/test_job_wait.py::test_without_timeout_the_wait_returns_at_the_slice"
+    ],
+    "A-WAIT-2": [
+      "tests/test_job_wait.py::test_a_backlog_of_matches_costs_one_wait",
+      "tests/test_job_wait.py::test_a_backlog_of_ready_lines_costs_one_wait",
+      "tests/test_job_wait.py::test_a_match_wake_shows_its_line_and_reads_on",
+      "tests/test_job_wait.py::test_a_prompt_after_the_line_a_wake_named_wakes_the_next_wait",
+      "tests/test_job_wait.py::test_a_prompt_line_plus_quiet_wakes_input_and_a_plain_partial_does_not",
+      "tests/test_job_wait.py::test_a_prompt_no_wait_woke_on_wakes_the_next_wait",
+      "tests/test_job_wait.py::test_a_ready_line_wakes_and_a_near_miss_does_not",
+      "tests/test_job_wait.py::test_done_only_ignores_ready_and_input",
+      "tests/test_job_wait.py::test_match_wakes_and_a_bad_regex_exits_2",
+      "tests/test_job_wait.py::test_near_miss_lines_are_not_ready",
+      "tests/test_job_wait.py::test_no_new_output_means_no_request",
+      "tests/test_job_wait.py::test_non_prompt_partial_lines",
+      "tests/test_job_wait.py::test_output_a_previous_wait_reported_never_wakes_the_next",
+      "tests/test_job_wait.py::test_stall_wakes_on_silence_and_not_while_output_flows"
     ]
   }
 }

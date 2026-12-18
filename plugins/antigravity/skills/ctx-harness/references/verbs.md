@@ -93,11 +93,14 @@ index entry is not enough; each verb's output is bounded and deterministic.
   `run:` id). Still running at `T` → the transcript gets `job:<id>`
   immediately and the output exists only as a spooled artifact. Inspect
   with `ctx job <id>` (bounded live tail, never a flood), `--wait`
-  (block, then digest), `--kill` (SIGKILL the group; what spooled is
-  finalized and addressable); `ctx jobs` lists. Finalized jobs are
-  ordinary `run:` artifacts — `search`/`get` address them identically.
-  Never idle a session on a long process: background it, keep working,
-  collect the digest when you need it.
+  (returns the digest when the job ends, exit 0 with a short status when
+  its new output needs you — a prompt, a ready line, `--match REGEX`,
+  `--stall S` — or exit 124 after the 240 s cache-aware slice: wait
+  again), `--kill` (SIGKILL the group; what spooled is finalized and
+  addressable); `ctx jobs` lists. Finalized jobs are ordinary `run:`
+  artifacts — `search`/`get` address them identically. Never idle a
+  session on a long process, and never loop on `sleep N; ctx job <id>`:
+  background it, keep working, wait when you need it.
 
 ## Repository comprehension
 

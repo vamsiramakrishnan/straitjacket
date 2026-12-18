@@ -38,7 +38,6 @@ def _caller_cwd(ws, ns) -> str | None:
 def cmd_run(ws, ns) -> int:
     from ctx.execution import ExecutionError, run_capture
     from ctx.store import Store
-    from ctx.textutil import short_id
 
     command = list(ns.command)
     if command and command[0] == "--":
@@ -104,106 +103,122 @@ def cmd_run(ws, ns) -> int:
             print(text)
             return 124 if result.timed_out else 0 if result.command_exit_code == 0 else 3
 
-        # Reflex arc (docs/REFLEX.md layer 3): a signature already intervened on
-        # this session re-arriving here IS the starvation loop — check_command
-        # scores it (deduped against the hook's sighting of the same re-run) and
-        # reports the densify latch. Latched → render the dense census and
-        # declare it in the printed header. Fail-open: broken reflex state means
-        # a plain digest, never a failed run.
-        sig = None
-        dense = False
-        import shlex
-
-        cmd_for_gate = command[0] if ns.shell else shlex.join(command)
-        try:
-            from ctx import reflex
-
-            sig = reflex.command_signature(cmd_for_gate)
-            if sig:
-                dense = reflex.check_command(ws.root, cmd_for_gate) == "densify" or (
-                    reflex.densify_latched(ws.root, sig)
-                )
-        except Exception:
-            sig, dense = None, False
-
-        # `--passthrough` (the hook rewrite's mode): output that is complete and
-        # fits the inline budget reaches the transcript verbatim, so finalize
-        # the manifest and emit directly without rendering or importing digest
-        # profiles unless `--focus` is requested.
-        passthrough = bool(getattr(ns, "passthrough", False))
-        verbatim = passthrough and _passthrough_fits(
-            ws, capture.manifest, cmd_str=cmd_for_gate, dense=dense
-        )
-        note = None
-        if ns.shell:
-            from ctx._proc import capture_shell_choice
-
-            note = capture_shell_choice()[1]
-        if verbatim and not ns.focus:
-            import hashlib
-            from ctx import POLICY_VERSION
-            from ctx.execution import focus_hash, update_manifest_digest
-
-            streams = capture.manifest["streams"]
-            raw_sig = f"{streams['stdout']['blob']}:{streams['stderr']['blob']}".encode("utf-8")
-            digest_meta = {
-                "profile": "passthrough/v1",
-                "policy": POLICY_VERSION,
-                "focusHash": focus_hash(None),
-                "bytesHash": "sha256:" + hashlib.sha256(raw_sig).hexdigest(),
-            }
-            _, manifest = update_manifest_digest(store, capture.manifest, digest_meta)
-            return _emit_passthrough(ws, store, manifest, note=note)
-
-        from ctx.digest import render_run_digest
-
-        outcome = (
-            "success" if capture.manifest["result"]["exitCode"] == 0 else "failure"
-        )
-        plan = _delivery_plan(
-            ws,
-            outcome=outcome,
-            family="run",
-            base_tokens=ws.config.budgets.digest_tokens,
-            signature=sig,
-        )
-        digest, manifest = render_run_digest(
-            store, ws, capture.manifest, focus=ns.focus, dense=dense,
-            contained=not verbatim, record_delivery=not verbatim, picker=not verbatim,
-            plan=plan,
-        )
-        # A digest that omitted content is an intervention (hypothesis: the model
-        # uses the digest, not a re-run). Record it so the reflex arc can score
-        # the next command against it.
-        try:
-            if sig:
-                from ctx import reflex
-
-                if reflex.has_omissions(digest):
-                    short = short_id(manifest.get("id", ""))
-                    reflex.note_intervention(
-                        ws.root, sig, short, hints=reflex.count_hints(digest)
-                    )
-        except Exception:
-            pass
-        if dense:
-            # Printed declaration only — the stored digest identity/meta hash is
-            # computed inside render_run_digest and never sees reflex state.
-            from ctx.reflex import DENSIFY_HEADER
-
-            digest = DENSIFY_HEADER + "\n" + digest
-        if verbatim:
-            return _emit_passthrough(ws, store, manifest, note=note)
-        if note:
-            digest = digest.rstrip("\n") + "\n" + note
-        rc = _emit_run_digest(ws, digest, manifest, store=store, signature=sig)
-        # Under a hook rewrite the host renders our exit status as the command's.
-        # ctx's own `3` ("the thing you asked about failed") is right for a human
-        # or a script that called ctx on purpose; for a rewritten tool call it
-        # reads as a foreign failure code, and the model cannot see the real one.
-        return _native_exit(manifest) if passthrough else rc
+        return _emit_capture(ws, store, ns, command, capture.manifest)
     finally:
         store.close()
+
+
+def _emit_capture(ws, store, ns, command: list[str], captured: dict,
+                  delivered: list | None = None) -> int:
+    """The foreground emission of a captured run (``captured`` is its stored
+    manifest before any digest): the reflex arc, ``--passthrough``'s verbatim
+    path, else the digest. ``ctx run --bg-after T --passthrough`` reaches it
+    too for a job that ended inside its window, so both print the same bytes
+    and exit with the same status; ``delivered`` then receives ``(text,
+    manifest)``, what was printed and under which run address, which the
+    job records as its finalization."""
+    from ctx.textutil import short_id
+
+    # Reflex arc (docs/REFLEX.md layer 3): a signature already intervened on
+    # this session re-arriving here IS the starvation loop — check_command
+    # scores it (deduped against the hook's sighting of the same re-run) and
+    # reports the densify latch. Latched → render the dense census and
+    # declare it in the printed header. Fail-open: broken reflex state means
+    # a plain digest, never a failed run.
+    sig = None
+    dense = False
+    import shlex
+
+    cmd_for_gate = command[0] if ns.shell else shlex.join(command)
+    try:
+        from ctx import reflex
+
+        sig = reflex.command_signature(cmd_for_gate)
+        if sig:
+            dense = reflex.check_command(ws.root, cmd_for_gate) == "densify" or (
+                reflex.densify_latched(ws.root, sig)
+            )
+    except Exception:
+        sig, dense = None, False
+
+    # `--passthrough` (the hook rewrite's mode): output that is complete and
+    # fits the inline budget reaches the transcript verbatim, so finalize
+    # the manifest and emit directly without rendering or importing digest
+    # profiles unless `--focus` is requested.
+    passthrough = bool(getattr(ns, "passthrough", False))
+    verbatim = passthrough and _passthrough_fits(
+        ws, captured, cmd_str=cmd_for_gate, dense=dense
+    )
+    note = None
+    if ns.shell:
+        from ctx._proc import capture_shell_choice
+
+        note = capture_shell_choice()[1]
+    if verbatim and not ns.focus:
+        import hashlib
+        from ctx import POLICY_VERSION
+        from ctx.execution import focus_hash, update_manifest_digest
+
+        streams = captured["streams"]
+        raw_sig = f"{streams['stdout']['blob']}:{streams['stderr']['blob']}".encode("utf-8")
+        digest_meta = {
+            "profile": "passthrough/v1",
+            "policy": POLICY_VERSION,
+            "focusHash": focus_hash(None),
+            "bytesHash": "sha256:" + hashlib.sha256(raw_sig).hexdigest(),
+        }
+        _, manifest = update_manifest_digest(store, captured, digest_meta)
+        return _emit_passthrough(ws, store, manifest, note=note, delivered=delivered)
+
+    from ctx.digest import render_run_digest
+
+    outcome = (
+        "success" if captured["result"]["exitCode"] == 0 else "failure"
+    )
+    plan = _delivery_plan(
+        ws,
+        outcome=outcome,
+        family="run",
+        base_tokens=ws.config.budgets.digest_tokens,
+        signature=sig,
+    )
+    digest, manifest = render_run_digest(
+        store, ws, captured, focus=ns.focus, dense=dense,
+        contained=not verbatim, record_delivery=not verbatim, picker=not verbatim,
+        plan=plan,
+    )
+    if delivered is not None and not verbatim:
+        delivered.append((digest, manifest))
+    # A digest that omitted content is an intervention (hypothesis: the model
+    # uses the digest, not a re-run). Record it so the reflex arc can score
+    # the next command against it.
+    try:
+        if sig:
+            from ctx import reflex
+
+            if reflex.has_omissions(digest):
+                short = short_id(manifest.get("id", ""))
+                reflex.note_intervention(
+                    ws.root, sig, short, hints=reflex.count_hints(digest)
+                )
+    except Exception:
+        pass
+    if dense:
+        # Printed declaration only — the stored digest identity/meta hash is
+        # computed inside render_run_digest and never sees reflex state.
+        from ctx.reflex import DENSIFY_HEADER
+
+        digest = DENSIFY_HEADER + "\n" + digest
+    if verbatim:
+        return _emit_passthrough(ws, store, manifest, note=note, delivered=delivered)
+    if note:
+        digest = digest.rstrip("\n") + "\n" + note
+    rc = _emit_run_digest(ws, digest, manifest, store=store, signature=sig)
+    # Under a hook rewrite the host renders our exit status as the command's.
+    # ctx's own `3` ("the thing you asked about failed") is right for a human
+    # or a script that called ctx on purpose; for a rewritten tool call it
+    # reads as a foreign failure code, and the model cannot see the real one.
+    return _native_exit(manifest) if passthrough else rc
 
 
 def _native_exit(manifest: dict) -> int:
@@ -251,10 +266,12 @@ def _passthrough_fits(ws, manifest: dict, *, cmd_str: str = "", dense: bool = Fa
         return False
 
 
-def _emit_passthrough(ws, store, manifest: dict, note: str | None = None) -> int:
+def _emit_passthrough(ws, store, manifest: dict, note: str | None = None,
+                      delivered: list | None = None) -> int:
     """Print the captured output verbatim (redacted like a digest would be),
     then the run handle on one line so the artifact stays retrievable.
-    ``note`` (one line) says the shell was not one the host would use."""
+    ``note`` (one line) says the shell was not one the host would use;
+    ``delivered`` (see :func:`_emit_capture`) receives what was printed."""
     from ctx.digest.base import DigestContext
     from ctx.textutil import sanitize_for_model, short_id, write_exact
 
@@ -268,17 +285,25 @@ def _emit_passthrough(ws, store, manifest: dict, note: str | None = None) -> int
     record_telemetry(store, "run", sum(s["bytes"] for s in manifest["streams"].values()),
                      len(emitted.encode("utf-8")) + 1)
     write_exact(emitted, newline=True)
+    if delivered is not None:
+        delivered.append((emitted, manifest))
     return code
 
 
 def _run_bg(ws, store, ns, command: list[str]) -> int:
     """`ctx run --bg / --bg-after T`: supervised launch, then a bounded
-    patience window. Finished in time → the normal digest, byte-identical
-    to a foreground run. Still running → job handle, exit 0."""
+    patience window. Finished in time → what a foreground run prints, byte
+    for byte (with ``--passthrough``, the foreground passthrough output and
+    the command's own exit status). Still running → job handle, exit 0."""
     from ctx.jobs import (
         JobError,
+        JobLaunchError,
         backgrounded_status,
         finalize_job,
+        job_capture_manifest,
+        launcher_backgrounded,
+        mark_delivered,
+        record_delivered,
         start_job,
         wait_for_done,
     )
@@ -295,21 +320,133 @@ def _run_bg(ws, store, ns, command: list[str]) -> int:
         job_id = start_job(
             ws, store, command,
             cwd=ns.cwd, shell=ns.shell, timeout=ns.timeout, focus=ns.focus,
+            backgrounded=patience is None,
         )
     except (JobError, WorkspaceError) as e:
         print(f"ctx run: {e}", file=sys.stderr)
         return 1
+    passthrough = bool(getattr(ns, "passthrough", False))
     try:
         if patience is not None and wait_for_done(
             store, job_id, timeout=max(0.0, patience)
         ):
+            mark_delivered(store, job_id)  # printed here: never announced
+            # A job that ended inside the window prints exactly what the
+            # same `ctx run` prints in the foreground: the reflex arc, the
+            # delivery plan and, with --passthrough, the verbatim output and
+            # the command's own exit status. The hook adds --bg-after to
+            # model-typed long-runners, which must not change what they print.
+            # What it printed is the job's finalization (ctx jobs, a later
+            # ctx job <id>), as the digest was in 1.8.
+            captured = job_capture_manifest(ws, store, job_id)
+            if captured is not None:
+                delivered: list = []
+                rc = _emit_capture(ws, store, ns, command, captured, delivered=delivered)
+                if delivered:
+                    record_delivered(store, job_id, *delivered[-1])
+                return rc
             digest, manifest = finalize_job(ws, store, job_id)
-            return _emit_run_digest(ws, digest, manifest, store=store)
-        print(backgrounded_status(store, job_id))
+            rc = _emit_run_digest(ws, digest, manifest, store=store)
+            return _native_exit(manifest) if passthrough else rc
+        if patience is not None:
+            launcher_backgrounded(store, job_id)
+        print(backgrounded_status(store, job_id, wait_slice_s=ws.config.jobs.wait_slice_s))
         return 0
+    except JobLaunchError as e:
+        if e.kind == "not_found":
+            # What `ctx run` says and exits with in the foreground (127, the
+            # documented "command not found"), so a --bg-after the hook added
+            # changes nothing about a missing program.
+            print(f"ctx run: {e.detail}", file=sys.stderr)
+            return 127
+        print(f"ctx run: {e}", file=sys.stderr)
+        return 1
     except JobError as e:
         print(f"ctx run: {e}", file=sys.stderr)
         return 1
+
+
+def _wait_flags(ns) -> bool:
+    """``--match``, ``--until``, ``--stall`` and ``--done-only`` imply ``--wait``."""
+    return bool(
+        getattr(ns, "wait", False)
+        or getattr(ns, "match", None) is not None
+        or getattr(ns, "until", None) is not None
+        or getattr(ns, "stall", None) is not None
+        or getattr(ns, "done_only", False)
+    )
+
+
+def _job_wait(ws, store, job_id: str, ns) -> int:
+    """`ctx job <id> --wait`: the job's digest when it ends (the exit code
+    `ctx job` always gave a finished job: 0, 3 when it failed, 124 when its
+    own --timeout stopped it), 0 with a compact status on an early wake, 124
+    with a compact status when the bound is reached (--timeout, else
+    [jobs] wait_slice_s; 0 there means no bound), and for a job that never
+    started what a plain `ctx job <id>` prints, exit 3."""
+    import re
+
+    from ctx.jobs import JobLaunchError, finalize_job, job_status, wait_job
+    from ctx.textutil import short_id
+
+    pattern = None
+    if getattr(ns, "match", None) is not None:
+        try:
+            pattern = re.compile(ns.match)
+        except re.error as e:
+            print(f"ctx job: --match is not a valid regular expression ({e})", file=sys.stderr)
+            return 2
+    stall = getattr(ns, "stall", None)
+    if stall is not None and not stall > 0:
+        print("ctx job: --stall takes a number of seconds above 0", file=sys.stderr)
+        return 2
+    until = getattr(ns, "until", None)
+    policy = ws.config.decider
+    if until is not None:
+        until = " ".join(str(until).split())
+        if not until:
+            print("ctx job: --until needs a condition to judge", file=sys.stderr)
+            return 2
+        if policy.mode != "on":
+            from ctx.config import user_config_path
+
+            path = user_config_path() or "<account home>/.config/ctx/config.toml"
+            state = "off" if policy.mode == "off" else "in shadow mode"
+            print(
+                f"ctx job: --until needs the decider, which is {state}; turn it on with "
+                f'[decider] mode = "on" in {path}, or wake on a line with --match REGEX',
+                file=sys.stderr,
+            )
+            return 2
+    done_only = bool(getattr(ns, "done_only", False))
+    slice_s = int(ws.config.jobs.wait_slice_s)
+    if ns.timeout is not None:
+        bound, label = max(0.0, float(ns.timeout)), "--timeout"
+    elif slice_s > 0:
+        bound, label = float(slice_s), "cache-aware slice"
+    else:
+        bound, label = None, ""
+    # The decider is consulted only when it is not off (so `off` imports no
+    # network module) and only for questions this wait acts on.
+    decider = policy if policy.mode in ("shadow", "on") and (until or not done_only) else None
+    try:
+        result = wait_job(
+            ws, store, job_id, bound_s=bound, bound_label=label, match=pattern,
+            stall_s=stall, until=until, done_only=done_only, lines=ns.tail,
+            decider=decider, wait_slice_s=slice_s,
+        )
+    except JobLaunchError:
+        # What a plain `ctx job <id>` prints and returns for a job that never
+        # started (3: the thing asked about failed), not 2 ("fix the
+        # arguments"): the hook turns a second plain look into this wait.
+        print(job_status(store, job_id, tail=ns.tail, wait_slice_s=slice_s))
+        return 3
+    if result.outcome == "done":
+        digest, manifest = finalize_job(ws, store, job_id)
+        print(f"[ctx job:{job_id} finalized → run:{short_id(manifest['id'])}]")
+        return _emit_run_digest(ws, digest, manifest, store=store)
+    print(result.status)
+    return 0 if result.outcome == "wake" else 124
 
 
 def cmd_job(ws, ns) -> int:
@@ -320,7 +457,6 @@ def cmd_job(ws, ns) -> int:
         job_status,
         kill_job,
         resolve_job_id,
-        wait_for_done,
     )
     from ctx.store import Store
     from ctx.textutil import short_id
@@ -337,6 +473,9 @@ def cmd_job(ws, ns) -> int:
                 from ctx.jobs import announce_job
 
                 queued = announce_job(ws, store, job_id)
+                if queued is None:
+                    print(f"job {job_id} finalized · already announced, nothing queued")
+                    return 0
                 for row in queued:
                     print(f"queued {row['kind']} for {row['to']} · {row['signal_id']}")
                 if not queued:
@@ -348,14 +487,8 @@ def cmd_job(ws, ns) -> int:
                 print(f"[ctx job:{job_id} killed · finalized → run:{short}]")
                 _emit_run_digest(ws, digest, manifest, store=store)
                 return 0
-            if ns.wait:
-                if not wait_for_done(store, job_id, timeout=ns.timeout):
-                    print(job_status(store, job_id, tail=ns.tail))
-                    return 124
-                digest, manifest = finalize_job(ws, store, job_id)
-                short = short_id(manifest["id"])
-                print(f"[ctx job:{job_id} finalized → run:{short}]")
-                return _emit_run_digest(ws, digest, manifest, store=store)
+            if _wait_flags(ns):
+                return _job_wait(ws, store, job_id, ns)
             state = job_state(store, job_id)
             if state in ("done", "lost", "finalized"):  # a lost job is terminal: finalize it, exit 3
                 digest, manifest = finalize_job(ws, store, job_id)
@@ -365,7 +498,9 @@ def cmd_job(ws, ns) -> int:
                 # exit code and then returned 0: `ctx run --bg -- false`, then a
                 # later bare `ctx job <id>`, reported success.
                 return _emit_run_digest(ws, digest, manifest, store=store)
-            status = job_status(store, job_id, tail=ns.tail)
+            status = job_status(
+                store, job_id, tail=ns.tail, wait_slice_s=ws.config.jobs.wait_slice_s
+            )
             print(status)
             # 3, not 1: "the thing you asked about failed" is not "ctx failed".
             # run/py/seq already draw that line (see _emit_run_digest), and the

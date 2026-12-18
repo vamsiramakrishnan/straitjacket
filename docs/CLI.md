@@ -20,6 +20,7 @@ different safety contracts. The mental model can stay small.
 | Computed control flow | `ctx py <script>` | Branch, loop, aggregate; one bounded final digest |
 | Long-running work | `ctx run --bg-after N -- …` | Returns a job handle instead of idling |
 | Inspect a job | `ctx job <id>` | Bounded live tail and lifecycle control |
+| Wait for a job | `ctx job <id> --wait` | Returns when it ends, needs attention, or after 240 s, under the prompt-cache lifetime |
 | Stored evidence | `ctx get <handle>` | Address in, redaction-aware region or bounded zoom out |
 | Search stored evidence | `ctx search …` | Search artifacts without re-execution |
 | Compose typed facts | `ctx q '<pipeline>'` | Total, bounded repository/evidence query algebra |
@@ -196,19 +197,104 @@ ctx run --bg-after 30 -- ./gradlew integrationTest
 ```
 
 If the command finishes before the threshold, the result is identical to a foreground
-run. Otherwise the transcript receives a `job:<id>` while output continues spooling to
-the store.
+run, including with `--passthrough`: the same bytes and the same exit status as
+`ctx run --passthrough`, and the job is finalized under the run address printed. Otherwise
+the transcript receives a `job:<id>` while output continues spooling to the store. A
+job runs in the environment a foreground run gives the command, and a program that is
+not on `PATH` exits `127` with the foreground's message. Only a job whose handle was
+printed is announced on the [relay](RELAY.md), once (and one whose `--bg-after` launcher
+was stopped inside its window, since nothing printed it). Without `--passthrough`, a job
+that finishes in the window prints what the foreground `ctx run` prints, its delivery
+plan and re-run densification included.
 
 ## Inspect long-running work: `ctx job`
 
 ```bash
-ctx job <id>
-ctx job <id> --wait
+ctx job <id>                      # bounded status and live tail
+ctx job <id> --wait               # returns when done, when it needs you, or after the slice
+ctx job <id> --match 'Listening on|ERROR'                # also wake on a line you name
+ctx job <id> --stall 120          # also wake after 120 s without output
+ctx job <id> --until "the migrations finished"   # needs [decider] mode = "on"
 ctx job <id> --kill
 ```
 
 `ctx job` is a bounded observation surface, not `tail -f` routed into the transcript.
 Finalized jobs resolve to ordinary `run:` artifacts.
+
+`--wait` returns at the first of three things. If the job ended, it prints the run's
+digest, as before. If the job's new output needs attention, it exits 0 with a short
+status naming why. If `[jobs] wait_slice_s` passes (240 s by default, a minute under
+the shortest prompt-cache lifetime), it exits 124 with a short "still running"
+status. Run the same command again to keep waiting. Each wait looks only at output
+that is new since the previous wait on that job, so the same line never wakes two
+waits. A wait reads at most 256 KiB of each stream per pass. When it returns before it
+has read all the new output, a `behind:` line says how much is left, and the next wait
+reads on from there. [Waiting](WAITING.md) explains the rules, the status format and
+why the slice is 240 s.
+
+| Flag | Effect |
+|---|---|
+| `--wait` | Wait as above. Wakes early on a prompt waiting for input (after 2 s of quiet), on a server- or watcher-ready line, and, with the decider on, when it judges the job finished or needing attention |
+| `--timeout T` | Bound this wait at T seconds instead of the slice. T ≤ 0 takes one look; `inf` is no bound |
+| `--match REGEX` | Also wake when a new line matches (Python `re`). Implies `--wait` |
+| `--stall S` | Also wake after S seconds of this wait without new output. Implies `--wait` |
+| `--until TEXT` | Also wake when the decider judges TEXT met by the new output. Needs `[decider] mode = "on"`. Implies `--wait` |
+| `--done-only` | Wake only when the job ends or on what you asked for (`--match`, `--stall`, `--until`), not on prompts, ready lines or the decider's own questions. Implies `--wait` |
+| `--tail N` | Without a wait, show the last N spool lines; with one, show N new lines (at most 40) |
+| `--kill` | SIGKILL the process group and finalize what spooled |
+
+A wait exits `0` on an early wake or when the job ended successfully, so read the first
+line before you treat a `0` as success. It exits `3` when the job failed or never started
+(a failed launch prints what a plain `ctx job <id>` prints), and `124` when its bound
+passed or when the job's own `ctx run --timeout` stopped it (the first line tells them
+apart). It exits `2`, before any waiting, for a bad flag (an invalid `--match`, a
+`--stall` of 0 or less, an empty `--until`, or `--until` while the decider is off or in
+shadow mode) and for a job id that does not resolve in this workspace, as a plain
+`ctx job <id>` does.
+
+## Ask a decision model: `ctx decide`
+
+```bash
+ctx decide "Did the deploy fail?" < deploy.log
+ctx decide "Which stage failed?" --file logs/ci.txt --choice build test deploy=release
+ctx decide "How severe is this?" --score none minor major critical < incident.log
+ctx decide "Is the migration complete?" --json < out.txt
+```
+
+`ctx decide` asks the hosted decision model one question about the text on stdin or in
+`--file`. It is **off unless the account-home config turns the
+[decider](CONFIGURATION.md#decider-a-hosted-yesno-choice-and-score-judge) on**, and it
+refuses in shadow mode. `--file` takes a workspace file, subject to the ignore and
+secret-path rules: a path the guard treats as secret-bearing (such as `.env`, `*.pem`,
+`credentials.json` or `secrets.*`) or as ctx's own state is refused with exit 2 whatever
+`.ctxignore` says, since the file would leave the machine. To ask about a file outside
+the workspace, pipe it in. A `--choice` id is sent as given, so one that looks like a
+secret is refused. Only the last
+`[decider] max_input_bytes` bytes are sent (6000 by default; the tail, where a log's
+conclusion is), with every secret redacted, judged with the text before the cut so a
+secret that straddles it is masked whole. When the input was longer, stderr says how
+much was sent. An identical question to the same endpoint within 6 hours is answered
+from a local memo, with no request.
+
+| Form | Prints | Exit |
+|---|---|---|
+| default (yes/no) | `yes p=0.93` or `no p=0.07` (p is P(yes); the split is at 0.5, so apply your own threshold to p) | `0` yes, `1` no |
+| `--choice ID[=DESCRIPTION] …` (2–32 options) | `choice=<id> p=0.99` | `0` |
+| `--score LEVEL …` (2–10 levels, lowest first) | `score=1.12 level=1 (<level>) p=0.83` | `0` |
+| `--json` | the parsed answer as compact JSON with sorted keys | as above |
+| any form | `ctx decide: <reason>` on stderr when the decider is not on, the flags or input are unusable, or the request failed (`timeout`, `http 500`, `missing key`, `malformed answer`) | `2` |
+
+From a `ctx py` script, call it as a subprocess:
+
+```python
+import subprocess
+r = subprocess.run(["ctx", "decide", "Did the deploy fail?"], input=log,
+                   capture_output=True, text=True)
+if r.returncode == 0:
+    ...  # yes; r.stdout is "yes p=0.93"
+```
+
+There is no MCP operation for it in this release.
 
 ## Execute declared steps: `ctx seq`
 
@@ -1141,12 +1227,18 @@ used, and they answer three different questions.
 | `1` | **ctx** failed | Not your invocation's fault: an internal error, an unreadable store, an engine that would not start. Retry or run `ctx doctor` |
 | `2` | ctx **rejected the invocation** | Fix the arguments. Unknown command or flag, a malformed selector (`--lines nope`), an ungrammatical reference (`zzz:xyz`), a missing required argument, a workspace that will not resolve, or a handle that no longer resolves because `ctx gc` or the retention window collected it |
 | `3` | **The thing you asked about** failed | ctx worked; the child command, script, sequence step, or job exited nonzero. The digest is the evidence — read it, do not re-run the command to see the output. Exception: `ctx run --passthrough` (hook mode, the form the hooks rewrite a tool call into where a rewrite happens: Antigravity, and Claude Code with `steering = "rewrite"`) exits with the child's own status, and prints small, complete output verbatim with the `run:` handle on one trailing line, so a rewritten tool call looks to the host like the native one. Hooks pass the original command verbatim as `ctx run --passthrough --shell -- '<original>'` |
-| `124` | Timed out | The child exceeded `--timeout` (or `ctx job --wait` gave up). Matches `timeout(1)` |
+| `124` | Timed out | The child exceeded `--timeout`, or a `ctx job --wait` reached its bound (`--timeout`, else `[jobs] wait_slice_s`) while the job still runs: wait again. Matches `timeout(1)` |
 | `127` | Not found | The program ctx was asked to launch or wrap is not on `PATH`. Matches the shell's convention |
 
 The important line is between `1`, `2`, and `3`. A script that treats every nonzero
 status as "the command failed" will re-run work that already produced its evidence
 (`3`), and retry invocations that will never succeed as typed (`2`).
+
+One command reads `1` differently: `ctx decide` exits `1` for a "no" answer so a
+script can write `if ctx decide "…" < log; then`. Its expected failures (the decider
+not on, bad flags or input, a failed request) exit `2`; an unexpected internal error
+still exits `1`, as for every command, so a script that must tell "no" from a crash
+should read the `no p=…` line or use `--json`.
 
 Human-readable errors go to **stderr**; digests, reports, and status output go to
 **stdout**. An error message names the verb that produced it (`ctx get: …`), so a

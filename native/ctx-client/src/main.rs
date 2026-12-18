@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 const HOOK_SOCKET_TIMEOUT_SECS: u64 = 15;
 const RUN_SOCKET_TIMEOUT_SECS: u64 = 120;
+// `ctx run` defaults: its --timeout, and the slack the reply gets past the
+// longest the daemon can take (the window or the command's timeout).
+const RUN_DEFAULT_TIMEOUT_SECS: f64 = 600.0;
+const RUN_REPLY_MARGIN_SECS: u64 = 60;
 const AUTOSTART_TIMEOUT_MS: u64 = 2500;
 
 fn write_json_str(out: &mut String, s: &str) {
@@ -239,35 +243,129 @@ fn connect_with_autostart(sock_path: &PathBuf) -> Option<UnixStream> {
     None
 }
 
-fn send_daemon_frame(sock_path: &PathBuf, body: &str, timeout_secs: u64) -> Option<String> {
+/// What became of one request frame.
+enum Reply {
+    /// The daemon never took the request: running the command locally is safe.
+    NotSent,
+    /// The daemon took the request but no whole answer came back (a read
+    /// timeout, a closed or broken socket): it may have run the command.
+    Lost,
+    Answer(String),
+}
+
+/// Did the daemon close the connection (end of file, a reset), rather than
+/// the read time out?
+fn closed(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
+/// One response frame. `Err(true)`: the daemon closed the connection before
+/// a whole frame came; `Err(false)`: any other failure (a read timeout, a
+/// frame that is not text).
+fn read_frame(stream: &mut UnixStream) -> Result<String, bool> {
+    let mut hdr = [0u8; 4];
+    if let Err(err) = stream.read_exact(&mut hdr) {
+        return Err(closed(&err));
+    }
+    let len = u32::from_be_bytes(hdr) as usize;
+    if len == 0 || len > MAX_FRAME {
+        return Err(false);
+    }
+    let mut buf = vec![0u8; len];
+    if let Err(err) = stream.read_exact(&mut buf) {
+        return Err(closed(&err));
+    }
+    String::from_utf8(buf).map_err(|_| false)
+}
+
+fn is_ack(frame: &str) -> bool {
+    find_key_value_pos(frame, "accepted").is_some_and(|v| v.starts_with("true"))
+}
+
+/// Send one request and read its answer. With `ack` the request asked the
+/// daemon to say it took it (`{"accepted":true}`) before it starts a run:
+/// a connection closed before that frame means the daemon never took it (a
+/// daemon that is stopping closes a queued connection unread), so it is
+/// `NotSent`; anything lost after it is `Lost`.
+fn send_daemon_frame(sock_path: &PathBuf, body: &str, timeout_secs: u64, ack: bool) -> Reply {
     let body_bytes = body.as_bytes();
     if body_bytes.len() > MAX_FRAME {
-        return None;
+        return Reply::NotSent;
     }
-    let mut stream = connect_with_autostart(sock_path)?;
+    let Some(mut stream) = connect_with_autostart(sock_path) else {
+        return Reply::NotSent;
+    };
     let timeout = Some(Duration::from_secs(timeout_secs));
     let _ = stream.set_read_timeout(timeout);
     let _ = stream.set_write_timeout(timeout);
 
     let header = (body_bytes.len() as u32).to_be_bytes();
     if stream.write_all(&header).is_err() || stream.write_all(body_bytes).is_err() {
-        return None;
+        // A partial frame is never dispatched by the daemon.
+        return Reply::NotSent;
     }
     let _ = stream.flush();
 
-    let mut resp_hdr = [0u8; 4];
-    if stream.read_exact(&mut resp_hdr).is_err() {
-        return None;
+    if ack {
+        match read_frame(&mut stream) {
+            Err(true) => return Reply::NotSent,
+            Err(false) => return Reply::Lost,
+            // A daemon that predates the acknowledgement answers at once.
+            Ok(text) if !is_ack(&text) => return Reply::Answer(text),
+            Ok(_) => {}
+        }
     }
-    let resp_len = u32::from_be_bytes(resp_hdr) as usize;
-    if resp_len == 0 || resp_len > MAX_FRAME {
-        return None;
+    match read_frame(&mut stream) {
+        Ok(text) => Reply::Answer(text),
+        Err(_) => Reply::Lost,
     }
-    let mut resp_buf = vec![0u8; resp_len];
-    if stream.read_exact(&mut resp_buf).is_err() {
-        return None;
+}
+
+/// The seconds a `ctx run` may take before the daemon answers: its
+/// `--bg-after` window when it has one, else its `--timeout` (600 s by
+/// default), plus a margin; never less than the old fixed read timeout.
+/// Only the options before `--` are read.
+fn run_reply_timeout_secs(argv: &[String]) -> u64 {
+    let mut timeout = RUN_DEFAULT_TIMEOUT_SECS;
+    let mut window: Option<f64> = None;
+    let mut i = 1;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if a == "--" {
+            break;
+        }
+        let (name, inline) = match a.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_string())),
+            None => (a, None),
+        };
+        if name == "--timeout" || name == "--bg-after" {
+            let value = match inline {
+                Some(v) => Some(v),
+                None => {
+                    i += 1;
+                    argv.get(i).cloned()
+                }
+            };
+            if let Some(v) = value.and_then(|v| v.parse::<f64>().ok()) {
+                if v.is_finite() && v >= 0.0 {
+                    if name == "--timeout" {
+                        timeout = v;
+                    } else {
+                        window = Some(v);
+                    }
+                }
+            }
+        }
+        i += 1;
     }
-    String::from_utf8(resp_buf).ok()
+    let bound = window.unwrap_or(timeout).min(86_400.0).ceil() as u64;
+    (bound + RUN_REPLY_MARGIN_SECS).max(RUN_SOCKET_TIMEOUT_SECS)
 }
 
 fn try_daemon_hook(
@@ -288,14 +386,32 @@ fn try_daemon_hook(
     write_json_str(&mut body, payload_raw);
     body.push('}');
 
-    let resp_str = send_daemon_frame(sock_path, &body, HOOK_SOCKET_TIMEOUT_SECS)?;
-    parse_hook_response(&resp_str)
+    match send_daemon_frame(sock_path, &body, HOOK_SOCKET_TIMEOUT_SECS, false) {
+        Reply::Answer(resp_str) => parse_hook_response(&resp_str),
+        // A hook decision is recomputed locally (the fallback), as before.
+        Reply::NotSent | Reply::Lost => None,
+    }
 }
 
-fn try_daemon_run(sock_path: &PathBuf, argv: &[String], cwd: &str) -> Option<(i32, String, String)> {
+/// What the daemon did with a routed command.
+enum RunOutcome {
+    Done(i32, String, String),
+    /// Not handled: run it locally.
+    Fallback,
+    /// A `ctx run` the daemon said it took and never answered: it may be
+    /// running or have run, so it is not run a second time.
+    Lost,
+}
+
+fn try_daemon_run(sock_path: &PathBuf, argv: &[String], cwd: &str) -> RunOutcome {
+    let is_run = argv.first().map(String::as_str) == Some("run");
     let mut body = String::with_capacity(256);
     body.push_str("{\"op\":\"run\",\"cwd\":");
     write_json_str(&mut body, cwd);
+    if is_run {
+        // A command must run exactly once: ask the daemon to say it took it.
+        body.push_str(",\"ack\":true");
+    }
     body.push_str(",\"argv\":[");
     for (idx, arg) in argv.iter().enumerate() {
         if idx > 0 {
@@ -305,8 +421,21 @@ fn try_daemon_run(sock_path: &PathBuf, argv: &[String], cwd: &str) -> Option<(i3
     }
     body.push_str("]}");
 
-    let resp_str = send_daemon_frame(sock_path, &body, RUN_SOCKET_TIMEOUT_SECS)?;
-    parse_run_response(&resp_str)
+    let timeout = if is_run {
+        run_reply_timeout_secs(argv)
+    } else {
+        RUN_SOCKET_TIMEOUT_SECS
+    };
+    match send_daemon_frame(sock_path, &body, timeout, is_run) {
+        Reply::Answer(resp_str) => match parse_run_response(&resp_str) {
+            Some((code, out, err)) => RunOutcome::Done(code, out, err),
+            None => RunOutcome::Fallback,
+        },
+        Reply::NotSent => RunOutcome::Fallback,
+        // Reading verbs are safe to repeat; a command is not.
+        Reply::Lost if is_run => RunOutcome::Lost,
+        Reply::Lost => RunOutcome::Fallback,
+    }
 }
 
 fn is_daemon_routed_cmd(cmd: &str) -> bool {
@@ -417,18 +546,30 @@ fn main() {
                 .ok()
                 .and_then(|p| p.to_str().map(ToOwned::to_owned))
                 .unwrap_or_default();
-            if let Some((code, stdout, stderr)) = try_daemon_run(sock_path, &pos, &cwd) {
-                if !stderr.is_empty() {
+            match try_daemon_run(sock_path, &pos, &cwd) {
+                RunOutcome::Done(code, stdout, stderr) => {
+                    if !stderr.is_empty() {
+                        let mut err = io::stderr().lock();
+                        let _ = err.write_all(stderr.as_bytes());
+                        let _ = err.flush();
+                    }
+                    if !stdout.is_empty() {
+                        let mut out = io::stdout().lock();
+                        let _ = out.write_all(stdout.as_bytes());
+                        let _ = out.flush();
+                    }
+                    std::process::exit(code);
+                }
+                RunOutcome::Lost => {
                     let mut err = io::stderr().lock();
-                    let _ = err.write_all(stderr.as_bytes());
+                    let _ = err.write_all(
+                        b"ctx-client: the daemon took this ctx run but its answer was lost; \
+                          not running it a second time (it may still be running)\n",
+                    );
                     let _ = err.flush();
+                    std::process::exit(1);
                 }
-                if !stdout.is_empty() {
-                    let mut out = io::stdout().lock();
-                    let _ = out.write_all(stdout.as_bytes());
-                    let _ = out.flush();
-                }
-                std::process::exit(code);
+                RunOutcome::Fallback => {}
             }
         }
     }

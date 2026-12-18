@@ -409,6 +409,7 @@ _COMMANDS: dict[str, tuple[str, str, bool]] = {
     "plan": ("plans", "cmd_plan", True),
     "ask": ("plans", "cmd_ask", True),
     "semantic": ("semantic", "cmd_semantic", True),
+    "decide": ("decide", "cmd_decide", True),
     "surface": ("surfaces", "cmd_surface", True),
     "prune": ("surfaces", "cmd_prune", True),
     "gain": ("admin", "cmd_gain", True),
@@ -694,6 +695,46 @@ def _build_parser(only_command: str | None = None):
             if name != "show":
                 p_semantic_action.add_argument("--retry-failed", action="store_true",
                                                help="retry failed or uncertain partitions using additional budget")
+
+    if _want('decide'):
+        p_decide = sub.add_parser(
+            "decide",
+            help="ask the decision model a yes/no, choice or score question about a text",
+            description=(
+                "Ask the hosted decision model ([decider], off unless the account-home\n"
+                "config turns it on) one question about the text on stdin or in --file.\n"
+                "Only the last [decider] max_input_bytes of the text are sent (the tail),\n"
+                "with every secret redacted; a repeat within 6 hours is answered from a\n"
+                "local memo without a request."),
+            epilog=(
+                "output and exit codes:\n"
+                "  yes/no (default)  'yes p=0.93' exits 0, 'no p=0.07' exits 1 (p is P(yes);\n"
+                "                    the split is at 0.5, apply your own threshold to p)\n"
+                "  --choice          'choice=<id> p=0.99' exits 0\n"
+                "  --score           'score=1.12 level=1 (<level>) p=0.83' exits 0\n"
+                "  --json            the parsed answer as JSON, with the same exit codes\n"
+                "  exit 2            the decider is not on, bad flags or input, or the request\n"
+                "                    failed (timeout, http error, missing key, malformed answer)\n"
+                "\n"
+                "from a ctx py script:\n"
+                "  r = subprocess.run([\"ctx\", \"decide\", \"Did the deploy fail?\"], input=log,\n"
+                "                     capture_output=True, text=True)\n"
+                "  if r.returncode == 0: ...   # yes"),
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
+        p_decide.add_argument("question", help="the question, in plain words")
+        p_decide.add_argument(
+            "--file", metavar="PATH",
+            help="ask about this workspace file instead of stdin (the ignore and secret-path "
+                 "rules apply)")
+        p_decide.add_argument(
+            "--choice", action="extend", nargs="+", metavar="ID[=DESCRIPTION]",
+            help="a choice question: 2 to 32 options, by id with an optional description")
+        p_decide.add_argument(
+            "--score", action="extend", nargs="+", metavar="LEVEL",
+            help="a score question: 2 to 10 levels, lowest first")
+        p_decide.add_argument("--json", dest="as_json", action="store_true",
+                              help="print the parsed answer as canonical JSON")
 
     if _want('setup'):
         p_setup = sub.add_parser(
@@ -1035,8 +1076,34 @@ def _build_parser(only_command: str | None = None):
         p_job = sub.add_parser("job", help="inspect or control a backgrounded run")
         p_job.add_argument("job_id", help="job id from `ctx run --bg` (prefix ok)")
         p_job.add_argument("--tail", type=int, metavar="N", help="show last N spool lines")
-        p_job.add_argument("--wait", action="store_true", help="block until done, then digest")
-        p_job.add_argument("--timeout", type=float, help="give up --wait after T seconds")
+        p_job.add_argument(
+            "--wait", action="store_true",
+            help="block until the job ends (then its digest), its new output needs attention "
+                 "(a prompt, a ready line; exit 0 with a short status), or [jobs] "
+                 "wait_slice_s passes (240 s, under the prompt-cache lifetime; exit 124)",
+        )
+        p_job.add_argument(
+            "--timeout", type=float, metavar="T",
+            help="bound this wait at T seconds instead of [jobs] wait_slice_s",
+        )
+        p_job.add_argument(
+            "--match", metavar="REGEX",
+            help="also wake when a new output line matches REGEX (Python re; implies --wait)",
+        )
+        p_job.add_argument(
+            "--until", metavar="TEXT",
+            help="also wake when the decider judges TEXT met by the new output; needs "
+                 '[decider] mode = "on" (implies --wait)',
+        )
+        p_job.add_argument(
+            "--stall", type=float, metavar="S",
+            help="also wake after S seconds of this wait without new output (implies --wait)",
+        )
+        p_job.add_argument(
+            "--done-only", action="store_true", dest="done_only",
+            help="wake only when the job ends or on what you asked for (--match, --until, "
+                 "--stall), not on prompts, ready lines or the decider (implies --wait)",
+        )
         p_job.add_argument(
             "--kill", action="store_true",
             help="SIGKILL the process group; finalize what spooled",

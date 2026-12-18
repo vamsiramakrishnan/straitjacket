@@ -81,7 +81,7 @@ def test_pytest_rewrite_antigravity_dialect(tmp_path):
     # rewrite cannot be applied transparently: it degrades to a deny whose
     # reason names the contained command for the agent to re-issue.
     assert out["decision"] == "deny"
-    assert "ctx run --passthrough --shell -- 'pytest -q'" in out["reason"]
+    assert "ctx run --bg-after 240 --passthrough --shell -- 'pytest -q'" in out["reason"]
     assert "updatedInput" not in out
     assert set(out) <= {"decision", "reason", "permissionOverrides"}
 
@@ -102,7 +102,7 @@ def test_pytest_rewrite_claude_code_dialect(tmp_path):
     )
     hso = rewritten["hookSpecificOutput"]
     assert "permissionDecision" not in hso  # R1: never allow with a rewrite
-    assert hso["updatedInput"]["command"] == "ctx run --passthrough --shell -- 'pytest -q'"
+    assert hso["updatedInput"]["command"] == "ctx run --bg-after 240 --passthrough --shell -- 'pytest -q'"
 
 
 def test_single_named_pytest_uses_guarded_native_fast_path(tmp_path):
@@ -140,7 +140,7 @@ def test_single_named_pytest_stays_captured_without_output_substitution(tmp_path
         flavor="antigravity",
     )
     assert out["decision"] == "deny"
-    assert "ctx run --passthrough --shell -- 'pytest" in out["reason"]
+    assert "ctx run --bg-after 240 --passthrough --shell -- 'pytest" in out["reason"]
 
 
 def test_speculative_native_can_be_disabled(tmp_path):
@@ -157,7 +157,7 @@ def test_speculative_native_can_be_disabled(tmp_path):
         flavor="claude-code",
         settings={"permissions": {"allow": ["Bash(pytest *)"]}},
     )
-    assert "ctx run --passthrough --shell -- 'pytest" in out["hookSpecificOutput"]["updatedInput"]["command"]
+    assert "ctx run --bg-after 240 --passthrough --shell -- 'pytest" in out["hookSpecificOutput"]["updatedInput"]["command"]
 
 
 def test_original_command_key_name_preserved(tmp_path):
@@ -165,7 +165,7 @@ def test_original_command_key_name_preserved(tmp_path):
         d = _classify("run_command", {key: "pytest -q", "Cwd": str(tmp_path)}, tmp_path)
         assert d["decision"] == "deny"  # canonical layer stays deny (doctor contract)
         updated = d["rewrite"]["updatedInput"]
-        assert updated[key] == "ctx run --passthrough --shell -- 'pytest -q'"
+        assert updated[key] == "ctx run --bg-after 240 --passthrough --shell -- 'pytest -q'"
         assert set(updated) == {key, "Cwd"}
 
 
@@ -181,6 +181,8 @@ def test_extra_input_fields_survive_in_updated_input(tmp_path):
         tmp_path,
     )
     updated = d["rewrite"]["updatedInput"]
+    # A call that set a timeout ctx cannot raise on this host is captured as
+    # in 1.8, not backgrounded (docs/WAITING.md, "What the hook steers").
     assert updated["command"] == "ctx run --passthrough --shell -- 'pytest -q'"
     assert updated["description"] == "run the test suite"
     assert updated["timeout"] == 120000

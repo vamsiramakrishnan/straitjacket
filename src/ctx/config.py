@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ctx import DEFAULT_CAPTURE_BYTES
+from ctx.cachettl import MAX_WAIT_SLICE_S, WAIT_SLICE_S
 
 # One source of truth for the host-neutral lean-model default (stdlib-only
 # module, no import cycle) so the config default never drifts from the
@@ -388,11 +389,16 @@ class PickerPolicy:
     (``timeout_ms``), an error, a missing key or a malformed answer the
     digest is exactly the local one and the failure is recorded once in
     ``guard-failures.jsonl``.
+
+    ``model`` defaults to ``gemini-decision-2`` (1.9.0; it was
+    ``gemini-decision-1``). A home file that names ``model`` keeps its own.
+    Google advises recalibrating thresholds when moving from v1 to v2, so a
+    ``threshold`` tuned on v1 may want a second look.
     """
 
     mode: str = "local"           # local | shadow | model
     endpoint: str = PICKER_DEFAULT_ENDPOINT
-    model: str = "gemini-decision-1"
+    model: str = "gemini-decision-2"
     api_key_env: str = "GEMINI_API_KEY"
     timeout_ms: int = 3000
     threshold: float = 0.5
@@ -568,7 +574,7 @@ def resolve_picker(ws_raw: Any, workspace_root: Path | None) -> PickerPolicy:
         nonlocal pol, source
         ignored = []
         for k, v in items.items():
-            word = v.strip().casefold() if isinstance(v, str) else None
+            word = _mode_word(v)
             if k == "mode" and word in _OFF_WORDS:
                 if pol.mode != "local":
                     pol = replace(pol, mode="local")
@@ -607,8 +613,9 @@ def resolve_picker(ws_raw: Any, workspace_root: Path | None) -> PickerPolicy:
                    source=source, notes=tuple(notes))
 
 
-def _note_ignored_picker(workspace_root: Path | None, detail: str) -> None:
-    """One guard-failure record per distinct reason."""
+def _note_ignored_picker(workspace_root: Path | None, detail: str, stage: str = "picker") -> None:
+    """One guard-failure record per distinct reason (``stage`` names the
+    section: ``picker`` or ``decider``)."""
     if workspace_root is None:
         return
     try:
@@ -628,10 +635,256 @@ def _note_ignored_picker(workspace_root: Path | None, detail: str) -> None:
             pass
         os.makedirs(d, exist_ok=True)
         with open(ledger, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"op": "config", "stage": "picker", "error": "ignored",
+            fh.write(json.dumps({"op": "config", "stage": stage, "error": "ignored",
                                  "detail": detail, "ts": time.time()}, sort_keys=True) + "\n")
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------- [jobs]
+#: The environment variable that sets ``[jobs] wait_slice_s``.
+JOB_WAIT_SLICE_ENV = "CTX_JOB_WAIT_SLICE_S"
+#: The shortest non-zero wait slice; a smaller positive value is raised to it.
+MIN_WAIT_SLICE_S = 30
+
+
+@dataclass(frozen=True)
+class JobsPolicy:
+    """Background jobs (``[jobs]``).
+
+    ``wait_slice_s``
+      How long one ``ctx job <id> --wait`` blocks at most before it returns a
+      compact "still running" status (exit 124) when no ``--timeout`` is
+      given. The default, 240 s (:data:`ctx.cachettl.WAIT_SLICE_S`), is a
+      minute under the shortest prompt-cache lifetime, so the agent's next
+      request still reads its cached prefix. ``0`` or less means no slice
+      (the wait is bounded by ``--timeout`` only; add ``--done-only`` for
+      the 1.8 wait). Any other value, a fraction under 1 included, is
+      clamped to 30..3540 (:data:`ctx.cachettl.MAX_WAIT_SLICE_S`). A workspace
+      ``ctx.toml`` and the environment (``CTX_JOB_WAIT_SLICE_S``, which wins)
+      may both set it: it only changes how long a local wait blocks, and
+      nothing leaves the machine.
+    """
+
+    wait_slice_s: int = WAIT_SLICE_S
+
+
+def clamp_wait_slice(value: Any) -> int | None:
+    """``value`` as a wait slice: 0 (no slice) or 30..3540 seconds; None when
+    it is not a number (the caller keeps what it had)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if f != f or f in (float("inf"), float("-inf")):
+        return None  # NaN and infinities are not a number of seconds
+    if f <= 0:
+        return 0
+    # Compared before truncating: 0.5 is a (tiny) slice, clamped to 30 s,
+    # never "no slice".
+    return max(MIN_WAIT_SLICE_S, min(int(min(f, MAX_WAIT_SLICE_S)), MAX_WAIT_SLICE_S))
+
+
+def _jobs_policy(raw: Any) -> JobsPolicy:
+    """``[jobs]`` from the workspace ``ctx.toml``, then ``CTX_JOB_WAIT_SLICE_S``."""
+    slice_s = WAIT_SLICE_S
+    if isinstance(raw, dict) and "wait_slice_s" in raw:
+        got = clamp_wait_slice(raw.get("wait_slice_s"))
+        if got is not None:
+            slice_s = got
+    env = os.environ.get(JOB_WAIT_SLICE_ENV, "").strip()
+    if env:
+        got = clamp_wait_slice(env)
+        if got is not None:
+            slice_s = got
+    return JobsPolicy(wait_slice_s=slice_s)
+
+
+# ---------------------------------------------------------------- [decider]
+#: Default model of the decider (the Decisions API's current model).
+DECIDER_DEFAULT_MODEL = "gemini-decision-2"
+
+
+@dataclass(frozen=True)
+class DeciderPolicy:
+    """A hosted yes/no, choice or score decision model (``[decider]``),
+    used by ``ctx decide`` and by a cache-aware ``ctx job --wait``.
+
+    ``mode``
+      ``off`` (default): nothing is sent anywhere and no network module is
+      imported. ``shadow``: a job wait asks and records the answer in
+      ``.ctx-session-reads/decider.jsonl`` but never acts on it (``ctx
+      decide`` refuses). ``on``: answers are used. Anything else means
+      ``off``: sending is opt-in and a typo never turns it on.
+
+    Where it may be set (the picker's rules): only the account-home file
+    ``<account home>/.config/ctx/config.toml`` can turn it on or set
+    ``endpoint``, ``model``, ``api_key_env``, ``threshold``, ``proxy`` and
+    ``ca_file``. The environment (``CTX_DECIDER_MODE``,
+    ``CTX_DECIDER_TIMEOUT_MS``, ``CTX_DECIDER_MIN_INTERVAL_S``,
+    ``CTX_DECIDER_MAX_INPUT_BYTES``) and a workspace ``[decider]`` may only
+    turn it off, lower ``on`` to ``shadow``, lower ``timeout_ms`` and
+    ``max_input_bytes``, and raise ``min_interval_s``. Everything else is
+    ignored and recorded once in ``guard-failures.jsonl`` (stage
+    ``decider``); ``api_key_env`` outside :data:`PICKER_KEY_ENVS` keeps it
+    off.
+
+    What is sent: a fixed framing line, the redacted text the caller asks
+    about (its last ``max_input_bytes`` bytes: the tail, where a log's
+    conclusion is), and the questions. The key is read from the variable
+    NAMED by ``api_key_env`` at call time and sent only in the request
+    header; it is never logged, stored or shown.
+    """
+
+    mode: str = "off"             # off | shadow | on
+    endpoint: str = PICKER_DEFAULT_ENDPOINT
+    model: str = DECIDER_DEFAULT_MODEL
+    api_key_env: str = "GEMINI_API_KEY"
+    timeout_ms: int = 2000        # clamped to 100..10000
+    #: a job wait asks at most once per interval, and only about new output
+    min_interval_s: float = 15.0  # clamped to 5..600
+    max_input_bytes: int = 6000   # clamped to 256..20000
+    #: a job wait wakes when P(yes) >= threshold
+    threshold: float = 0.8        # clamped to 0.5..0.99
+    #: connection, home file only (as the picker's)
+    proxy: str = ""
+    ca_file: str = ""
+    #: where the effective mode came from (shown by `ctx doctor`)
+    source: str = "default"
+    #: settings that were ignored, and why (shown by `ctx doctor`)
+    notes: tuple[str, ...] = ()
+
+
+_DECIDER_KEYS = ("mode", "endpoint", "model", "api_key_env", "timeout_ms", "min_interval_s",
+                 "max_input_bytes", "threshold", "proxy", "ca_file")
+#: What the environment or a workspace may LOWER (or, for the interval, raise).
+_DECIDER_LOWER = ("timeout_ms", "max_input_bytes")
+_DECIDER_RAISE = ("min_interval_s",)
+#: Every variable the decider reads, the ones that can only be ignored
+#: included, so setting one of those is named in the notes.
+_DECIDER_ENV = {
+    "mode": "CTX_DECIDER_MODE", "timeout_ms": "CTX_DECIDER_TIMEOUT_MS",
+    "min_interval_s": "CTX_DECIDER_MIN_INTERVAL_S",
+    "max_input_bytes": "CTX_DECIDER_MAX_INPUT_BYTES",
+    "endpoint": "CTX_DECIDER_ENDPOINT", "model": "CTX_DECIDER_MODEL",
+    "api_key_env": "CTX_DECIDER_API_KEY_ENV", "threshold": "CTX_DECIDER_THRESHOLD",
+}
+
+
+def _number_like(default: int | float, value: Any) -> int | float | None:
+    """``value`` as the type of ``default``, or None when it is not a number
+    (a non-number from the environment or a workspace is ignored, never read
+    as the default)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if f != f or f in (float("inf"), float("-inf")):
+        return None
+    return int(f) if isinstance(default, int) else f
+
+
+def _mode_word(value: Any) -> str | None:
+    """A ``mode`` value as a word: TOML ``false`` and ``0`` read as the off
+    words they spell (a workspace that writes ``mode = false`` means off)."""
+    if isinstance(value, str):
+        return value.strip().casefold()
+    if value is False:
+        return "false"
+    if not isinstance(value, bool) and isinstance(value, (int, float)) and value == 0:
+        return "0"
+    return None
+
+
+def resolve_decider(ws_raw: Any, workspace_root: Path | None) -> DeciderPolicy:
+    """The effective ``[decider]``, under exactly the picker's trust rules
+    (see :class:`DeciderPolicy` and :func:`resolve_picker`)."""
+    proto = DeciderPolicy()
+    vals: dict[str, Any] = {}
+    source = "default"
+    notes: list[str] = []
+    path = user_config_path()
+    if path is not None and os.path.lexists(path):
+        text, why = _read_trusted(path)
+        if why:
+            notes.append(f"{path} ignored for the decider: {why}")
+        else:
+            import tomllib
+
+            try:
+                user = tomllib.loads(text or "").get("decider")
+            except tomllib.TOMLDecodeError:
+                user = None
+                notes.append(f"{path} ignored for the decider: unreadable")
+            if isinstance(user, dict):
+                for k, v in user.items():
+                    if k in _DECIDER_KEYS:
+                        vals[k] = _coerce_like(getattr(proto, k), v)
+                if "mode" in user:
+                    source = str(path)
+    pol = replace(proto, **vals)
+    if pol.api_key_env not in PICKER_KEY_ENVS:
+        notes.append(f"decider api_key_env must be one of {', '.join(PICKER_KEY_ENVS)}; "
+                     "decider kept off")
+        pol = replace(pol, mode="off", api_key_env=proto.api_key_env)
+    mode = pol.mode.strip().casefold() if isinstance(pol.mode, str) else "off"
+    pol = replace(pol, mode=mode if mode in ("shadow", "on") else "off")
+
+    def reduce_only(items: dict[str, Any], where: str) -> list[str]:
+        nonlocal pol, source
+        ignored = []
+        for k, v in items.items():
+            word = _mode_word(v)
+            if k == "mode" and word in _OFF_WORDS:
+                if pol.mode != "off":
+                    pol = replace(pol, mode="off")
+                    source += f"; disabled by {where}"
+            elif k == "mode" and word == "shadow" and pol.mode in ("shadow", "on"):
+                if pol.mode == "on":          # lowering on to shadow is allowed
+                    pol = replace(pol, mode="shadow")
+                    source += f"; lowered to shadow by {where}"
+            elif k in _DECIDER_LOWER or k in _DECIDER_RAISE:
+                got = _number_like(getattr(proto, k), v)
+                if got is None:
+                    ignored.append(k)
+                elif k in _DECIDER_LOWER and got < getattr(pol, k):
+                    pol = replace(pol, **{k: got})
+                elif k in _DECIDER_RAISE and got > getattr(pol, k):
+                    pol = replace(pol, **{k: got})
+            else:
+                ignored.append(k)
+        return ignored
+
+    env_items = {k: os.environ[n].strip() for k, n in _DECIDER_ENV.items()
+                 if os.environ.get(n, "").strip()}
+    ignored_env = reduce_only(env_items, "the environment")
+    if ignored_env:
+        names = sorted(_DECIDER_ENV[k] for k in ignored_env)
+        notes.append("the environment can only disable the decider, lower its limits or "
+                     "raise its interval; ignored: " + ", ".join(names))
+    if isinstance(ws_raw, dict) and ws_raw:
+        ignored = reduce_only(ws_raw, "workspace ctx.toml")
+        if ignored:
+            notes.append("workspace ctx.toml [decider] can only disable the decider, lower its "
+                         "limits or raise its interval; ignored: " + ", ".join(sorted(ignored)))
+    elif ws_raw is not None and not isinstance(ws_raw, dict):
+        notes.append("workspace ctx.toml [decider] is not a table; ignored")
+    for n in notes:
+        _note_ignored_picker(workspace_root, n, stage="decider")
+    return replace(pol,
+                   timeout_ms=max(100, min(int(pol.timeout_ms), 10000)),
+                   min_interval_s=max(5.0, min(float(pol.min_interval_s), 600.0)),
+                   max_input_bytes=max(256, min(int(pol.max_input_bytes), 20000)),
+                   threshold=max(0.5, min(float(pol.threshold), 0.99)),
+                   source=source, notes=tuple(notes))
 
 
 @dataclass(frozen=True)
@@ -650,6 +903,8 @@ class Config:
     media: MediaPolicy = field(default_factory=MediaPolicy)
     intake: IntakePolicy = field(default_factory=IntakePolicy)
     picker: PickerPolicy = field(default_factory=PickerPolicy)
+    decider: DeciderPolicy = field(default_factory=DeciderPolicy)
+    jobs: JobsPolicy = field(default_factory=JobsPolicy)
     scopes: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # ws:<alias> routing targets: alias -> workspace path (absolute, or
     # relative to this workspace root). Committed in ctx.toml [aliases].
@@ -724,14 +979,17 @@ def load_config(
     """Load ``ctx.toml`` from the workspace root; malformed files degrade to
     defaults rather than blocking the harness (fail-open, SPEC §15)."""
     if workspace_root is None:
-        return Config(picker=resolve_picker(None, None))
+        return Config(picker=resolve_picker(None, None), decider=resolve_decider(None, None),
+                      jobs=_jobs_policy(None))
     path = workspace_root / CONFIG_FILENAME
     if not path.is_file() and fallback_root is not None:
         fallback_path = fallback_root / CONFIG_FILENAME
         if fallback_path.is_file():
             path = fallback_path
     if not path.is_file():
-        return Config(picker=resolve_picker(None, workspace_root))
+        return Config(picker=resolve_picker(None, workspace_root),
+                      decider=resolve_decider(None, workspace_root),
+                      jobs=_jobs_policy(None))
     # Lazy: tomllib costs ~4ms at import and the common hook-path case
     # (no ctx.toml present) returns above without ever needing it.
     import tomllib
@@ -739,7 +997,9 @@ def load_config(
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
-        return Config(picker=resolve_picker(None, workspace_root))
+        return Config(picker=resolve_picker(None, workspace_root),
+                      decider=resolve_decider(None, workspace_root),
+                      jobs=_jobs_policy(None))
 
     scopes: dict[str, tuple[str, ...]] = {}
     for name, body in (raw.get("scopes") or {}).items():
@@ -803,6 +1063,8 @@ def load_config(
                           threshold_bytes=intake.threshold_bytes)
 
     picker = resolve_picker(raw.get("picker"), workspace_root)
+    decider = resolve_decider(raw.get("decider"), workspace_root)
+    jobs = _jobs_policy(raw.get("jobs"))
 
     eng_raw = raw.get("engagement") or {}
     ed = Engagement()
@@ -864,6 +1126,8 @@ def load_config(
         media=_media_policy(raw.get("media")),
         intake=intake,
         picker=picker,
+        decider=decider,
+        jobs=jobs,
         scopes=scopes,
         aliases=aliases,
     )

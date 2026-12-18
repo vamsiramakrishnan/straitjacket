@@ -189,7 +189,7 @@ def test_model_mode_expands_the_questions_pick_and_keeps_the_list(state_home, wo
     req = stub.requests[0]
     assert req["key"] == KEY                                    # sent only in the header
     assert KEY not in json.dumps(req["doc"])
-    assert req["doc"]["model"] == "gemini-decision-1"
+    assert req["doc"]["model"] == "gemini-decision-2"
     assert all(q["type"] == "noul" for q in req["doc"]["questions"].values())
     assert "./ci.sh" in req["doc"]["input"]
     assert "L501: 2025-01-01 10:08:20 ERROR rootcause marker" in model
