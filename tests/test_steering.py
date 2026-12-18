@@ -13,6 +13,9 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
+
 from ctx.sessiondir import session_reads_path
 
 SRC = Path(__file__).resolve().parent.parent / "src"
@@ -235,6 +238,89 @@ def test_grep_single_file_gets_match_cap_injected(tmp_path):
     )
     rw = d2.get("rewrite")
     assert rw is None or "-m 25" not in rw["updatedInput"]["CommandLine"]
+
+
+#: The file from an Antigravity 1.5.5 setup test: 20,000 lines, all matching `worker`.
+WORKER_LOG = "".join(f"{i:06d} INFO worker ok\n" for i in range(20000))
+
+
+@pytest.mark.parametrize("command", [
+    "grep -c worker big.log", "grep --count worker big.log",
+    "grep --cou worker big.log",      # grep takes an unambiguous abbreviation
+    "grep -ci WORKER big.log", "grep -nc worker big.log", "grep -Hc worker big.log",
+    "grep -vc worker big.log", "grep -cC3 worker big.log",
+    "grep -c3 worker big.log",        # -c, then 3: a context length, not a value
+    "grep worker big.log -c",         # grep reads options after the operands too
+    "grep -e worker -c big.log",      # the pattern from -e: big.log is the one file
+    "grep -m 5 -c worker big.log",    # the caller's own cap is the caller's answer
+    "grep -l worker big.log", "grep --files-with-matches worker big.log",
+    "grep -L worker big.log", "grep --files-without-match worker big.log",
+    "grep -q worker big.log", "grep --quiet worker big.log", "grep --silent worker big.log",
+])
+def test_single_file_grep_bounded_by_its_options_runs_as_typed(tmp_path, command):
+    """A count, a file name or only an exit status: at most one line for one
+    file. `-m 25` used to be injected regardless, and in an Antigravity 1.5.5
+    setup test `grep -c worker big.log` over 20,000 matching lines answered 25."""
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert d == {"decision": "allow"}, (command, d)
+
+
+def test_count_grep_from_the_setup_report_prints_the_whole_count(tmp_path):
+    """The exact call, run as the hook leaves it, prints grep's own answer,
+    20000; through the hook process it comes back as a plain allow."""
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    command = "grep -c worker big.log"
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    runs = (d.get("rewrite") or {}).get("updatedInput", {}).get("CommandLine", command)
+    ran = subprocess.run(["/bin/sh", "-c", runs], cwd=tmp_path, capture_output=True,
+                         text=True, timeout=60)
+    assert (ran.returncode, ran.stdout) == (0, "20000\n"), runs
+    out = _invoke_hook(_payload({"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path))
+    assert out == {"decision": "allow"}, out
+
+
+def test_bounded_single_file_grep_is_allowed_under_steering_deny_too(tmp_path):
+    """Bounded by its options, like `wc -l`: no capture to refuse in favour
+    of. A plain grep keeps its deny (test_steering_deny_keeps_grep_deny)."""
+    _steering(tmp_path, "deny")
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    for command in ("grep -c worker big.log", "grep -l worker big.log", "grep -q worker big.log"):
+        d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+        assert d == {"decision": "allow"}, (command, d)
+
+
+@pytest.mark.parametrize("command", [
+    "grep -q worker big.log && echo yes", "grep -c worker big.log; echo done",
+    "grep -c worker big.log | wc -l", "sh -c 'grep -c worker big.log'",
+])
+def test_a_chain_of_bounded_parts_with_a_count_grep_runs_as_typed(tmp_path, command):
+    """Every part bounded, so the whole runs as typed, as `which ctx; echo
+    hi` does (test_bounded_chain_is_plain_allow_not_rewrite). It used to be
+    captured whole."""
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert d == {"decision": "allow"}, (command, d)
+
+
+@pytest.mark.parametrize("command,runs", [
+    # -C takes a value: `-C3` is context 3, so this is a plain grep and capped
+    ("grep -C3 worker big.log", "grep -m 25 -C3 worker big.log"),
+    # -e takes a value: `-ec` is the pattern "c" over two files (worker and
+    # big.log), not a count, and not one file: run whole, as typed
+    ("grep -ec worker big.log", "ctx run --passthrough --shell -- 'grep -ec worker big.log'"),
+    # an abbreviation grep itself rejects as ambiguous is not read as either
+    ("grep --files-with worker big.log",
+     "ctx run --passthrough --shell -- 'grep --files-with worker big.log'"),
+    # several files: a count per file, captured as before
+    ("grep -c worker big.log big.log",
+     "ctx run --passthrough --shell -- 'grep -c worker big.log big.log'"),
+])
+def test_a_value_option_an_ambiguous_one_or_two_files_is_not_a_count(tmp_path, command, runs):
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert d["decision"] == "deny", d  # the canonical layer, as for any grep
+    assert d["rewrite"]["updatedInput"]["CommandLine"] == runs
 
 
 # ------------------------------------------------- text tools (M-K5.3)

@@ -150,6 +150,23 @@ def test_replayed_flooding_command_is_rewritten_in_place(env):
     assert shlex.split(out["overwrite"]["CommandLine"])[-1] == "cat big.log"
 
 
+@pytest.mark.parametrize("command,prints", [
+    ("grep -c worker big.log", "20000\n"), ("grep -nc worker big.log", "20000\n"),
+    ("grep --count worker big.log", "20000\n"), ("grep -l worker big.log", "big.log\n"),
+])
+def test_replayed_count_grep_runs_as_typed_and_prints_the_whole_answer(env, command, prints):
+    """Seen in an Antigravity 1.5.5 setup test: `grep -c worker big.log` came
+    back as `grep -m 25 -c worker big.log`, which prints 25 for this file's
+    20,000 matching lines. Whatever the hook leaves to run must print grep's
+    own answer."""
+    out = _replay("pre-tool-use", _flood(env, command), env)
+    runs = out.get("overwrite", {}).get("CommandLine", command)
+    ran = subprocess.run(["/bin/sh", "-c", runs], cwd=env["ws"], capture_output=True,
+                         text=True, timeout=60)
+    assert (ran.returncode, ran.stdout) == (0, prints), (runs, ran.stderr)
+    assert out == {"decision": "allow"}, out  # as typed: no cap, no capture
+
+
 @pytest.mark.parametrize("command", [
     "nl a.txt", "seq 1 50000", "sort a.txt", "cut -d' ' -f2 a.txt", "base64 a.txt",
     "git ls-files", "git ls-tree -r HEAD", "git rev-list HEAD", "git grep -n line",

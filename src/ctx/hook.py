@@ -1792,30 +1792,143 @@ def _is_ctx_invocation(command: str | None, cwd: str | None = None) -> bool:
 
 
 
-def _grep_single_file_rewrite(argv: list[str], cwd: str | None) -> str | None:
-    """``grep [flags] PATTERN FILE`` with exactly one existing file argument,
-    no recursion, and no existing ``-m`` cap → the same command with
-    ``-m 25`` injected. Anything ambiguous returns None (generic path)."""
-    flags = [a for a in argv[1:] if a.startswith("-")]
-    for a in flags:
-        if a in ("--recursive", "--dereference-recursive"):
-            return None
-        if a.startswith("--max-count") or a == "-m" or re.match(r"^-m\d", a):
-            return None
-        if not a.startswith("--") and ("r" in a[1:] or "R" in a[1:]):
-            return None  # -r/-R possibly clustered (-rn)
-    positional = [a for a in argv[1:] if not a.startswith("-")]
-    if len(positional) != 2:
-        return None  # flag arguments (-e, -A, -f, …) land here too: bail out
-    file_arg = positional[1]
-    if os.path.isabs(file_arg):
-        probe = file_arg
+#: GNU grep's short options that take a value (grep.c ``short_options``, the
+#: letters followed by ``:``; checked against grep 3.11). A short cluster ends
+#: at the first of them, and the rest of the word, or else the next word, is
+#: its value: ``-ec`` is ``-e c`` (the pattern "c"), ``-C3`` is context 3.
+_GREP_SHORT_VALUED = frozenset("ABCDXdefm")
+#: The ones that take none. A digit is a context length (``-3`` is ``-C 3``).
+_GREP_SHORT_FLAGS = frozenset("0123456789EFGHILPRTUVZabchilnoqrsuvwxyz")
+#: GNU grep's long options: name -> (0 no value, 1 a value, 2 an optional
+#: ``=value``; the short letter it sets, or its own name). Aliases share one
+#: entry, so an abbreviation matching only aliases (``--colo``) resolves and
+#: one matching two different options (``--files-with``) is grep's own error.
+_GREP_LONG: dict[str, tuple[int, str]] = {
+    "after-context": (1, "A"), "basic-regexp": (0, "G"), "before-context": (1, "B"),
+    "binary": (0, "U"), "binary-files": (1, "binary-files"), "byte-offset": (0, "b"),
+    "color": (2, "color"), "colour": (2, "color"), "context": (1, "C"), "count": (0, "c"),
+    "dereference-recursive": (0, "R"), "devices": (1, "D"), "directories": (1, "d"),
+    "exclude": (1, "exclude"), "exclude-dir": (1, "exclude-dir"),
+    "exclude-from": (1, "exclude-from"), "extended-regexp": (0, "E"), "file": (1, "f"),
+    "files-with-matches": (0, "l"), "files-without-match": (0, "L"),
+    "fixed-regexp": (0, "F"), "fixed-strings": (0, "F"),
+    "group-separator": (1, "group-separator"), "help": (0, "help"),
+    "ignore-case": (0, "i"), "include": (1, "include"), "initial-tab": (0, "T"),
+    "invert-match": (0, "v"), "label": (1, "label"), "line-buffered": (0, "line-buffered"),
+    "line-number": (0, "n"), "line-regexp": (0, "x"), "max-count": (1, "m"),
+    "no-filename": (0, "h"), "no-group-separator": (0, "no-group-separator"),
+    "no-ignore-case": (0, "no-ignore-case"), "no-messages": (0, "s"), "null": (0, "Z"),
+    "null-data": (0, "z"), "only-matching": (0, "o"), "perl-regexp": (0, "P"),
+    "quiet": (0, "q"), "recursive": (0, "r"), "regexp": (1, "e"), "silent": (0, "q"),
+    "text": (0, "a"), "unix-byte-offsets": (0, "u"), "version": (0, "V"),
+    "with-filename": (0, "H"), "word-regexp": (0, "w"),
+}
+#: Options after which grep prints at most one line per file, or nothing: a
+#: count (``-c``), the name of a file that matches (``-l``) or does not
+#: (``-L``), or only an exit status (``-q``). A cap on matches changes that
+#: answer -- ``grep -m 25 -c`` counts to 25 -- so such a grep runs as typed.
+_GREP_ONE_LINE_PER_FILE = frozenset("clLq")
+
+
+def _grep_parse(argv: list[str]) -> tuple[set[str], dict[str, str], list[str]] | None:
+    """How GNU grep reads ``argv[1:]`` (getopt_long, options and operands in
+    any order until ``--``): the options it sets, by short letter or long
+    name; the value each valued one got last; and the operands in order.
+    None for a line grep itself rejects: an unknown or ambiguous option, a
+    missing value, a value on an option that takes none."""
+    opts: set[str] = set()
+    values: dict[str, str] = {}
+    operands: list[str] = []
+    args = argv[1:]
+    i = 0
+    while i < len(args):
+        word = args[i]
+        i += 1
+        if word == "--":
+            operands.extend(args[i:])
+            break
+        if word.startswith("--"):
+            name, eq, value = word[2:].partition("=")
+            spec = _GREP_LONG.get(name)
+            if spec is None:
+                specs = {s for full, s in _GREP_LONG.items() if full.startswith(name)}
+                if len(specs) != 1:
+                    return None
+                spec = specs.pop()
+            takes, key = spec
+            if eq and not takes:
+                return None
+            if takes == 1 and not eq:
+                if i >= len(args):
+                    return None
+                value, i = args[i], i + 1
+            opts.add(key)
+            if eq or takes == 1:
+                values[key] = value
+            continue
+        if word.startswith("-") and word != "-":
+            for j in range(1, len(word)):
+                letter = word[j]
+                if letter in _GREP_SHORT_VALUED:
+                    value = word[j + 1:]
+                    if not value:
+                        if i >= len(args):
+                            return None
+                        value, i = args[i], i + 1
+                    opts.add(letter)
+                    values[letter] = value
+                    break
+                if letter not in _GREP_SHORT_FLAGS:
+                    return None
+                opts.add(letter)
+            continue
+        operands.append(word)
+    return opts, values, operands
+
+
+def _grep_single_file(argv: list[str], cwd: str | None) -> tuple[set[str], str] | None:
+    """``(options, file)`` for a grep that reads exactly one existing regular
+    file and does not recurse, as grep itself parses the line; None for
+    anything else (no file or stdin, several files, a directory, recursion,
+    a line grep rejects, no cwd to resolve a relative name against)."""
+    parsed = _grep_parse(argv)
+    if parsed is None:
+        return None
+    opts, values, operands = parsed
+    if opts & {"r", "R"} or values.get("d", "read") not in ("read", "skip"):
+        return None
+    files = operands if opts & {"e", "f"} else operands[1:]
+    if len(files) != 1:
+        return None
+    name = files[0]
+    if os.path.isabs(name):
+        probe = name
     elif cwd:
-        probe = os.path.join(cwd, file_arg)
+        probe = os.path.join(cwd, name)
     else:
         return None
-    if not os.path.isfile(probe):
+    return (opts, name) if os.path.isfile(probe) else None
+
+
+def _grep_single_file_rewrite(argv: list[str], one: tuple[set[str], str] | None) -> str | None:
+    """``grep [flags] PATTERN FILE`` with exactly one existing file argument,
+    no recursion, and no existing ``-m`` cap → the same command with
+    ``-m 25`` injected. ``one`` is :func:`_grep_single_file` for ``argv``.
+    Anything ambiguous returns None (generic path).
+
+    Never for a grep that prints at most one line per file (count, list,
+    quiet): the cap would change its answer and bounds nothing. The cap
+    reaches only the shapes the word test below accepts, and only when
+    grep's own parse agrees on the file: ``-ec PAT F`` is the pattern "c"
+    over two files, not a count of PAT in F."""
+    if one is None or one[0] & (_GREP_ONE_LINE_PER_FILE | {"m"}):
         return None
+    for a in argv[1:]:
+        if a.startswith("-") and not a.startswith("--") and ("r" in a[1:] or "R" in a[1:]):
+            return None  # an r anywhere in a short word (`-dread`): as before
+    positional = [a for a in argv[1:] if not a.startswith("-")]
+    if len(positional) != 2 or positional[1] != one[1]:
+        return None  # a value given as its own word (`-A 3`) lands here: captured
     new_argv = [argv[0], "-m", str(_GREP_MATCH_CAP), *argv[1:]]
     return " ".join(shlex.quote(a) for a in new_argv)
 
@@ -2692,9 +2805,18 @@ def _classify_command_inner(
         if choose_guard({"bounded_command": True}) == "allow":
             return dict(DECISION_ALLOW)
 
-    if prog == "grep" and _steering_allows(policy):
-        # Single-file grep gets a match cap injected instead of a reroute.
-        capped = _grep_single_file_rewrite(argv, cwd)
+    if prog == "grep":
+        # One file, and options that make grep print at most one line for it
+        # (a count, a file name, only a status): bounded by its own options,
+        # like `wc -l`, under every steering mode. It runs as typed: a match
+        # cap would change the answer (`-m 25 -c` counts to 25), and a
+        # capture would add a receipt to one line.
+        one = _grep_single_file(argv, cwd)
+        if one is not None and one[0] & _GREP_ONE_LINE_PER_FILE:
+            return dict(DECISION_ALLOW)
+        # Any other single-file grep gets a match cap injected instead of a
+        # reroute.
+        capped = _grep_single_file_rewrite(argv, one) if _steering_allows(policy) else None
         if capped:
             decision = _deny(_remediation(argv))
             decision["_rewrite"] = {

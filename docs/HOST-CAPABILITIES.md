@@ -296,7 +296,15 @@ environment prefix), names a glob or `~user` operand, or reads outside the
 workspace or a device (links resolved); `seq` without options is sized by
 its arguments (native up to the head/tail cap, captured up to a million lines). As
 parts of a pipeline these programs keep their earlier verdicts, except that a plain
-`base64` is now vouched like the other text tools (asks: 13 to 2). A result from a tool that
+`base64` is now vouched like the other text tools (asks: 13 to 2). A plain
+`grep PATTERN FILE` over one existing file (flags allowed, but no option value given as
+its own word, as in `-A 3`) is not captured: it gets `-m 25`, its first 25 matching
+lines, and a reason that says so. A `grep` over one file whose options already print
+at most one line (`-c`, `-l`, `-L`, `-q`, their long forms and abbreviations, also
+inside a cluster such as `-nc`) runs as typed in every steering mode. Options are
+read as grep reads them: `-ec` is the pattern `c`, and `-C3` is context. The cap used
+to reach those too, and `grep -c worker big.log` on a 20,000-line file printed 25. A
+result from a tool that
 is not rewritten (an MCP tool, `search_web`, a sub-agent) reaches the transcript
 whole; a connector that returns a large payload is the gap. If a `PostToolUse` payload
 does carry a result, ctx stores it so it keeps an address; it still cannot change

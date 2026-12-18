@@ -24,8 +24,8 @@ from ctx import hook
 
 HOSTS = ("claude-code", "antigravity", "codex")
 READERS = ("cat {}", "head -n 5 {}", "tail {}", "less {}", "more {}", "grep line {}",
-           "awk '{{print}}' {}", "sed -n 1,5p {}", "sort {}", "nl {}", "cut -c1 {}",
-           "tac {}", "strings {}", "jq . {}", "bat {}", "zcat {}", "xxd {}")
+           "grep -c line {}", "awk '{{print}}' {}", "sed -n 1,5p {}", "sort {}", "nl {}",
+           "cut -c1 {}", "tac {}", "strings {}", "jq . {}", "bat {}", "zcat {}", "xxd {}")
 SESSION = "s1"
 
 
