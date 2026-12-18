@@ -167,6 +167,35 @@ def test_replayed_count_grep_runs_as_typed_and_prints_the_whole_answer(env, comm
     assert out == {"decision": "allow"}, out  # as typed: no cap, no capture
 
 
+def test_replayed_capped_grep_keeps_its_prefix_and_says_what_it_left_out(env):
+    """The cap goes in after the word grep and the rest runs as typed: the
+    overwrite used to drop `LC_ALL=C` (and any wrapper), so grep ran in
+    another locale. The reason gives the bound, the line that counts the
+    rest and the capture that returns it all."""
+    command = "LC_ALL=C grep -n worker big.log"
+    out = _replay("pre-tool-use", _flood(env, command), env)
+    assert out["decision"] == "allow", out
+    assert out["overwrite"] == {"CommandLine": "LC_ALL=C grep -m 25 -n worker big.log"}, out
+    assert out["reason"].startswith(
+        "CTX_CONTEXT_GUARD: with -m 25 grep stops after 25 matching lines, and any "
+        "later ones are not shown. Count every matching line: "
+        "`LC_ALL=C grep -c -n worker big.log`."), out
+    counted = subprocess.run(["/bin/sh", "-c", "LC_ALL=C grep -c -n worker big.log"],
+                             cwd=env["ws"], capture_output=True, text=True, timeout=60)
+    assert counted.stdout == "20000\n"
+
+
+def test_replayed_posixly_correct_grep_with_a_trailing_c_is_captured(env):
+    """Under POSIXLY_CORRECT the -c after big.log is a file name, and grep
+    prints all 20,000 lines: allowed as a count, they reached the model
+    whole, since nothing on this host bounds a tool result."""
+    command = "POSIXLY_CORRECT=1 grep worker big.log -c"
+    out = _replay("pre-tool-use", _flood(env, command), env)
+    assert out["decision"] == "allow", out
+    assert shlex.split(out["overwrite"]["CommandLine"])[-1] == command, out
+    assert out["overwrite"]["CommandLine"].startswith("ctx run"), out
+
+
 @pytest.mark.parametrize("command", [
     "nl a.txt", "seq 1 50000", "sort a.txt", "cut -d' ' -f2 a.txt", "base64 a.txt",
     "git ls-files", "git ls-tree -r HEAD", "git rev-list HEAD", "git grep -n line",

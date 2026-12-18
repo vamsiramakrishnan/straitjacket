@@ -1828,14 +1828,22 @@ _GREP_LONG: dict[str, tuple[int, str]] = {
 #: (``-L``), or only an exit status (``-q``). A cap on matches changes that
 #: answer -- ``grep -m 25 -c`` counts to 25 -- so such a grep runs as typed.
 _GREP_ONE_LINE_PER_FILE = frozenset("clLq")
+#: Trailing context: ``-A``, ``-C`` and ``-NUM`` (each digit is a letter of
+#: grep's). With ``-m`` grep stops selecting at the cap but still prints the
+#: lines after the last match as context, a matching one included, labelled
+#: ``-`` as if it did not match. Such a grep is captured whole, not capped.
+#: Leading context (``-B``) ends before the last match: it keeps the cap.
+_GREP_TRAILING_CONTEXT = frozenset("AC0123456789")
 
 
-def _grep_parse(argv: list[str]) -> tuple[set[str], dict[str, str], list[str]] | None:
+def _grep_parse(argv: list[str], posix: bool = False
+                ) -> tuple[set[str], dict[str, str], list[str]] | None:
     """How GNU grep reads ``argv[1:]`` (getopt_long, options and operands in
-    any order until ``--``): the options it sets, by short letter or long
-    name; the value each valued one got last; and the operands in order.
-    None for a line grep itself rejects: an unknown or ambiguous option, a
-    missing value, a value on an option that takes none."""
+    any order until ``--``; with ``posix``, as under ``POSIXLY_CORRECT``,
+    options only until the first operand): the options it sets, by short
+    letter or long name; the value each valued one got last; and the
+    operands in order. None for a line grep itself rejects: an unknown or
+    ambiguous option, a missing value, a value on an option that takes none."""
     opts: set[str] = set()
     values: dict[str, str] = {}
     operands: list[str] = []
@@ -1883,16 +1891,51 @@ def _grep_parse(argv: list[str]) -> tuple[set[str], dict[str, str], list[str]] |
                 opts.add(letter)
             continue
         operands.append(word)
+        if posix:
+            operands.extend(args[i:])  # `grep PAT FILE -c`: -c is a second file
+            break
     return opts, values, operands
 
 
-def _grep_single_file(argv: list[str], cwd: str | None) -> tuple[set[str], str] | None:
+def _grep_prefix_opaque(prefix: list[str]) -> bool:
+    """Whether the words in front of grep (what :func:`_unwrap` strips) can
+    run it on a file other than the one the hook resolves: ``env`` with an
+    option (``--chdir=DIR``/``-CDIR`` moves it, ``-S`` re-splits its words;
+    the others, such as ``-i``, are not modelled and count the same) or
+    ``bwrap`` (binds and ``--chdir`` remap what a path names). Assignments,
+    ``timeout``, ``nice`` and the other wrappers leave the directory alone
+    and run as typed in front of the cap."""
+    env = False
+    for word in prefix:
+        base = os.path.basename(word)
+        if base == "bwrap":
+            return True
+        if base == "env":
+            env = True
+        elif env and word.startswith("-"):
+            return True
+    return False
+
+
+def _grep_single_file(argv: list[str], cwd: str | None,
+                      prefix: list[str]) -> tuple[set[str], str] | None:
     """``(options, file)`` for a grep that reads exactly one existing regular
     file and does not recurse, as grep itself parses the line; None for
     anything else (no file or stdin, several files, a directory, recursion,
-    a line grep rejects, no cwd to resolve a relative name against)."""
+    a line grep rejects, no cwd to resolve a relative name against, words in
+    front of grep that can make it read another file, a line grep reads two
+    ways). ``prefix`` is what :func:`_unwrap` stripped.
+
+    An option after an operand is read two ways: as an option by default,
+    as a file under ``POSIXLY_CORRECT``, so ``grep PAT FILE -c`` is a count
+    or two files and every matching line. Whether it is set is not on the
+    line: an outer ``sh -c`` prefix, an earlier ``export`` in a terminal the
+    host keeps, the host's own environment. So such a line is not vouched
+    for either way; it is captured whole."""
+    if _grep_prefix_opaque(prefix):
+        return None
     parsed = _grep_parse(argv)
-    if parsed is None:
+    if parsed is None or parsed != _grep_parse(argv, posix=True):
         return None
     opts, values, operands = parsed
     if opts & {"r", "R"} or values.get("d", "read") not in ("read", "skip"):
@@ -1910,18 +1953,62 @@ def _grep_single_file(argv: list[str], cwd: str | None) -> tuple[set[str], str] 
     return (opts, name) if os.path.isfile(probe) else None
 
 
-def _grep_single_file_rewrite(argv: list[str], one: tuple[set[str], str] | None) -> str | None:
-    """``grep [flags] PATTERN FILE`` with exactly one existing file argument,
-    no recursion, and no existing ``-m`` cap → the same command with
-    ``-m 25`` injected. ``one`` is :func:`_grep_single_file` for ``argv``.
-    Anything ambiguous returns None (generic path).
+def _word_ends(command: str, words: list[str]) -> list[int] | None:
+    """The offset in ``command`` just past each of its words, when the shell
+    passes on exactly ``words`` (the ``shlex`` split the hook classified);
+    None when it would not. ``command`` has no ``$``, backquote, backslash
+    or operator (``_SHELL_META_RE`` routes those elsewhere), so a word is
+    plain text and quoted text up to a blank. A word the shell would expand
+    (an unquoted ``*``, ``?``, ``[`` or ``~``) or drop (a ``#`` comment) is
+    not one the hook has seen, and a quote left open is not a command."""
+    found: list[str] = []
+    ends: list[int] = []
+    i, n = 0, len(command)
+    while i < n:
+        if command[i] in " \t":
+            i += 1
+            continue
+        if command[i] == "#":
+            return None
+        text: list[str] = []
+        while i < n and command[i] not in " \t":
+            ch = command[i]
+            if ch in "'\"":
+                close = command.find(ch, i + 1)
+                if close < 0:
+                    return None
+                text.append(command[i + 1:close])
+                i = close + 1
+            elif ch in "*?[~":
+                return None
+            else:
+                text.append(ch)
+                i += 1
+        found.append("".join(text))
+        ends.append(i)
+    return ends if found == words else None
+
+
+def _grep_single_file_rewrite(command: str, raw: list[str], argv: list[str],
+                              one: tuple[set[str], str] | None) -> tuple[str, str] | None:
+    """``(capped, count)`` for ``grep [flags] PATTERN FILE`` over exactly one
+    existing file, no recursion, and no existing ``-m`` cap: ``command`` as
+    typed with ``-m 25`` inserted after the word grep, and with ``-c`` there
+    instead (the line that counts every match the cap leaves out). ``raw``
+    is the ``shlex`` split of ``command``, ``argv`` what :func:`_unwrap`
+    left of it, ``one`` :func:`_grep_single_file` for ``argv``. Anything
+    ambiguous returns None (generic path: captured whole, as typed).
 
     Never for a grep that prints at most one line per file (count, list,
-    quiet): the cap would change its answer and bounds nothing. The cap
-    reaches only the shapes the word test below accepts, and only when
-    grep's own parse agrees on the file: ``-ec PAT F`` is the pattern "c"
-    over two files, not a count of PAT in F."""
-    if one is None or one[0] & (_GREP_ONE_LINE_PER_FILE | {"m"}):
+    quiet): the cap would change its answer and bounds nothing. Never with
+    trailing context (:data:`_GREP_TRAILING_CONTEXT`). The cap reaches only
+    the shapes the word test below accepts, and only when grep's own parse
+    agrees on the file: ``-ec PAT F`` is the pattern "c" over two files,
+    not a count of PAT in F. The words in front of grep (``LC_ALL=C``,
+    ``timeout 5``, ``sudo``) and every word after it run as typed: the line
+    is never rebuilt from the parse, which dropped them and re-quoted the
+    rest."""
+    if one is None or one[0] & (_GREP_ONE_LINE_PER_FILE | _GREP_TRAILING_CONTEXT | {"m"}):
         return None
     for a in argv[1:]:
         if a.startswith("-") and not a.startswith("--") and ("r" in a[1:] or "R" in a[1:]):
@@ -1929,8 +2016,24 @@ def _grep_single_file_rewrite(argv: list[str], one: tuple[set[str], str] | None)
     positional = [a for a in argv[1:] if not a.startswith("-")]
     if len(positional) != 2 or positional[1] != one[1]:
         return None  # a value given as its own word (`-A 3`) lands here: captured
-    new_argv = [argv[0], "-m", str(_GREP_MATCH_CAP), *argv[1:]]
-    return " ".join(shlex.quote(a) for a in new_argv)
+    ends = _word_ends(command, raw)
+    if ends is None:
+        return None
+    at = ends[len(raw) - len(argv)]  # just past the word grep
+    head, tail = command[:at], command[at:]
+    return f"{head} -m {_GREP_MATCH_CAP}{tail}", f"{head} -c{tail}"
+
+
+def _grep_cap_note(command: str, count: str) -> str:
+    """What the cap leaves out, and how to get it: one line, so it is never
+    shortened as a lesson already taught (:func:`_decay_taught_reason`). How
+    many it leaves out is not known until grep runs; ``count`` prints it.
+    Worded by matching line, not output line: with ``-B`` or ``-o`` grep
+    prints more than 25 lines for 25 matching ones."""
+    return (f"CTX_CONTEXT_GUARD: with -m {_GREP_MATCH_CAP} grep stops after "
+            f"{_GREP_MATCH_CAP} matching lines, and any later ones are not shown. Count "
+            f"every matching line: `{count}`. Every match, with an address: "
+            f"`ctx run --shell -- {shlex.quote(command)}`")
 
 
 #: Fields a nested ``toolCall`` object carries, and the flat names the rest
@@ -2704,6 +2807,11 @@ def _classify_command_inner(
             # dropped the outer shell, its environment prefix and the rest of
             # its arguments (`FOO=bar sh -c 'echo $FOO'` printed nothing).
             bg = " --bg" if " --bg " in rw["command"] else ""
+            if not rw["command"].startswith("ctx run"):
+                # Not a capture inside (the grep cap): its reason and note
+                # describe a rewrite that is not the one that runs.
+                rw["reason"] = _REWRITE_REASON
+                rw.pop("context", None)
             rw["command"] = _capture_command(command, bg)
         return inner
 
@@ -2811,21 +2919,21 @@ def _classify_command_inner(
         # like `wc -l`, under every steering mode. It runs as typed: a match
         # cap would change the answer (`-m 25 -c` counts to 25), and a
         # capture would add a receipt to one line.
-        one = _grep_single_file(argv, cwd)
+        one = _grep_single_file(argv, cwd, raw_argv[:len(raw_argv) - len(argv)])
         if one is not None and one[0] & _GREP_ONE_LINE_PER_FILE:
             return dict(DECISION_ALLOW)
         # Any other single-file grep gets a match cap injected instead of a
-        # reroute.
-        capped = _grep_single_file_rewrite(argv, one) if _steering_allows(policy) else None
+        # reroute: the command as typed, with -m 25 after the word grep. The
+        # note says what that leaves out and how to get it; it rides as
+        # context too, because Claude Code shows the model no reason on a
+        # rewrite, and goes wherever the rewrite is withheld (_untouched).
+        capped = (_grep_single_file_rewrite(stripped, raw_argv, argv, one)
+                  if _steering_allows(policy) else None)
         if capped:
+            run, count = capped
+            note = _grep_cap_note(stripped, count)
             decision = _deny(_remediation(argv))
-            decision["_rewrite"] = {
-                "command": capped,
-                "reason": (
-                    f"CTX_CONTEXT_GUARD: single-file grep capped at "
-                    f"-m {_GREP_MATCH_CAP} matches for bounded output"
-                ),
-            }
+            decision["_rewrite"] = {"command": run, "reason": note, "context": note}
             return decision
 
     if prog in _TEXT_TOOLS:
@@ -5200,14 +5308,16 @@ def _apply_rewrite(
         updated["timeout"] = raise_to
     if hint.get("steer"):
         # A re-aimed ctx command (_wait_steer): the gates treat it apart from
-        # a capture rewrite (_claude_permission_gate). Advice for the model
-        # rides as context; `_steer_context` lets a path that withholds the
-        # rewrite drop it again (_untouched).
+        # a capture rewrite (_claude_permission_gate).
         decision["_steer"] = "1"
-        note = hint.get("context")
-        if isinstance(note, str) and note and not decision.get("context"):
-            decision["context"] = note
-            decision["_steer_context"] = note
+    note = hint.get("context")
+    if isinstance(note, str) and note and not decision.get("context"):
+        # Advice that describes this rewrite (a wait steer's, the grep cap's)
+        # rides as context, which Claude Code shows the model where it shows
+        # no reason; `_steer_context` lets a path that withholds the rewrite
+        # drop it again (_untouched, _unsteered).
+        decision["context"] = note
+        decision["_steer_context"] = note
     decision["rewrite"] = {"updatedInput": updated, "reason": hint["reason"]}
     if updated.get("limit") != tool_input.get("limit") and not decision.get("context"):
         # A read the guard just narrowed must SAY so to the model. The reason
@@ -6626,7 +6736,8 @@ def _untouched(decision: dict[str, Any], ws_root: str | None = None) -> dict[str
     """No rewrite, no decision; advice for the model (``context``) kept. A
     media hint that rode an ask (which is not emitted) becomes context."""
     out: dict[str, Any] = {"decision": "allow", "_permission": "none", "_untouched": "1"}
-    # Advice that came with a wait steer describes the rewrite withheld here.
+    # Advice that came with a rewrite (a wait steer, the grep cap) describes
+    # the rewrite withheld here.
     if decision.get("context") and decision["context"] != decision.get("_steer_context"):
         out["context"] = decision["context"]
     pending = decision.get("_media_hint")

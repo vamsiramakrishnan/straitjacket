@@ -297,14 +297,25 @@ workspace or a device (links resolved); `seq` without options is sized by
 its arguments (native up to the head/tail cap, captured up to a million lines). As
 parts of a pipeline these programs keep their earlier verdicts, except that a plain
 `base64` is now vouched like the other text tools (asks: 13 to 2). A plain
-`grep PATTERN FILE` over one existing file (flags allowed, but no option value given as
-its own word, as in `-A 3`) is not captured: it gets `-m 25`, its first 25 matching
-lines, and a reason that says so. A `grep` over one file whose options already print
-at most one line (`-c`, `-l`, `-L`, `-q`, their long forms and abbreviations, also
-inside a cluster such as `-nc`) runs as typed in every steering mode. Options are
-read as grep reads them: `-ec` is the pattern `c`, and `-C3` is context. The cap used
-to reach those too, and `grep -c worker big.log` on a 20,000-line file printed 25. A
-result from a tool that
+`grep PATTERN FILE` over one existing file is not captured: `-m 25` goes in after the
+word `grep`, everything else runs as typed (`LC_ALL=C` or `timeout 5` in front, the
+quoting), and the reason says grep stops after 25 matching lines and names
+the `grep -c` line that counts them all and the `ctx run` line that returns them (on
+Claude Code under steering = "rewrite" the same text reaches the model as context).
+Plain means exactly two words that do not start with `-`: the pattern, or the value of
+`-e` or `-f`, and the file. So a value given as its own word (`-B 2`) is captured whole,
+and so are trailing context (`-A`, `-C`, `-NUM`: with `-m`, grep prints matching lines
+after the 25th as context, `-` where `:` belongs; `-B` keeps the cap), an `env` with an
+option or `bwrap` in front (they can make grep read another file than the one the hook
+checks), and an unquoted glob, `~` or `#`, which the shell would expand or drop. A
+`grep` over one file whose options already print at most one line (`-c`, `-l`, `-L`,
+`-q`, their long forms and abbreviations, also inside a cluster such as `-nc`) runs as
+typed in every steering mode. Options are read as grep reads them: `-ec` is the pattern
+`c`, and `-C3` is context. An option after the file is captured whole either way: under
+`POSIXLY_CORRECT` grep reads it as a second file (`grep worker big.log -c` then prints
+every match), and the hook cannot see whether that is set (an outer `sh -c` prefix, an
+earlier `export`, the host's environment). The cap used to reach the one-line forms
+too, and `grep -c worker big.log` on a 20,000-line file printed 25. A result from a tool that
 is not rewritten (an MCP tool, `search_web`, a sub-agent) reaches the transcript
 whole; a connector that returns a large payload is the gap. If a `PostToolUse` payload
 does carry a result, ctx stores it so it keeps an address; it still cannot change

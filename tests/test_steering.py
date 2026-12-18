@@ -250,20 +250,27 @@ WORKER_LOG = "".join(f"{i:06d} INFO worker ok\n" for i in range(20000))
     "grep -ci WORKER big.log", "grep -nc worker big.log", "grep -Hc worker big.log",
     "grep -vc worker big.log", "grep -cC3 worker big.log",
     "grep -c3 worker big.log",        # -c, then 3: a context length, not a value
-    "grep worker big.log -c",         # grep reads options after the operands too
     "grep -e worker -c big.log",      # the pattern from -e: big.log is the one file
     "grep -m 5 -c worker big.log",    # the caller's own cap is the caller's answer
     "grep -l worker big.log", "grep --files-with-matches worker big.log",
     "grep -L worker big.log", "grep --files-without-match worker big.log",
     "grep -q worker big.log", "grep --quiet worker big.log", "grep --silent worker big.log",
 ])
-def test_single_file_grep_bounded_by_its_options_runs_as_typed(tmp_path, command):
+def test_single_file_grep_bounded_by_its_options_runs_as_typed(tmp_path, monkeypatch, command):
     """A count, a file name or only an exit status: at most one line for one
     file. `-m 25` used to be injected regardless, and in an Antigravity 1.5.5
-    setup test `grep -c worker big.log` over 20,000 matching lines answered 25."""
+    setup test `grep -c worker big.log` over 20,000 matching lines answered 25.
+    The same in an environment with POSIXLY_CORRECT: every option here comes
+    before the first operand (an option after one is not vouched for,
+    test_an_option_after_the_file_is_not_vouched_for_either_way)."""
     (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
-    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
-    assert d == {"decision": "allow"}, (command, d)
+    for posixly_correct in (None, "1"):
+        if posixly_correct is None:
+            monkeypatch.delenv("POSIXLY_CORRECT", raising=False)
+        else:
+            monkeypatch.setenv("POSIXLY_CORRECT", posixly_correct)
+        d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+        assert d == {"decision": "allow"}, (command, posixly_correct, d)
 
 
 def test_count_grep_from_the_setup_report_prints_the_whole_count(tmp_path):
@@ -304,8 +311,10 @@ def test_a_chain_of_bounded_parts_with_a_count_grep_runs_as_typed(tmp_path, comm
 
 
 @pytest.mark.parametrize("command,runs", [
-    # -C takes a value: `-C3` is context 3, so this is a plain grep and capped
-    ("grep -C3 worker big.log", "grep -m 25 -C3 worker big.log"),
+    # -C takes a value: `-C3` is context 3, not a count. Trailing context and
+    # -m mislabel matching lines (test_grep_with_trailing_context_is_captured_
+    # not_capped), so it is captured whole rather than capped.
+    ("grep -C3 worker big.log", "ctx run --passthrough --shell -- 'grep -C3 worker big.log'"),
     # -e takes a value: `-ec` is the pattern "c" over two files (worker and
     # big.log), not a count, and not one file: run whole, as typed
     ("grep -ec worker big.log", "ctx run --passthrough --shell -- 'grep -ec worker big.log'"),
@@ -321,6 +330,246 @@ def test_a_value_option_an_ambiguous_one_or_two_files_is_not_a_count(tmp_path, c
     d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
     assert d["decision"] == "deny", d  # the canonical layer, as for any grep
     assert d["rewrite"]["updatedInput"]["CommandLine"] == runs
+
+
+# ------------------------------------------- the grep cap runs what was typed
+def _runs(d: dict, command: str) -> str:
+    """What the host runs after the hook: the rewritten line, or the command."""
+    return (d.get("rewrite") or {}).get("updatedInput", {}).get("CommandLine", command)
+
+
+def _captured(command: str) -> str:
+    return "ctx run --passthrough --shell -- " + shlex.quote(command)
+
+
+def _sh(command: str, cwd: Path, **env: str) -> tuple[int, str]:
+    ran = subprocess.run(["/bin/sh", "-c", command], cwd=cwd, capture_output=True, text=True,
+                         timeout=60, env={**os.environ, **env})
+    return ran.returncode, ran.stdout
+
+
+#: 40 lines, every one a match.
+TODO_40 = "".join(f"TODO item {i}\n" for i in range(40))
+#: 80 lines, a match on every other one.
+TODO_ALTERNATE = "".join(f"TODO item {i}\nnote {i}\n" for i in range(40))
+
+
+@pytest.mark.parametrize("command,runs", [
+    ("LC_ALL=C grep -i 'école' u.txt", "LC_ALL=C grep -m 25 -i 'école' u.txt"),
+    ("env LC_ALL=C grep -i 'école' u.txt", "env LC_ALL=C grep -m 25 -i 'école' u.txt"),
+    ("FOO='a b' grep TODO notes.txt", "FOO='a b' grep -m 25 TODO notes.txt"),
+    ("timeout 5 grep TODO notes.txt", "timeout 5 grep -m 25 TODO notes.txt"),
+    ("sudo grep TODO notes.txt", "sudo grep -m 25 TODO notes.txt"),
+    ("grep 'TODO' \"notes.txt\"", "grep -m 25 'TODO' \"notes.txt\""),
+])
+def test_grep_cap_is_inserted_into_the_command_as_typed(tmp_path, command, runs):
+    """`-m 25` goes in after the word grep and nothing else changes. The cap
+    used to rebuild the line from the words left once wrappers and
+    assignments were stripped: `LC_ALL=C grep -i école u.txt` ran as
+    `grep -m 25 -i école u.txt`, in another locale, `sudo grep` without
+    sudo, and `FOO='a b'` would have been re-quoted into a program name."""
+    (tmp_path / "notes.txt").write_text("TODO one\n", encoding="utf-8")
+    (tmp_path / "u.txt").write_text("ÉCOLE\nplain\n", encoding="utf-8")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert _runs(d, command) == runs
+
+
+def test_grep_cap_with_a_locale_prefix_prints_what_the_typed_command_prints(tmp_path):
+    """Seen in review: under a UTF-8 locale, `LC_ALL=C grep -i 'école' u.txt`
+    finds nothing (exit 1), and the rewrite without the prefix printed
+    `ÉCOLE` (exit 0). What the hook leaves to run must answer as typed."""
+    (tmp_path / "u.txt").write_text("ÉCOLE\nplain\n", encoding="utf-8")
+    utf8 = {"LC_ALL": "C.UTF-8"}
+    if _sh("grep -i 'école' u.txt", tmp_path, **utf8) == (1, ""):
+        pytest.skip("no C.UTF-8 locale here: LC_ALL=C makes no difference to grep -i")
+    for command in ("LC_ALL=C grep -i 'école' u.txt", "env LC_ALL=C grep -i 'école' u.txt"):
+        d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+        assert _sh(_runs(d, command), tmp_path, **utf8) == _sh(command, tmp_path, **utf8) == (1, "")
+
+
+@pytest.mark.parametrize("command", [
+    "env --chdir=sub grep TODO notes.txt", "env --chdir=sub grep -c TODO notes.txt",
+    "env -i grep TODO notes.txt", "bwrap --ro-bind / / grep TODO notes.txt",
+])
+def test_grep_behind_an_env_option_is_not_judged_by_the_file_here(tmp_path, command):
+    """`env --chdir=sub grep TODO notes.txt` reads sub/notes.txt, but the hook
+    looked at notes.txt and sent `grep -m 25 TODO notes.txt`, which printed
+    the other file's line. Where the words in front of grep can move it or
+    empty its environment, the hook does not vouch for the file: the line
+    runs whole, as typed, through the capture."""
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "notes.txt").write_text("TODO top-level\n", encoding="utf-8")
+    (tmp_path / "sub" / "notes.txt").write_text("TODO in sub\n", encoding="utf-8")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert _runs(d, command) == _captured(command), d
+
+
+@pytest.mark.parametrize("command,files,typed_lines", [
+    ("grep TODO note?.txt", ("note?.txt", "notes.txt"), 2),
+    ("grep TODO #notes", ("#notes",), 0),
+    ("grep TODO ~notes", ("~notes",), None),
+])
+def test_grep_cap_never_quotes_a_word_the_shell_would_expand_or_drop(
+        tmp_path, command, files, typed_lines):
+    """Each operand names an existing file of that literal name, so the
+    parse saw one file, but the shell expands `note?.txt` to two files,
+    starts a comment at `#notes` (grep reads stdin) and may expand `~notes`
+    to a home directory. The cap re-quoted them (`grep -m 25 TODO
+    'note?.txt'`) and read one literal file. They run whole, as typed."""
+    for name in files:
+        (tmp_path / name).write_text(f"TODO in {name}\n", encoding="utf-8")
+    if typed_lines is not None:
+        ran = subprocess.run(["/bin/sh", "-c", command], cwd=tmp_path, capture_output=True,
+                             text=True, timeout=60, stdin=subprocess.DEVNULL)
+        assert ran.stdout.count("\n") == typed_lines
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert _runs(d, command) == _captured(command), d
+
+
+@pytest.mark.parametrize("command", [
+    "POSIXLY_CORRECT=1 grep worker big.log -c",
+    "env POSIXLY_CORRECT=1 grep worker big.log -c",
+    "POSIXLY_CORRECT= grep worker big.log -l",
+    # set outside the grep's own words: the hook classifies the inner line
+    "POSIXLY_CORRECT=1 sh -c 'grep worker big.log -c'",
+])
+def test_posixly_correct_grep_reads_an_option_after_the_file_as_a_file(
+        tmp_path, monkeypatch, command):
+    """With POSIXLY_CORRECT set, grep stops reading options at the first
+    operand, so the `-c` after big.log is a second file and grep prints all
+    20,000 matching lines. It was allowed as a count, and on Antigravity,
+    which cannot bound a tool result, the 20,000 lines reached the model."""
+    monkeypatch.delenv("POSIXLY_CORRECT", raising=False)
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    assert _sh(command, tmp_path)[1].count("\n") == 20000
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert _runs(d, command) == _captured(command), d
+
+
+@pytest.mark.parametrize("posixly_correct", [None, "1"])
+def test_an_option_after_the_file_is_not_vouched_for_either_way(
+        tmp_path, monkeypatch, posixly_correct):
+    """`grep worker big.log -c` is a count, or, with POSIXLY_CORRECT in the
+    environment (an earlier export in a terminal the host keeps, the host's
+    own), every matching line: the hook cannot tell which, so it does not
+    allow the line as a count. Captured whole, it prints whichever grep
+    prints. A count whose -c comes before the operands is a count either way."""
+    if posixly_correct is None:
+        monkeypatch.delenv("POSIXLY_CORRECT", raising=False)
+    else:
+        monkeypatch.setenv("POSIXLY_CORRECT", posixly_correct)
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    command = "grep worker big.log -c"
+    assert _sh(command, tmp_path)[1].count("\n") == (1 if posixly_correct is None else 20000)
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert _runs(d, command) == _captured(command), d
+    d = _classify("run_command", {"CommandLine": "grep -c worker big.log", "Cwd": str(tmp_path)},
+                  tmp_path)
+    assert d == {"decision": "allow"}, d
+
+
+@pytest.mark.parametrize("command", [
+    "grep -n -C3 TODO n40.txt", "grep -nC3 TODO n40.txt", "grep -n -A1 TODO n40.txt",
+    "grep -n -2 TODO n40.txt", "grep -n --context=1 TODO n40.txt",
+    "grep -n --after-context=1 TODO n40.txt",
+])
+def test_grep_with_trailing_context_is_captured_not_capped(tmp_path, command):
+    """With -m 25 grep stops selecting at the 25th match but still prints the
+    trailing context, and a matching line there is labelled as context:
+    `grep -m 25 -n -C3 TODO n40.txt` ends `26-TODO item 25`, which tells the
+    model line 26 does not match. These run whole, through the capture."""
+    (tmp_path / "n40.txt").write_text(TODO_40, encoding="utf-8")
+    capped = command.replace("grep ", "grep -m 25 ", 1)
+    full = _sh(command, tmp_path)[1].splitlines()
+    shown = _sh(capped, tmp_path)[1].splitlines()
+    assert shown != full[:len(shown)]  # what the cap would print: relabelled lines
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert _runs(d, command) == _captured(command), d
+
+
+def test_what_the_hook_leaves_to_run_prints_the_start_of_what_grep_prints(tmp_path):
+    """A cap may cut the answer short, never restate it: line for line, what a
+    capped grep prints is the beginning of grep's own output. Leading context
+    (-B) keeps the cap; trailing context is captured whole (the -m 25 -C3
+    form relabelled matching lines as context)."""
+    (tmp_path / "n40.txt").write_text(TODO_40, encoding="utf-8")
+    (tmp_path / "alt.txt").write_text(TODO_ALTERNATE, encoding="utf-8")
+    capped = ("grep -n TODO n40.txt", "grep -n -B2 TODO alt.txt", "grep -nB2 TODO alt.txt",
+              "grep -n --before-context=2 TODO alt.txt")
+    whole = ("grep -n -C3 TODO n40.txt", "grep -n -A1 TODO n40.txt", "grep -n -C3 TODO alt.txt")
+    for command in capped + whole:
+        d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+        runs = _runs(d, command)
+        if command in whole:
+            assert runs == _captured(command), (command, runs)
+            continue
+        assert runs == command.replace("grep ", "grep -m 25 ", 1), (command, runs)
+        full = _sh(command, tmp_path)[1].splitlines()
+        shown = _sh(runs, tmp_path)[1].splitlines()
+        assert len(shown) < len(full) and shown == full[:len(shown)], command
+
+
+def test_grep_cap_reaches_the_shapes_the_docs_name(tmp_path):
+    """docs/HOST-CAPABILITIES.md: two words that do not start with `-` (the
+    pattern, or the value of -e or -f, and the one file); a value given as
+    its own word adds a third and is captured; no trailing context."""
+    (tmp_path / "notes.txt").write_text("TODO one\n", encoding="utf-8")
+    (tmp_path / "pats").write_text("TODO\n", encoding="utf-8")
+    expect = {
+        "grep -e TODO notes.txt": "grep -m 25 -e TODO notes.txt",
+        "grep -f pats notes.txt": "grep -m 25 -f pats notes.txt",
+        "grep -B 2 TODO notes.txt": _captured("grep -B 2 TODO notes.txt"),
+        "grep -C3 TODO notes.txt": _captured("grep -C3 TODO notes.txt"),
+    }
+    got = {c: _runs(_classify("run_command", {"CommandLine": c, "Cwd": str(tmp_path)}, tmp_path), c)
+           for c in expect}
+    assert got == expect
+
+
+def test_grep_cap_says_what_it_left_out_where_it_is_applied(tmp_path):
+    """Claude Code shows the model no reason on a rewrite, so the cap came
+    back as a bare `updatedInput`: 25 lines of a 40-match file and no sign
+    of the rest. The note says the bound, how to count what it left out and
+    how to get every match; Antigravity gets it as the reason. Where the cap
+    is not applied (Claude Code's default steering, Codex) no note claims it."""
+    (tmp_path / "n40.txt").write_text(TODO_40, encoding="utf-8")
+    command = "grep -n TODO n40.txt"
+    first = {"command": command, "Cwd": str(tmp_path)}
+    for flavor in ("claude-code", "codex"):  # default steering: runs as typed
+        assert _invoke_hook(_payload(first, tmp_path, tool_name="Bash"), flavor=flavor,
+                            settings={}) == {}, flavor
+    _steering(tmp_path, "rewrite")
+    cc = _invoke_hook(_payload(first, tmp_path, tool_name="Bash"), flavor="claude-code",
+                      settings={})["hookSpecificOutput"]
+    assert cc["updatedInput"]["command"] == "grep -m 25 -n TODO n40.txt"
+    note = cc["additionalContext"]
+    assert "stops after 25 matching lines, and any later ones are not shown" in note, note
+    assert "`grep -c -n TODO n40.txt`" in note, note
+    assert "`ctx run --shell -- 'grep -n TODO n40.txt'`" in note, note
+    assert str(tmp_path) not in note
+    assert _sh("grep -c -n TODO n40.txt", tmp_path) == (0, "40\n")  # the count it names
+    agy = _invoke_hook(json.dumps({  # the agy 1.5.5 shape, which takes an overwrite
+        "conversationId": "00000000-0000-4000-8000-000000000000", "cwd": str(tmp_path),
+        "hookEventName": "PreToolUse", "workspacePaths": [str(tmp_path)],
+        "toolCall": {"name": "run_command", "args": {"CommandLine": command}, "id": "c1"}}))
+    assert agy["overwrite"] == {"CommandLine": "grep -m 25 -n TODO n40.txt"}
+    assert agy["reason"].startswith(note), agy
+    legacy = _invoke_hook(_payload({"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path))
+    assert legacy["decision"] == "deny"  # no overwrite on this shape: the note, then the line
+    assert legacy["reason"].startswith(note) and legacy["reason"].endswith(
+        "Re-run it as: grep -m 25 -n TODO n40.txt"), legacy
+    codex = _invoke_hook(_payload(first, tmp_path, tool_name="Bash"), flavor="codex", settings={})
+    assert codex == {}, codex  # the rewrite is withheld here, and so is the note
+
+
+def test_grep_under_sh_c_is_captured_with_the_capture_reason(tmp_path):
+    """`sh -c 'grep TODO notes.txt'` is captured whole; its reason said it
+    was capped at -m 25, which it was not."""
+    (tmp_path / "notes.txt").write_text("TODO one\n", encoding="utf-8")
+    command = "sh -c 'grep TODO notes.txt'"
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert _runs(d, command) == _captured(command)
+    assert "-m 25" not in d["rewrite"]["reason"] and "context" not in d, d
 
 
 # ------------------------------------------------- text tools (M-K5.3)
