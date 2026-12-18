@@ -172,6 +172,7 @@ The script finds `ws` in its globals:
 | `ws.files(glob="**/*")` | Sorted repository-relative paths that match `glob` |
 | `ws.read(path, start=1, end=None)` | Lines `start..end` of one file, as a string |
 | `ws.search(pattern, path="", glob=None)` | `[{"path", "line", "text"}]`, one per line the regex matches; `glob` filters the paths below `path` |
+| `ws.skipped` | `[{"path", "reason"}]`: the files `ws.search` skipped so far, by path |
 
 The file set is computed in the calling process with ctx's rules: the corpus
 files (`.gitignore` in a git workspace, `.ctxignore`, the built-in deny list),
@@ -180,6 +181,19 @@ child never imports ctx; it receives the list in a temporary file outside the
 workspace, which is deleted after the run. `ws.read` and `ws.search` refuse a
 path outside that set with a `PermissionError`. A traceback shows only the
 script's own `<stdin>` frames.
+
+`ws` opens a file non-blocking and reads it only if it is a regular file, so a
+FIFO or a device in the tree cannot stall a script; the file list leaves such
+files out, and a file that becomes one during the run is refused. An `OSError`
+from `ws.read` names the repository-relative path, never the host path.
+`ws.search` decodes a file as `ws.read` does (UTF-8, undecodable bytes
+replaced), so it finds what `search` finds in a legacy-encoded file. A binary
+file (a NUL byte in its first 8 KiB, the test `search` uses) or a file that
+cannot be read is skipped, never silently: it is listed in `ws.skipped` with
+its reason (`binary`, `not a regular file`, `unreadable: <error>`), and when
+the script ends one stderr line gives the count and the first five paths, for
+example `ws.search skipped 1 file (1 binary): blob.bin; ws.skipped lists each
+with its reason`.
 
 A glob is read in ctx's one dialect (`ctx.pathglob`), as `ctx search --glob`
 and `corpus --glob` read it: `*` and `?` stay within one directory, `**`
@@ -192,8 +206,14 @@ credential, by ctx's existing rule (`*API_KEY*`, `*TOKEN*`, `*SECRET*`,
 `*PASSWORD*`, `*CREDENTIAL*`, `*_KEY` and the like). Values are never read for
 anything else or logged. The session's `env` overlay is applied afterwards, so
 a variable passed on purpose is kept. `run` is unchanged and still passes the
-caller's environment. The script has the caller's OS authority, as a command
-does: `ws` confines what the script reads through it, not what `open` reaches.
+caller's environment.
+
+The scrub keeps a script from printing a key by accident; it is not a security
+boundary. The child runs as the caller's user, so it can read the caller's own
+environment (on Linux, `/proc/<parent pid>/environ`). In the ctx-agy worker,
+`--approve-commands` also approves `run_command`, whose commands get the full
+environment. The script has the caller's OS authority, as a command does: `ws`
+confines what the script reads through it, not what `open` reaches.
 
 ## Navigate and compose
 

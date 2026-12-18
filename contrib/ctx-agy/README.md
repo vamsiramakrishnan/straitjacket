@@ -27,7 +27,8 @@ finite `ctx_query` composition. Empty files are discoverable. `ctx_query` accept
 the observation pipeline grammar, not arbitrary CLI commands.
 
 `--tool-profile code` is opt-in. It is `full` without `view_file` and
-`search_dir`, plus `ctx_code(script, timeout_seconds=120)`: the same five
+`search_dir`, plus `ctx_code(script, timeout_seconds)` (default 120 s, or the
+run's timeout if that is lower; the docstring states both numbers): the same five
 builtins are disabled, and `run_command`, `ctx_get`, `ctx_search`, `ctx_repair`,
 `ctx_navigate`, `ctx_query`, `ctx_investigate`, `list_dir` and `find_file` stay
 (`--no-navigation` and `--no-composition` remove theirs as before). See
@@ -76,42 +77,71 @@ The script finds `ws` in its globals:
   `find_file` reads them (a pattern without `/` matches at any depth);
 - `ws.read(path, start=1, end=None)`: lines `start..end` of one file, as a string;
 - `ws.search(pattern, path="", glob=None)`: a list of `{"path", "line", "text"}`
-  regex hits, one per matching line.
+  regex hits, one per matching line. A file is decoded as `ws.read` decodes it
+  (UTF-8, undecodable bytes replaced). A binary file (a NUL byte in its first
+  8 KiB, as `ctx search` judges it) or one that cannot be read is skipped,
+  listed in `ws.skipped` with its reason, and named in one stderr line when the
+  script ends.
+
+`ws` opens only regular files and never waits on a FIFO or a device. An error
+from `ws.read` names the repository-relative path, not the host path.
 
 `ws` sees the files ctx's corpus sees: `.gitignore`, `.ctxignore` and the
 built-in deny list apply, credential files are excluded, and so are
 `.ctx-session-reads/` and the SDK's `.agdata/`. A path outside that set is
-refused with an error naming `ws.files()`. Credential-looking environment
-variables (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD` and the other
-names ctx treats as secrets) are not passed to the script. The script still
-runs with the worker's OS authority: `ws` confines what it reads, not what
-`open` can reach. This is bounded capture, not a sandbox.
+refused with an error naming `ws.files()`.
+
+Credential-looking environment variables (`*_API_KEY`, `*_TOKEN`, `*_SECRET`,
+`*_PASSWORD` and the other names ctx treats as secrets) are left out of the
+script's environment, so a script does not print one by accident. That is not
+a security boundary. The script runs as the worker's user and can read the
+worker's own environment, `GEMINI_API_KEY` included (on Linux,
+`/proc/<parent pid>/environ`), and `--approve-commands` also approves
+`run_command`, whose commands get the full environment. The script runs with
+the worker's OS authority: `ws` confines what it reads, not what `open` can
+reach. This is bounded capture, not a sandbox.
 
 The advice to search, filter and count inside the script and print only the
 answer is in the `ctx_code` docstring, which is part of the tool surface. The
 system instruction is byte-identical in every profile.
 
 Why it is opt-in: the pre-registered comparison (12 runs, `gemini-4-hydrogen`,
-2026-12-18) did not meet its criteria. With a prototype of `ctx_code`, the
-model searched only through scripts in 4 of 4 runs (5 of its 31 scripts were
-themselves per-line regex searches through `ws.search`). Correctness did not
-differ, because every finished answer in every arm was exactly right, and the
-code arm also changed the system instruction, so the run cannot say what
-caused the shift.
+2026-12-18; [receipt](../../evals/agy-code-profile-2026-12-18.md)) did not meet
+its criteria. With a prototype of `ctx_code`, the model searched only through
+scripts in 4 of 4 runs (5 of its 31 scripts were themselves per-line regex
+searches through `ws.search`). Every answer that finished was exactly right in
+every arm, but 2 runs timed out with no answer, one of them in the code arm.
+Counted as failures, the code arm scored 1 of 2 on the second task against
+2 of 2 for `full`, so the correctness criterion is undetermined. The code arm
+also changed the system instruction, so the run cannot say what caused the
+shift.
 
 Not measured: this profile as shipped (advice in the docstring only, no system
-sentence, scripts in a subprocess); any model other than `gemini-4-hydrogen`,
-including the launcher default `gemini-3.6-flash`; edit or fix tasks, which may
-need the removed file views; repositories larger than the 42-file fixture; and
-dollar cost, which the comparison did not control for caching. n = 2 per cell.
+sentence, scripts in a subprocess, and a different `ws`). The measured helper
+read globs with `pathlib`, so `ws.files("*.py")` listed top-level files only and
+`ws.search(glob="src/*.py")` matched any `src/` directory; its `files` and
+`search` hid all dot-files, its `read` read any file in the tree, and `search`
+skipped non-UTF-8 files without saying so. The shipped `ws` reads globs as
+`find_file` does, relative to the search path, lists dot-files such as
+`.gitignore`, refuses files outside ctx's corpus and declares what `ws.search`
+skips. A script written against the measured helper can return a different
+answer. Also not measured: any model other than `gemini-4-hydrogen`, including
+the launcher default `gemini-3.6-flash`; edit or fix tasks, which may need the
+removed file views; repositories larger than the 42-file fixture; and dollar
+cost, which the comparison did not control for caching. n = 2 per cell.
 
 ## Use
 
 ```bash
 python -m venv /tmp/agy-venv && /tmp/agy-venv/bin/pip install google-antigravity ctx-harness
 GEMINI_API_KEY=... /tmp/agy-venv/bin/python contrib/ctx-agy/ctx_agy.py \
-    --add-dir . --model gemini-3.6-flash --evidence-output evidence.tar -p "fix the failing test"
+    --add-dir . --model gemini-3.6-flash --approve-commands \
+    --evidence-output evidence.tar -p "fix the failing test"
 ```
+
+Fixing a test means running it, so the example passes `--approve-commands`;
+without it the worker refuses its command tools
+([safety policy](#commands-and-the-safety-policy)).
 
 It lives in `contrib/` and runs from its own venv because the SDK conflicts with
 the system PyJWT — it is deliberately not imported by `ctx` itself. Release

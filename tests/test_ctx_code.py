@@ -12,6 +12,7 @@ import importlib.util
 import inspect
 import io
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -410,3 +411,144 @@ def test_ws_files_honours_gitignore_in_a_git_workspace(state_home, git_workspace
         (git_workspace / rel).write_text("x = 1\n")
     files = run(ToolSession(git_workspace).eval("print(ws.files())")).stdout
     assert files == "['.gitignore', 'hello.py', 'new.py']\n"
+
+
+# --------------------------------------------------------------- review round 1
+def test_ws_search_reads_legacy_encodings_and_declares_what_it_skips(state_home, workspace_dir):
+    """A latin-1 file used to drop out of ws.search with no sign while ws.read
+    and ctx's own search both found it, so a census written with ws was short."""
+    (workspace_dir / "legacy.py").write_bytes(
+        b"# -*- coding: latin-1 -*-\nNAME = 'caf\xe9'\ndef charge(x):\n    return x\n")
+    (workspace_dir / "mod.py").write_text("def charge(y):\n    return y\n")
+    (workspace_dir / "blob.bin").write_bytes(b"\x00\x01def charge(z)\n")
+    session = ToolSession(workspace_dir)
+    script = ("import json\nprint(json.dumps([[h['path'], h['line']] for h in ws.search(r'def charge')]))\n"
+              "print(json.dumps(ws.skipped))\nprint(ws.read('legacy.py', 3, 3))")
+    result = run(session.eval(script))
+    hits, skipped, line = result.stdout.splitlines()
+    assert json.loads(hits) == [["legacy.py", 3], ["mod.py", 1]] and line == "def charge(x):"
+    assert json.loads(skipped) == [{"path": "blob.bin", "reason": "binary"}]
+    assert result.stderr == ("ws.search skipped 1 file (1 binary): blob.bin; "
+                             "ws.skipped lists each with its reason\n")
+    # ctx's own search finds the same two (its coverage wording is per engine).
+    census = run(session.search("repo:", r"def charge"))
+    assert "matches: 2" in census and ">L3: def charge(x):" in census and ">L1: def charge(y):" in census
+    # Nothing skipped, nothing said.
+    quiet = run(session.eval("print(len(ws.search('charge', path='mod.py')), ws.skipped)"))
+    assert quiet.stdout == "1 []\n" and quiet.stderr == ""
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs POSIX FIFOs")
+def test_ws_never_blocks_on_a_fifo(state_home, workspace_dir, monkeypatch):
+    """The walk rung lists every name, FIFOs included; opening one blocked
+    ws.search until the timeout killed the script and its answer."""
+    monkeypatch.setenv("CTX_FILES_ENGINE", "python")  # no git, no fd: the walk rung
+    (workspace_dir / "a.py").write_text("needle\n")
+    os.mkfifo(workspace_dir / "pipe")
+    session = ToolSession(workspace_dir, timeout=20)
+    listed = run(session.eval("print(ws.files())\nprint(len(ws.search('needle')))", timeout_seconds=5))
+    assert not listed.timed_out and listed.stdout == "['a.py', 'ctx.toml']\n1\n" and listed.stderr == ""
+    # A listed file that turns into a FIFO while the script runs is skipped,
+    # declared, and refused by ws.read; nothing waits for a writer.
+    script = ("import os\nos.remove('a.py')\nos.mkfifo('a.py')\nprint(ws.search('needle'))\n"
+              "print(ws.skipped)\nws.read('a.py')\n")
+    raced = run(session.eval(script, timeout_seconds=5))
+    assert not raced.timed_out and raced.command_exit_code == 1
+    assert raced.stdout == "[]\n[{'path': 'a.py', 'reason': 'not a regular file'}]\n"
+    assert "not a regular file: 'a.py'" in raced.stderr
+    assert raced.stderr.endswith("ws.search skipped 1 file (1 unreadable): a.py; "
+                                 "ws.skipped lists each with its reason\n")
+
+
+def test_ws_read_errors_name_only_the_repo_relative_path(state_home, workspace_dir):
+    """An OSError from ws.read carried the absolute host path into the model view."""
+    (workspace_dir / "a.py").write_text("x = 1\n")
+    (workspace_dir / "b.py").write_text("x = 2\n")
+    session = ToolSession(workspace_dir)
+    view = run(session.eval_model("import os\nos.remove('a.py')\nprint(ws.read('a.py'))"))
+    assert "FileNotFoundError: [Errno 2] No such file or directory: 'a.py'" in view
+    assert "During handling" not in view
+    gone = run(session.eval_model("import os\nos.remove('b.py')\nprint(ws.search('x'), ws.skipped)"))
+    assert "[] [{'path': 'b.py', 'reason': 'unreadable: FileNotFoundError'}]" in gone
+    for text in (view, gone):
+        assert str(workspace_dir) not in text and str(workspace_dir.resolve()) not in text
+
+
+@pytest.mark.parametrize("timeout, session_timeout, default, limit", [
+    (600.0, None, "120", "600"), (60.0, None, "60", "60"), (600.0, 45.0, "45", "45")])
+def test_ctx_code_docstring_states_the_timeout_it_applies(shim, state_home, workspace_dir,
+                                                          timeout, session_timeout, default, limit):
+    """The model read 'default 120' and passed 120 to a 60 s run: refused."""
+    session = ToolSession(workspace_dir, timeout=session_timeout) if session_timeout else None
+    code = {t.__name__: t for t in shim.make_tools(workspace_dir, timeout=timeout, profile="code",
+                                                   session=session)}["ctx_code"]
+    assert inspect.signature(code).parameters["timeout_seconds"].default == float(default)
+    assert f"timeout_seconds: default {default}, at most {limit}." in " ".join(code.__doc__.split())
+    assert "exit=0" in run(code("print(1)", timeout_seconds=float(limit)))
+    with pytest.raises(ValueError, match="exceeds the session timeout"):
+        run(code("print(1)", timeout_seconds=float(limit) + 1))
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def test_docs_do_not_present_the_environment_scrub_as_a_boundary(shim, workspace_dir):
+    """The scrub keeps a script from printing a key by accident. The child
+    runs as the worker's user and can read the worker's environment, and
+    --approve-commands also approves the unscrubbed run_command."""
+    for path in ("contrib/ctx-agy/README.md", "docs/TOOL-SDK.md"):
+        text = _flat((ROOT / path).read_text())
+        assert "not a security boundary" in text and "/proc/" in text, path
+        assert "`--approve-commands` also approves `run_command`" in text, path
+    code = {t.__name__: t for t in shim.make_tools(workspace_dir, profile="code")}["ctx_code"]
+    assert "not printed by accident" in _flat(code.__doc__)
+
+
+def test_readme_example_and_wrap_epilogue_approve_commands(shim, fake_sdk, state_home, workspace_dir,
+                                                           monkeypatch, capsys):
+    """The README's example asks to fix a failing test, which needs
+    run_command; under the default policy it could not run one."""
+    import shlex
+    readme = (ROOT / "contrib/ctx-agy/README.md").read_text()
+    block = readme.split("## Use", 1)[1].split("```bash", 1)[1].split("```", 1)[0]
+    command = next(line for line in block.replace("\\\n", " ").splitlines() if "ctx_agy.py" in line)
+    argv = shlex.split(command)
+    argv = argv[argv.index("contrib/ctx-agy/ctx_agy.py") + 1:]
+    monkeypatch.chdir(workspace_dir)
+    monkeypatch.setattr(sys, "argv", ["ctx-agy", *argv])
+    assert shim.main() == 0
+    assert sdk.decide(fake_sdk["policies"], "run_command") == (True, "")
+    from ctx import agysdk, wrap
+    monkeypatch.setattr(agysdk, "ensure_venv", lambda: (True, "ready"))
+    monkeypatch.setattr(agysdk, "launcher_path", lambda: Path("ctx-agy"))
+    monkeypatch.setattr(agysdk, "venv_dir", lambda: Path("venv"))
+    capsys.readouterr()
+    assert wrap.wrap_agy_sdk(workspace_dir) == 0
+    assert "--approve-commands" in capsys.readouterr().out
+
+
+def _evidence_section() -> str:
+    readme = (ROOT / "contrib/ctx-agy/README.md").read_text()
+    return readme.split("Why it is opt-in", 1)[1].split("## Use", 1)[0]
+
+
+def test_code_profile_evidence_cites_a_receipt_with_every_number(shim):
+    """CONTRIBUTING: a cited number points at a dated receipt in evals/. The
+    paragraph also said correctness did not differ without the timed-out runs."""
+    section = _evidence_section()
+    links = re.findall(r"\]\((\.\./\.\./evals/[^)#]+\.md)\)", section)
+    assert links, "the evidence paragraph links its receipt"
+    receipt = _flat("".join((ROOT / "contrib/ctx-agy" / link).resolve().read_text() for link in links))
+    assert re.search(r"Written \d{4}-\d{2}-\d{2}\.", receipt), "a dated receipt"
+    for number in sorted(set(re.findall(r"\d+(?:\.\d+)?", _flat(section.split("Not measured", 1)[0])))):
+        assert number in receipt, number
+    assert "timed out" in _flat(section)
+
+
+def test_not_measured_names_how_ws_differs_from_the_measured_helper():
+    """The measured prototype globbed with pathlib and hid dot-files; a
+    script written to that helper can answer differently here."""
+    not_measured = _flat(_evidence_section().split("Not measured", 1)[1])
+    for difference in ("pathlib", "top-level", "dot-files", "find_file"):
+        assert difference in not_measured, difference

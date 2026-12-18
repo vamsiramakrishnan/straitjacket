@@ -185,21 +185,33 @@ def make_tools(root: pathlib.Path, *, timeout=600.0, profile="command-output", s
     if profile == "full":
         return [*tools, view_file, search_dir, list_dir, find_file]
 
-    async def ctx_code(script: str, timeout_seconds: float = min(CODE_TIMEOUT, timeout, session.timeout)) -> str:
-        """Run one Python 3 script in a fresh interpreter; returns its exit status and
-        output (large output: a digest and a run address for ctx_get). The script has `ws`:
-        ws.files(glob='**/*') -> sorted repo-relative paths (globs as in find_file);
-        ws.read(path, start=1, end=None) -> lines start..end as one str;
-        ws.search(pattern, path='', glob=None) -> [{'path','line','text'}] per-line regex hits.
-        ws skips ignored, credential and ctx state files. The standard library (ast, re,
-        json, collections, pathlib) is available; cwd is the workspace root; credential-like
-        environment variables are removed. timeout_seconds: default 120, at most the run's.
-        Search, filter and count in the script and print only the answer."""
+    code_timeout = min(CODE_TIMEOUT, timeout, session.timeout)
+
+    async def ctx_code(script: str, timeout_seconds: float = code_timeout) -> str:
         if result_format == "compact":
             return await session.eval_model(script, timeout_seconds=timeout_seconds)
         return (await session.eval(script, timeout_seconds=timeout_seconds)).to_json()
 
+    # The model reads the numbers this run applies: a fixed "default 120"
+    # invited timeout_seconds=120 on a 60 s run, which the session refuses.
+    ctx_code.__doc__ = code_doc(code_timeout, session.timeout)
     return [*tools, list_dir, find_file, ctx_code]
+
+
+def code_doc(default: float, limit: float) -> str:
+    """The ctx_code docstring (resident tool surface) for one run's timeouts."""
+    return (
+        "Run one Python 3 script in a fresh interpreter; returns its exit status and output\n"
+        "(large output: a digest and a run address for ctx_get). The script has `ws`:\n"
+        "ws.files(glob='**/*') -> sorted repo-relative paths (globs as in find_file);\n"
+        "ws.read(path, start=1, end=None) -> lines start..end as one str;\n"
+        "ws.search(pattern, path='', glob=None) -> [{'path','line','text'}] per-line regex hits;\n"
+        "ws.skipped lists the binary or unreadable files a search skipped.\n"
+        "ws skips ignored, credential and ctx state files. The standard library (ast, re, json,\n"
+        "collections, pathlib) is available; cwd is the workspace root; credential-like\n"
+        "environment variables are left out, so they are not printed by accident.\n"
+        f"timeout_seconds: default {default:g}, at most {limit:g}.\n"
+        "Search, filter and count in the script and print only the answer.")
 
 
 async def run(prompt: str, root: pathlib.Path, model: str, timeout: float,

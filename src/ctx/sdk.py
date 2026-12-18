@@ -344,8 +344,10 @@ class ToolSession:
         The script is fed on stdin and stored as a blob; the manifest records
         ``python3 -I -`` and an ``eval`` section. The script finds ``ws``
         (``files``, ``read``, ``search`` over the files ctx exposes) in its
-        globals. Credential-like environment variables are not passed; the
-        session's ``env`` overlay is. See :mod:`ctx.codeeval`.
+        globals. Credential-like environment variables are not passed, so a
+        script does not print one by accident; that is not a security
+        boundary (the child can read this process's environment). The
+        session's ``env`` overlay is passed. See :mod:`ctx.codeeval`.
         """
         return await self._script(script, working_directory, timeout_seconds, focus, delivery, operation_key, False)
 

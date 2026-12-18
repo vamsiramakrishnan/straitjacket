@@ -699,6 +699,8 @@ def wrap_agy_sdk(workspace_root: Path, ctx_exe: str | None = None) -> int:
     print()
     print("The SDK worker uses GEMINI_API_KEY and returns bounded command output.")
     print("Select an API model with the launcher's --model option.")
+    print("Pass --approve-commands for a task that runs commands: without it the worker")
+    print("refuses run_command, ctx_repair and ctx_code, because nobody confirms them.")
     print("For native agy sessions, run ctx setup --host antigravity, then agy models.")
     return 0
 

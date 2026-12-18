@@ -23,11 +23,21 @@ environment the child gets.
   :mod:`ctx.pathglob` (stdlib only), which the bootstrap executes into a
   private namespace, so ``ws.files("*.py")``, ``find_file`` and
   ``ctx search --glob`` read a pattern the same way.
+* **Reads never block and never name the host root.** The child opens each
+  file non-blocking and refuses anything but a regular file, so a FIFO or a
+  device in the tree cannot stall a script; an ``OSError`` from ``ws.read``
+  names the repo-relative path only. ``ws.search`` decodes as ``ws.read``
+  does and skips binary or unreadable files, declaring each one
+  (``ws.skipped``, and one stderr line when the script ends).
 * **Credential-like environment variables are dropped** by name
   (:func:`child_environment`), with ctx's existing secret-name rule
   (:func:`ctx.surface.secret_like_env_names`: ``*API_KEY*``, ``*TOKEN*``,
   ``*SECRET*``, ``*PASSWORD*``, ``*CREDENTIAL*``, ``*_KEY`` …). Names only;
-  no value is read for anything but the copy, and nothing is logged.
+  no value is read for anything but the copy, and nothing is logged. This
+  keeps a script from printing a key by accident. It is not a security
+  boundary: the child runs as the caller's user and can read the caller's
+  own environment (``/proc/<parent pid>/environ`` on Linux), and
+  ``ToolSession.run`` passes the full environment to commands.
 
 Trust envelope: the same as ``run_command``. The script runs with the
 worker's OS authority; ``ws`` confines what *it* reads, not what ``open`` can
@@ -39,6 +49,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import stat
 import sys
 import tempfile
 from collections.abc import Mapping
@@ -64,7 +75,7 @@ STATE_DIRS = (LEDGER_DIR_NAME, ".agdata")
 WS_BOOTSTRAP = r'''
 import sys
 def _ctx_boot(spec_path):
-    import builtins, json, linecache, os, posixpath, re, traceback, types
+    import builtins, errno, json, linecache, os, posixpath, re, stat, traceback, types
     with open(spec_path, encoding="utf-8") as fh:
         spec = json.load(fh)
     root = spec["root"]
@@ -96,6 +107,36 @@ def _ctx_boot(spec_path):
             who + "(" + repr(path) + "): not a visible workspace file (missing, ignored, "
             "a credential file or ctx state); ws.files() lists the readable files")
 
+    NOT_REGULAR = "not a regular file"
+    skips = {}
+
+    def load(rel):
+        """Bytes of one listed file. Never blocks on a FIFO or a device, and an
+        error names only the repo-relative path, never the host root."""
+        try:
+            fd = os.open(os.path.join(root, rel), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        except OSError as exc:
+            raise OSError(exc.errno, exc.strerror or type(exc).__name__, rel) from None
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise OSError(errno.EINVAL, NOT_REGULAR, rel)
+            try:
+                return fh.read()
+            except OSError as exc:
+                raise OSError(exc.errno, exc.strerror or type(exc).__name__, rel) from None
+
+    def declare_skipped():
+        if not skips:
+            return
+        names = sorted(skips)
+        binary = sum(1 for name in names if skips[name] == "binary")
+        kinds = ", ".join(str(n) + " " + kind for n, kind in
+                          ((binary, "binary"), (len(names) - binary, "unreadable")) if n)
+        shown = ", ".join(names[:5]) + (" and " + str(len(names) - 5) + " more" if len(names) > 5 else "")
+        sys.stderr.write("ws.search skipped " + str(len(names)) + (" file" if len(names) == 1 else " files")
+                         + " (" + kinds + "): " + shown + "; ws.skipped lists each with its reason\n")
+        sys.stderr.flush()
+
     class Workspace:
         """Read-only view of the files ctx exposes in this workspace."""
 
@@ -108,12 +149,21 @@ def _ctx_boot(spec_path):
             rel = norm(path, "ws.read")
             if rel not in known:
                 raise refused("ws.read", path)
-            with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as fh:
-                lines = fh.read().splitlines()
+            lines = load(rel).decode("utf-8", "replace").splitlines()
             return "\n".join(lines[max(start, 1) - 1:end])
 
+        @property
+        def skipped(self):
+            """Files ws.search could not search: [{'path', 'reason'}], by path."""
+            return [{"path": rel, "reason": skips[rel]} for rel in sorted(skips)]
+
         def search(self, pattern, path="", glob=None):
-            """Per-line regex hits: [{'path', 'line', 'text'}], in path then line order."""
+            """Per-line regex hits: [{'path', 'line', 'text'}], in path then line order.
+
+            Text is read as ws.read reads it (UTF-8, undecodable bytes
+            replaced). A binary file (a NUL byte in its first 8 KiB, as ctx
+            search judges it) or one that cannot be read is skipped, recorded
+            in ws.skipped and named on stderr when the script ends."""
             rx = re.compile(pattern)
             base = norm(path, "ws.search")
             if base in known:
@@ -128,10 +178,15 @@ def _ctx_boot(spec_path):
             hits = []
             for rel in files:
                 try:
-                    with open(os.path.join(root, rel), encoding="utf-8") as fh:
-                        text = fh.read()
-                except (OSError, UnicodeDecodeError):
+                    data = load(rel)
+                except OSError as exc:
+                    skips[rel] = NOT_REGULAR if exc.strerror == NOT_REGULAR else (
+                        "unreadable: " + type(exc).__name__)
                     continue
+                if b"\0" in data[:8192]:
+                    skips[rel] = "binary"
+                    continue
+                text = data.decode("utf-8", "replace")
                 for number, line in enumerate(text.splitlines(), 1):
                     if rx.search(line):
                         hits.append({"path": rel, "line": number, "text": line})
@@ -173,6 +228,8 @@ def _ctx_boot(spec_path):
     except BaseException as exc:
         report(exc)
         sys.exit(1)
+    finally:
+        declare_skipped()
 _ctx_boot(sys.argv[1])
 '''
 
@@ -180,19 +237,32 @@ _ctx_boot(sys.argv[1])
 def visible_files(ws: Any) -> list[str]:
     """The repo-relative files a script's ``ws`` may read: the corpus set
     (gitignore, ``.ctxignore``, the built-in deny list), minus credential
-    files and ctx/SDK state directories. Sorted, so ``ws.files()`` is
-    deterministic."""
+    files, ctx/SDK state directories and anything but regular files. Sorted,
+    so ``ws.files()`` is deterministic."""
     from ctx.filesets import enumerate_files
     from ctx.secretpaths import is_credential_file
 
     # Every engine rung already applies ``ws.is_ignored`` (which includes the
     # credential-name rule); the name check is repeated because it is cheap
     # and this list is the only thing between a script and the file.
-    rels, _engine = enumerate_files(ws)
+    rels, engine = enumerate_files(ws)
+    if engine == "walk":
+        # The git rung (``is_file``) and fd (``--type f``) list regular files
+        # only; the walk lists every name, and a FIFO in that list blocked
+        # ``ws.search`` until the timeout. The child re-checks each open.
+        rels = [r for r in rels if _regular(ws.root, r)]
     return sorted({
         r for r in rels
         if r and r.split("/", 1)[0] not in STATE_DIRS and not is_credential_file(r)
     })
+
+
+def _regular(root: Any, rel: str) -> bool:
+    """Is ``rel`` a regular file (after following a symlink the walk kept)?"""
+    try:
+        return stat.S_ISREG(os.stat(os.path.join(root, rel)).st_mode)
+    except OSError:
+        return False
 
 
 def child_environment(environ: Mapping[str, str], overlay: Mapping[str, str] | None = None) -> dict[str, str]:

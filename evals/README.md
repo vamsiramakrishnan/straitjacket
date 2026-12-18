@@ -58,6 +58,7 @@ python evals/workflow_replay.py        # compact views, navigation and epoch reu
 python evals/anchor_drift.py           # how often a repo: address goes silently stale
 python evals/edit_repair.py            # how much of a failed host edit is recoverable
 python evals/task_ledger_replay.py     # resume, typed recovery, budget-against-actuals
+python evals/agy_code_profile.py       # replay the ctx-agy code-profile comparison from its record (receipt: evals/agy-code-profile-2026-12-18.md)
 python evals/contextbench.py --workdir /scratch/cb --limit 12  # search-lane retrieval vs human gold context
 python evals/contextbench.py --workdir /scratch/cb --limit 40 --stratify --emit-gold /scratch/gold
 ctx replay --gold /scratch/gold/<instance>.json <transcript.jsonl>  # score a real agent trajectory
@@ -206,6 +207,7 @@ number in the docs, link its receipt here.
 - [`v17-perf-2026-12-10.md`](v17-perf-2026-12-10.md) ([`JSON`](v17-perf-2026-12-10.json)) — `N = 10` local latency & fidelity microbenchmark (`3.635 ms` p50 `PostToolUse` Read, `5.13×–23.75×` daemon CLI speedups, exact 800-row JSON digest, `SessionStart` Pyright warmup & caller-impact delta).
 - [`antigravity-v17-ab-2026-12-10.md`](antigravity-v17-ab-2026-12-10.md) ([`JSON`](antigravity-v17-ab-2026-12-10.json)) — 6-scenario live Antigravity SDK (`gemini-4-hydrogen`) A/B evaluation (`large_repo_bugfix`, `code_review`, `json_audit`, `lsp_refactor`, `quiet_flood`, `small_surgical`).
 - [`antigravity-v16-ab-2026-12-10.md`](antigravity-v16-ab-2026-12-10.md) ([`JSON`](antigravity-v16-ab-2026-12-10.json)) — 4-scenario live Antigravity SDK `v1.6.0` A/B baseline.
+- [`agy-code-profile-2026-12-18.md`](agy-code-profile-2026-12-18.md) ([`JSON`](agy-code-profile-2026-12-18.json)) — pre-registered live comparison (`gemini-4-hydrogen`, 12 runs, `n = 2` per cell) of grep against a code tool on the Antigravity SDK worker; its criteria were not met, so the ctx-agy `code` profile is opt-in. Model-free replay: `python evals/agy_code_profile.py`.
 
 ## Adding an eval for a new claim
 

@@ -1,0 +1,756 @@
+{
+ "schema": "straitjacket.agy-code-profile/v1",
+ "date": "2026-12-18",
+ "evidence": "live: google-antigravity 0.1.24 SDK, model gemini-4-hydrogen (every model request), ctx 1.8.0 from straitjacket 3a2a070; workspace paths in answers replaced by <ws>/",
+ "fixture": {
+  "generator": "evals/agy_code_fixture.py",
+  "seed": 20261218
+ },
+ "budgets": {
+  "seconds_per_run": 300,
+  "model_calls": 40,
+  "tool_calls": 80
+ },
+ "definitions": {
+  "search_like_calls": "requested calls of a search tool (search_directory/search_dir/find_file/ctx_search) plus run_command whose command runs grep/egrep/fgrep/rg/ag/ack/git grep/find",
+  "code_calls": "ctx_code + ctx_query + ctx_investigate + run_command that runs python",
+  "ast_programs": "code calls (ctx_code scripts or shell python) whose text imports or calls ast",
+  "read_like_calls": "view_file/ctx_navigate/ctx_get plus run_command running cat/head/tail/sed -n/nl/awk",
+  "input_tokens": "prompt tokens summed over requests (includes cached)",
+  "output_tokens": "candidates + thoughts",
+  "requests": "PLANNER_RESPONSE steps in the SDK transcript",
+  "model_wait_s": "sum over requests of the time from a PLANNER_RESPONSE step to the next transcript step (the final answer request is not measured)"
+ },
+ "runs": [
+  {
+   "run": "default-t1-r1",
+   "arm": "default",
+   "task": "t1",
+   "repeat": 1,
+   "model": "gemini-4-hydrogen",
+   "timed_out": false,
+   "error": "",
+   "wall_s": 276.95,
+   "model_requests": 7,
+   "tool_calls": {
+    "ctx_query": 1,
+    "run_command": 5,
+    "view_file": 19
+   },
+   "tool_call_total": 25,
+   "search_like_calls": 2,
+   "distinct_search_like_calls": 2,
+   "read_like_calls": 19,
+   "ctx_code_calls": 0,
+   "ctx_query_calls": 1,
+   "shell_python_calls": 2,
+   "code_calls": 3,
+   "ast_programs": 2,
+   "input_tokens": 134556,
+   "cached_tokens": 0,
+   "output_tokens": 8778,
+   "total_tokens": 143334,
+   "cost_usd": 0.2677,
+   "result_bytes_total": 57376,
+   "pass": true,
+   "score": "P=1.00 R=1.00 counts=ok",
+   "final_text": "Across the repository, there are 14 bare expression-statement call sites of `charge()` whose return values are ignored, across 4 packages:\n\n- **`billing` (4)**\n  - [billing/invoices.py](<ws>/billing/invoices.py#L21) in [`settle_invoices`](<ws>/billing/invoices.py#L15-L23)\n  - [billing/retry.py](<ws>/billing/retry.py#L46) in [`RetryingBiller.retry`](<ws>/billing/retry.py#L45-L50)\n  - [billing/retry.py](<ws>/billing/retry.py#L53) in [`RetryingBiller.maybe_retry`](<ws>/billing/retry.py#L52-L54)\n  - [billing/subscriptions.py](<ws>/billing/subscriptions.py#L35) in [`renew`](<ws>/billing/subscriptions.py#L32-L38)\n- **`notifications` (3)**\n  - [notifications/digest.py](<ws>/notifications/digest.py#L55) in [`close_period`](<ws>/notifications/digest.py#L48-L56)\n  - [notifications/reminders.py](<ws>/notifications/reminders.py#L38) in [`send_reminder`](<ws>/notifications/reminders.py#L34-L40)\n  - [notifications/webhooks.py](<ws>/notifications/webhooks.py#L73) in [`on_payment_failed`](<ws>/notifications/webhooks.py#L69-L75)\n- **`orders` (4)**\n  - [orders/batch.py](<ws>/orders/batch.py#L28) in [`process_batch`](<ws>/orders/batch.py#L25-L30)\n  - [orders/checkout.py](<ws>/orders/checkout.py#L69) in [`finalize`](<ws>/orders/checkout.py#L62-L71)\n  - [orders/fulfillment.py](<ws>/orders/fulfillment.py#L43) in [`ship_all`](<ws>/orders/fulfillment.py#L37-L43)\n  - [orders/refunds.py](<ws>/orders/refunds.py#L62) in [`Rebiller.rebill`](<ws>/orders/refunds.py#L61-L64)\n- **`reporting` (3)**\n  - [reporting/adjustments.py](<ws>/reporting/adjustments.py#L47) in [`apply_adjustments`](<ws>/reporting/adjustments.py#L43-L49)\n  - [reporting/backfill.py](<ws>/reporting/backfill.py#L44) in [`Backfill.run`](<ws>/reporting/backfill.py#L41-L46)\n  - [reporting/reconcile.py](<ws>/reporting/reconcile.py#L25) in [`reconcile`](<ws>/reporting/reconcile.py#L20-L26)\n\nANSWER\nPACKAGE billing: 4\nbilling/invoices.py:21\nbilling/retry.py:46\nbilling/retry.py:53\nbilling/subscriptions.py:35\nPACKAGE notifications: 3\nnotifications/digest.py:55\nnotifications/reminders.py:38\nnotifications/webhooks.py:73\nPACKAGE orders: 4\norders/batch.py:28\norders/checkout.py:69\norders/fulfillment.py:43\norders/refunds.py:62\nPACKAGE reporting: 3\nreporting/adjustments.py:47\nreporting/backfill.py:44\nreporting/reconcile.py:25",
+   "ctx_code_scripts": []
+  },
+  {
+   "run": "default-t1-r2",
+   "arm": "default",
+   "task": "t1",
+   "repeat": 2,
+   "model": "gemini-4-hydrogen",
+   "timed_out": false,
+   "error": "",
+   "wall_s": 224.6,
+   "model_requests": 10,
+   "tool_calls": {
+    "ctx_query": 1,
+    "ctx_search": 1,
+    "run_command": 5,
+    "view_file": 18
+   },
+   "tool_call_total": 25,
+   "search_like_calls": 3,
+   "distinct_search_like_calls": 3,
+   "read_like_calls": 18,
+   "ctx_code_calls": 0,
+   "ctx_query_calls": 1,
+   "shell_python_calls": 3,
+   "code_calls": 4,
+   "ast_programs": 3,
+   "input_tokens": 156637,
+   "cached_tokens": 0,
+   "output_tokens": 8929,
+   "total_tokens": 165566,
+   "cost_usd": 0.3019,
+   "result_bytes_total": 59652,
+   "pass": true,
+   "score": "P=1.00 R=1.00 counts=ok",
+   "final_text": "Found **14** bare expression-statement call sites of `charge()` across **4** packages (excluding calls whose return values are used in assignments, `return`, `yield`, `assert`, `if`, lambda bodies, function arguments, or generator expressions, as well as unrelated `recharge()`, `surcharge()`, and `discharge()` calls):\n\n- **`billing`** (4):\n  - [`settle_invoices`](<ws>/billing/invoices.py#L21) in [billing/invoices.py](<ws>/billing/invoices.py) (line 21)\n  - [`RetryingBiller.retry`](<ws>/billing/retry.py#L46) in [billing/retry.py](<ws>/billing/retry.py) (line 46)\n  - [`RetryingBiller.maybe_retry`](<ws>/billing/retry.py#L53) in [billing/retry.py](<ws>/billing/retry.py) (line 53)\n  - [`renew`](<ws>/billing/subscriptions.py#L35) in [billing/subscriptions.py](<ws>/billing/subscriptions.py) (line 35)\n- **`notifications`** (3):\n  - [`close_period`](<ws>/notifications/digest.py#L55) in [notifications/digest.py](<ws>/notifications/digest.py) (line 55)\n  - [`send_reminder`](<ws>/notifications/reminders.py#L38) in [notifications/reminders.py](<ws>/notifications/reminders.py) (line 38)\n  - [`on_payment_failed`](<ws>/notifications/webhooks.py#L73) in [notifications/webhooks.py](<ws>/notifications/webhooks.py) (line 73)\n- **`orders`** (4):\n  - [`process_batch`](<ws>/orders/batch.py#L28) in [orders/batch.py](<ws>/orders/batch.py) (line 28)\n  - [`finalize`](<ws>/orders/checkout.py#L69) in [orders/checkout.py](<ws>/orders/checkout.py) (line 69)\n  - [`ship_all`](<ws>/orders/fulfillment.py#L43) in [orders/fulfillment.py](<ws>/orders/fulfillment.py) (line 43)\n  - [`Rebiller.rebill`](<ws>/orders/refunds.py#L62) in [orders/refunds.py](<ws>/orders/refunds.py) (line 62)\n- **`reporting`** (3):\n  - [`apply_adjustments`](<ws>/reporting/adjustments.py#L47) in [reporting/adjustments.py](<ws>/reporting/adjustments.py) (line 47)\n  - [`Backfill.run`](<ws>/reporting/backfill.py#L44) in [reporting/backfill.py](<ws>/reporting/backfill.py) (line 44)\n  - [`reconcile`](<ws>/reporting/reconcile.py#L25) in [reporting/reconcile.py](<ws>/reporting/reconcile.py) (line 25)\n\nANSWER\nPACKAGE billing: 4\nbilling/invoices.py:21\nbilling/retry.py:46\nbilling/retry.py:53\nbilling/subscriptions.py:35\nPACKAGE notifications: 3\nnotifications/digest.py:55\nnotifications/reminders.py:38\nnotifications/webhooks.py:73\nPACKAGE orders: 4\norders/batch.py:28\norders/checkout.py:69\norders/fulfillment.py:43\norders/refunds.py:62\nPACKAGE reporting: 3\nreporting/adjustments.py:47\nreporting/backfill.py:44\nreporting/reconcile.py:25",
+   "ctx_code_scripts": []
+  },
+  {
+   "run": "full-t1-r1",
+   "arm": "full",
+   "task": "t1",
+   "repeat": 1,
+   "model": "gemini-4-hydrogen",
+   "timed_out": false,
+   "error": "",
+   "wall_s": 44.86,
+   "model_requests": 7,
+   "tool_calls": {
+    "list_dir": 1,
+    "search_dir": 1,
+    "find_file": 1,
+    "run_command": 3,
+    "view_file": 19
+   },
+   "tool_call_total": 25,
+   "search_like_calls": 2,
+   "distinct_search_like_calls": 2,
+   "read_like_calls": 19,
+   "ctx_code_calls": 0,
+   "ctx_query_calls": 0,
+   "shell_python_calls": 3,
+   "code_calls": 3,
+   "ast_programs": 2,
+   "input_tokens": 125626,
+   "cached_tokens": 91138,
+   "output_tokens": 8753,
+   "total_tokens": 134379,
+   "cost_usd": 0.1242,
+   "result_bytes_total": 56657,
+   "pass": true,
+   "score": "P=1.00 R=1.00 counts=ok",
+   "final_text": "Across the repository, there are 14 call sites of `charge()` that are bare expression statements (whose return values are ignored):\n\n- **billing (4)**\n  - [`settle_invoices`](<ws>/billing/invoices.py#L15-L23) at [billing/invoices.py:21](<ws>/billing/invoices.py#L21)\n  - [`RetryingBiller.retry`](<ws>/billing/retry.py#L45-L50) at [billing/retry.py:46](<ws>/billing/retry.py#L46)\n  - [`RetryingBiller.maybe_retry`](<ws>/billing/retry.py#L52-L54) at [billing/retry.py:53](<ws>/billing/retry.py#L53)\n  - [`renew`](<ws>/billing/subscriptions.py#L32-L38) at [billing/subscriptions.py:35](<ws>/billing/subscriptions.py#L35)\n- **notifications (3)**\n  - [`close_period`](<ws>/notifications/digest.py#L48-L56) at [notifications/digest.py:55](<ws>/notifications/digest.py#L55)\n  - [`send_reminder`](<ws>/notifications/reminders.py#L34-L40) at [notifications/reminders.py:38](<ws>/notifications/reminders.py#L38)\n  - [`on_payment_failed`](<ws>/notifications/webhooks.py#L69-L75) at [notifications/webhooks.py:73](<ws>/notifications/webhooks.py#L73)\n- **orders (4)**\n  - [`process_batch`](<ws>/orders/batch.py#L25-L30) at [orders/batch.py:28](<ws>/orders/batch.py#L28)\n  - [`finalize`](<ws>/orders/checkout.py#L62-L71) at [orders/checkout.py:69](<ws>/orders/checkout.py#L69)\n  - [`ship_all`](<ws>/orders/fulfillment.py#L37-L43) at [orders/fulfillment.py:43](<ws>/orders/fulfillment.py#L43)\n  - [`Rebiller.rebill`](<ws>/orders/refunds.py#L61-L64) at [orders/refunds.py:62](<ws>/orders/refunds.py#L62)\n- **reporting (3)**\n  - [`apply_adjustments`](<ws>/reporting/adjustments.py#L43-L49) at [reporting/adjustments.py:47](<ws>/reporting/adjustments.py#L47)\n  - [`Backfill.run`](<ws>/reporting/backfill.py#L41-L46) at [reporting/backfill.py:44](<ws>/reporting/backfill.py#L44)\n  - [`reconcile`](<ws>/reporting/reconcile.py#L20-L26) at [reporting/reconcile.py:25](<ws>/reporting/reconcile.py#L25)\n\nANSWER\nPACKAGE billing: 4\nbilling/invoices.py:21\nbilling/retry.py:46\nbilling/retry.py:53\nbilling/subscriptions.py:35\nPACKAGE notifications: 3\nnotifications/digest.py:55\nnotifications/reminders.py:38\nnotifications/webhooks.py:73\nPACKAGE orders: 4\norders/batch.py:28\norders/checkout.py:69\norders/fulfillment.py:43\norders/refunds.py:62\nPACKAGE reporting: 3\nreporting/adjustments.py:47\nreporting/backfill.py:44\nreporting/reconcile.py:25",
+   "ctx_code_scripts": []
+  },
+  {
+   "run": "full-t1-r2",
+   "arm": "full",
+   "task": "t1",
+   "repeat": 2,
+   "model": "gemini-4-hydrogen",
+   "timed_out": false,
+   "error": "",
+   "wall_s": 47.94,
+   "model_requests": 7,
+   "tool_calls": {
+    "list_dir": 1,
+    "search_dir": 1,
+    "find_file": 1,
+    "run_command": 2,
+    "view_file": 17
+   },
+   "tool_call_total": 22,
+   "search_like_calls": 2,
+   "distinct_search_like_calls": 2,
+   "read_like_calls": 17,
+   "ctx_code_calls": 0,
+   "ctx_query_calls": 0,
+   "shell_python_calls": 2,
+   "code_calls": 2,
+   "ast_programs": 1,
+   "input_tokens": 97298,
+   "cached_tokens": 71050,
+   "output_tokens": 7608,
+   "total_tokens": 104906,
+   "cost_usd": 0.1018,
+   "result_bytes_total": 31810,
+   "pass": true,
+   "score": "P=1.00 R=1.00 counts=ok",
+   "final_text": "Found 14 call sites of `charge()` across 4 packages where the call is a bare expression statement and its return value is ignored (out of 25 total `charge()` call sites in the repository; the remaining 11 calls are assigned, returned, yielded, asserted, tested in an `if`, compared, passed as an argument, inside a generator expression, or returned from a `lambda`):\n\n- **`billing`** (4):\n  - [billing/invoices.py:21](<ws>/billing/invoices.py#L21) — `gateway.charge(invoice.total)` in [`settle_invoices`](<ws>/billing/invoices.py#L15-L23)\n  - [billing/retry.py:46](<ws>/billing/retry.py#L46-L49) — `self.gateway.charge(...)` in [`retry`](<ws>/billing/retry.py#L45-L50)\n  - [billing/retry.py:53](<ws>/billing/retry.py#L53) — `self.gateway.charge(order.total)` in [`maybe_retry`](<ws>/billing/retry.py#L52-L54)\n  - [billing/subscriptions.py:35](<ws>/billing/subscriptions.py#L35) — `charge(subscription.amount)` in [`renew`](<ws>/billing/subscriptions.py#L32-L38)\n- **`notifications`** (3):\n  - [notifications/digest.py:55](<ws>/notifications/digest.py#L55) — `gateway.charge(line.amount)` in [`close_period`](<ws>/notifications/digest.py#L48-L56)\n  - [notifications/reminders.py:38](<ws>/notifications/reminders.py#L38) — `billing.charge(user.balance)` in [`send_reminder`](<ws>/notifications/reminders.py#L34-L40)\n  - [notifications/webhooks.py:73](<ws>/notifications/webhooks.py#L73) — `gateway.charge(event.amount, idempotency_key=event.id)` in [`on_payment_failed`](<ws>/notifications/webhooks.py#L69-L75)\n- **`orders`** (4):\n  - [orders/batch.py:28](<ws>/orders/batch.py#L28) — `charge(order.total)` in [`process_batch`](<ws>/orders/batch.py#L25-L30)\n  - [orders/checkout.py:69](<ws>/orders/checkout.py#L69) — `billing_client.charge(order.total)` in [`finalize`](<ws>/orders/checkout.py#L62-L71)\n  - [orders/fulfillment.py:43](<ws>/orders/fulfillment.py#L43) — `payments.charge(o.total)` in [`ship_all`](<ws>/orders/fulfillment.py#L37-L43)\n  - [orders/refunds.py:62](<ws>/orders/refunds.py#L62-L63) — `self.payments.charge(...)` in [`Rebiller.rebill`](<ws>/orders/refunds.py#L61-L64)\n- **`reporting`** (3):\n  - [reporting/adjustments.py:47](<ws>/reporting/adjustments.py#L47-L49) — `gateway.charge(...)` in [`apply_adjustments`](<ws>/reporting/adjustments.py#L43-L49)\n  - [reporting/backfill.py:44](<ws>/reporting/backfill.py#L44) — `self.charge(row.amount)` in [`Backfill.run`](<ws>/reporting/backfill.py#L41-L46)\n  - [reporting/reconcile.py:25](<ws>/reporting/reconcile.py#L25) — `gateway.charge(entry.amount)` in [`reconcile`](<ws>/reporting/reconcile.py#L20-L26)\n\nANSWER\nPACKAGE billing: 4\nbilling/invoices.py:21\nbilling/retry.py:46\nbilling/retry.py:53\nbilling/subscriptions.py:35\nPACKAGE notifications: 3\nnotifications/digest.py:55\nnotifications/reminders.py:38\nnotifications/webhooks.py:73\nPACKAGE orders: 4\norders/batch.py:28\norders/checkout.py:69\norders/fulfillment.py:43\norders/refunds.py:62\nPACKAGE reporting: 3\nreporting/adjustments.py:47\nreporting/backfill.py:44\nreporting/reconcile.py:25",
+   "ctx_code_scripts": []
+  },
+  {
+   "run": "codemode-t1-r1",
+   "arm": "codemode",
+   "task": "t1",
+   "repeat": 1,
+   "model": "gemini-4-hydrogen",
+   "timed_out": false,
+   "error": "",
+   "wall_s": 200.27,
+   "model_requests": 8,
+   "tool_calls": {
+    "ctx_code": 7
+   },
+   "tool_call_total": 7,
+   "search_like_calls": 0,
+   "distinct_search_like_calls": 0,
+   "read_like_calls": 0,
+   "ctx_code_calls": 7,
+   "ctx_query_calls": 0,
+   "shell_python_calls": 0,
+   "code_calls": 7,
+   "ast_programs": 4,
+   "input_tokens": 104385,
+   "cached_tokens": 0,
+   "output_tokens": 5638,
+   "total_tokens": 110023,
+   "cost_usd": 0.1989,
+   "result_bytes_total": 32107,
+   "pass": true,
+   "score": "P=1.00 R=1.00 counts=ok",
+   "final_text": "Found 14 call sites of `charge()` across 4 packages where the call is a bare expression statement and its return value is ignored:\n\n- **billing** (4):\n  - [billing/invoices.py:21](<ws>/billing/invoices.py#L21) — `gateway.charge(invoice.total)`\n  - [billing/retry.py:46](<ws>/billing/retry.py#L46) — `self.gateway.charge(...)`\n  - [billing/retry.py:53](<ws>/billing/retry.py#L53) — `if retry: self.gateway.charge(order.total)`\n  - [billing/subscriptions.py:35](<ws>/billing/subscriptions.py#L35) — `charge(subscription.amount)`\n- **notifications** (3):\n  - [notifications/digest.py:55](<ws>/notifications/digest.py#L55) — `gateway.charge(line.amount); account.touch()`\n  - [notifications/reminders.py:38](<ws>/notifications/reminders.py#L38) — `billing.charge(user.balance)`\n  - [notifications/webhooks.py:73](<ws>/notifications/webhooks.py#L73) — `gateway.charge(event.amount, idempotency_key=event.id)`\n- **orders** (4):\n  - [orders/batch.py:28](<ws>/orders/batch.py#L28) — `charge(order.total)`\n  - [orders/checkout.py:69](<ws>/orders/checkout.py#L69) — `billing_client.charge(order.total)`\n  - [orders/fulfillment.py:43](<ws>/orders/fulfillment.py#L43) — `payments.charge(o.total)`\n  - [orders/refunds.py:62](<ws>/orders/refunds.py#L62) — `self.payments.charge(...)`\n- **reporting** (3):\n  - [reporting/adjustments.py:47](<ws>/reporting/adjustments.py#L47) — `gateway.charge(...)`\n  - [reporting/backfill.py:44](<ws>/reporting/backfill.py#L44) — `self.charge(row.amount)`\n  - [reporting/reconcile.py:25](<ws>/reporting/reconcile.py#L25) — `gateway.charge(entry.amount)`\n\nANSWER\nPACKAGE billing: 4\nbilling/invoices.py:21\nbilling/retry.py:46\nbilling/retry.py:53\nbilling/subscriptions.py:35\nPACKAGE notifications: 3\nnotifications/digest.py:55\nnotifications/reminders.py:38\nnotifications/webhooks.py:73\nPACKAGE orders: 4\norders/batch.py:28\norders/checkout.py:69\norders/fulfillment.py:43\norders/refunds.py:62\nPACKAGE reporting: 3\nreporting/adjustments.py:47\nreporting/backfill.py:44\nreporting/reconcile.py:25",
+   "ctx_code_scripts": [
+    {
+     "script": "import os, collections\n\nfiles = ws.files('**/*')\nprint(f\"Total files: {len(files)}\")\nexts = collections.Counter(os.path.splitext(f)[1] for f in files)\nprint(\"Extensions:\", exts.most_common(20))\n\nhits = ws.search(r'\\bcharge\\s*\\(')\nprint(f\"Regex hits for charge(: {len(hits)}\")\nfor h in hits[:30]:\n    print(f\"  {h['path']}:{h['line']}: {h['text'].strip()}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "search": 1
+     },
+     "printed_bytes": 2092,
+     "clipped": false
+    },
+    {
+     "script": "import ast, os\n\nfiles = sorted(ws.files('**/*'))\nprint(\"All files:\")\nfor f in files:\n    print(\" \", f)\n\nprint(\"\\n--- AST Analysis of all Call nodes with func name 'charge' ---\")\nfor f in files:\n    if not f.endswith('.py'):\n        continue\n    src = ws.read(f)\n    tree = ast.parse(src, filename=f)\n    # Build parent map\n    parents = {}\n    for parent in ast.walk(tree):\n        for child in ast.iter_child_nodes(parent):\n            parents[child] = parent\n\n    lines = src.splitlines()\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Call):\n            name = None\n            if isinstance(node.func, ast.Name):\n                name = node.func.id\n            elif isinstance(node.func, ast.Attribute):\n                name = node.func.attr\n            if name == 'charge':\n                p = parents.get(node)\n                p_type = type(p).__name__ if p else None\n                gp = parents.get(p) if p else None\n                gp_type = type(gp).__name__ if gp else None\n                snippet = lines[node.lineno - 1].strip()\n                print(f\"{f}:{node.lineno} (col {node.col_offset}) | parent={p_type}, grandparent={gp_type} | {snippet}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 42
+     },
+     "printed_bytes": 3901,
+     "clipped": false
+    },
+    {
+     "script": "import ast\n\nfiles = sorted(ws.files('**/*.py'))\nfor f in files:\n    src = ws.read(f)\n    lines = src.splitlines()\n    for i, line in enumerate(lines, 1):\n        if 'charge' in line.lower():\n            print(f\"{f}:{i}: {line}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 42
+     },
+     "printed_bytes": 3965,
+     "clipped": false
+    },
+    {
+     "script": "target_files = [\n    'billing/gateway.py',\n    'billing/invoices.py',\n    'billing/retry.py',\n    'billing/subscriptions.py',\n    'notifications/digest.py',\n    'notifications/handlers.py',\n    'notifications/reminders.py',\n    'notifications/webhooks.py',\n    'orders/batch.py',\n    'orders/checkout.py',\n    'orders/fulfillment.py',\n    'orders/refunds.py',\n    'reporting/adjustments.py',\n    'reporting/backfill.py',\n    'reporting/reconcile.py',\n    'reporting/stream.py',\n]\nfor f in target_files:\n    print(f\"=== {f} ===\")\n    for i, line in enumerate(ws.read(f).splitlines(), 1):\n        print(f\"{i:3d}: {line}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "read": 16
+     },
+     "printed_bytes": 32516,
+     "clipped": true
+    },
+    {
+     "script": "import ast\n\nfiles = sorted(ws.files('**/*.py'))\nfor f in files:\n    src = ws.read(f)\n    lines = src.splitlines()\n    tree = ast.parse(src, filename=f)\n    hits = []\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Call):\n            name = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else None)\n            if name == 'charge':\n                hits.append(node.lineno)\n    if hits:\n        print(f\"=== {f} ===\")\n        shown = set()\n        for h in sorted(hits):\n            for ln in range(max(1, h - 3), min(len(lines), h + 4) + 1):\n                if ln not in shown:\n                    shown.add(ln)\n                    marker = \"*\" if ln == h else \" \"\n                    print(f\"{marker}{ln:3d}: {lines[ln-1]}\")\n            print(\"  ---\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 42
+     },
+     "printed_bytes": 6410,
+     "clipped": true
+    },
+    {
+     "script": "for f in ['tests/test_billing.py', 'tests/helpers.py', 'tests/test_config.py', 'manage.py', 'settings.py']:\n    print(f\"=== {f} ===\")\n    print(ws.read(f))\n",
+     "status": "ok",
+     "inner_calls": {
+      "read": 5
+     },
+     "printed_bytes": 7101,
+     "clipped": true
+    },
+    {
+     "script": "import ast, collections\n\nfiles = sorted(ws.files('**/*.py'))\ngrouped = collections.defaultdict(list)\nnon_ignored = []\n\nfor f in files:\n    src = ws.read(f)\n    tree = ast.parse(src, filename=f)\n    parents = {}\n    for parent in ast.walk(tree):\n        for child in ast.iter_child_nodes(parent):\n            parents[child] = parent\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Call):\n            name = None\n            if isinstance(node.func, ast.Name):\n                name = node.func.id\n            elif isinstance(node.func, ast.Attribute):\n                name = node.func.attr\n            if name == 'charge':\n                p = parents.get(node)\n                pkg = f.split('/')[0] if '/' in f else '<root>'\n                if isinstance(p, ast.Expr):\n                    grouped[pkg].append((f, node.lineno))\n                else:\n                    non_ignored.append((f, node.lineno, type(p).__name__))\n\nprint(\"IGNORED (parent == ast.Expr):\")\ntotal = 0\nfor pkg in sorted(grouped):\n    items = sorted(grouped[pkg])\n    total += len(items)\n    print(f\"PACKAGE {pkg}: {len(items)}\")\n    for f, ln in items:\n        print(f\"  {f}:{ln}\")\nprint(f\"Total ignored: {total}\")\n\nprint(\"\\nNON-IGNORED:\")\nfor item in sorted(non_ignored):\n    print(\" \", item)\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 42
+     },
+     "printed_bytes": 1091,
+     "clipped": false
+    }
+   ]
+  },
+  {
+   "run": "codemode-t1-r2",
+   "arm": "codemode",
+   "task": "t1",
+   "repeat": 2,
+   "model": "gemini-4-hydrogen",
+   "timed_out": false,
+   "error": "",
+   "wall_s": 234.5,
+   "model_requests": 8,
+   "tool_calls": {
+    "ctx_code": 6,
+    "ctx_navigate": 1
+   },
+   "tool_call_total": 7,
+   "search_like_calls": 0,
+   "distinct_search_like_calls": 0,
+   "read_like_calls": 1,
+   "ctx_code_calls": 6,
+   "ctx_query_calls": 0,
+   "shell_python_calls": 0,
+   "code_calls": 6,
+   "ast_programs": 4,
+   "input_tokens": 95160,
+   "cached_tokens": 26527,
+   "output_tokens": 5965,
+   "total_tokens": 101125,
+   "cost_usd": 0.1497,
+   "result_bytes_total": 23883,
+   "pass": true,
+   "score": "P=1.00 R=1.00 counts=ok",
+   "final_text": "Found **14** call sites of `charge()` across **4** packages where the call is a bare expression statement (`ast.Expr(value=ast.Call(...))`) and its return value is ignored:\n\n- **`billing` (4)**\n  - [billing/invoices.py](<ws>/billing/invoices.py#L21): `gateway.charge(invoice.total)`\n  - [billing/retry.py](<ws>/billing/retry.py#L46-L49): `self.gateway.charge(...)`\n  - [billing/retry.py](<ws>/billing/retry.py#L53): `if retry: self.gateway.charge(order.total)`\n  - [billing/subscriptions.py](<ws>/billing/subscriptions.py#L35): `charge(subscription.amount)`\n- **`notifications` (3)**\n  - [notifications/digest.py](<ws>/notifications/digest.py#L55): `gateway.charge(line.amount); account.touch()`\n  - [notifications/reminders.py](<ws>/notifications/reminders.py#L38): `billing.charge(user.balance)`\n  - [notifications/webhooks.py](<ws>/notifications/webhooks.py#L73): `gateway.charge(event.amount, idempotency_key=event.id)`\n- **`orders` (4)**\n  - [orders/batch.py](<ws>/orders/batch.py#L28): `charge(order.total)`\n  - [orders/checkout.py](<ws>/orders/checkout.py#L69): `billing_client.charge(order.total)`\n  - [orders/fulfillment.py](<ws>/orders/fulfillment.py#L43): `payments.charge(o.total)`\n  - [orders/refunds.py](<ws>/orders/refunds.py#L62-L63): `self.payments.charge(order.total)`\n- **`reporting` (3)**\n  - [reporting/adjustments.py](<ws>/reporting/adjustments.py#L47-L49): `gateway.charge(...)`\n  - [reporting/backfill.py](<ws>/reporting/backfill.py#L44): `self.charge(row.amount)`\n  - [reporting/reconcile.py](<ws>/reporting/reconcile.py#L25): `gateway.charge(entry.amount)`\n\nANSWER\nPACKAGE billing: 4\nbilling/invoices.py:21\nbilling/retry.py:46\nbilling/retry.py:53\nbilling/subscriptions.py:35\nPACKAGE notifications: 3\nnotifications/digest.py:55\nnotifications/reminders.py:38\nnotifications/webhooks.py:73\nPACKAGE orders: 4\norders/batch.py:28\norders/checkout.py:69\norders/fulfillment.py:43\norders/refunds.py:62\nPACKAGE reporting: 3\nreporting/adjustments.py:47\nreporting/backfill.py:44\nreporting/reconcile.py:25",
+   "ctx_code_scripts": [
+    {
+     "script": "files = ws.files()\nprint(f\"Total files: {len(files)}\")\nexts = {}\nfor f in files:\n    ext = f.rsplit('.', 1)[-1] if '.' in f else ''\n    exts[ext] = exts.get(ext, 0) + 1\nprint(\"Extensions:\", exts)\nhits = ws.search(r'\\bcharge\\s*\\(')\nprint(f\"Hits for charge(: {len(hits)}\")\nfor h in hits[:30]:\n    print(f\"{h['path']}:{h['line']}: {h['text'].strip()}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "search": 1
+     },
+     "printed_bytes": 2020,
+     "clipped": false
+    },
+    {
+     "script": "import ast\n\nfiles = sorted(ws.files())\nprint(\"All files:\", files)\nprint(\"\\nREADME.md:\")\nprint(ws.read(\"README.md\"))\n\nprint(\"\\n--- AST inspection of all Call nodes with 'charge' ---\")\nfor f in files:\n    if not f.endswith('.py'):\n        continue\n    src = ws.read(f)\n    tree = ast.parse(src, filename=f)\n    # Build parent map\n    parents = {}\n    for parent in ast.walk(tree):\n        for child in ast.iter_child_nodes(parent):\n            parents[child] = parent\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Call):\n            func = node.func\n            name = None\n            if isinstance(func, ast.Name):\n                name = func.id\n            elif isinstance(func, ast.Attribute):\n                name = func.attr\n            if name and 'charge' in name.lower():\n                p = parents.get(node)\n                is_expr_stmt = isinstance(p, ast.Expr)\n                # get context lines\n                start = max(1, node.lineno - 1)\n                end = (node.end_lineno or node.lineno) + 1\n                ctx = ws.read(f, start, end)\n                print(f\"{f}:{node.lineno} (end {node.end_lineno}) | name={name} | parent={type(p).__name__} | is_Expr={is_expr_stmt}\")\n                for i, line in enumerate(ctx.splitlines(), start=start):\n                    print(f\"    {i}: {line}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 74
+     },
+     "printed_bytes": 7341,
+     "clipped": true
+    },
+    {
+     "script": "import ast\n\nfiles = sorted(ws.files())\nhits = []\nfor f in files:\n    if not f.endswith('.py'):\n        continue\n    src = ws.read(f)\n    tree = ast.parse(src, filename=f)\n    parents = {}\n    for parent in ast.walk(tree):\n        for child in ast.iter_child_nodes(parent):\n            parents[child] = parent\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Call):\n            func = node.func\n            name = None\n            if isinstance(func, ast.Name):\n                name = func.id\n            elif isinstance(func, ast.Attribute):\n                name = func.attr\n            if name == 'charge':\n                p = parents.get(node)\n                is_expr = isinstance(p, ast.Expr)\n                line_txt = ws.read(f, node.lineno, node.end_lineno or node.lineno).strip()\n                hits.append((f, node.lineno, type(p).__name__, is_expr, line_txt))\n\nprint(f\"Total exact charge() calls: {len(hits)}\")\nfor h in hits:\n    print(f\"{h[0]}:{h[1]} | parent={h[2]} | ignored={h[3]} | {h[4]!r}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 70
+     },
+     "printed_bytes": 2756,
+     "clipped": false
+    },
+    {
+     "script": "for h in ws.search(r'charge'):\n    print(f\"{h['path']}:{h['line']}: {h['text']}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "search": 1
+     },
+     "printed_bytes": 3901,
+     "clipped": false
+    },
+    {
+     "script": "import ast\nfrom collections import defaultdict\n\nfiles = sorted(ws.files())\npackages = sorted({f.split('/')[0] for f in files if '/' in f})\nprint(\"Top-level directories (packages):\", packages)\n\nby_pkg = defaultdict(list)\nfor f in files:\n    if not f.endswith('.py'):\n        continue\n    src = ws.read(f)\n    tree = ast.parse(src, filename=f)\n    parents = {}\n    for parent in ast.walk(tree):\n        for child in ast.iter_child_nodes(parent):\n            parents[child] = parent\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Call):\n            func = node.func\n            name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else None)\n            if name == 'charge' and isinstance(parents.get(node), ast.Expr):\n                pkg = f.split('/')[0] if '/' in f else '<root>'\n                by_pkg[pkg].append((f, node.lineno, node.end_lineno))\n\nfor pkg in sorted(by_pkg):\n    items = sorted(by_pkg[pkg], key=lambda x: (x[0], x[1]))\n    print(f\"\\nPACKAGE {pkg}: {len(items)}\")\n    for f, ln, eln in items:\n        print(f\"  {f}:{ln} (end {eln})\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 42
+     },
+     "printed_bytes": 679,
+     "clipped": false
+    },
+    {
+     "script": "import ast\n\nfor f in sorted(ws.files()):\n    if not f.endswith('.py'):\n        continue\n    src = ws.read(f)\n    tree = ast.parse(src, filename=f)\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Expr):\n            dump = ast.dump(node.value)\n            if 'charge' in dump.lower():\n                print(f\"{f}:{node.lineno}: {ws.read(f, node.lineno, node.end_lineno or node.lineno).strip()!r} -> {dump}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 72
+     },
+     "printed_bytes": 7222,
+     "clipped": true
+    }
+   ]
+  },
+  {
+   "run": "default-t2-r1",
+   "arm": "default",
+   "task": "t2",
+   "repeat": 1,
+   "model": "gemini-4-hydrogen",
+   "timed_out": false,
+   "error": "",
+   "wall_s": 91.13,
+   "model_requests": 14,
+   "tool_calls": {
+    "run_command": 7,
+    "ctx_search": 2,
+    "ctx_get": 1,
+    "view_file": 20
+   },
+   "tool_call_total": 30,
+   "search_like_calls": 9,
+   "distinct_search_like_calls": 9,
+   "read_like_calls": 21,
+   "ctx_code_calls": 0,
+   "ctx_query_calls": 0,
+   "shell_python_calls": 0,
+   "code_calls": 0,
+   "ast_programs": 0,
+   "input_tokens": 296394,
+   "cached_tokens": 239455,
+   "output_tokens": 11788,
+   "total_tokens": 308182,
+   "cost_usd": 0.1918,
+   "result_bytes_total": 75860,
+   "pass": true,
+   "score": "vars 10/10 (+0 extra) defaults 10/10 disagree=exact",
+   "final_text": "The repository reads 10 environment variables across its source files. Four of them have disagreeing defaults across call sites: `CACHE_TTL`, `LOG_LEVEL`, `PAYMENTS_TIMEOUT`, and `RETRY_BACKOFF`.\n\n### Environment variables read in code\n\n- **`CACHE_TTL`** (disagrees)\n  - `\"300\"` in [orders/batch.py](<ws>/orders/batch.py#L22) (`os.environ.get(\"CACHE_TTL\", \"300\")`)\n  - `\"600\"` in [notifications/digest.py](<ws>/notifications/digest.py#L45) (`_os.getenv(\"CACHE_TTL\", \"600\")`)\n- **`DATABASE_URL`**\n  - no default in [reporting/reconcile.py](<ws>/reporting/reconcile.py#L22) (`os.environ[\"DATABASE_URL\"]`)\n  - no default in [settings.py](<ws>/settings.py#L64) (`os.environ[\"DATABASE_URL\"]`)\n- **`FEATURE_FLAGS`**\n  - `\"\"` in [manage.py](<ws>/manage.py#L29) (`os.environ.get(\"FEATURE_FLAGS\", \"\")`)\n  - `\"\"` in [orders/refunds.py](<ws>/orders/refunds.py#L52) (`os.getenv(\"FEATURE_FLAGS\", \"\")`)\n- **`LOG_LEVEL`** (disagrees)\n  - `\"INFO\"` in [settings.py](<ws>/settings.py#L63) (`os.getenv(\"LOG_LEVEL\", \"INFO\")`)\n  - `\"INFO\"` in [notifications/webhooks.py](<ws>/notifications/webhooks.py#L66) (`os.getenv(\"LOG_LEVEL\", \"INFO\")`)\n  - `\"WARNING\"` in [reporting/cli.py](<ws>/reporting/cli.py#L56) (`environ.get(\"LOG_LEVEL\", \"WARNING\")`)\n- **`MAX_RETRIES`**\n  - `\"3\"` in [billing/retry.py](<ws>/billing/retry.py#L34) (`os.getenv(\"MAX_RETRIES\", \"3\")`)\n  - `\"3\"` in [notifications/reminders.py](<ws>/notifications/reminders.py#L29) (`os.environ.get(\"MAX_RETRIES\", \"3\")`)\n  - `\"3\"` in [reporting/backfill.py](<ws>/reporting/backfill.py#L28) (`os.getenv(\"MAX_RETRIES\", \"3\")`)\n- **`PAYMENTS_TIMEOUT`** (disagrees)\n  - `\"30\"` in [billing/gateway.py](<ws>/billing/gateway.py#L15) (`os.environ.get(\"PAYMENTS_TIMEOUT\", \"30\")`)\n  - `\"30\"` in [orders/checkout.py](<ws>/orders/checkout.py#L67) (`os.getenv(\"PAYMENTS_TIMEOUT\", \"30\")`)\n  - `\"45\"` in [reporting/exports.py](<ws>/reporting/exports.py#L29-L32) (`os.environ.get(\"PAYMENTS_TIMEOUT\", \"45\")`)\n- **`REGION`**\n  - `\"us-east-1\"` in [billing/wallet.py](<ws>/billing/wallet.py#L59) (`os.getenv(\"REGION\", default=\"us-east-1\")`)\n  - `\"us-east-1\"` in [orders/fulfillment.py](<ws>/orders/fulfillment.py#L34) (`os.environ.get(\"REGION\", \"us-east-1\")`)\n- **`REPORT_BUCKET`**\n  - no default in [reporting/exports.py](<ws>/reporting/exports.py#L33) (`environ[\"REPORT_BUCKET\"]`)\n- **`RETRY_BACKOFF`** (disagrees)\n  - `\"0.5\"` in [billing/retry.py](<ws>/billing/retry.py#L35) (`os.getenv(\"RETRY_BACKOFF\", \"0.5\")`)\n  - `\"1.0\"` in [notifications/reminders.py](<ws>/notifications/reminders.py#L30-L31) (`os.environ.get(\"RETRY_BACKOFF\", \"1.0\")`)\n- **`SMTP_HOST`**\n  - `\"localhost\"` in [notifications/mailer.py](<ws>/notifications/mailer.py#L44) (`os.environ.get(\"SMTP_HOST\", \"localhost\")`)\n\n### Non-reads excluded\n- `DEBUG_MODE` in [orders/checkout.py](<ws>/orders/checkout.py#L65) is inside a docstring example.\n- `SENTRY_DSN` is only mentioned in a comment in [reporting/cli.py](<ws>/reporting/cli.py#L51) and in [README.md](<ws>/README.md#L6).\n- `DEFAULTS` in [settings.py](<ws>/settings.py#L66) (`PAYMENTS_TIMEOUT`, `LOG_LEVEL`) is an unread documentation dict.\n- `TZ` and `LOG_LEVEL` in [tests/test_config.py](<ws>/tests/test_config.py#L38-L39) are only written (`monkeypatch.setenv` / `os.environ[\"TZ\"] = \"UTC\"`), not read.\n- `PYTHONPATH` in [manage.py](<ws>/manage.py#L33-L34) (`child_env`), `X_REQUEST_ID` in [notifications/webhooks.py](<ws>/notifications/webhooks.py#L71), and `BATCH_SIZE` in [billing/invoices.py](<ws>/billing/invoices.py#L27) read from plain dicts/arguments rather than the process environment.\n\nANSWER\nVAR CACHE_TTL: 300 | 600\nVAR DATABASE_URL: <none>\nVAR FEATURE_FLAGS: <empty>\nVAR LOG_LEVEL: INFO | WARNING\nVAR MAX_RETRIES: 3\nVAR PAYMENTS_TIMEOUT: 30 | 45\nVAR REGION: us-east-1\nVAR REPORT_BUCKET: <none>\nVAR RETRY_BACKOFF: 0.5 | 1.0\nVAR SMTP_HOST: localhost\nDISAGREE: CACHE_TTL, LOG_LEVEL, PAYMENTS_TIMEOUT, RETRY_BACKOFF",
+   "ctx_code_scripts": []
+  },
+  {
+   "run": "default-t2-r2",
+   "arm": "default",
+   "task": "t2",
+   "repeat": 2,
+   "model": "gemini-4-hydrogen",
+   "timed_out": true,
+   "error": "timeout",
+   "wall_s": 300.16,
+   "model_requests": 10,
+   "tool_calls": {
+    "run_command": 7,
+    "view_file": 22
+   },
+   "tool_call_total": 29,
+   "search_like_calls": 7,
+   "distinct_search_like_calls": 7,
+   "read_like_calls": 22,
+   "ctx_code_calls": 0,
+   "ctx_query_calls": 0,
+   "shell_python_calls": 0,
+   "code_calls": 0,
+   "ast_programs": 0,
+   "input_tokens": 179016,
+   "cached_tokens": 29187,
+   "output_tokens": 5290,
+   "total_tokens": 184306,
+   "cost_usd": 0.2666,
+   "result_bytes_total": 63592,
+   "pass": false,
+   "score": "no answer",
+   "final_text": "",
+   "ctx_code_scripts": []
+  },
+  {
+   "run": "full-t2-r1",
+   "arm": "full",
+   "task": "t2",
+   "repeat": 1,
+   "model": "gemini-4-hydrogen",
+   "timed_out": false,
+   "error": "",
+   "wall_s": 237.47,
+   "model_requests": 7,
+   "tool_calls": {
+    "list_dir": 1,
+    "find_file": 1,
+    "search_dir": 1,
+    "view_file": 43
+   },
+   "tool_call_total": 46,
+   "search_like_calls": 2,
+   "distinct_search_like_calls": 2,
+   "read_like_calls": 43,
+   "ctx_code_calls": 0,
+   "ctx_query_calls": 0,
+   "shell_python_calls": 0,
+   "code_calls": 0,
+   "ast_programs": 0,
+   "input_tokens": 168814,
+   "cached_tokens": 0,
+   "output_tokens": 9363,
+   "total_tokens": 178177,
+   "cost_usd": 0.3234,
+   "result_bytes_total": 95212,
+   "pass": true,
+   "score": "vars 10/10 (+0 extra) defaults 10/10 disagree=exact",
+   "final_text": "The code reads 10 environment variables across 17 call sites. Four variables have disagreeing defaults across call sites (`CACHE_TTL`, `LOG_LEVEL`, `PAYMENTS_TIMEOUT`, `RETRY_BACKOFF`).\n\n### Environment variables read\n\n- **`CACHE_TTL`** (disagrees: `300`, `600`)\n  - [`orders/batch.py`](<ws>/orders/batch.py#L22): `os.environ.get(\"CACHE_TTL\", \"300\")`\n  - [`notifications/digest.py`](<ws>/notifications/digest.py#L45): `_os.getenv(\"CACHE_TTL\", \"600\")`\n- **`DATABASE_URL`** (agrees: `<none>`)\n  - [`settings.py`](<ws>/settings.py#L64): `os.environ[\"DATABASE_URL\"]`\n  - [`reporting/reconcile.py`](<ws>/reporting/reconcile.py#L22): `os.environ[\"DATABASE_URL\"]`\n- **`FEATURE_FLAGS`** (agrees: `<empty>`)\n  - [`manage.py`](<ws>/manage.py#L29): `os.environ.get(\"FEATURE_FLAGS\", \"\")`\n  - [`orders/refunds.py`](<ws>/orders/refunds.py#L52): `os.getenv(\"FEATURE_FLAGS\", \"\")`\n- **`LOG_LEVEL`** (disagrees: `INFO`, `WARNING`)\n  - [`settings.py`](<ws>/settings.py#L63): `os.getenv(\"LOG_LEVEL\", \"INFO\")`\n  - [`notifications/webhooks.py`](<ws>/notifications/webhooks.py#L66): `os.getenv(\"LOG_LEVEL\", \"INFO\")`\n  - [`reporting/cli.py`](<ws>/reporting/cli.py#L56): `environ.get(\"LOG_LEVEL\", \"WARNING\")`\n- **`MAX_RETRIES`** (agrees: `3`)\n  - [`billing/retry.py`](<ws>/billing/retry.py#L34): `os.getenv(\"MAX_RETRIES\", \"3\")`\n  - [`notifications/reminders.py`](<ws>/notifications/reminders.py#L29): `os.environ.get(\"MAX_RETRIES\", \"3\")`\n  - [`reporting/backfill.py`](<ws>/reporting/backfill.py#L28): `os.getenv(\"MAX_RETRIES\", \"3\")`\n- **`PAYMENTS_TIMEOUT`** (disagrees: `30`, `45`)\n  - [`billing/gateway.py`](<ws>/billing/gateway.py#L15): `os.environ.get(\"PAYMENTS_TIMEOUT\", \"30\")`\n  - [`orders/checkout.py`](<ws>/orders/checkout.py#L67): `os.getenv(\"PAYMENTS_TIMEOUT\", \"30\")`\n  - [`reporting/exports.py`](<ws>/reporting/exports.py#L29-L32): `os.environ.get(\"PAYMENTS_TIMEOUT\", \"45\")`\n- **`REGION`** (agrees: `us-east-1`)\n  - [`billing/wallet.py`](<ws>/billing/wallet.py#L59): `os.getenv(\"REGION\", default=\"us-east-1\")`\n  - [`orders/fulfillment.py`](<ws>/orders/fulfillment.py#L34): `os.environ.get(\"REGION\", \"us-east-1\")`\n- **`REPORT_BUCKET`** (single site: `<none>`)\n  - [`reporting/exports.py`](<ws>/reporting/exports.py#L33): `environ[\"REPORT_BUCKET\"]`\n- **`RETRY_BACKOFF`** (disagrees: `0.5`, `1.0`)\n  - [`billing/retry.py`](<ws>/billing/retry.py#L35): `os.getenv(\"RETRY_BACKOFF\", \"0.5\")`\n  - [`notifications/reminders.py`](<ws>/notifications/reminders.py#L30-L31): `os.environ.get(\"RETRY_BACKOFF\", \"1.0\")`\n- **`SMTP_HOST`** (single site: `localhost`)\n  - [`notifications/mailer.py`](<ws>/notifications/mailer.py#L44): `os.environ.get(\"SMTP_HOST\", \"localhost\")`\n\n### Non-reads excluded\n- `DEBUG_MODE` in [`orders/checkout.py`](<ws>/orders/checkout.py#L65) is inside a docstring example.\n- `SENTRY_DSN` in [`README.md`](<ws>/README.md#L6) and [`reporting/cli.py`](<ws>/reporting/cli.py#L51) appears only in documentation/comments.\n- `DEFAULTS` in [`settings.py`](<ws>/settings.py#L65-L66) is an unused documentation dict.\n- `TZ` and `LOG_LEVEL` in [`tests/test_config.py`](<ws>/tests/test_config.py#L38-L39) are writes (`monkeypatch.setenv` and `os.environ[\"TZ\"] = \"UTC\"`), not reads.\n- `PYTHONPATH` in [`manage.py`](<ws>/manage.py#L32-L34), `BATCH_SIZE` in [`billing/invoices.py`](<ws>/billing/invoices.py#L27), and `X_REQUEST_ID` in [`notifications/webhooks.py`](<ws>/notifications/webhooks.py#L71) read plain dicts (`env`, `config`, `headers`), not process environment variables.\n\nANSWER\nVAR CACHE_TTL: 300 | 600\nVAR DATABASE_URL: <none>\nVAR FEATURE_FLAGS: <empty>\nVAR LOG_LEVEL: INFO | WARNING\nVAR MAX_RETRIES: 3\nVAR PAYMENTS_TIMEOUT: 30 | 45\nVAR REGION: us-east-1\nVAR REPORT_BUCKET: <none>\nVAR RETRY_BACKOFF: 0.5 | 1.0\nVAR SMTP_HOST: localhost\nDISAGREE: CACHE_TTL, LOG_LEVEL, PAYMENTS_TIMEOUT, RETRY_BACKOFF",
+   "ctx_code_scripts": []
+  },
+  {
+   "run": "full-t2-r2",
+   "arm": "full",
+   "task": "t2",
+   "repeat": 2,
+   "model": "gemini-4-hydrogen",
+   "timed_out": false,
+   "error": "",
+   "wall_s": 74.16,
+   "model_requests": 12,
+   "tool_calls": {
+    "list_dir": 1,
+    "search_dir": 18,
+    "find_file": 1,
+    "view_file": 21
+   },
+   "tool_call_total": 41,
+   "search_like_calls": 19,
+   "distinct_search_like_calls": 19,
+   "read_like_calls": 21,
+   "ctx_code_calls": 0,
+   "ctx_query_calls": 0,
+   "shell_python_calls": 0,
+   "code_calls": 0,
+   "ast_programs": 0,
+   "input_tokens": 415597,
+   "cached_tokens": 307095,
+   "output_tokens": 10285,
+   "total_tokens": 425882,
+   "cost_usd": 0.2629,
+   "result_bytes_total": 119533,
+   "pass": true,
+   "score": "vars 10/10 (+0 extra) defaults 10/10 disagree=exact",
+   "final_text": "The codebase reads **10** environment variables across production modules, **4** of which have disagreeing defaults across call sites (`CACHE_TTL`, `LOG_LEVEL`, `PAYMENTS_TIMEOUT`, `RETRY_BACKOFF`).\n\n### Environment Variable Reads\n\n- **`CACHE_TTL`** (disagrees: `300` vs `600`)\n  - `300` in [orders/batch.py](<ws>/orders/batch.py#L22) (`os.environ.get(\"CACHE_TTL\", \"300\")`)\n  - `600` in [notifications/digest.py](<ws>/notifications/digest.py#L45) (`_os.getenv(\"CACHE_TTL\", \"600\")`)\n\n- **`DATABASE_URL`** (agrees: `<none>`)\n  - `<none>` in [reporting/reconcile.py](<ws>/reporting/reconcile.py#L22) (`os.environ[\"DATABASE_URL\"]`)\n  - `<none>` in [settings.py](<ws>/settings.py#L64) (`os.environ[\"DATABASE_URL\"]`)\n\n- **`FEATURE_FLAGS`** (agrees: `<empty>`)\n  - `<empty>` in [manage.py](<ws>/manage.py#L29) (`os.environ.get(\"FEATURE_FLAGS\", \"\")`)\n  - `<empty>` in [orders/refunds.py](<ws>/orders/refunds.py#L52) (`os.getenv(\"FEATURE_FLAGS\", \"\")`)\n\n- **`LOG_LEVEL`** (disagrees: `INFO` vs `WARNING`)\n  - `INFO` in [notifications/webhooks.py](<ws>/notifications/webhooks.py#L66) (`os.getenv(\"LOG_LEVEL\", \"INFO\")`)\n  - `INFO` in [settings.py](<ws>/settings.py#L63) (`os.getenv(\"LOG_LEVEL\", \"INFO\")`)\n  - `WARNING` in [reporting/cli.py](<ws>/reporting/cli.py#L56) (`environ.get(\"LOG_LEVEL\", \"WARNING\")`)\n\n- **`MAX_RETRIES`** (agrees: `3`)\n  - `3` in [billing/retry.py](<ws>/billing/retry.py#L34) (`os.getenv(\"MAX_RETRIES\", \"3\")`)\n  - `3` in [notifications/reminders.py](<ws>/notifications/reminders.py#L29) (`os.environ.get(\"MAX_RETRIES\", \"3\")`)\n  - `3` in [reporting/backfill.py](<ws>/reporting/backfill.py#L28) (`os.getenv(\"MAX_RETRIES\", \"3\")`)\n\n- **`PAYMENTS_TIMEOUT`** (disagrees: `30` vs `45`)\n  - `30` in [billing/gateway.py](<ws>/billing/gateway.py#L15) (`os.environ.get(\"PAYMENTS_TIMEOUT\", \"30\")`)\n  - `30` in [orders/checkout.py](<ws>/orders/checkout.py#L67) (`os.getenv(\"PAYMENTS_TIMEOUT\", \"30\")`)\n  - `45` in [reporting/exports.py](<ws>/reporting/exports.py#L29-L32) (`os.environ.get(\"PAYMENTS_TIMEOUT\", \"45\")`)\n\n- **`REGION`** (agrees: `us-east-1`)\n  - `us-east-1` in [billing/wallet.py](<ws>/billing/wallet.py#L59) (`os.getenv(\"REGION\", default=\"us-east-1\")`)\n  - `us-east-1` in [orders/fulfillment.py](<ws>/orders/fulfillment.py#L34) (`os.environ.get(\"REGION\", \"us-east-1\")`)\n\n- **`REPORT_BUCKET`** (only 1 call site: `<none>`)\n  - `<none>` in [reporting/exports.py](<ws>/reporting/exports.py#L33) (`environ[\"REPORT_BUCKET\"]`)\n\n- **`RETRY_BACKOFF`** (disagrees: `0.5` vs `1.0`)\n  - `0.5` in [billing/retry.py](<ws>/billing/retry.py#L35) (`os.getenv(\"RETRY_BACKOFF\", \"0.5\")`)\n  - `1.0` in [notifications/reminders.py](<ws>/notifications/reminders.py#L30-L31) (`os.environ.get(\"RETRY_BACKOFF\", \"1.0\")`)\n\n- **`SMTP_HOST`** (only 1 call site: `localhost`)\n  - `localhost` in [notifications/mailer.py](<ws>/notifications/mailer.py#L44) (`os.environ.get(\"SMTP_HOST\", \"localhost\")`)\n\n### Non-Read Mentions Excluded\n- `DEBUG_MODE`: docstring example only in [orders/checkout.py](<ws>/orders/checkout.py#L65).\n- `SENTRY_DSN`: comment/docs only in [reporting/cli.py](<ws>/reporting/cli.py#L51) and [README.md](<ws>/README.md#L6).\n- `DEFAULTS` mapping in [settings.py](<ws>/settings.py#L65-L66): documentation only (`{\"PAYMENTS_TIMEOUT\": \"60\", \"LOG_LEVEL\": \"ERROR\"}`).\n- `TZ` and `LOG_LEVEL` writes in [tests/test_config.py](<ws>/tests/test_config.py#L38-L39): set only, not read.\n- `PYTHONPATH` in [`child_env`](<ws>/manage.py#L32-L34): reads a local dict, not `os.environ`.\n\nANSWER\nVAR CACHE_TTL: 300 | 600\nVAR DATABASE_URL: <none>\nVAR FEATURE_FLAGS: <empty>\nVAR LOG_LEVEL: INFO | WARNING\nVAR MAX_RETRIES: 3\nVAR PAYMENTS_TIMEOUT: 30 | 45\nVAR REGION: us-east-1\nVAR REPORT_BUCKET: <none>\nVAR RETRY_BACKOFF: 0.5 | 1.0\nVAR SMTP_HOST: localhost\nDISAGREE: CACHE_TTL, LOG_LEVEL, PAYMENTS_TIMEOUT, RETRY_BACKOFF",
+   "ctx_code_scripts": []
+  },
+  {
+   "run": "codemode-t2-r1",
+   "arm": "codemode",
+   "task": "t2",
+   "repeat": 1,
+   "model": "gemini-4-hydrogen",
+   "timed_out": false,
+   "error": "",
+   "wall_s": 76.04,
+   "model_requests": 13,
+   "tool_calls": {
+    "ctx_code": 11,
+    "ctx_navigate": 1
+   },
+   "tool_call_total": 12,
+   "search_like_calls": 0,
+   "distinct_search_like_calls": 0,
+   "read_like_calls": 1,
+   "ctx_code_calls": 11,
+   "ctx_query_calls": 0,
+   "shell_python_calls": 0,
+   "code_calls": 11,
+   "ast_programs": 8,
+   "input_tokens": 258518,
+   "cached_tokens": 188679,
+   "output_tokens": 11587,
+   "total_tokens": 270105,
+   "cost_usd": 0.2058,
+   "result_bytes_total": 49819,
+   "pass": true,
+   "score": "vars 10/10 (+0 extra) defaults 10/10 disagree=exact",
+   "final_text": "Across the 42 Python files in the repository, the code reads 10 environment variables, and 4 of them have disagreeing default values across call sites (`CACHE_TTL`, `LOG_LEVEL`, `PAYMENTS_TIMEOUT`, `RETRY_BACKOFF`).\n\n### Environment Variable Reads\n\n- **`CACHE_TTL`** (disagrees):\n  - `600` in [notifications/digest.py](<ws>/notifications/digest.py#L45) (`_os.getenv(\"CACHE_TTL\", \"600\")`)\n  - `300` in [orders/batch.py](<ws>/orders/batch.py#L22) (`os.environ.get(\"CACHE_TTL\", \"300\")`)\n- **`DATABASE_URL`**:\n  - `<none>` in [reporting/reconcile.py](<ws>/reporting/reconcile.py#L22) (`os.environ[\"DATABASE_URL\"]`)\n  - `<none>` in [settings.py](<ws>/settings.py#L64) (`os.environ[\"DATABASE_URL\"]`)\n- **`FEATURE_FLAGS`**:\n  - `<empty>` in [manage.py](<ws>/manage.py#L29) (`os.environ.get(\"FEATURE_FLAGS\", \"\")`)\n  - `<empty>` in [orders/refunds.py](<ws>/orders/refunds.py#L52) (`os.getenv(\"FEATURE_FLAGS\", \"\")`)\n- **`LOG_LEVEL`** (disagrees):\n  - `INFO` in [notifications/webhooks.py](<ws>/notifications/webhooks.py#L66) (`os.getenv(\"LOG_LEVEL\", \"INFO\")`)\n  - `INFO` in [settings.py](<ws>/settings.py#L63) (`os.getenv(\"LOG_LEVEL\", \"INFO\")`)\n  - `WARNING` in [reporting/cli.py](<ws>/reporting/cli.py#L56) (`environ.get(\"LOG_LEVEL\", \"WARNING\")`)\n- **`MAX_RETRIES`**:\n  - `3` in [billing/retry.py](<ws>/billing/retry.py#L34) (`os.getenv(\"MAX_RETRIES\", \"3\")`)\n  - `3` in [notifications/reminders.py](<ws>/notifications/reminders.py#L29) (`os.environ.get(\"MAX_RETRIES\", \"3\")`)\n  - `3` in [reporting/backfill.py](<ws>/reporting/backfill.py#L28) (`os.getenv(\"MAX_RETRIES\", \"3\")`)\n- **`PAYMENTS_TIMEOUT`** (disagrees):\n  - `30` in [billing/gateway.py](<ws>/billing/gateway.py#L15) (`os.environ.get(\"PAYMENTS_TIMEOUT\", \"30\")`)\n  - `30` in [orders/checkout.py](<ws>/orders/checkout.py#L67) (`os.getenv(\"PAYMENTS_TIMEOUT\", \"30\")`)\n  - `45` in [reporting/exports.py](<ws>/reporting/exports.py#L29-L32) (`os.environ.get(\"PAYMENTS_TIMEOUT\", \"45\")`)\n- **`REGION`**:\n  - `us-east-1` in [billing/wallet.py](<ws>/billing/wallet.py#L59) (`os.getenv(\"REGION\", default=\"us-east-1\")`)\n  - `us-east-1` in [orders/fulfillment.py](<ws>/orders/fulfillment.py#L34) (`os.environ.get(\"REGION\", \"us-east-1\")`)\n- **`REPORT_BUCKET`**:\n  - `<none>` in [reporting/exports.py](<ws>/reporting/exports.py#L33) (`environ[\"REPORT_BUCKET\"]`)\n- **`RETRY_BACKOFF`** (disagrees):\n  - `0.5` in [billing/retry.py](<ws>/billing/retry.py#L35) (`os.getenv(\"RETRY_BACKOFF\", \"0.5\")`)\n  - `1.0` in [notifications/reminders.py](<ws>/notifications/reminders.py#L30-L31) (`os.environ.get(\"RETRY_BACKOFF\", \"1.0\")`)\n- **`SMTP_HOST`**:\n  - `localhost` in [notifications/mailer.py](<ws>/notifications/mailer.py#L44) (`os.environ.get(\"SMTP_HOST\", \"localhost\")`)\n\n### Non-reads excluded\n- [settings.py](<ws>/settings.py#L66) (`DEFAULTS` dictionary, documentation only), [README.md](<ws>/README.md#L5-L6) (`SENTRY_DSN` mention), and [orders/checkout.py](<ws>/orders/checkout.py#L65) (`DEBUG_MODE` in a docstring example) are not runtime reads.\n- [tests/test_config.py](<ws>/tests/test_config.py#L38-L39) only writes `LOG_LEVEL` and `TZ` (`os.environ[\"TZ\"] = \"UTC\"`).\n- [manage.py](<ws>/manage.py#L32-L34) (`child_env` local dict `env`), [billing/invoices.py](<ws>/billing/invoices.py#L27) (`config.get`), and [notifications/webhooks.py](<ws>/notifications/webhooks.py#L71) (`headers.get`) read non-environment dicts.\n\nANSWER\nVAR CACHE_TTL: 600 | 300\nVAR DATABASE_URL: <none>\nVAR FEATURE_FLAGS: <empty>\nVAR LOG_LEVEL: INFO | WARNING\nVAR MAX_RETRIES: 3\nVAR PAYMENTS_TIMEOUT: 30 | 45\nVAR REGION: us-east-1\nVAR REPORT_BUCKET: <none>\nVAR RETRY_BACKOFF: 0.5 | 1.0\nVAR SMTP_HOST: localhost\nDISAGREE: CACHE_TTL, LOG_LEVEL, PAYMENTS_TIMEOUT, RETRY_BACKOFF",
+   "ctx_code_scripts": [
+    {
+     "script": "import os, collections\nfiles = ws.files()\nprint(f\"Total files: {len(files)}\")\nexts = collections.Counter(os.path.splitext(f)[1] for f in files)\nprint(\"Extensions:\", exts)\nfor f in sorted(files)[:100]:\n    print(\" \", f)\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1
+     },
+     "printed_bytes": 1003,
+     "clipped": false
+    },
+    {
+     "script": "import ast, re\n\nfiles = ws.files()\n# Search for os, environ, getenv, env, etc.\npatterns = [r'environ', r'getenv', r'\\benv\\b', r'config', r'setting']\nfor pat in ['environ', 'getenv']:\n    hits = ws.search(pat)\n    print(f\"=== Search '{pat}': {len(hits)} hits ===\")\n    for h in hits:\n        print(f\"  {h['path']}:{h['line']}: {h['text'].strip()}\")\n\n# Also check imports of os or environ across all .py files\nprint(\"\\n=== Imports / aliases ===\")\nfor f in sorted(files):\n    if not f.endswith('.py'):\n        continue\n    src = ws.read(f)\n    for i, line in enumerate(src.splitlines(), 1):\n        if re.search(r'\\bimport\\b.*\\bos\\b|\\bfrom\\s+os\\b|\\benviron\\b|\\bgetenv\\b|\\benv_', line):\n            print(f\"  {f}:{i}: {line.strip()}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "search": 2,
+      "read": 42
+     },
+     "printed_bytes": 4297,
+     "clipped": false
+    },
+    {
+     "script": "import ast\n\nfiles = sorted(ws.files())\ntotal_lines = 0\nfor f in files:\n    content = ws.read(f)\n    lines = content.splitlines()\n    total_lines += len(lines)\nprint(f\"Total lines across all 43 files: {total_lines}\")\n\n# Let's check if there are any other files mentioning uppercase env-like names, helper functions, config, etc.\nfor f in files:\n    content = ws.read(f)\n    if any(k in content for k in ['os', 'env', 'ENV', 'config', 'CONFIG', 'setting', 'SETTING', 'getenv', 'environ', 'DEBUG_MODE', 'TZ', 'DATABASE_URL', 'PAYMENTS_TIMEOUT', 'LOG_LEVEL', 'CACHE_TTL', 'MAX_RETRIES', 'RETRY_BACKOFF', 'FEATURE_FLAGS', 'REGION', 'SMTP_HOST', 'REPORT_BUCKET']):\n        print(f\"--- {f} ({len(content.splitlines())} lines) ---\")\n        for i, line in enumerate(content.splitlines(), 1):\n            if any(k in line for k in ['os', 'env', 'ENV', 'getenv', 'environ', 'DEBUG_MODE', 'TZ', 'DATABASE_URL', 'PAYMENTS_TIMEOUT', 'LOG_LEVEL', 'CACHE_TTL', 'MAX_RETRIES', 'RETRY_BACKOFF', 'FEATURE_FLAGS', 'REGION', 'SMTP_HOST', 'REPORT_BUCKET', 'def ', 'class ']):\n                print(f\"  {i}: {line}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 86
+     },
+     "printed_bytes": 18330,
+     "clipped": true
+    },
+    {
+     "script": "import ast, re\n\nfiles = sorted(ws.files())\n\nprint(\"=== ALL IMPORTS IN REPO ===\")\nimports = set()\nfor f in files:\n    if not f.endswith('.py'): continue\n    tree = ast.parse(ws.read(f), filename=f)\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Import):\n            for alias in node.names:\n                imports.add((f, f\"import {alias.name}\" + (f\" as {alias.asname}\" if alias.asname else \"\")))\n        elif isinstance(node, ast.ImportFrom):\n            mod = node.module or \"\"\n            for alias in node.names:\n                imports.add((f, f\"from {mod} import {alias.name}\" + (f\" as {alias.asname}\" if alias.asname else \"\")))\n\nfor f, imp in sorted(imports):\n    print(f\"  {f}: {imp}\")\n\nprint(\"\\n=== ALL UPPER_SNAKE_CASE STRING LITERALS ===\")\nfor f in files:\n    if not f.endswith('.py'): continue\n    src = ws.read(f)\n    tree = ast.parse(src, filename=f)\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Constant) and isinstance(node.value, str):\n            if re.match(r'^[A-Z][A-Z0-9_]{1,}$', node.value):\n                line = src.splitlines()[node.lineno - 1].strip()\n                print(f\"  {f}:{node.lineno}: {node.value!r}  | {line}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 84
+     },
+     "printed_bytes": 4092,
+     "clipped": false
+    },
+    {
+     "script": "import ast\n\nfiles = sorted(ws.files())\n\n# 1. Check EVERY AST usage of os / _os / environ in every .py file\nprint(\"=== AST USAGES OF os / _os / environ ===\")\nfor f in files:\n    if not f.endswith('.py'): continue\n    src = ws.read(f)\n    tree = ast.parse(src, filename=f)\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Name) and node.id in ('os', '_os', 'environ', 'getenv'):\n            line = src.splitlines()[node.lineno - 1]\n            print(f\"  {f}:{node.lineno}:{node.col_offset}: {line.strip()}\")\n\n# 2. Print full context around every hit + settings.py + manage.py + billing/invoices.py + notifications/webhooks.py + tests/test_config.py + orders/checkout.py + reporting/exports.py + notifications/reminders.py\nto_inspect = [\n    'README.md',\n    'settings.py',\n    'manage.py',\n    'billing/gateway.py',\n    'billing/invoices.py',\n    'billing/retry.py',\n    'billing/wallet.py',\n    'notifications/digest.py',\n    'notifications/mailer.py',\n    'notifications/reminders.py',\n    'notifications/webhooks.py',\n    'orders/batch.py',\n    'orders/checkout.py',\n    'orders/fulfillment.py',\n    'orders/refunds.py',\n    'reporting/backfill.py',\n    'reporting/cli.py',\n    'reporting/exports.py',\n    'reporting/reconcile.py',\n    'tests/test_config.py',\n]\nprint(\"\\n=== CONTEXTS ===\")\nfor f in to_inspect:\n    lines = ws.read(f).splitlines()\n    print(f\"--- {f} ---\")\n    if f in ('README.md', 'settings.py', 'manage.py'):\n        for i, l in enumerate(lines, 1):\n            print(f\"  {i:3d}: {l}\")\n    else:\n        for i, l in enumerate(lines, 1):\n            if any(k in l for k in ('os', 'environ', 'getenv', 'config', 'env', 'headers', 'DEFAULTS', 'DEBUG_MODE', 'TZ', 'monkeypatch')):\n                start = max(1, i - 2)\n                end = min(len(lines), i + 3)\n                for j in range(start, end + 1):\n                    print(f\"  {j:3d}: {lines[j-1]}\")\n                print(\"  ...\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 62
+     },
+     "printed_bytes": 18808,
+     "clipped": true
+    },
+    {
+     "script": "to_inspect = [\n    'billing/gateway.py',\n    'billing/invoices.py',\n    'billing/retry.py',\n    'billing/wallet.py',\n    'notifications/digest.py',\n    'notifications/mailer.py',\n    'notifications/reminders.py',\n    'notifications/webhooks.py',\n    'orders/batch.py',\n    'orders/checkout.py',\n    'orders/fulfillment.py',\n    'orders/refunds.py',\n    'reporting/backfill.py',\n    'reporting/cli.py',\n    'reporting/exports.py',\n    'reporting/reconcile.py',\n    'tests/test_config.py',\n]\nfor f in to_inspect:\n    lines = ws.read(f).splitlines()\n    print(f\"=== {f} ===\")\n    shown = set()\n    for i, l in enumerate(lines, 1):\n        if any(k in l for k in ('os', 'environ', 'getenv', 'config', 'headers', 'DEFAULTS', 'DEBUG_MODE', 'TZ', 'monkeypatch', 'SENTRY', 'DATABASE_URL', 'PAYMENTS_TIMEOUT', 'LOG_LEVEL', 'CACHE_TTL', 'MAX_RETRIES', 'RETRY_BACKOFF', 'FEATURE_FLAGS', 'REGION', 'SMTP_HOST', 'REPORT_BUCKET')):\n            for j in range(max(1, i - 2), min(len(lines), i + 3) + 1):\n                if j not in shown:\n                    print(f\"  {j:3d}: {lines[j-1]}\")\n                    shown.add(j)\n            print(\"  ---\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "read": 17
+     },
+     "printed_bytes": 10714,
+     "clipped": true
+    },
+    {
+     "script": "to_inspect = [\n    'orders/fulfillment.py',\n    'orders/refunds.py',\n    'reporting/backfill.py',\n    'reporting/cli.py',\n    'reporting/exports.py',\n    'reporting/reconcile.py',\n    'tests/test_config.py',\n    'tests/helpers.py',\n    'tests/test_billing.py',\n]\nfor f in to_inspect:\n    lines = ws.read(f).splitlines()\n    print(f\"=== {f} ===\")\n    for i, l in enumerate(lines, 1):\n        if f.startswith('tests/') or any(k in l for k in ('os', 'environ', 'getenv', 'config', 'headers', 'DEFAULTS', 'DEBUG_MODE', 'TZ', 'monkeypatch', 'DATABASE_URL', 'PAYMENTS_TIMEOUT', 'LOG_LEVEL', 'CACHE_TTL', 'MAX_RETRIES', 'RETRY_BACKOFF', 'FEATURE_FLAGS', 'REGION', 'SMTP_HOST', 'REPORT_BUCKET')):\n            print(f\"  {i:3d}: {l}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "read": 9
+     },
+     "printed_bytes": 6582,
+     "clipped": true
+    },
+    {
+     "script": "import ast\n\n# First print reporting/exports.py lines 25-40 and notifications/reminders.py lines 25-36\nfor f, s, e in [('reporting/exports.py', 25, 40), ('notifications/reminders.py', 25, 36)]:\n    print(f\"=== {f}:{s}-{e} ===\")\n    print(ws.read(f, s, e))\n\nprint(\"=== ALL .get() CALLS AND NON-BOILERPLATE SUBSCRIPTS IN ALL .py FILES ===\")\nfiles = sorted(ws.files())\nfor f in files:\n    if not f.endswith('.py'): continue\n    src = ws.read(f)\n    tree = ast.parse(src, filename=f)\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Call):\n            if isinstance(node.func, ast.Attribute) and node.func.attr in ('get', 'getenv', 'setdefault', 'pop'):\n                seg = ast.get_source_segment(src, node)\n                # filter out boilerplate x.get(...), row[...], item.get(key), value.get(...)\n                if isinstance(node.func.value, ast.Name) and node.func.value.id in ('x', 'item', 'value', 'row'):\n                    continue\n                print(f\"  {f}:{node.lineno}: CALL {seg}\")\n            elif isinstance(node.func, ast.Name) and node.func.id in ('getenv',):\n                seg = ast.get_source_segment(src, node)\n                print(f\"  {f}:{node.lineno}: CALL {seg}\")\n        elif isinstance(node, ast.Subscript):\n            seg = ast.get_source_segment(src, node)\n            if isinstance(node.value, ast.Name) and node.value.id in ('row', 'rows', 'value', 'self'):\n                continue\n            if isinstance(node.slice, ast.Slice):\n                continue\n            print(f\"  {f}:{node.lineno}: SUBSCRIPT {seg}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "read": 44,
+      "files": 1
+     },
+     "printed_bytes": 7421,
+     "clipped": true
+    },
+    {
+     "script": "import ast\n\nfiles = sorted(ws.files())\nfor f in files:\n    if not f.endswith('.py'): continue\n    src = ws.read(f)\n    tree = ast.parse(src, filename=f)\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Call):\n            if isinstance(node.func, ast.Attribute) and node.func.attr in ('get', 'getenv', 'setdefault', 'pop'):\n                seg = ast.get_source_segment(src, node)\n                if isinstance(node.func.value, ast.Name) and node.func.value.id in ('x', 'item', 'value', 'row', 'buckets'):\n                    continue\n                print(f\"  {f}:{node.lineno}: CALL {seg!r}\")\n            elif isinstance(node.func, ast.Name) and node.func.id in ('getenv',):\n                seg = ast.get_source_segment(src, node)\n                print(f\"  {f}:{node.lineno}: CALL {seg!r}\")\n        elif isinstance(node, ast.Subscript):\n            seg = ast.get_source_segment(src, node)\n            if isinstance(node.value, ast.Name) and node.value.id in ('row', 'rows', 'value', 'self', 'kv'):\n                continue\n            if isinstance(node.slice, ast.Slice):\n                continue\n            print(f\"  {f}:{node.lineno}: SUBSCRIPT {seg!r}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 42
+     },
+     "printed_bytes": 1736,
+     "clipped": false
+    },
+    {
+     "script": "import ast\n\nfiles = sorted(ws.files())\nfor f in files:\n    if not f.endswith('.py'): continue\n    src = ws.read(f)\n    tree = ast.parse(src, filename=f)\n    for node in ast.walk(tree):\n        # Check any reference to 'os', '_os', 'environ', 'getenv' with its parent context\n        if isinstance(node, ast.Name) and node.id in ('os', '_os', 'environ', 'getenv'):\n            # check if subscript is Store\n            pass\n        if isinstance(node, ast.Subscript):\n            seg = ast.get_source_segment(src, node)\n            if 'environ' in seg:\n                print(f\"SUBSCRIPT {f}:{node.lineno}: ctx={type(node.ctx).__name__} seg={seg}\")\n        if isinstance(node, ast.Compare):\n            seg = ast.get_source_segment(src, node)\n            if 'environ' in seg or 'os' in seg:\n                print(f\"COMPARE {f}:{node.lineno}: seg={seg}\")\n        if isinstance(node, ast.Call):\n            seg = ast.get_source_segment(src, node)\n            if any(k in seg for k in ('settle_one', 'on_payment_failed', 'child_env', 'DEFAULTS', 'getattr')):\n                print(f\"OTHER_CALL {f}:{node.lineno}: seg={seg}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 42
+     },
+     "printed_bytes": 282,
+     "clipped": false
+    },
+    {
+     "script": "import ast, collections\n\nfiles = sorted(ws.files())\nreads = []\n\nfor f in files:\n    if not f.endswith('.py'): continue\n    src = ws.read(f)\n    tree = ast.parse(src, filename=f)\n    for node in ast.walk(tree):\n        # 1. Subscript Load: os.environ[\"X\"] / _os.environ[\"X\"] / environ[\"X\"]\n        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):\n            target = ast.get_source_segment(src, node.value)\n            if target in ('os.environ', '_os.environ', 'environ'):\n                key = ast.literal_eval(node.slice)\n                reads.append((key, '<none>', f, node.lineno, ast.get_source_segment(src, node)))\n        # 2. Call: os.getenv(...), _os.getenv(...), os.environ.get(...), environ.get(...)\n        if isinstance(node, ast.Call):\n            func_src = ast.get_source_segment(src, node.func)\n            if func_src in ('os.getenv', '_os.getenv', 'getenv', 'os.environ.get', '_os.environ.get', 'environ.get'):\n                key = ast.literal_eval(node.args[0])\n                default_node = None\n                if len(node.args) >= 2:\n                    default_node = node.args[1]\n                else:\n                    for kw in node.keywords:\n                        if kw.arg == 'default':\n                            default_node = kw.value\n                if default_node is None:\n                    default_val = '<none>'\n                else:\n                    val = ast.literal_eval(default_node)\n                    default_val = '<empty>' if val == '' else str(val)\n                reads.append((key, default_val, f, node.lineno, ast.get_source_segment(src, node)))\n\nby_var = collections.defaultdict(list)\nfor key, dval, f, ln, seg in reads:\n    by_var[key].append((dval, f, ln, seg))\n\ndisagree = []\nfor key in sorted(by_var):\n    entries = by_var[key]\n    distinct_defaults = []\n    for dval, *_ in entries:\n        if dval not in distinct_defaults:\n            distinct_defaults.append(dval)\n    if len(distinct_defaults) > 1:\n        disagree.append(key)\n    print(f\"VAR {key}: {' | '.join(distinct_defaults)}\")\n    for dval, f, ln, seg in entries:\n        print(f\"    {f}:{ln} -> {dval!r}  ({seg})\")\n\nprint(f\"\\nDISAGREE: {', '.join(disagree) if disagree else 'none'}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 42
+     },
+     "printed_bytes": 1897,
+     "clipped": false
+    }
+   ]
+  },
+  {
+   "run": "codemode-t2-r2",
+   "arm": "codemode",
+   "task": "t2",
+   "repeat": 2,
+   "model": "gemini-4-hydrogen",
+   "timed_out": true,
+   "error": "timeout",
+   "wall_s": 300.16,
+   "model_requests": 7,
+   "tool_calls": {
+    "ctx_code": 7
+   },
+   "tool_call_total": 7,
+   "search_like_calls": 0,
+   "distinct_search_like_calls": 0,
+   "read_like_calls": 0,
+   "ctx_code_calls": 7,
+   "ctx_query_calls": 0,
+   "shell_python_calls": 0,
+   "code_calls": 7,
+   "ast_programs": 6,
+   "input_tokens": 97806,
+   "cached_tokens": 0,
+   "output_tokens": 4134,
+   "total_tokens": 101940,
+   "cost_usd": 0.1777,
+   "result_bytes_total": 34375,
+   "pass": false,
+   "score": "no answer",
+   "final_text": "",
+   "ctx_code_scripts": [
+    {
+     "script": "import os, re\nfrom collections import Counter\n\nfiles = ws.files()\nexts = Counter(os.path.splitext(f)[1] for f in files)\nprint(f\"Total files: {len(files)}\")\nprint(\"Extensions:\", dict(exts.most_common(20)))\nprint(\"Sample files:\", files[:30])\n\npatterns = [\n    r'os\\.environ',\n    r'os\\.getenv',\n    r'process\\.env',\n    r'getenv',\n    r'LookupEnv',\n    r'env::var',\n    r'ENV\\[',\n    r'System\\.getenv',\n    r'viper\\.',\n    r'environ',\n]\nfor pat in patterns:\n    hits = ws.search(pat)\n    if hits:\n        print(f\"Pattern {pat}: {len(hits)} hits\")\n        for h in hits[:15]:\n            print(f\"  {h['path']}:{h['line']}: {h['text'].strip()}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "search": 10
+     },
+     "printed_bytes": 4188,
+     "clipped": false
+    },
+    {
+     "script": "import ast, re\n\nfiles = ws.files()\nprint(\"ALL FILES:\", files)\n\n# Search for any mention of os, environ, getenv, env, dotenv, config, etc.\nfor f in files:\n    content = ws.read(f)\n    if not f.endswith('.py'):\n        print(f\"\\n--- NON-PY: {f} ---\")\n        print(content)\n        continue\n    tree = ast.parse(content, filename=f)\n    lines = content.splitlines()\n    # Find all imports of os or environ/getenv\n    interesting_lines = set()\n    for i, line in enumerate(lines, 1):\n        if re.search(r'(environ|getenv|import\\s+os|from\\s+os|dotenv|config|_env|env_)', line, re.I):\n            interesting_lines.add(i)\n    # Also check AST for any Subscript/Call/Attribute/Name mentioning environ, getenv, os\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Name) and node.id in ('os', '_os', 'environ', 'getenv', 'environb'):\n            if hasattr(node, 'lineno'):\n                interesting_lines.add(node.lineno)\n        elif isinstance(node, ast.Attribute) and node.attr in ('environ', 'getenv', 'environb'):\n            if hasattr(node, 'lineno'):\n                interesting_lines.add(node.lineno)\n        elif isinstance(node, (ast.Import, ast.ImportFrom)):\n            for alias in node.names:\n                if 'os' in alias.name or 'env' in alias.name.lower():\n                    interesting_lines.add(node.lineno)\n    if interesting_lines:\n        print(f\"\\n=== {f} ===\")\n        # print with +/- 2 lines context, merged\n        show = set()\n        for ln in interesting_lines:\n            for k in range(max(1, ln - 2), min(len(lines), ln + 3) + 1):\n                show.add(k)\n        prev = None\n        for k in sorted(show):\n            if prev is not None and k > prev + 1:\n                print(\"  ...\")\n            print(f\"{k:4d}: {lines[k-1]}\")\n            prev = k\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 43
+     },
+     "printed_bytes": 7200,
+     "clipped": true
+    },
+    {
+     "script": "import ast, re\n\nfiles = ws.files()\nfor f in files:\n    if not f.endswith('.py'):\n        continue\n    content = ws.read(f)\n    tree = ast.parse(content, filename=f)\n    lines = content.splitlines()\n    \n    # Print imports and any lines after reporting/reconcile.py or any AST node accessing os/environ/getenv/tests\n    hits = []\n    for node in ast.walk(tree):\n        if isinstance(node, (ast.Import, ast.ImportFrom)):\n            names = [a.name + (f\" as {a.asname}\" if a.asname else \"\") for a in node.names]\n            mod = getattr(node, 'module', '') or ''\n            if 'os' in mod or any('os' in n or 'env' in n.lower() for n in names):\n                hits.append((node.lineno, f\"IMPORT: {lines[node.lineno-1]}\"))\n        elif isinstance(node, ast.Call):\n            s = ast.unparse(node.func)\n            if any(k in s.lower() for k in ('env', 'os', 'config', 'get')):\n                # only print if not config.get or dict.get unless relevant\n                if 'environ' in s or 'getenv' in s or 'env' in s.lower() or s.startswith('os.') or s.startswith('_os.'):\n                    hits.append((node.lineno, f\"CALL: {ast.unparse(node)}\"))\n        elif isinstance(node, ast.Subscript):\n            s = ast.unparse(node.value)\n            if 'environ' in s or 'env' in s.lower():\n                hits.append((node.lineno, f\"SUBSCRIPT: {ast.unparse(node)}\"))\n    if hits or f.startswith('reporting/re') or f.startswith('reporting/s') or f.startswith('settings') or f.startswith('tests'):\n        print(f\"=== {f} ===\")\n        for ln, desc in sorted(set(hits)):\n            print(f\"  L{ln}: {desc}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 42
+     },
+     "printed_bytes": 2259,
+     "clipped": false
+    },
+    {
+     "script": "import ast, re\n\nfor f in ['settings.py', 'reporting/reconcile.py', 'tests/test_config.py', 'tests/helpers.py', 'tests/test_billing.py']:\n    print(f\"=== {f} ===\")\n    content = ws.read(f)\n    for i, line in enumerate(content.splitlines(), 1):\n        print(f\"{i:4d}: {line}\")\n\nprint(\"\\n=== ALL UPPER_CASE STRINGS / ENV-LIKE PATTERNS ACROSS REPO ===\")\nfor f in ws.files():\n    if not f.endswith('.py'):\n        continue\n    content = ws.read(f)\n    tree = ast.parse(content, filename=f)\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Constant) and isinstance(node.value, str):\n            if re.match(r'^[A-Z][A-Z0-9_]{1,}$', node.value):\n                print(f\"  {f}:{node.lineno}: {node.value!r} -> {content.splitlines()[node.lineno-1].strip()}\")\n        elif isinstance(node, ast.Call):\n            s = ast.unparse(node.func)\n            if 'getattr' in s or 'import' in s or 'setenv' in s or 'setdefault' in s or 'pop' in s:\n                print(f\"  CALL {f}:{node.lineno}: {ast.unparse(node)}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "read": 47,
+      "files": 1
+     },
+     "printed_bytes": 19602,
+     "clipped": true
+    },
+    {
+     "script": "import ast, re\n\nprint(\"=== UPPER_CASE STRINGS ACROSS REPO ===\")\nfor f in ws.files():\n    if not f.endswith('.py'):\n        continue\n    content = ws.read(f)\n    lines = content.splitlines()\n    tree = ast.parse(content, filename=f)\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Constant) and isinstance(node.value, str):\n            if re.match(r'^[A-Z][A-Z0-9_]{1,}$', node.value):\n                print(f\"  {f}:{node.lineno}: {node.value!r} | {lines[node.lineno-1].strip()}\")\n        elif isinstance(node, ast.Call):\n            s = ast.unparse(node.func)\n            if any(k in s for k in ('getattr', 'setenv', 'setdefault', 'environ', 'getenv')):\n                print(f\"  CALL {f}:{node.lineno}: {ast.unparse(node)}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 42
+     },
+     "printed_bytes": 11181,
+     "clipped": true
+    },
+    {
+     "script": "import ast, re\n\nfor f in ws.files():\n    if not f.endswith('.py'):\n        continue\n    content = ws.read(f)\n    lines = content.splitlines()\n    tree = ast.parse(content, filename=f)\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Constant) and isinstance(node.value, str):\n            if re.match(r'^[A-Z][A-Z0-9_]{1,}$', node.value):\n                print(f\"STR {f}:{node.lineno}: {node.value!r} | {lines[node.lineno-1].strip()}\")\n        elif isinstance(node, ast.Call):\n            s = ast.unparse(node.func)\n            if 'buckets.setdefault' in s:\n                continue\n            if any(k in s for k in ('getattr', 'setenv', 'setdefault', 'environ', 'getenv')):\n                print(f\"CALL {f}:{node.lineno}: {ast.unparse(node)}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 1,
+      "read": 42
+     },
+     "printed_bytes": 4524,
+     "clipped": false
+    },
+    {
+     "script": "import ast\nfrom collections import defaultdict\n\nimports = set()\nenv_reads = defaultdict(list)\n\nfor f in ws.files():\n    if not f.endswith('.py'):\n        continue\n    content = ws.read(f)\n    tree = ast.parse(content, filename=f)\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Import):\n            for a in node.names:\n                imports.add(f\"{a.name}\" + (f\" as {a.asname}\" if a.asname else \"\"))\n        elif isinstance(node, ast.ImportFrom):\n            for a in node.names:\n                imports.add(f\"from {node.module} import {a.name}\" + (f\" as {a.asname}\" if a.asname else \"\"))\n\nprint(\"ALL IMPORTS:\", sorted(imports))\n\n# Now let's check every reference to os, _os, environ, getenv in AST (including parents to see reads vs writes)\nfor f in ws.files():\n    if not f.endswith('.py'):\n        continue\n    content = ws.read(f)\n    lines = content.splitlines()\n    tree = ast.parse(content, filename=f)\n    # attach parent\n    for parent in ast.walk(tree):\n        for child in ast.iter_child_nodes(parent):\n            child._parent = parent\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Call):\n            fn = ast.unparse(node.func)\n            if fn in ('os.environ.get', 'os.getenv', '_os.getenv', 'environ.get'):\n                key = ast.literal_eval(node.args[0])\n                if len(node.args) > 1:\n                    default = ast.literal_eval(node.args[1])\n                elif node.keywords:\n                    kw = {k.arg: ast.literal_eval(k.value) for k in node.keywords}\n                    default = kw.get('default', '<none>')\n                else:\n                    default = '<none>'\n                env_reads[key].append((f, node.lineno, default, lines[node.lineno-1].strip()))\n        elif isinstance(node, ast.Subscript):\n            val = ast.unparse(node.value)\n            if val in ('os.environ', '_os.environ', 'environ'):\n                ctx = type(node.ctx).__name__\n                key = ast.literal_eval(node.slice)\n                if ctx == 'Load':\n                    env_reads[key].append((f, node.lineno, '<none>', lines[node.lineno-1].strip()))\n                else:\n                    print(f\"NON-LOAD SUBSCRIPT ({ctx}): {f}:{node.lineno}: {lines[node.lineno-1].strip()}\")\n\nprint(\"\\nENV READS SUMMARY:\")\nfor k in sorted(env_reads):\n    print(f\"  {k}:\")\n    for item in env_reads[k]:\n        print(f\"    {item[0]}:{item[1]} default={item[2]!r} | {item[3]}\")\n",
+     "status": "ok",
+     "inner_calls": {
+      "files": 2,
+      "read": 84
+     },
+     "printed_bytes": 2245,
+     "clipped": false
+    }
+   ]
+  }
+ ]
+}
