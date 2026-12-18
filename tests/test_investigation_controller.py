@@ -233,11 +233,14 @@ def send(value):
     print(json.dumps({"jsonrpc":"2.0", **value}), flush=True)
 for line in sys.stdin:
     msg = json.loads(line)
-    with open(os.environ["WIRE_LOG"], "a") as f: f.write(line)
     method = msg.get("method")
     if method == "initialize":
         send({"id":msg["id"], "result":{"protocolVersion":1}})
     elif method == "session/new":
+        # Persist each session before acknowledging it. Shutdown may interrupt
+        # a write during session/cancel and corrupt the next worker's record.
+        with open(os.environ["WIRE_LOG"], "a") as f:
+            f.write(line)
         assert msg["params"]["mcpServers"] == []
         send({"id":msg["id"], "result":{"sessionId":"s", "models":{"currentModelId":"fixture", "availableModels":[{"modelId":"fixture"}]}}})
     elif method == "session/prompt":
@@ -274,5 +277,6 @@ for line in sys.stdin:
     report = ctl.inspect(ws, store, task)[1]
     assert report["totals"]["reported_cost_usd"] is None  # generated usage was discarded
     assert report["totals"]["calls"] == 4
-    wire = [json.loads(s) for s in log.read_text().splitlines()]
-    assert all(Path(m["params"]["cwd"]) != Path(report["worktree"]) for m in wire if m.get("method") == "session/new")
+    sessions = [json.loads(s) for s in log.read_text().splitlines()]
+    assert sessions
+    assert all(Path(m["params"]["cwd"]) != Path(report["worktree"]) for m in sessions)
