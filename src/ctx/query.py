@@ -485,22 +485,57 @@ def _stage_refs(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
     # receivers) arrive marked; their rows carry ``via`` so `where via!=ast`
     # can separate them, and the stream carries the engine label as a
     # disclosure so no later stage can present the mixed set as resolved.
-    unresolved = {
-        (s[0], s[1]) for s in sites if isinstance(s, codeverbs.UnresolvedSite)
-    }
     uniq: dict[tuple[str, int], str] = {}
-    for rel, line, text in sites:
-        uniq.setdefault((rel, line), text)
-    rows = []
-    for (rel, line), text in sorted(uniq.items()):
-        row = {"file": rel, "line": line, "text": clip_redacting(text.strip(), EVIDENCE_LINE_CHARS), "symbol": symbol}
-        if (rel, line) in unresolved:
-            row["via"] = codeverbs.MEMBER_VIA
-        rows.append(row)
+    added: dict[tuple[str, int], str] = {}
+    for site in sites:
+        rel, line, text = site
+        bucket = added if isinstance(site, codeverbs.UnresolvedSite) else uniq
+        bucket.setdefault((rel, line), text)
+    for key in uniq:
+        added.pop(key, None)
+
+    def row(rel: str, line: int, text: str) -> dict:
+        return {"file": rel, "line": line, "text": clip_redacting(text.strip(), EVIDENCE_LINE_CHARS), "symbol": symbol}
+
+    rows = [row(rel, line, text) for (rel, line), text in sorted(uniq.items())]
     out = Stream("sites", rows)
     out.note = f"engine: {engine}"
-    if unresolved or codeverbs.member_pass_noted(engine):
+    if added or codeverbs.member_pass_noted(engine):
         out.disclosure = f"refs engine: {engine}"
+    if not added:
+        return out
+    # The engine's own rows first, the candidates after: the source cap is
+    # applied here, before any `where` runs, so candidates sorted in among
+    # the engine's rows used to fill it -- `refs Store.get | where via!=ast`
+    # (the census line's own remedy) returned 0 rows where the engine had
+    # answered 3, because 250 `d.get` calls filled the 200 slots first.
+    cand = [
+        {**row(rel, line, text), "via": codeverbs.MEMBER_VIA}
+        for (rel, line), text in sorted(added.items())
+    ]
+    cap = STAGES["refs"].row_cap if "refs" in STAGES else DEFAULT_ROW_CAP
+    if len(rows) + len(cand) <= cap:
+        out.rows = rows + cand
+        return out
+    # Declared here, with the remedy that works: a later `where` cannot bring
+    # back rows the source never emitted, so "narrow with where/top" (the
+    # executor's default) would send the reader the wrong way.
+    engine_kept = rows[:cap]
+    cand_kept = cand[: cap - len(engine_kept)]
+    dropped_engine = len(rows) - len(engine_kept)
+    dropped_cand = len(cand) - len(cand_kept)
+    out.rows = engine_kept + cand_kept
+    out.omitted = dropped_engine + dropped_cand
+    via = f"via {codeverbs.MEMBER_VIA} candidates"
+    what = (
+        f"{fmt_int(dropped_engine)} engine rows and {fmt_int(dropped_cand)} {via}"
+        if dropped_engine
+        else f"all {via}, after every row the engine returned"
+    )
+    out.omitted_reason = (
+        f"{what}; the source cap is {fmt_int(cap)} rows; "
+        f"ctx refs {symbol} --path <subtree> narrows them"
+    )
     return out
 
 
@@ -1456,11 +1491,23 @@ def run_query(
             n_in = len(stream.rows)
             prev_coverage = stream.coverage
             prev_disclosure = stream.disclosure
+            prev_omitted, prev_reason = stream.omitted, stream.omitted_reason
             stream = st.fn(qc, stream, args)
             if stream.coverage is None and prev_coverage is not None:
                 stream.coverage = prev_coverage  # selection receipt survives
             if stream.disclosure is None and prev_disclosure is not None:
                 stream.disclosure = prev_disclosure  # and so does a source caveat
+            if (
+                stream.omitted_reason is None
+                and prev_reason is not None
+                and stream.omitted == prev_omitted
+            ):
+                # A stage that declared no omission of its own (where,
+                # files, count…) cannot change why rows were dropped
+                # upstream; without this the census after `refs X | where
+                # via!=ast` named the generic "narrow with where/top" for
+                # rows no `where` can recover.
+                stream.omitted_reason = prev_reason
             if len(stream.rows) > st.row_cap:
                 stream.omitted += len(stream.rows) - st.row_cap
                 stream.rows = stream.rows[: st.row_cap]

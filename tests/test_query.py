@@ -724,7 +724,11 @@ def test_refs_without_added_rows_renders_as_before(ws_store, monkeypatch):
 
 def test_a_records_field_named_via_is_not_a_refs_disclosure(ws_store):
     """The census counts `via` rows only under a source's disclosure: a
-    stored artifact with its own `via` field is data, not provenance."""
+    stored artifact with its own `via` field is data, not provenance.
+
+    A guard, not a regression test: it passes on the code before the
+    `via` census segment existed too, and is here so that segment can
+    never fire on a `records` stream's own field."""
     ws, store = ws_store
     blob = store.put_blob(b'{"via": "proxy", "n": 1}\n{"via": "direct", "n": 2}\n')
     out, code = run_q(ws_store, f"records blob:{blob[:12]} --jsonl")

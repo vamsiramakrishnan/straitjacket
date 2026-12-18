@@ -512,10 +512,15 @@ MEMBER_VIA = "ast"
 #: Python files the member-access pass reads at most per call (the retrieval
 #: walk's own default cap, applied to Python files only).
 _MEMBER_SCAN_MAX_FILES = 5000
-#: Identity of the ladder's output shape, for caches keyed on the engine
-#: (plan_exec): a result cached before the member-access pass existed is not
-#: an answer this ladder would give now.
-REFS_LADDER_REVISION = "members1"
+
+
+def member_search_command(name: str, *, bare: bool = False) -> str:
+    """The ``ctx search`` that lists every textual ``.name`` (or, ``bare``,
+    every ``name``) in Python files: the remedy each member-pass note names."""
+    import shlex
+
+    rx = rf"\b{name}\b" if bare else rf"\.{name}\b"
+    return f"ctx search repo: {shlex.quote(rx)} lang:python"
 
 
 class _MemberScan:
@@ -525,10 +530,32 @@ class _MemberScan:
 
     def __init__(self) -> None:
         self.accesses: dict[tuple[str, int], str] = {}
-        self.defined = False  # a Python def/class of this name exists
+        # A Python def/class of this name, or a member assignment to it (a
+        # class attribute, ``self.name = …``): evidence the name is a Python
+        # member when the engine's own answer cites no file to tell.
+        self.defined = False
         self.unparsed = 0  # files naming it that ast could not parse
         self.considered = 0  # Python files in the workspace
         self.read = 0  # Python files actually read (<= the cap)
+
+
+def _assigns_name(body: list, name: str) -> bool:
+    """True when a statement directly in ``body`` (a class or module body)
+    binds ``name``: ``name = …``, ``name: T = …``, ``name += …``."""
+    for stmt in body:
+        if isinstance(stmt, ast.Assign):
+            targets = list(stmt.targets)
+        elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+            targets = [stmt.target]
+        else:
+            continue
+        while targets:
+            tgt = targets.pop()
+            if isinstance(tgt, (ast.Tuple, ast.List)):
+                targets.extend(tgt.elts)
+            elif isinstance(tgt, ast.Name) and tgt.id == name:
+                return True
+    return False
 
 
 def _python_member_scan(store: Store, ws: Workspace, name: str) -> _MemberScan:
@@ -587,9 +614,17 @@ def _python_member_scan(store: Store, ws: Workspace, name: str) -> _MemberScan:
                 ln = int(node.end_lineno or node.lineno)
                 text = lines[ln - 1].rstrip() if 0 < ln <= len(lines) else ""
                 scan.accesses.setdefault((t.label, ln), text)
+                if isinstance(node.ctx, ast.Store):
+                    scan.defined = True
             elif (
                 isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
                 and node.name == name
+            ):
+                scan.defined = True
+            if (
+                not scan.defined
+                and isinstance(node, (ast.Module, ast.ClassDef))
+                and _assigns_name(node.body, name)
             ):
                 scan.defined = True
     return scan
@@ -647,27 +682,50 @@ def _add_unresolved_members(
     So after a semantic rung answers, every ``<expr>.<last name component>``
     in the workspace's Python files that it did not return is added as an
     :class:`UnresolvedSite`, and the label says how many. These are
-    candidates: the receiver is unchecked, so a same-named method of an
-    unrelated class lands here too — the label and the ``via`` mark exist so
-    the reader can tell, and drop them, rather than never see them.
+    candidates: the receiver is unchecked, so a same-named member of an
+    unrelated class lands here too (``d.get`` on a dict, for ``Store.get``)
+    — the label and the ``via`` mark exist so the reader can tell, and drop
+    them, rather than never see them. The engine's own sites come FIRST, in
+    the order the engine gave them, and the added ones after, sorted: a
+    renderer that caps its output keeps the exact answer whole. A name used
+    bare (``charge(x)`` through a parameter bound to the method) is not a
+    member access and is not searched; the note says so and names the
+    search that lists those.
 
-    Python only, on purpose: the gap is dynamic typing. A language server
-    for a statically typed language resolves the receiver from its declared
-    type, so its answer is left exactly as the server gave it. The pass also
-    runs only when the name is a Python ``def``/``class`` in the workspace,
-    so a Go symbol, or a name the repository never defines, keeps the
-    engine's answer as it was. Nothing to add (and nothing skipped) leaves
-    sites and label byte-identical.
+    Which symbols: the engine's answer decides. When it cites a Python file
+    the symbol is Python's — a method, a class, or an attribute (a class
+    attribute or ``self.name = …`` field: SCIP and jedi answer for those
+    too). When it cites only files of other languages, a server for that
+    language answered (gopls for a Go method), the receiver was typed from
+    its declaration, and the answer is left exactly as given, even if an
+    unrelated Python class shares the name. When it cites nothing at all,
+    the pass runs if a Python file defines or assigns the name, or if the
+    pass could not rule that out (a file that did not parse, a capped
+    scan).
+
+    Nothing is ever skipped silently: a Python file that names the symbol
+    and does not parse (syntax newer than this interpreter's ``ast``, or
+    broken), a scan capped at ``_MEMBER_SCAN_MAX_FILES``, and a scan that
+    failed are each declared in the label with the command that finds the
+    rest, whether or not anything was added. Nothing to add and nothing
+    skipped leaves sites and label byte-identical.
     """
+    from ctx.skeleton import language_for
+
     name = symbol.split(".")[-1]
+    if not name.isidentifier():
+        return sites, label  # no member access can spell it
+    if sites and not any(language_for(str(s[0])) == "python" for s in sites):
+        return sites, label
     try:
         scan = _python_member_scan(store, ws, name)
     except (RetrievalError, OSError) as exc:
         return sites, (
             f"{label} · member-access pass unavailable ({type(exc).__name__}; "
-            f"ctx search '\\.{name}\\b' finds the accesses)"
+            f"{member_search_command(name)} finds the accesses)"
         )
-    if not scan.defined:
+    capped = scan.considered > scan.read
+    if not sites and not (scan.defined or scan.unparsed or capped):
         return sites, label
     have = {(s[0], int(s[1])) for s in sites}
     added = [
@@ -680,7 +738,8 @@ def _add_unresolved_members(
         n = len(added)
         notes.append(
             f"{fmt_int(n)} .{name} member access{'es' if n != 1 else ''} not returned "
-            f"by the engine added via {MEMBER_VIA} (receiver type unchecked)"
+            f"by the engine added via {MEMBER_VIA} (receiver type unchecked; "
+            f"bare-name uses not searched: {member_search_command(name, bare=True)})"
         )
     if scan.unparsed:
         k = scan.unparsed
@@ -688,16 +747,15 @@ def _add_unresolved_members(
             f"member-access pass skipped {fmt_int(k)} python file{'s' if k != 1 else ''} "
             f"naming {name} that did not parse (ctx diag lists syntax errors)"
         )
-    if scan.considered > scan.read:
+    if capped:
         notes.append(
             f"member-access pass read {fmt_int(scan.read)} of "
             f"{fmt_int(scan.considered)} python files "
-            f"(ctx search '\\.{name}\\b' for the rest)"
+            f"({member_search_command(name)} for the rest)"
         )
     if not notes:
         return sites, label
-    merged = sorted([*sites, *added], key=lambda s: (s[0], int(s[1])))
-    return merged, label + "".join(f" · {n}" for n in notes)
+    return [*sites, *added], label + "".join(f" · {n}" for n in notes)
 
 
 def member_pass_noted(label: str) -> bool:
@@ -718,8 +776,9 @@ def resolve_refs(
     disclosed by callers so a fallback is never anonymous (CONTRIBUTING
     rule).
 
-    When a semantic rung answers, Python member accesses it did not return
-    are added as :class:`UnresolvedSite` rows and the label counts them
+    When a semantic rung answers for a Python symbol, the Python member
+    accesses it did not return follow its own sites as
+    :class:`UnresolvedSite` rows and the label counts them
     (:func:`_add_unresolved_members`). The textual floor already matches
     every occurrence of the name, so it is left as it was."""
     sites, label, semantic = _refs_ladder(store, ws, symbol)
@@ -843,8 +902,16 @@ def _check_refs_symbol(symbol: str) -> None:
 def cmd_refs(
     store: Store, ws: Workspace, symbol: str, scope_path: str | None = None
 ) -> str:
-    """Reference sites as coordinates: deterministic (path, line) order,
-    budget-capped with continuation, snapshot-on-first-cite per file."""
+    """Reference sites as coordinates: deterministic order (the engine's
+    sites by path and line, then any added candidates the same way),
+    budget-capped with continuation, snapshot-on-first-cite per file.
+
+    The engine's own sites come first; the Python member accesses the
+    ladder added (:class:`UnresolvedSite`, marked ``· via ast``) follow, so
+    no number of candidates can push the exact answer out of the cap. The
+    candidates also get only the room the budget has left after the engine's
+    lines and the coverage block, so the coverage line that counts them is
+    never what the budget cuts."""
     _check_refs_symbol(symbol)
     budget = ws.config.budgets
     cap = budget.max_matches
@@ -856,68 +923,101 @@ def cmd_refs(
         pfx = scope_path.strip("/")
         sites = [s for s in sites if s[0] == pfx or s[0].startswith(pfx + "/")]
 
-    # Rows the member-access pass added (see resolve_refs) are marked on the
-    # line itself: the header counts them, the mark says which they are.
-    unresolved = {(s[0], s[1]) for s in sites if isinstance(s, UnresolvedSite)}
     uniq: dict[tuple[str, int], str] = {}
-    for rel, line, text in sites:
-        uniq.setdefault((rel, line), text)
+    added: dict[tuple[str, int], str] = {}
+    for site in sites:
+        rel, line, text = site
+        (added if isinstance(site, UnresolvedSite) else uniq).setdefault((rel, line), text)
+    for key in uniq:
+        added.pop(key, None)
     ordered = sorted(uniq.items())
+    ordered_added = sorted(added.items())
 
     # Snapshot every candidate file BEFORE emitting source lines so policy-
     # excluded or unreadable files are dropped rather than leaked unredacted.
-    shown_candidates = ordered[:cap]
-    verified_rels: set[str] = set()
+    shown_engine = ordered[:cap]
+    shown_added = ordered_added[: cap - len(shown_engine)]
+    snap_ids: dict[str, str] = {}
     rejected_rels: set[str] = set()
-    snapshot_note: list[str] = []
-    for rel in sorted({rel for (rel, _), _ in shown_candidates}):
+    for rel in sorted({rel for (rel, _), _ in [*shown_engine, *shown_added]}):
         try:
-            snap = snapshot_file(store, ws, rel)
-            verified_rels.add(rel)
-            snapshot_note.append(
-                f"  {rel} → snapshot:{short_id(snap['id'])}"
-            )
+            snap_ids[rel] = short_id(snapshot_file(store, ws, rel)["id"])
         except Exception:
             rejected_rels.add(rel)
 
     if rejected_rels:
         ordered = [item for item in ordered if item[0][0] not in rejected_rels]
-        shown = [item for item in shown_candidates if item[0][0] in verified_rels]
-    else:
-        shown = shown_candidates
-    truncated = len(ordered) > len(shown)
-
+        ordered_added = [item for item in ordered_added if item[0][0] not in rejected_rels]
+        shown_engine = [item for item in shown_engine if item[0][0] in snap_ids]
+        shown_added = [item for item in shown_added if item[0][0] in snap_ids]
+    n_sites = len(ordered) + len(ordered_added)
     scope_note = f" · path {scope_path}" if scope_path else ""
-    out = [f"[ctx refs {symbol}{scope_note} · engine {label}]"]
-    for (rel, line), text in shown:
-        mark = f" · via {MEMBER_VIA}" if (rel, line) in unresolved else ""
+
+    def render(n_added: int) -> tuple[str, str | None]:
+        shown = [*shown_engine, *shown_added[:n_added]]
+        truncated = n_sites > len(shown)
+        out = [f"[ctx refs {symbol}{scope_note} · engine {label}]"]
+        for i, ((rel, line), text) in enumerate(shown):
+            mark = f" · via {MEMBER_VIA}" if i >= len(shown_engine) else ""
+            out.append(
+                f"repo:{rel}:L{line}: "
+                f"{clip_redacting(text, EVIDENCE_LINE_CHARS, ws.config.redaction)}{mark}"
+            )
+        via = ""
+        if ordered_added:
+            via = f" · via {MEMBER_VIA} (receiver unchecked): {fmt_int(len(ordered_added))}"
+            if n_added < len(ordered_added):
+                via += f", {fmt_int(n_added)} shown"
+        out.append("coverage:")
         out.append(
-            f"repo:{rel}:L{line}: "
-            f"{clip_redacting(text, EVIDENCE_LINE_CHARS, ws.config.redaction)}{mark}"
+            f"  sites: {fmt_int(n_sites)} · shown: {fmt_int(len(shown))}"
+            + (" · truncated" if truncated else "")
+            + via
         )
-    n_unresolved = sum(1 for key, _ in ordered if key in unresolved)
-    out.append("coverage:")
-    out.append(
-        f"  sites: {fmt_int(len(ordered))} · shown: {fmt_int(len(shown))}"
-        + (" · truncated" if truncated else "")
-        + (
-            f" · via {MEMBER_VIA} (receiver unchecked): {fmt_int(n_unresolved)}"
-            if n_unresolved
-            else ""
-        )
-    )
+        cited = sorted({rel for (rel, _), _ in shown})
+        if cited:
+            out.append("snapshots:")
+            out.extend(f"  {rel} → snapshot:{snap_ids[rel]}" for rel in cited)
+        continuation = None
+        if truncated:
+            omitted = n_sites - len(shown)
+            omitted_added = len(ordered_added) - n_added
+            tail = ""
+            if omitted_added:
+                share = "all" if omitted_added == omitted else fmt_int(omitted_added)
+                tail = f", {share} of them via {MEMBER_VIA} candidates"
+            continuation = (
+                f"ctx refs {symbol} --path <subtree> "
+                f"(narrow scope; {fmt_int(omitted)} sites omitted{tail})"
+            )
+        return "\n".join(out), continuation
 
-    if snapshot_note:
-        out.append("snapshots:")
-        out.extend(snapshot_note)
+    # The candidates take what the budget leaves: the most that keep the
+    # whole answer (engine lines, coverage, snapshots) inside it. With no
+    # candidates this is the one render the command always made.
+    n_added = len(shown_added)
+    if n_added:
+        from ctx.bounds import budget_bytes
+        from ctx.textutil import encode_exact, sanitize_for_model
 
-    continuation = None
-    if truncated:
-        continuation = (
-            f"ctx refs {symbol} --path <subtree> "
-            f"(narrow scope; {fmt_int(len(ordered) - len(shown))} sites omitted)"
-        )
-    result = _emit(ws, "\n".join(out), budget.result_tokens, continuation)
+        limit = budget_bytes(budget.result_tokens)
+
+        def fits(k: int) -> bool:
+            text, redactions = sanitize_for_model(render(k)[0], ws.config.redaction)
+            if redactions:
+                text += "\nredaction: applied [" + ", ".join(redactions) + "]"
+            return len(encode_exact(text)) <= limit
+
+        lo, hi = 0, n_added  # largest k in [lo, hi] that fits (0 if none does)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fits(mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        n_added = lo
+    text, continuation = render(n_added)
+    result = _emit(ws, text, budget.result_tokens, continuation)
     # Input-bytes proxy for telemetry: the resolved sites' text (the engine
     # ladder abstracts away per-engine scan volume).
     scanned = sum(len(t) for _, _, t in sites)
