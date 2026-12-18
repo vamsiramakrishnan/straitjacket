@@ -133,6 +133,14 @@ class Stream:
     # which no narrowing recovers. A drop declared with the wrong remedy is
     # only half-declared.
     omitted_reason: str | None = None
+    # A statement about how the SOURCE produced these rows that the reader
+    # must see whatever stages follow (appended last, like omitted_reason).
+    # `refs` sets it when Python member accesses the semantic engine did not
+    # return were added (rows marked ``via``): a later `count` or `files`
+    # sheds the marked rows' identity, so the executor carries this through
+    # every stage and the renderer prints it under the census. None for an
+    # answer that needs no caveat, which keeps those outputs byte-identical.
+    disclosure: str | None = None
 
 
 @dataclass(frozen=True)
@@ -473,15 +481,26 @@ def _stage_refs(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
     # §M-K4). The engine label rides the stream note so the code.refs op and
     # the digest can disclose which tier answered.
     sites, engine = codeverbs.resolve_refs(qc.store, qc.ws, symbol)
+    # Python member accesses the semantic rung did not return (untyped
+    # receivers) arrive marked; their rows carry ``via`` so `where via!=ast`
+    # can separate them, and the stream carries the engine label as a
+    # disclosure so no later stage can present the mixed set as resolved.
+    unresolved = {
+        (s[0], s[1]) for s in sites if isinstance(s, codeverbs.UnresolvedSite)
+    }
     uniq: dict[tuple[str, int], str] = {}
     for rel, line, text in sites:
         uniq.setdefault((rel, line), text)
-    rows = [
-        {"file": rel, "line": line, "text": clip_redacting(text.strip(), EVIDENCE_LINE_CHARS), "symbol": symbol}
-        for (rel, line), text in sorted(uniq.items())
-    ]
+    rows = []
+    for (rel, line), text in sorted(uniq.items()):
+        row = {"file": rel, "line": line, "text": clip_redacting(text.strip(), EVIDENCE_LINE_CHARS), "symbol": symbol}
+        if (rel, line) in unresolved:
+            row["via"] = codeverbs.MEMBER_VIA
+        rows.append(row)
     out = Stream("sites", rows)
     out.note = f"engine: {engine}"
+    if unresolved or codeverbs.member_pass_noted(engine):
+        out.disclosure = f"refs engine: {engine}"
     return out
 
 
@@ -938,7 +957,10 @@ def _stage_get(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
         except Exception:
             omitted += 1
             continue
-        rows.append({"file": rel, "line": line, "text": text})
+        row = {"file": rel, "line": line, "text": text}
+        if r.get("via"):
+            row["via"] = r["via"]  # the census still counts what is unresolved
+        rows.append(row)
     return Stream("text", rows, omitted=omitted)
 
 
@@ -1288,7 +1310,8 @@ def _row_line(kind: str, r: dict) -> str:
     if kind == "sites":
         what = str(r.get("text") or r.get("symbol") or "")
         depth = f" · depth {r['depth']}" if "depth" in r else ""
-        return f"repo:{r.get('file','')}:L{r.get('line','?')}: {what}{depth}{hist}"
+        via = f" · via {r['via']}" if r.get("via") else ""
+        return f"repo:{r.get('file','')}:L{r.get('line','?')}: {what}{depth}{via}{hist}"
     if kind == "files":
         if "commits" in r:
             return f"{r.get('file','')} · {fmt_int(int(r.get('commits', 0)))} commits{hist}"
@@ -1329,6 +1352,8 @@ def _render(
     }
     if out.coverage:
         payload["coverage"] = out.coverage
+    if out.disclosure:
+        payload["disclosure"] = out.disclosure
     blob_id = store.put_blob(canonical_json(payload))
     short = short_id(blob_id)
 
@@ -1339,7 +1364,25 @@ def _render(
     if out.omitted:
         why = out.omitted_reason or "declared; narrow with where/top"
         census += f" · capped: {fmt_int(out.omitted)} rows omitted upstream ({why})"
+    # A census of mixed provenance says so on the census line itself: rows a
+    # source added outside its engine's own answer carry ``via`` (refs'
+    # unresolved-receiver candidates), and counting them as resolved is the
+    # confident wrong census this exists to prevent. Only under a source's
+    # disclosure: a `records` artifact may well have a field named `via`.
+    vias = (
+        sorted({str(r["via"]) for r in out.rows if r.get("via")})
+        if out.disclosure
+        else []
+    )
+    if vias:
+        n_via = sum(1 for r in out.rows if r.get("via"))
+        census += (
+            f" · {fmt_int(n_via)} of them via {'/'.join(vias)}: candidates the "
+            f"engine did not resolve (where via!={vias[0]} drops them)"
+        )
     lines.append(census)
+    if out.disclosure:
+        lines.append(out.disclosure)
     if out.coverage:
         cov = out.coverage
         seg = (
@@ -1412,9 +1455,12 @@ def run_query(
             st = STAGES[name]
             n_in = len(stream.rows)
             prev_coverage = stream.coverage
+            prev_disclosure = stream.disclosure
             stream = st.fn(qc, stream, args)
             if stream.coverage is None and prev_coverage is not None:
                 stream.coverage = prev_coverage  # selection receipt survives
+            if stream.disclosure is None and prev_disclosure is not None:
+                stream.disclosure = prev_disclosure  # and so does a source caveat
             if len(stream.rows) > st.row_cap:
                 stream.omitted += len(stream.rows) - st.row_cap
                 stream.rows = stream.rows[: st.row_cap]

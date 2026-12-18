@@ -86,7 +86,10 @@ ctx edit preview rename-plan.json && ctx edit apply rename-plan.json
 ```
 
 `ctx refs` automatically tries SCIP, then LSP, then Jedi/textual fallback and
-reports which engine answered. With host hooks enabled (`[guard] exploration_lsp
+reports which engine answered. In Python it also adds, marked `via ast` and
+counted in the header, the member accesses (`gateway.charge(...)` on an untyped
+parameter) that the semantic engine could not type
+([CLI.md](CLI.md#python-receivers-no-engine-can-type)). With host hooks enabled (`[guard] exploration_lsp
 = true`), native `Read`, `Grep`, and shell `rg`/`grep` calls also pre-warm the
 workspace LSP at `SessionStart` or cold exploration and attach compact (`<= 760`-byte) warm symbol
 cards (`def`, hover type, and semantic caller sites) while emitting 0 bytes on

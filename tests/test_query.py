@@ -610,3 +610,123 @@ def test_register_stage_empty_hint_additive():
     for name in ("name", "fn", "input_kinds", "output_kind", "doc"):
         assert name in params  # original surface intact
     assert STAGES["search"].empty_hint is None
+
+
+def test_stream_disclosure_additive_backcompat():
+    """``disclosure`` is appended last, like ``omitted_reason``: the
+    positional shapes in use keep their meaning and it defaults to None."""
+    from ctx.query import Stream
+
+    s = Stream("sites", [], 3, [("k", 3)])
+    assert s.disclosure is None and s.omitted == 3 and s.groups == [("k", 3)]
+    assert Stream("sites", [], disclosure="d").disclosure == "d"
+
+
+# ------------------------------------- refs census with unresolved receivers
+# The renderer printed `rows (census): 1` with no engine at all when a
+# semantic rung missed every untyped-receiver call site. Rows the ladder adds
+# outside the engine's own answer now carry `via`, the census line counts
+# them, and the engine label rides the stream through every later stage.
+_MIXED_LABEL = (
+    "lsp (fake) · 2 .fold member accesses not returned by the engine added "
+    "via ast (receiver type unchecked)"
+)
+
+
+@pytest.fixture()
+def mixed_refs(ws_store, monkeypatch):
+    from ctx import codeverbs
+
+    sites = [
+        ("mod/helper.py", 1, "def fold(xs):"),
+        codeverbs.UnresolvedSite("tests/test_02.py", 5, "    assert acc.fold([1, 2, 3]) == 6"),
+        codeverbs.UnresolvedSite("tests/test_05.py", 5, "    assert acc.fold([1, 2, 3]) == 10"),
+    ]
+    monkeypatch.setattr(codeverbs, "resolve_refs", lambda _s, _w, _sym: (list(sites), _MIXED_LABEL))
+    return ws_store
+
+
+def test_refs_census_discloses_rows_the_engine_did_not_resolve(mixed_refs):
+    import json
+
+    out, code = run_q(mixed_refs, "refs fold")
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[1] == (
+        "rows (census): 3 · shown: 3 · 2 of them via ast: candidates the engine "
+        "did not resolve (where via!=ast drops them)"
+    )
+    assert lines[2] == f"refs engine: {_MIXED_LABEL}"
+    assert lines[3] == "repo:mod/helper.py:L1: def fold(xs):"
+    assert lines[4] == "repo:tests/test_02.py:L5: assert acc.fold([1, 2, 3]) == 6 · via ast"
+    # The stored result set says the same: `via` only on the added rows.
+    ws, store = mixed_refs
+    blob = re.search(r"blob:([0-9a-f]{12})", lines[0]).group(1)
+    doc = json.loads(store.get_blob(store.resolve_id(blob, kinds=("blob",))))
+    assert [r.get("via") for r in doc["rows"]] == [None, "ast", "ast"]
+    assert doc["disclosure"] == f"refs engine: {_MIXED_LABEL}"
+
+
+@pytest.mark.parametrize(
+    "pipeline, census, body",
+    [
+        ("refs fold | where via!=ast", "rows (census): 1 · shown: 1",
+         "repo:mod/helper.py:L1: def fold(xs):"),
+        ("refs fold | where via=ast | top 1",
+         "rows (census): 1 · shown: 1 · capped: 1 rows omitted upstream (declared; "
+         "narrow with where/top) · 1 of them via ast: candidates the engine did not "
+         "resolve (where via!=ast drops them)",
+         "repo:tests/test_02.py:L5: assert acc.fold([1, 2, 3]) == 6 · via ast"),
+        ("refs fold | group file | top 1",
+         "rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream (declared; "
+         "narrow with where/top)", "repo:mod/helper.py:L1: def fold(xs):"),
+        ("refs fold | count", "rows (census): 1 · shown: 1", "n=3"),
+        ("refs fold | files", "rows (census): 3 · shown: 3", "mod/helper.py · 1 sites"),
+        ("refs fold | get --context 0",
+         "rows (census): 3 · shown: 3 · 2 of them via ast: candidates the engine did "
+         "not resolve (where via!=ast drops them)", None),
+    ],
+)
+def test_refs_disclosure_survives_every_later_stage(mixed_refs, pipeline, census, body):
+    """A stage that sheds the marked rows' identity (count, files) cannot
+    shed the caveat: the source's engine label is printed under the census
+    whatever follows it, and the count on the census line is the final
+    stream's own."""
+    out, code = run_q(mixed_refs, pipeline)
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[1] == census
+    assert lines[2] == f"refs engine: {_MIXED_LABEL}"
+    if body is not None:
+        assert body in lines
+
+
+def test_refs_without_added_rows_renders_as_before(ws_store, monkeypatch):
+    """No `via` row and an unannotated label: no disclosure line, no census
+    segment, no payload key -- the exact answers' bytes do not move."""
+    from ctx import codeverbs
+
+    sites = [("mod/helper.py", 1, "def fold(xs):")]
+    monkeypatch.setattr(codeverbs, "resolve_refs", lambda _s, _w, _sym: (list(sites), "lsp (fake)"))
+    out, code = run_q(ws_store, "refs fold | group file")
+    assert code == 0
+    assert out.splitlines()[1:] == [
+        "rows (census): 1 · shown: 1",
+        "groups (census): mod/helper.py:1",
+        "repo:mod/helper.py:L1: def fold(xs):",
+    ]
+    # A skipped-file note alone still reaches the reader.
+    noted = "lsp (fake) · member-access pass skipped 1 python file naming fold that did not parse"
+    monkeypatch.setattr(codeverbs, "resolve_refs", lambda _s, _w, _sym: (list(sites), noted))
+    out2, _ = run_q(ws_store, "refs fold")
+    assert out2.splitlines()[1:3] == ["rows (census): 1 · shown: 1", f"refs engine: {noted}"]
+
+
+def test_a_records_field_named_via_is_not_a_refs_disclosure(ws_store):
+    """The census counts `via` rows only under a source's disclosure: a
+    stored artifact with its own `via` field is data, not provenance."""
+    ws, store = ws_store
+    blob = store.put_blob(b'{"via": "proxy", "n": 1}\n{"via": "direct", "n": 2}\n')
+    out, code = run_q(ws_store, f"records blob:{blob[:12]} --jsonl")
+    assert code == 0
+    assert out.splitlines()[1] == "rows (census): 2 · shown: 2"

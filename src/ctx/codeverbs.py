@@ -11,8 +11,10 @@ span-tagged, so evidence stays resolvable after the worktree changes.
 from __future__ import annotations
 
 from ctx.textutil import clip_redacting  # redaction-aware clips
+import ast
 import os
 import re
+import warnings
 from pathlib import Path
 
 from ctx import anchors
@@ -25,7 +27,7 @@ from ctx.retrieval import (
     record_telemetry,
 )
 from ctx.store import Store
-from ctx.textutil import EVIDENCE_LINE_CHARS, fmt_bytes, fmt_int, short_id
+from ctx.textutil import EVIDENCE_LINE_CHARS, fmt_bytes, fmt_int, index_lines, short_id
 from ctx.workspace import Workspace
 
 _ENGINE_JEDI = "jedi"
@@ -488,14 +490,248 @@ def _stale_index_note(ws: Workspace, store: Store) -> str:
     return ""
 
 
+class UnresolvedSite(tuple):
+    """A ``(path, line, text)`` reference site that the semantic rung did NOT
+    return: a Python member access ``<expr>.name`` found by ``ast``, whose
+    receiver nobody resolved to the symbol.
+
+    Still a plain 3-tuple to every caller that unpacks sites, so adding the
+    class changed no call shape; ``isinstance`` is how a renderer tells these
+    apart from the engine's own answer and marks them (``via ast``).
+    """
+
+    __slots__ = ()
+
+    def __new__(cls, rel: str, line: int, text: str) -> "UnresolvedSite":
+        return super().__new__(cls, (rel, line, text))
+
+
+#: How a row added by the member-access pass is marked downstream (the ``via``
+#: field of a ``ctx q`` row, the ``· via ast`` suffix of a ``ctx refs`` line).
+MEMBER_VIA = "ast"
+#: Python files the member-access pass reads at most per call (the retrieval
+#: walk's own default cap, applied to Python files only).
+_MEMBER_SCAN_MAX_FILES = 5000
+#: Identity of the ladder's output shape, for caches keyed on the engine
+#: (plan_exec): a result cached before the member-access pass existed is not
+#: an answer this ladder would give now.
+REFS_LADDER_REVISION = "members1"
+
+
+class _MemberScan:
+    """What one pass over the workspace's Python files found for a name."""
+
+    __slots__ = ("accesses", "defined", "unparsed", "considered", "read")
+
+    def __init__(self) -> None:
+        self.accesses: dict[tuple[str, int], str] = {}
+        self.defined = False  # a Python def/class of this name exists
+        self.unparsed = 0  # files naming it that ast could not parse
+        self.considered = 0  # Python files in the workspace
+        self.read = 0  # Python files actually read (<= the cap)
+
+
+def _python_member_scan(store: Store, ws: Workspace, name: str) -> _MemberScan:
+    """Every ``<expr>.name`` in the workspace's Python files, via ``ast``.
+
+    The file set is the retrieval walk's (``.gitignore``/``.ctxignore``
+    honoured, the session ledger excluded) minus credential files, so the
+    pass can never cite a file `ctx refs` would refuse. A substring and
+    word-boundary prefilter means only files that spell the name are parsed — one parse
+    per such file per call; there is no per-blob tree cache to reuse (the
+    skeleton caches symbols and the call graph caches call edges keyed on
+    the call expression's first line, neither of which is a member access).
+
+    Parsing is what keeps comments, strings and docstrings out: they are
+    not ``Attribute`` nodes. The line cited is the attribute's END line,
+    where the name token sits — the line a language server reports — so a
+    site the engine did return is recognised as already present.
+    """
+    from ctx.refs import parse_ref
+    from ctx.secretpaths import is_credential_file
+    from ctx.skeleton import language_for
+
+    scan = _MemberScan()
+    targets, considered, _ = _resolve_repo_targets(
+        store,
+        ws,
+        parse_ref("repo:"),
+        glob=None,
+        scope=None,
+        max_files=_MEMBER_SCAN_MAX_FILES,
+        keep=lambda rel: language_for(rel) == "python" and not is_credential_file(rel),
+    )
+    scan.considered = considered
+    scan.read = min(considered, _MEMBER_SCAN_MAX_FILES)
+    rx = re.compile(rf"\b{re.escape(name)}\b")
+    for t in targets:
+        # Substring first (C speed over every file), the word boundary only
+        # on what survives: the regex over the whole corpus was half the cost.
+        if name not in t.text or not rx.search(t.text):
+            continue
+        try:
+            # The parser warns (to stderr) about an invalid escape in any
+            # string it reads; that is the file's business, not this answer's.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                warnings.simplefilter("ignore", DeprecationWarning)
+                tree = ast.parse(t.text)
+        except (SyntaxError, ValueError, RecursionError):
+            scan.unparsed += 1
+            continue
+        # `\n`-split, as the store's line index and the parser count lines.
+        lines = index_lines(t.text)
+        want = [i for i, ln in enumerate(lines, start=1) if name in ln]
+        for node in _nodes_on_lines(tree, want):
+            if isinstance(node, ast.Attribute) and node.attr == name:
+                ln = int(node.end_lineno or node.lineno)
+                text = lines[ln - 1].rstrip() if 0 < ln <= len(lines) else ""
+                scan.accesses.setdefault((t.label, ln), text)
+            elif (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and node.name == name
+            ):
+                scan.defined = True
+    return scan
+
+
+def _nodes_on_lines(tree: ast.AST, want: list[int]):
+    """``ast.walk`` restricted to subtrees whose line span holds a wanted line.
+
+    Every node this pass looks for spells the name on a line inside its own
+    span (an attribute's name token is on its end line; a definition's name
+    on its first), so a subtree that touches no line containing the name
+    cannot hold one and is skipped whole. On this repository that cut the
+    walk over `put_blob`'s 65 files by most of its cost. Nodes without a
+    position (``arguments``, ``comprehension``) are always descended, and
+    so is everything inside an f-string, whose inner positions older
+    parsers report loosely. A decorated definition's span starts at its
+    ``def``/``class`` line, so its decorators widen it upwards.
+    """
+    import bisect
+
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        yield node
+        whole = isinstance(node, ast.JoinedStr)
+        for child in ast.iter_child_nodes(node):
+            a = getattr(child, "lineno", None)
+            if a is not None and not whole:
+                b = getattr(child, "end_lineno", None) or a
+                for dec in getattr(child, "decorator_list", None) or ():
+                    a = min(a, int(getattr(dec, "lineno", a)))
+                i = bisect.bisect_left(want, a)
+                if i == len(want) or want[i] > b:
+                    continue
+            stack.append(child)
+
+
+def _add_unresolved_members(
+    store: Store,
+    ws: Workspace,
+    symbol: str,
+    sites: list[tuple[str, int, str]],
+    label: str,
+) -> tuple[list[tuple[str, int, str]], str]:
+    """Add the Python member accesses a semantic rung did not return.
+
+    pyright, jedi and scip-python resolve a member access through the
+    receiver's TYPE. An untyped parameter (``def settle(gateway):
+    gateway.charge(...)``) has no declared one, so the access can be
+    invisible to them (measured with pyright), and the rung answers with a
+    short list that looks complete: `ctx q 'refs charge'` printed ``rows (census): 1`` — the
+    definition alone — on a fixture that accesses ``.charge`` 24 times, 2 of
+    2 times. A confident wrong census is worse than a labelled approximation.
+
+    So after a semantic rung answers, every ``<expr>.<last name component>``
+    in the workspace's Python files that it did not return is added as an
+    :class:`UnresolvedSite`, and the label says how many. These are
+    candidates: the receiver is unchecked, so a same-named method of an
+    unrelated class lands here too — the label and the ``via`` mark exist so
+    the reader can tell, and drop them, rather than never see them.
+
+    Python only, on purpose: the gap is dynamic typing. A language server
+    for a statically typed language resolves the receiver from its declared
+    type, so its answer is left exactly as the server gave it. The pass also
+    runs only when the name is a Python ``def``/``class`` in the workspace,
+    so a Go symbol, or a name the repository never defines, keeps the
+    engine's answer as it was. Nothing to add (and nothing skipped) leaves
+    sites and label byte-identical.
+    """
+    name = symbol.split(".")[-1]
+    try:
+        scan = _python_member_scan(store, ws, name)
+    except (RetrievalError, OSError) as exc:
+        return sites, (
+            f"{label} · member-access pass unavailable ({type(exc).__name__}; "
+            f"ctx search '\\.{name}\\b' finds the accesses)"
+        )
+    if not scan.defined:
+        return sites, label
+    have = {(s[0], int(s[1])) for s in sites}
+    added = [
+        UnresolvedSite(rel, ln, text)
+        for (rel, ln), text in sorted(scan.accesses.items())
+        if (rel, ln) not in have
+    ]
+    notes: list[str] = []
+    if added:
+        n = len(added)
+        notes.append(
+            f"{fmt_int(n)} .{name} member access{'es' if n != 1 else ''} not returned "
+            f"by the engine added via {MEMBER_VIA} (receiver type unchecked)"
+        )
+    if scan.unparsed:
+        k = scan.unparsed
+        notes.append(
+            f"member-access pass skipped {fmt_int(k)} python file{'s' if k != 1 else ''} "
+            f"naming {name} that did not parse (ctx diag lists syntax errors)"
+        )
+    if scan.considered > scan.read:
+        notes.append(
+            f"member-access pass read {fmt_int(scan.read)} of "
+            f"{fmt_int(scan.considered)} python files "
+            f"(ctx search '\\.{name}\\b' for the rest)"
+        )
+    if not notes:
+        return sites, label
+    merged = sorted([*sites, *added], key=lambda s: (s[0], int(s[1])))
+    return merged, label + "".join(f" · {n}" for n in notes)
+
+
+def member_pass_noted(label: str) -> bool:
+    """True when :func:`resolve_refs` appended member-access notes to an
+    engine label (rows added, files skipped, the scan capped or unavailable).
+    Renderers that do not print the label on every answer (``ctx q``) use it
+    to decide that this one must be printed."""
+    return " member access" in label or "member-access pass" in label
+
+
 def resolve_refs(
     store: Store, ws: Workspace, symbol: str
 ) -> tuple[list[tuple[str, int, str]], str]:
     """The reference-resolution engine ladder, one place: SCIP (precise,
     compiler-backed — when an ``index.scip`` and the protobuf runtime are
-    present) → jedi (semantic) → ast (textual approximation). Returns
-    ``(sites, engine_label)``; the label is disclosed by callers so a
-    fallback is never anonymous (CONTRIBUTING rule)."""
+    present) → language server → jedi (semantic) → ast (textual
+    approximation). Returns ``(sites, engine_label)``; the label is
+    disclosed by callers so a fallback is never anonymous (CONTRIBUTING
+    rule).
+
+    When a semantic rung answers, Python member accesses it did not return
+    are added as :class:`UnresolvedSite` rows and the label counts them
+    (:func:`_add_unresolved_members`). The textual floor already matches
+    every occurrence of the name, so it is left as it was."""
+    sites, label, semantic = _refs_ladder(store, ws, symbol)
+    if semantic:
+        return _add_unresolved_members(store, ws, symbol, sites, label)
+    return sites, label
+
+
+def _refs_ladder(
+    store: Store, ws: Workspace, symbol: str
+) -> tuple[list[tuple[str, int, str]], str, bool]:
+    """The rungs themselves: ``(sites, label, answered_semantically)``."""
     try:
         from ctx import scip_ingest
 
@@ -506,7 +742,7 @@ def resolve_refs(
         # matches in comments and strings as references — replacing an exact
         # answer with a wrong one, the failure this ladder exists to avoid.
         if scip_sites is not None:
-            return scip_sites, "scip (exact)"
+            return scip_sites, "scip (exact)", True
         # Per-file currency: an index built by `ctx index` knows which files
         # it described. The unchanged ones are still answered exactly; the
         # changed ones by the textual rung, restricted to those files, and
@@ -522,7 +758,8 @@ def resolve_refs(
                     merged.setdefault((f, ln), t)
             sites = sorted((f, ln, t) for (f, ln), t in merged.items())
             n = len(stale)
-            return sites, f"scip (exact) · {n} changed file{'s' if n != 1 else ''} via ast (textual)"
+            label = f"scip (exact) · {n} changed file{'s' if n != 1 else ''} via ast (textual)"
+            return sites, label, True
     except Exception:
         pass
     # Whichever lower rung answers, say if the exact one was skipped because
@@ -536,17 +773,17 @@ def resolve_refs(
             hit = _lsp_refs(store, ws, symbol)
             if hit is not None:
                 sites, server = hit
-                return sites, f"lsp ({server}){note}"
+                return sites, f"lsp ({server}){note}", True
         except Exception:
             pass
     if _select_engine() == _ENGINE_JEDI:
         try:
             sites, _ = _jedi_refs(ws, symbol)
-            return sites, f"{_ENGINE_JEDI}{note}"
+            return sites, f"{_ENGINE_JEDI}{note}", True
         except Exception:
             pass
     sites, _ = _ast_refs(store, ws, symbol, None)
-    return sites, f"ast (textual){note}"
+    return sites, f"ast (textual){note}", False
 
 
 def _lsp_refs(
@@ -619,6 +856,9 @@ def cmd_refs(
         pfx = scope_path.strip("/")
         sites = [s for s in sites if s[0] == pfx or s[0].startswith(pfx + "/")]
 
+    # Rows the member-access pass added (see resolve_refs) are marked on the
+    # line itself: the header counts them, the mark says which they are.
+    unresolved = {(s[0], s[1]) for s in sites if isinstance(s, UnresolvedSite)}
     uniq: dict[tuple[str, int], str] = {}
     for rel, line, text in sites:
         uniq.setdefault((rel, line), text)
@@ -650,11 +890,21 @@ def cmd_refs(
     scope_note = f" · path {scope_path}" if scope_path else ""
     out = [f"[ctx refs {symbol}{scope_note} · engine {label}]"]
     for (rel, line), text in shown:
-        out.append(f"repo:{rel}:L{line}: {clip_redacting(text, EVIDENCE_LINE_CHARS, ws.config.redaction)}")
+        mark = f" · via {MEMBER_VIA}" if (rel, line) in unresolved else ""
+        out.append(
+            f"repo:{rel}:L{line}: "
+            f"{clip_redacting(text, EVIDENCE_LINE_CHARS, ws.config.redaction)}{mark}"
+        )
+    n_unresolved = sum(1 for key, _ in ordered if key in unresolved)
     out.append("coverage:")
     out.append(
         f"  sites: {fmt_int(len(ordered))} · shown: {fmt_int(len(shown))}"
         + (" · truncated" if truncated else "")
+        + (
+            f" · via {MEMBER_VIA} (receiver unchecked): {fmt_int(n_unresolved)}"
+            if n_unresolved
+            else ""
+        )
     )
 
     if snapshot_note:

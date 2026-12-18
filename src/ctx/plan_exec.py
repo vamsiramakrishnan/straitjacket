@@ -155,9 +155,11 @@ def _engine_identity(spec: Any) -> str:
 
             return semgrep_engine.engine_id()
         if name == "code.refs":
-            from ctx.codeverbs import _select_engine
+            from ctx.codeverbs import REFS_LADDER_REVISION, _select_engine
 
-            return _select_engine()
+            # The revision: a node cached before the ladder added Python
+            # member accesses would replay the census it now corrects.
+            return f"{_select_engine()}+{REFS_LADDER_REVISION}"
     except Exception:
         pass
     return "builtin"

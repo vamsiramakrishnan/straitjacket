@@ -529,6 +529,53 @@ and every answer still discloses which engine produced it. `ctx doctor` carries
 an `exact index` row saying whether one exists, whether it is still current,
 and what to run if not, so the difference is visible rather than inferred.
 
+### Python receivers no engine can type
+
+A semantic engine (SCIP, a language server, jedi) finds `gateway.charge(...)`
+by working out the type of `gateway`. When `gateway` is an untyped parameter it
+has no declared type, so the engine can leave the call out (measured with
+pyright; jedi and scip-python also resolve a member through its receiver's
+type), and the answer looks complete when it is not. In the
+Antigravity experiment `ctx q 'refs charge'` printed `rows (census): 1`, the
+definition alone, in 2 of 2 runs, on a fixture where `.charge` is accessed 24
+times outside comments and strings (the example below is that fixture).
+
+So when a semantic rung answers, `ctx refs`, `ctx q 'refs …'` and the MCP
+`refs`/`q` ops add every Python member access of the name's last component
+(`<expr>.charge`, called or not) that the rung did not return. The accesses come
+from Python's `ast`, so comments, strings and docstrings never count. They are
+candidates, not resolved references: the receiver's type is not checked, so a
+same-named method of another class is among them. The header counts them and
+each added line is marked:
+
+```
+[ctx refs charge · engine lsp (pyright-langserver) · 24 .charge member accesses not returned by the engine added via ast (receiver type unchecked)]
+repo:billing/gateway.py:L24:     def charge(self, amount, currency="EUR", **options):
+repo:billing/invoices.py:L21:         gateway.charge(invoice.total) · via ast
+…
+coverage:
+  sites: 25 · shown: 25 · via ast (receiver unchecked): 24
+```
+
+In `ctx q` the added rows carry `via: ast`, the census line counts them, and the
+engine label is printed under the census whatever stages follow, including
+`count` and `files`, which drop the rows themselves. `where via!=ast` keeps only
+the engine's own answer. A Python file that names the symbol but does not parse
+is skipped and counted (`ctx diag` lists it).
+
+Limits: the pass is Python-only. A language server for a statically typed
+language types the receiver from its declaration, so its answer is left as the
+server gave it, and the pass also stays off when no Python file defines a
+`def`/`class` of that name. The textual floor (`ast (textual)`) already matches
+every spelling of the name and is unchanged. When the engine already returned
+every access, nothing is added and the output is the same, byte for byte, as
+before. Cost: one parse per Python file that spells the name, per call; on this
+repository the pass measured about 0.14 s for `refs resolve_refs` (10 files
+parsed) and 0.5 s for `refs put_blob` (65 files). On that same repository
+pyright's answer for `refs put_blob` left out 36 `.put_blob` accesses, such as
+`store.put_blob(raw)` where `store` is a parameter with no annotation or `Any`;
+the pass adds them.
+
 ## Walk the call graph: `ctx callers` / `callees` / `impact` / `impls`
 
 ```bash
@@ -656,6 +703,9 @@ and `history` annotates sites or files with their last commit (docs/CODE-SEARCH.
 `corpus` selects a bounded eligible file set with a coverage receipt (`--changed` binds
 to worktree generations, never mtime); `records` opens a stored JSON/JSONL artifact as a
 record stream; `distinct` and `histogram` summarize any field.
+`refs` marks the Python member accesses its engine did not resolve with `via: ast`
+and prints the engine label under the census for the rest of the pipeline
+(see "Python receivers no engine can type" above).
 The algebra is deliberately total: bounded stages, no loops, no recursion. This makes
 costs statically boundable and every stage’s result addressable.
 
