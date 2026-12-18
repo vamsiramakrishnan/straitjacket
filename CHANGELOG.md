@@ -6,6 +6,11 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-18
+
+- Verify Anvil coverage against the complete MCP tool list before attributing an SDK to Anvil. Reject truncated responses, preserve output schemas, and show generated Python parameter aliases in skill signatures.
+- Add a local AIPlex budget check that uses the generated SDK before and after an allowed request and a denial.
+
 ## [1.7.1] - 2026-12-15
 
 - Keep the capture limit consistent across configuration, stream handling and installation guides. The default remains 64 MiB per stream.

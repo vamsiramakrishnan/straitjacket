@@ -4,7 +4,7 @@
 // - tests/fixtures/field_needle_main_digest.txt
 // - evals/agentbench/deepswe-2026-09-13.md, RESULTS.md, results/pack_recall.json
 
-export const APP_VERSION = '1.7.1';
+export const APP_VERSION = '1.8.0';
 
 export const EVIDENCE_FATES = [
   {

@@ -552,3 +552,46 @@ def test_sdk_runtime_arguments_cannot_override_routing_or_argv(tmp_path, monkeyp
     finally:
         sdk_runtime._close_all()
 
+
+@pytest.mark.parametrize("reply_body", [
+    '{"tools": tools[:1], "_meta": {"io.aiplex/truncated": [{"reason": "time_limit"}]}}',
+    '{"tools": [], "nextCursor": "same"}',
+    '{"tools": [], "nextCursor": str(mid)}',
+    '{"tools": tools[:1], "nextCursor": 1}',
+    '{"tools": [tools[0], tools[0]]}',
+    '{"tools": [tools[0], {}]}',
+])
+def test_partial_tool_list_cannot_replace_working_sdk(ws, reply_body):
+    from ctx import mcp_sdk
+
+    (row,) = mcp_sdk.build_all(ws, servers=["github"])
+    assert row["status"] == "built"
+    before = mcp_sdk.load_record("github")
+    server = ws / "fake_mcp_sdk_server.py"
+    server.write_text(FAKE_SERVER.replace('{"tools": tools}', reply_body), encoding="utf-8")
+    (row,) = mcp_sdk.build_all(ws, servers=["github"])
+    assert row["status"] == "refused" and "tools/list" in row["reason"]
+    assert mcp_sdk.load_record("github") == before
+
+
+def test_multipage_structured_tool_discloses_output_fields(ws, fresh_sdk):
+    from ctx import mcp_sdk, skill_catalog
+
+    tools = json.loads((ws / "tools.json").read_text(encoding="utf-8"))
+    output = {"type": "object", "properties": {"count": {"type": "integer"}, "args": {"type": "object"}}}
+    tools[-1]["outputSchema"] = output
+    (ws / "tools.json").write_text(json.dumps(tools), encoding="utf-8")
+    server = ws / "fake_mcp_sdk_server.py"
+    server.write_text(FAKE_SERVER.replace(
+        '{"tools": tools}', '{"tools": tools[2:]} if m.get("params", {}).get("cursor") == "next" '
+        'else {"tools": tools[:2], "nextCursor": "next"}'), encoding="utf-8")
+    (row,) = mcp_sdk.build_all(ws, servers=["github"])
+    assert row["tools"] == 4
+    stats = next(t for t in mcp_sdk.load_record("github")["tools"] if t["name"] == "stats")
+    assert stats["outputSchema"] == output
+    recipe = skill_catalog.load(ws, "generated:catalog:mcp-github")["recipe"]
+    assert "declared output {args: dict, count: int}" in recipe
+    assert "class_: str | None = ..., confirm_2: bool = ..., labels: list = ..., confirm=True" in recipe
+    fresh_sdk(mcp_sdk.sdk_path())
+    from ctx_sdk import github
+    assert github.stats(repo="x") == {"count": 3, "args": {"repo": "x"}}

@@ -1,7 +1,7 @@
 """Generated Python SDKs for the workspace's stdio MCP servers.
 
 `ctx skill sdk-build` calls :func:`build_all`. For every configured, runnable
-stdio MCP server (except ctx's own servers) it probes ``tools/list`` once,
+stdio MCP server (except ctx's own servers) it follows ``tools/list`` pages,
 then writes into the catalog (``ctx.skill_catalog.catalog_home()``)::
 
     sdk/ctx_sdk/__init__.py              lazy package (one submodule per server)
@@ -228,11 +228,11 @@ def _probe(spec: Any, timeout: float) -> tuple[list[dict[str, Any]] | None, str]
     try:
         if backend._ensure() is None:
             return None, f"did not complete MCP initialize within {timeout:g}s"
-        tools = [t for t in backend.list_tools() if isinstance(t.get("name"), str) and t["name"]]
+        tools = backend.list_tools()
     finally:
         backend.close()
     if not tools:
-        return None, "advertised no tools"
+        return None, backend.list_error or "advertised no tools"
     return tools, ""
 
 
@@ -254,6 +254,7 @@ def _tool_rows(tools: list[dict[str, Any]], anvil: dict[str, dict[str, Any]] | N
                                       reserved=_RESERVED_TOOL_NAMES), used),
             "description": desc,
             "inputSchema": schema,
+            **({"outputSchema": tool["outputSchema"]} if isinstance(tool.get("outputSchema"), dict) else {}),
             "read_only": read_only,
             "destructive": ann.get("destructiveHint") is True,
             # Anvil's conservative rule; enrichment may only add confirmation.
@@ -299,12 +300,12 @@ def _first_sentence(text: str) -> str:
     return _clean(one, _SUMMARY_CHARS)
 
 
-def _params(tool: dict[str, Any]) -> list[tuple[str, str, str, bool, str]]:
+def tool_params(tool: dict[str, Any]) -> list[tuple[str, str, str, bool, str]]:
     """(py_name, key, annotation, required, doc) per input property."""
-    schema = tool["inputSchema"]
+    schema = tool.get("inputSchema") if isinstance(tool.get("inputSchema"), dict) else {}
     props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
     required = {str(r) for r in schema.get("required") or [] if isinstance(r, str)}
-    used = {"confirm"} if tool["confirm_required"] else set()
+    used = {"confirm"} if tool.get("confirm_required", not tool.get("read_only", False)) else set()
     out = []
     for key in sorted(props, key=lambda k: (k not in required, str(k))):
         sub = props[key] if isinstance(props[key], dict) else {}
@@ -315,7 +316,7 @@ def _params(tool: dict[str, Any]) -> list[tuple[str, str, str, bool, str]]:
 
 
 def _function(tool: dict[str, Any], server: str) -> str:
-    params = _params(tool)
+    params = tool_params(tool)
     mutation = bool(tool["confirm_required"])
     sig = []
     for py, _key, ann, req, _doc in params:
@@ -540,7 +541,8 @@ def build_all(workspace: Path | str, *, servers: list[str] | None = None,
         enrich, note, digest = None, "", None
         if anvil_bin:
             argv, env, cwd = surface.spawn_params(spec)
-            res = anvil_bridge.adopt(argv, env=env, cwd=cwd, binary=anvil_bin)
+            res = anvil_bridge.adopt(argv, env=env, cwd=cwd, binary=anvil_bin,
+                                     expected_tools=tools)
             if res.get("ok"):
                 enrich, digest = res["tools"], res.get("digest")
             elif use_anvil == "require":
@@ -549,6 +551,7 @@ def build_all(workspace: Path | str, *, servers: list[str] | None = None,
                 kept.add(spec.name)
                 continue
             else:
+                enrich = res.get("tools")  # stricter confirmation hints only
                 note = f"native (anvil: {res.get('reason')})"
         prev = existing.get(spec.name)
         if prev and prev["module"].split(".", 1)[-1] not in used_mods:
@@ -562,7 +565,7 @@ def build_all(workspace: Path | str, *, servers: list[str] | None = None,
         used_slugs.add(slug)
         tool_rows = _tool_rows(tools, enrich)
         record = _record(spec, ws, module, tools, tool_rows,
-                         "anvil" if enrich is not None else "native", digest)
+                         "anvil" if digest else "native", digest)
         _atomic_write(pkg_dir / f"{module}.py", render_module(record))
         _atomic_write(rec_dir / f"{slug}.json", json.dumps(record, indent=2, sort_keys=True) + "\n")
         _atomic_write(card_dir / f"mcp-{slug}" / "SKILL.md", render_skill_card(record))
