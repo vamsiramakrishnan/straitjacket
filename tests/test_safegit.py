@@ -1805,8 +1805,12 @@ def test_include_fan_out_is_capped(tmp_path, monkeypatch, git_config_isolated):
     _write(inc / "a", "[include]\n\tpath = b\n")  # a short chain is followed
     _write(inc / "b", "[core]\n\tfsmonitor = true\n")
     _write(root / ".gitconfig", "[include]\n\tpath = inc/a\n")
+    _settle_at_once(monkeypatch)
     assert safegit.fsmonitor_setting(root) == "true"
     monkeypatch.setattr(safegit, "_MAX_CONFIG_CHARS", 20)  # and so are the characters read
+    # The production limit is constant, so the memo key excludes it. Read
+    # the same files under the new limit even on a settled filesystem.
+    safegit._FSMONITOR_MEMO.clear()
     assert safegit.fsmonitor_setting(root) == "false"
 
 
