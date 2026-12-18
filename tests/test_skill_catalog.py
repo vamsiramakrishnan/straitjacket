@@ -267,7 +267,7 @@ def test_load_sdk_recipe_lists_signatures_and_confirm_rule(tmp_path, roots, cata
     doc = load(tmp_path, "generated:catalog:mcp-github")
     recipe = doc["recipe"]
     assert recipe.splitlines()[0] == "from ctx_sdk import github"
-    assert ("github.create_issue(*, repo: str, title: str, labels: list | None = None, confirm=True)"
+    assert ("github.create_issue(*, repo: str, title: str, labels: list = ..., confirm=True)"
             "  # mutation — confirm=True required") in recipe
     assert "github.list_issues(*, repo: str)  # read-only" in recipe
     assert "GITHUB_TOKEN" in recipe and "ghp_shouldNeverAppear" not in json.dumps(doc)

@@ -181,8 +181,39 @@ since the build, the call is refused until you run `sdk-build` again.
 When an `anvil` binary is on `PATH` (or named by `$ANVIL_BIN`),
 `sdk-build --anvil auto` runs `anvil adopt` on each server. It adds Anvil's
 intent examples to the search terms and its confirmation requirements to the
-tool records. Anvil can only make a tool stricter. Use `--anvil require` to
-fail when Anvil is missing, or `--anvil never` to skip it.
+tool records. Anvil can only make a tool stricter. Use `--anvil never` to
+skip it. With `--anvil require`, the native and Anvil captures must agree on
+names, titles, descriptions, input and output schemas, and annotations. Each
+tool needs a confirmation verdict in Anvil's `air.json`. If Anvil is missing
+or the checks fail, `require` keeps the previous SDK for that server. In
+`auto` mode a mismatch yields a native SDK with any stricter confirmation
+requirements retained.
+
+The native probe rejects duplicate tool names, invalid or repeated cursors,
+more than 50 pages, and AIPlex's `io.aiplex/truncated` marker. A failed probe
+leaves the previous SDK in place. The SDK record retains each advertised
+`outputSchema`. `ctx skill load` shows up to eight output fields as hints.
+The generated client does not validate results against that schema.
+
+### Read an AIPlex budget inside ctx
+
+For an approved stdio MCP server named `aiplex` running `aiplex mcp serve`,
+build its SDK and read the current principal's budgets.
+
+```bash
+ctx skill sdk-build --server aiplex --anvil require
+ctx py 'from ctx_sdk import aiplex; print(aiplex.my_budgets())'
+```
+
+This checks the AIPlex inspection API. Model traffic still needs its own
+AIPlex route. Run [scripts/check_aiplex.py](../scripts/check_aiplex.py) with
+Python and `aiplex`, `anvil` and `ctx` on PATH (or set `AIPLEX_BIN`,
+`ANVIL_BIN` and `CTX_BIN`). It uses a temporary home and a local mock origin,
+spends one request, then verifies a denial leaves the balance unchanged.
+On Unix, set `ANVIL_BUNDLE` to the compiled Anvil payments fixture to
+add a second server. The check rebuilds only that server, imports both
+modules from `ctx_sdk`, and calls the original budget client again.
+It only discovers the local payment tools. No payment is sent.
 
 ### Apply it before each session
 

@@ -82,7 +82,37 @@ def _str_list(value: Any) -> list[str]:
     return [str(v) for v in value if isinstance(v, str)] if isinstance(value, list) else []
 
 
-def _facts(out_dir: Path, report: Any) -> dict[str, dict[str, Any]]:
+def _rows(doc: Any, key: str) -> list[Any]:
+    value = doc.get(key) if isinstance(doc, dict) else None
+    return value if isinstance(value, list) else []
+
+
+def _matches(expected: list[dict[str, Any]], surface: Any, air: Any) -> bool:
+    """The two stdio probes must describe the same tools, each with an AIR verdict."""
+    captured = surface.get("tools") if isinstance(surface, dict) else None
+    operations = air.get("operations") if isinstance(air, dict) else None
+    if not isinstance(captured, list) or not isinstance(operations, list):
+        return False
+    if len(captured) != len(expected) or len(operations) != len(expected):
+        return False
+    if not isinstance(surface.get("digest"), str) or not surface["digest"]:
+        return False
+
+    def contract(tool: dict[str, Any]) -> str:
+        fields = ("name", "inputSchema", "outputSchema", "annotations", "description", "title")
+        return json.dumps({k: tool[k] for k in fields if k in tool}, sort_keys=True)
+
+    if not all(isinstance(t, dict) for t in captured):
+        return False
+    if sorted(map(contract, expected)) != sorted(map(contract, captured)):
+        return False
+    classified = {_dict(op, "mcp").get("toolName") for op in operations
+                  if isinstance(_dict(op, "mcp").get("toolName"), str)
+                  and isinstance(_dict(op, "confirmation").get("required"), bool)}
+    return classified == {t["name"] for t in expected}
+
+
+def _facts(out_dir: Path, report: Any, surface: Any, air: Any) -> dict[str, dict[str, Any]]:
     """Per-tool facts merged from every artifact Anvil wrote."""
     tools: dict[str, dict[str, Any]] = {}
 
@@ -100,8 +130,7 @@ def _facts(out_dir: Path, report: Any) -> dict[str, dict[str, Any]]:
         cur = entry(name)["intent_examples"]
         cur.extend(v for v in values if v not in cur)
 
-    surface = _read_json(out_dir / SURFACE_FILE)
-    for tool in (surface.get("tools") if isinstance(surface, dict) else None) or []:
+    for tool in _rows(surface, "tools"):
         if isinstance(tool, dict) and isinstance(tool.get("name"), str):
             ann = _dict(tool, "annotations")
             e = entry(tool["name"])
@@ -111,8 +140,7 @@ def _facts(out_dir: Path, report: Any) -> dict[str, dict[str, Any]]:
             confirm(tool["name"], ann.get("readOnlyHint") is not True)
 
     op_tool: dict[str, str] = {}
-    air = _read_json(out_dir / AIR_FILE)
-    for op in (air.get("operations") if isinstance(air, dict) else None) or []:
+    for op in _rows(air, "operations"):
         if not isinstance(op, dict):
             continue
         mcp = _dict(op, "mcp")
@@ -138,14 +166,15 @@ def _facts(out_dir: Path, report: Any) -> dict[str, dict[str, Any]]:
             if op_id in op_tool:
                 confirm(op_tool[op_id], True)
 
-    for op in (report.get("operations") if isinstance(report, dict) else None) or []:
+    for op in _rows(report, "operations"):
         if isinstance(op, dict) and isinstance(op.get("tool"), str):
             confirm(op["tool"], op.get("confirmationRequired"))
     return tools
 
 
 def adopt(argv: list[str], *, env: dict[str, str] | None = None, cwd: str | None = None,
-          timeout: float = ADOPT_TIMEOUT_S, binary: str | None = None) -> dict[str, Any]:
+          timeout: float = ADOPT_TIMEOUT_S, binary: str | None = None,
+          expected_tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Run ``anvil adopt`` on a stdio server.
 
     Returns ``{"ok": True, "tools": {name: facts}, "digest": str|None}`` or
@@ -178,8 +207,15 @@ def adopt(argv: list[str], *, env: dict[str, str] | None = None, cwd: str | None
                                                  f"{msg or 'refused'}")}
         if not out_dir.is_dir():
             return {"ok": False, "reason": "anvil adopt wrote no artifacts"}
-        tools = _facts(out_dir, report)
         surface = _read_json(out_dir / SURFACE_FILE)
+        air = _read_json(out_dir / AIR_FILE)
+        tools = _facts(out_dir, report, surface, air)
+        if expected_tools is not None and not _matches(expected_tools, surface, air):
+            # Keep only stricter confirmation rules for a native fallback. Intent
+            # examples and the digest may belong to a different server revision.
+            return {"ok": False, "reason": "incomplete or changed MCP surface or AIR verdicts",
+                    "tools": {n: {"confirm_required": True} for n, t in tools.items()
+                              if t["confirm_required"]}}
         digest = surface.get("digest") if isinstance(surface, dict) else None
     if not tools:
         return {"ok": False, "reason": "anvil adopt captured no tools"}

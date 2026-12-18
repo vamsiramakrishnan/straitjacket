@@ -436,15 +436,13 @@ def _py_type(schema: Any) -> str:
 
 
 def tool_signature(module_leaf: str, tool: dict[str, Any]) -> str:
-    """One line: ``leaf.py_name(*, a: str, b: int | None = None, confirm=True)``
-    plus whether the call is a mutation that needs ``confirm=True``."""
+    """Use the generator's exact aliases and distinguish omission from JSON null."""
+    from ctx.mcp_sdk import tool_params
+
     py_name = tool.get("py_name") if isinstance(tool.get("py_name"), str) else None
     py_name = py_name if py_name and _IDENT_RE.match(py_name) else re.sub(r"\W", "_", str(tool["name"]))
-    schema = tool.get("inputSchema") if isinstance(tool.get("inputSchema"), dict) else {}
-    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
-    required = [r for r in schema.get("required") or [] if isinstance(r, str) and r in props]
-    params = [f"{p}: {_py_type(props[p])}" for p in required]
-    params += [f"{p}: {_py_type(props[p])} | None = None" for p in sorted(props) if p not in required]
+    params = [f"{name}: {annotation.replace('_Any', 'Any')}" + ("" if required else " = ...")
+              for name, _, annotation, required, _ in tool_params(tool)]
     confirm = bool(tool.get("confirm_required", not tool.get("read_only", False)))
     if confirm:
         params.append("confirm=True")
@@ -452,6 +450,19 @@ def tool_signature(module_leaf: str, tool: dict[str, Any]) -> str:
     kind = "mutation — confirm=True required" if confirm else "read-only"
     if tool.get("destructive"):
         kind += ", destructive"
+    # Advertised hints only. Keep the complete schema in the SDK record, off
+    # the resident prompt. Do not turn it into an unverified runtime type.
+    output = tool.get("outputSchema")
+    if isinstance(output, dict):
+        fields = output.get("properties")
+        if isinstance(fields, dict) and fields:
+            keys = sorted(k for k in fields if _IDENT_RE.fullmatch(k) and len(k) <= 64)
+            shown = [f"{key}: {_py_type(fields[key])}" for key in keys[:8]]
+            if len(shown) < len(fields):
+                shown.append("…")
+            kind += ", declared output {" + ", ".join(shown) + "}"
+        else:
+            kind += f", declared output {_py_type(output)}"
     return f"{sig}  # {kind}"
 
 

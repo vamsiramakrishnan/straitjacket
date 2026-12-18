@@ -23,7 +23,7 @@ finds stale prices on line 2,718. Line 2,717 reveals the primary was offline.
   <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="assets/agents/dsh.svg" width="36" height="36" alt="DeepSeek Harness" title="DeepSeek Harness"></a>
 </p>
 
-Python 3.11+ · `ctx-harness` v1.7.1 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
+Python 3.11+ · `ctx-harness` v1.8.0 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
 
 ## Try it on a failing test
 
@@ -198,6 +198,6 @@ The [evaluation guide](evals/README.md) shows how to check delivery without a mo
 
 ## Related projects
 
-- [Branchyard](https://github.com/vamsiramakrishnan/branchyard) runs agents in separate worktrees and exports `sj_run` tags when `ctx` is active. A tag links usage to a run. Reading the log still requires access to its local store.
-- [AIPlex](https://github.com/vamsiramakrishnan/aiplex) applies quotas to requests routed through it. For a tagged run, compare `aiplex usage summary --by tag:sj_run` with `ctx gain`. The first reports routed usage and the second estimates avoided context.
-- [Anvil](https://github.com/vamsiramakrishnan/anvil) limits which connector operations an agent can call. Use `ctx` to inspect long CLI responses from those tools.
+- [Branchyard](https://github.com/vamsiramakrishnan/branchyard) runs agents in separate worktrees. Unless its context sidecar is disabled, the engine takes `sj_run` from `SJ_RUN`, `STRAITJACKET_RUN` or a non-default `CTX_SESSION_ID`, in order. Reading a run log still requires access to its local store.
+- [AIPlex](https://github.com/vamsiramakrishnan/aiplex) applies quotas to requests routed through it. Include `sj_run` in `AIPLEX_TAG_KEYS_ALLOWED` to compare routed usage (`aiplex usage summary --by tag:sj_run`) with estimated context savings (`ctx gain`). Local `aiplex dev` already allows it by default.
+- [Anvil](https://github.com/vamsiramakrishnan/anvil) classifies operations for generated Python clients. [Read an AIPlex budget inside ctx](docs/CAPABILITY-SURFACE.md#read-an-aiplex-budget-inside-ctx) to check all three CLIs together.

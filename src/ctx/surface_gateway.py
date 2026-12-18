@@ -185,6 +185,7 @@ class MCPBackend:
         self._proc: subprocess.Popen | None = None
         self._id = 0
         self._tools: list[dict[str, Any]] | None = None
+        self.list_error = ""
         self._rbuf = b""
 
     def _ensure(self) -> subprocess.Popen | None:
@@ -308,21 +309,44 @@ class MCPBackend:
     def list_tools(self) -> list[dict[str, Any]]:
         if self._tools is not None:
             return self._tools
+        self.list_error = ""
         if self._ensure() is None:
             return []
+
+        def refuse(reason: str) -> list[dict[str, Any]]:
+            self.list_error = f"tools/list: {reason}"
+            self.close()
+            return []
+
         tools: list[dict[str, Any]] = []
+        names: set[str] = set()
+        cursors: set[str] = set()
         cursor: str | None = None
         for _ in range(50):  # bound the page count defensively
             params = {"cursor": cursor} if cursor else {}
             state, resp, _ = self._rpc_exchange("tools/list", params)
             if state != "ok" or not resp:
-                self.close()
-                return []
-            result = resp.get("result", {})
-            tools.extend(t for t in result.get("tools", []) if isinstance(t, dict))
+                return refuse("no successful response")
+            result = resp.get("result")
+            if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+                return refuse("malformed page")
+            meta = result.get("_meta")
+            if isinstance(meta, dict) and "io.aiplex/truncated" in meta:
+                return refuse("incomplete AIPlex listing")
+            for tool in result["tools"]:
+                name = tool.get("name") if isinstance(tool, dict) else None
+                if not isinstance(name, str) or not name or name in names:
+                    return refuse("missing or duplicate tool name")
+                names.add(name)
+                tools.append(tool)
             cursor = result.get("nextCursor")
-            if not cursor:
+            if cursor is None:
                 break
+            if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                return refuse("invalid or repeated cursor")
+            cursors.add(cursor)
+        else:
+            return refuse("page limit reached")
         self._tools = tools
         return self._tools
 

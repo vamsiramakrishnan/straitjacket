@@ -17,6 +17,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 from test_mcp_sdk import SECRET, make_ws, starts
 
 FAKE_ANVIL = r'''
@@ -36,14 +38,23 @@ os.makedirs(out, exist_ok=True)
 def w(name, doc):
     with open(os.path.join(out, name), "w", encoding="utf-8") as fh:
         json.dump(doc, fh)
-w("mcp-surface.json", {"schemaVersion": 1, "digest": "d1g3st", "tools": [
-    {"name": "search_code", "inputSchema": {}, "annotations": {"readOnlyHint": True}},
-    {"name": "create-issue", "inputSchema": {}}]})
-w("air.json", {"operations": [
+mode = os.environ.get("FAKE_ANVIL_MODE")
+with open(args[1].split()[-2], encoding="utf-8") as src:
+    tools = json.load(src)
+if mode == "partial":
+    tools = tools[:2]
+elif mode == "changed":
+    tools[0]["outputSchema"] = {"type": "object", "properties": {"id": {"type": "number"}}}
+w("mcp-surface.json", {"schemaVersion": 1, "digest": "d1g3st", "tools": tools})
+ops = [
     {"id": "fake.search_code", "mcp": {"toolName": "search_code"},
      "confirmation": {"required": True}, "skill": {"intentExamples": ["find snippets"]}},
     {"id": "fake.create_issue", "mcp": {"toolName": "create-issue"},
-     "confirmation": {"required": False}, "skill": {"intentExamples": ["file bug"]}}]})
+     "confirmation": {"required": False}, "skill": {"intentExamples": ["file bug"]}}]
+if mode != "missing-verdict":
+    ops.extend({"id": "fake." + t["name"], "mcp": {"toolName": t["name"]},
+                "confirmation": {"required": False}} for t in tools[2:])
+w("air.json", {"operations": 42 if mode == "malformed" else ops})
 w("capabilities.json", [{"id": "fake.adopted", "operationIds": ["fake.search_code"],
                          "intents": ["grep repository"],
                          "safetyProfile": {"confirmationRequiredOps": []}}])
@@ -156,3 +167,31 @@ def test_never_skips_anvil(tmp_path, monkeypatch):
     mcp_sdk.build_all(ws, use_anvil="never")
     assert anvil_calls(tmp_path) == []
     assert _record(mcp_sdk)["provenance"] == "native"
+
+
+@pytest.mark.parametrize("mode", ["partial", "missing-verdict", "changed", "malformed"])
+def test_require_checks_the_same_tools_and_preserves_last_good_sdk(tmp_path, monkeypatch, mode):
+    from ctx import mcp_sdk
+
+    ws = make_ws(tmp_path, monkeypatch)
+    install_fake_anvil(tmp_path, monkeypatch)
+    (first,) = mcp_sdk.build_all(ws, servers=["github"], use_anvil="require")
+    assert first["status"] == "built" and first["provenance"] == "anvil"
+    rec = _record(mcp_sdk)
+    monkeypatch.setenv("FAKE_ANVIL_MODE", mode)
+    (row,) = mcp_sdk.build_all(ws, servers=["github"], use_anvil="require")
+    assert row["status"] == "refused" and "anvil:" in row["reason"]
+    assert _record(mcp_sdk) == rec
+
+
+def test_partial_auto_never_claims_complete_anvil_coverage(tmp_path, monkeypatch):
+    from ctx import mcp_sdk
+
+    ws = make_ws(tmp_path, monkeypatch)
+    install_fake_anvil(tmp_path, monkeypatch, mode="partial")
+    (row,) = mcp_sdk.build_all(ws, servers=["github"], use_anvil="auto")
+    assert row["status"] == "built" and row["provenance"] == "native"
+    assert "incomplete" in row["reason"]
+    rec = _record(mcp_sdk)
+    assert "anvil_digest" not in rec
+    assert next(t for t in rec["tools"] if t["name"] == "search_code")["confirm_required"]
