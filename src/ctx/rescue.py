@@ -64,6 +64,7 @@ from pathlib import Path
 from typing import Any
 
 from ctx._atomic import atomic_write as _atomic_write_shared, fsync_dir as _fsync_dir_shared
+from ctx.cachettl import COLD_MARGIN_S, LONGEST_CACHE_TTL_S, SHORTEST_CACHE_TTL_S
 from ctx.sessiondir import LEDGER_DIR_NAME
 from ctx.textutil import (
     PRIVATE_KEY_LINE,
@@ -2159,13 +2160,11 @@ BREAK_EVEN_HORIZON = 50
 #: prompt-caching docs). A change further back than that from every cached end
 #: rewrites the whole conversation, not just the part after the change.
 CACHE_LOOKBACK_POSITIONS = 20
-#: Seconds past a cache entry's time to live before the cache counts as cold.
-#: The lifetime runs from the start of the last request that read or wrote it.
-COLD_MARGIN_S = 60.0
-#: The longest lifetime a cache entry can have (a ``"1h"`` breakpoint).
-LONGEST_CACHE_TTL_S = 3600.0
-#: The shortest lifetime a cache entry can have (a five-minute breakpoint).
-SHORTEST_CACHE_TTL_S = 300.0
+# COLD_MARGIN_S (seconds past a cache entry's time to live before the cache
+# counts as cold), LONGEST_CACHE_TTL_S (a "1h" breakpoint) and
+# SHORTEST_CACHE_TTL_S (a five-minute breakpoint) are defined once, in
+# ctx.cachettl, and imported at the top of this module; the cache-aware job
+# wait reads the same numbers.
 
 
 class _GapWatch:

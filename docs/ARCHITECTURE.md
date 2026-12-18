@@ -78,7 +78,9 @@ No behavioural signal may weaken anything here.
 | `store.py`, `_atomic.py` | The content-addressed artifact store, quota enforcement (SPEC §12), and the shared stdlib-only leaf atomic-write helper (temp file, file fsync, `os.replace`, directory fsync). |
 | `intake.py` | `ctx intake`: store pasted text, a file, stdin or the clipboard once and return a bounded digest and a handle (`ctx.intake/v1`); binary goes to the store as a leased blob. |
 | `media.py` | `ctx view`: probe, overview, crop, frames, contact sheet, scene changes and subtitles for images and video, with Pillow and ffmpeg optional and ffmpeg pinned to an allow-list. |
-| `jobs.py` | Long-runner backgrounding: `ctx run --bg`, `ctx job(s)`. |
+| `jobs.py` | Long-runner backgrounding: `ctx run --bg`, `ctx job(s)`, and the cache-aware `ctx job --wait` (wake rules, `waitstate.json`). See [Waiting](WAITING.md). |
+| `cachettl.py` | The one definition of prompt-cache lifetimes and the 240 s wait slice derived from them (stdlib only; `rescue.py`, `config.py`, `jobs.py` and the hook read it). |
+| `decider.py`, `commands/decide.py` | The opt-in hosted decider (`[decider]`): redaction, framing, the memo and the ledger around `digest/decision_client.py`, and `ctx decide`. Imported only when the decider is `shadow` or `on`, or `ctx decide` runs. |
 | `seq.py` | `ctx seq` — declared command trees (round economy without losing gates). |
 | `pyeval.py` | `ctx py` — programmable capture; a Python script runs under the birth gate, only its digest returns. |
 | `semantic/` | Explicit depth-one model maps over immutable evidence; durable reservations and partial inference reports. Separate from deterministic derivation and observation MCP. See [Semantic analysis](SEMANTIC.md). |
@@ -167,7 +169,13 @@ This is the plane most contributions touch. The flow is
 ## The native hook
 
 `native/` holds `native/ctx-client` (a zero-dependency Rust launcher that talks
-to the resident `ctx daemon serve` Unix socket with transparent CLI fallback) and
+to the resident `ctx daemon serve` Unix socket with transparent CLI fallback when the
+daemon cannot be reached; a `ctx run` the daemon took, which it acknowledges before it
+starts it, is never run a second time: if its answer is lost, the client says so and exits
+1, while one the daemon closed unacknowledged runs locally, once; a known gap: when every
+daemon worker stays busy for the run's whole reply timeout, at least 120 s, the client gives
+up on the acknowledgement with the same message and exit 1, and the daemon, which refuses a
+run it can no longer acknowledge, does not run it either) and
 `native/ctx-hook-native` (an optional Rust implementation of the PostToolUse
 shim, ~3 ms vs ~29 ms for Python, parity-tested against `hook.py`). Both are
 accelerators, not requirements — the Python hook ships the same decision on

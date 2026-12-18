@@ -145,7 +145,26 @@ result:
 The supervisor stays as dependency-free as it has always been: it never
 resolves a workspace or opens the store, it shells out to a detached `ctx`. And
 the decision to announce is made by the launcher at start time, so a workspace
-where nobody is watching the `job` topic spawns no extra process at all.
+where nobody is watching the `job` topic spawns no extra process at all. Only a
+job whose handle was printed is announced: a `ctx run --bg-after T` job that
+ends inside its window prints its result inline and publishes nothing. One
+exception: when that `ctx run --bg-after T` was stopped inside its window (its
+host's call timed out), nothing printed the job at all, so the supervisor,
+seeing the launcher gone, announces it. Through the native client the launcher
+is the `ctx-client` process the resident daemon serves (the daemon reads its
+pid from the socket, on Linux; elsewhere the daemon itself is recorded and
+such a job is not announced). An announcer claims the job's
+`announced` marker before it publishes, so a job is announced once however many
+announcers start; `ctx job <id> --announce` after that prints `already
+announced, nothing queued`.
+
+The relay tells a harness that went on working. A harness with nothing else to
+do until the job ends can block instead with `ctx job <id> --wait`. Since 1.9.0
+that wait returns at the first of three things: the job ends, its new output
+needs attention (a prompt, a ready line, a `--match`), or the 240 s cache-aware
+slice passes, so the harness's next request still finds its prompt prefix
+cached. The guard hook turns a `sleep N; ctx job <id>` loop into that wait. See
+[Waiting](WAITING.md).
 
 ## Stopping a peer
 

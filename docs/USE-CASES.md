@@ -98,7 +98,10 @@ ctx diff "$RUN" "$AFTER"
 
 For a slow suite, use `ctx run --bg-after 30 -- python -m pytest`. If the
 suite is still running after 30 seconds, the response gives you a job ID. Run
-`ctx job "$JOB" --wait` with that ID to get the final digest.
+`ctx job "$JOB" --wait` with that ID to get the final digest. A wait returns
+early, with exit 0 and a short status, when the new output needs you (a prompt
+or a ready line), and after at most 240 seconds (exit 124, with a short status)
+so the prompt cache stays warm; run it again until the digest arrives.
 
 ## Hand off an investigation
 

@@ -70,6 +70,14 @@ tests that enforce it, or to a stated reason in `gaps` when no test does, and
 - [A-SEC-3] MUST record that redaction occurred without printing the secret.
 - [A-SEC-4] MUST prevent `../` and symlink workspace escape unless explicitly authorized.
 
+## Waiting and deciders
+
+- [A-WAIT-1] MUST return from an agent wait on a background job within the cache-aware slice (default 240 s, under the shortest prompt-cache lifetime) with a compact status, unless an explicit timeout is given or the slice is configured off.
+- [A-WAIT-2] MUST wake a wait early only on output new to it (a prompt, a ready line, a requested match, a decider judgement), a requested stall, or completion, never on output a previous wait already reported.
+- [A-DEC-1] MUST send nothing to a decision endpoint unless the account-home config sets the decider to `shadow` or `on`; a workspace or environment setting can only turn it off, lower it to `shadow`, or reduce what it sends and how often.
+- [A-DEC-2] MUST fall back to the local wake rules, with byte-identical output (but for one line saying that an `--until` condition went unjudged), when the decider times out, errors, lacks a key or answers malformed.
+- [A-HOOK-7] MUST steer a sleep-then-poll or a repeated status poll of a background job to one cache-aware wait where the host applies rewrites, and on Claude Code raise the Bash tool's timeout above the wait, or fit the wait inside a timeout the call set, so the host cannot kill it first; on another host, a call that sets a timeout of its own (which ctx can neither read nor raise) MUST be left as typed.
+
 ## Quality evaluation
 
 Run at least four arms on CI debugging, incident logs, code search, and large structured API results:

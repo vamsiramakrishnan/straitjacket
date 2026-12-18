@@ -174,6 +174,58 @@ def test_daemon_lifecycle_socket_perms_and_operations(tmp_path):
             proc.wait(timeout=5.0)
 
 
+def test_the_daemon_acknowledges_a_run_before_it_starts_it(tmp_path):
+    """A client that asks (`"ack": true`) hears that the daemon took its
+    `ctx run` before the run starts, then the answer: a client that hears
+    nothing knows the run never started. One that does not ask gets the
+    answer alone, as before."""
+    import socket
+
+    ws = make_ws(tmp_path)
+    sock_dir = tmp_path / "sockdir"
+    sock_dir.mkdir(mode=0o700)
+    sock_path = sock_dir / "daemon.sock"
+    proc = subprocess.Popen(
+        [sys.executable, "-P", "-m", "ctx", "daemon", "serve", "--socket", str(sock_path),
+         "--idle-seconds", "30"],
+        env=_sub_env(tmp_path / "state"), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                if daemon.request({"op": "ping"}, socket_path=sock_path, timeout=1.0).get("ok"):
+                    break
+            except (OSError, daemon.DaemonError):
+                time.sleep(0.01)
+        printf = shutil.which("printf") or "/usr/bin/printf"
+        for ack in (True, False):
+            req = {"op": "run", "cwd": str(ws.root),
+                   "argv": ["--workspace", str(ws.root), "run", "--passthrough", "--", printf,
+                            "hello-ack\n"]}
+            if ack:
+                req["ack"] = True
+            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn.settimeout(30.0)
+            try:
+                conn.connect(str(sock_path))
+                daemon._send_frame(conn, req)
+                first = daemon._receive_or_eof(conn)
+                if ack:
+                    assert first == {"accepted": True}
+                    first = daemon._receive_or_eof(conn)
+                assert first is not None and first["ok"] is True and first["exit_code"] == 0
+                assert "hello-ack" in first["stdout"]
+            finally:
+                conn.close()
+        assert daemon.stop_daemon(socket_path=sock_path) is True
+        proc.wait(timeout=5.0)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5.0)
+
+
 def test_rust_ctx_client_parity_unicode_and_fallback(tmp_path):
     if not CTX_CLIENT.is_file() and not REQUIRE_NATIVE:
         pytest.skip("native ctx-client not built (cargo build --release --manifest-path native/ctx-client/Cargo.toml)")
@@ -424,3 +476,90 @@ def test_rust_ctx_client_cli_run_get_search_parity_and_fallback(tmp_path):
         if proc.poll() is None:
             proc.terminate()
             proc.wait(timeout=5.0)
+
+
+def _silent_daemon(sock_path: Path, *, reply: bool, take: bool = True) -> threading.Thread:
+    """A socket that takes one request and then closes without an answer
+    (``reply`` False), or answers that it did not handle it. Taking it means
+    reading it and, when the client asks for one, acknowledging it, as the
+    daemon does before it starts a run. ``take`` False: it closes once the
+    whole request is queued, without reading it (a daemon that is stopping)."""
+    import socket
+    import struct
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    srv.listen(1)
+
+    def send(conn, doc) -> None:
+        body = json.dumps(doc).encode()
+        conn.sendall(struct.pack("!I", len(body)) + body)
+
+    def serve():
+        conn, _ = srv.accept()
+        try:
+            if not take:
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    queued = conn.recv(1 << 16, socket.MSG_PEEK)
+                    if len(queued) >= 4 and len(queued) >= 4 + struct.unpack("!I", queued[:4])[0]:
+                        break
+                    time.sleep(0.01)
+                return
+            size = struct.unpack("!I", conn.recv(4))[0]
+            got = b""
+            while len(got) < size:
+                chunk = conn.recv(size - len(got))
+                if not chunk:
+                    break
+                got += chunk
+            if json.loads(got).get("ack") is True:
+                send(conn, {"accepted": True})
+            if reply:
+                send(conn, {"ok": False, "error": "not handled"})
+        finally:
+            conn.close()
+            srv.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    return t
+
+
+def test_rust_ctx_client_never_runs_a_command_twice_when_the_answer_is_lost(tmp_path):
+    """The daemon took a `ctx run` (it acknowledged it) and its answer never
+    came (a read timeout, a daemon that died): the command may be running
+    there, so the client says so and exits 1 instead of running it a second
+    time locally. A daemon that answers that it did not handle the run, or
+    one that closes the connection without taking it (a daemon that is
+    stopping), still falls back, and the command runs once.
+    The read timeout follows the run's --bg-after window or --timeout, so a
+    hook-backgrounded run longer than 120 s is not cut off either."""
+    if not CTX_CLIENT.is_file() and not REQUIRE_NATIVE:
+        pytest.skip("native ctx-client not built (cargo build --release --manifest-path native/ctx-client/Cargo.toml)")
+    assert CTX_CLIENT.is_file(), f"CTX_REQUIRE_NATIVE=1 but missing compiled binary: {CTX_CLIENT}"
+    ws = make_ws(tmp_path)
+    (ws.root / "ctx.toml").write_text("version = 1\n", encoding="utf-8")
+    sock_dir = tmp_path / "sockdir"
+    sock_dir.mkdir(mode=0o700)
+    env = _sub_env(tmp_path / "state", {"CTX_PYTHON_BIN": sys.executable,
+                                         "CTX_DAEMON_NO_AUTOSTART": "1"})
+    marker = ws.root / "ran.txt"
+    for reply, take, runs in ((False, True, 0), (True, True, 1), (False, False, 1)):
+        marker.unlink(missing_ok=True)
+        sock_path = sock_dir / f"d{int(reply)}{int(take)}.sock"
+        server = _silent_daemon(sock_path, reply=reply, take=take)
+        res = subprocess.run(
+            [str(CTX_CLIENT), "--socket", str(sock_path), "run", "--bg-after", "240", "--shell",
+             "--", "echo started >> ran.txt"],
+            capture_output=True, text=True, env=env, cwd=str(ws.root), timeout=60,
+        )
+        server.join(10)
+        got = marker.read_text().count("started") if marker.exists() else 0
+        assert got == runs, (reply, take, res.stdout, res.stderr)
+        if not runs:
+            assert res.returncode == 1
+            assert "not running it a second time" in res.stderr
+        else:
+            # Not handled, or never taken (closed unread): run here, once.
+            assert res.returncode == 0, res.stderr

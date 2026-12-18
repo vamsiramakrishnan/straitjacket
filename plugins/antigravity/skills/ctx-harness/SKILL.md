@@ -63,8 +63,8 @@ Keep the transcript bounded and append-only: full payloads live in CTX artifacts
     round via `ctx py` — print only what the transcript needs.
 15. Never idle on a long-running command: `ctx run --bg-after 30 -- <cmd>`
     backgrounds it if it outlives the wait, returning `job:<id>` while the
-    output spools to an artifact. Keep working; `ctx job <id>` shows a
-    bounded live tail, `--wait` collects the digest when you need it.
+    output spools. Keep working; `ctx job <id>` shows a bounded tail;
+    `--wait` returns once done or needing you, else at 240s. No sleep loops.
 16. Answer repository questions with `ctx ask`, not a search/read/search
     loop. It compiles the question into one bounded evidence view:
     `ctx ask "<q>" --intent <intent> [--symbol X]`. `locate`, `impact`, and

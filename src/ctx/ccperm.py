@@ -89,6 +89,8 @@ _PARAM = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$", re.DOTALL)
 
 CLI_FLAGS_UNKNOWN = ("--setting-sources",)
 CLI_DENY_FLAGS = ("--disallowedTools", "--disallowed-tools")
+CLI_ALLOW_FLAGS = ("--allowedTools", "--allowed-tools")
+_SCOPE_KEY = "\0scope"  # marks a document _cli_rules built from allow flags
 
 DENY_REASON = ("CTX_CONTEXT_GUARD: one of your Claude Code deny rules matches this command "
                "(checked against the command as you wrote it), so ctx will not run it.")
@@ -365,7 +367,8 @@ def _split_rule_list(value: str) -> list[str]:
 
 def _cli_rules(argvs) -> tuple[list[dict], list[str], bool]:
     """``(settings documents, extra deny rules, unknown)`` from the command
-    line that launched Claude Code."""
+    line that launched Claude Code (``--allowedTools`` rules come back as a
+    settings document of their own)."""
     if argvs is None:
         return [], [], True
     docs, deny, unknown = [], [], False
@@ -385,14 +388,21 @@ def _cli_rules(argvs) -> tuple[list[dict], list[str], bool]:
                     unknown = True
                 else:
                     docs.append(doc)
-            if name in CLI_DENY_FLAGS:
+            if name in CLI_DENY_FLAGS or name in CLI_ALLOW_FLAGS:
                 vals = [inline] if inline else []
                 j = i + 1
                 while not inline and j < len(argv) and not argv[j].startswith("-"):
                     vals.append(argv[j])
                     j += 1
-                for v in vals:
-                    deny.extend(_split_rule_list(v))
+                got = [r for v in vals for r in _split_rule_list(v)]
+                if name in CLI_DENY_FLAGS:
+                    deny.extend(got)
+                elif got:
+                    # Allow rules given at launch: Claude Code runs what they
+                    # cover unasked, so a rewrite must keep them (allow_any).
+                    # Read as a settings document's are; never proof for an
+                    # approval ctx gives (the "cli-flag" scope).
+                    docs.append({"permissions": {"allow": got}, _SCOPE_KEY: "cli-flag"})
             i += 1
     return docs, deny, unknown
 
@@ -493,7 +503,7 @@ def load_rules(root: str | None, cwd: str | None, argvs=None) -> dict:
     if cli_unknown:
         rules["unknown"] = True
         rules["reasons"].append("launch command line not fully readable or not modelled")
-    docs.extend((d, "cli") for d in cli_docs)
+    docs.extend((d, str(d.pop(_SCOPE_KEY, "cli"))) for d in cli_docs)
     rules["deny"].extend(cli_deny)
     for data, scope in docs:
         perms = data.get("permissions")
@@ -726,7 +736,7 @@ def cached_rules(root: str | None, cwd: str | None) -> dict:
     load; a cache that cannot be written changes nothing."""
     import hashlib
 
-    h = hashlib.sha256(b"rules-v2:allow_any\0")  # the cached shape gained allow_any
+    h = hashlib.sha256(b"rules-v3:cli-allow\0")  # the cached shape gained CLI allow rules
     for path, scope in _settings_files(root, cwd):
         h.update(path.encode() + b"\0" + scope.encode() + b"\0")
         try:

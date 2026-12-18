@@ -519,12 +519,15 @@ def claude_post_matcher() -> str:
 #: ``failure-available.json``, ``eval-adoption.jsonl``,
 #: ``records-adoption.jsonl``, ``collapse.jsonl``, ``route.jsonl``,
 #: ``plan-emissions.jsonl``, ``picker.jsonl`` (only with ``[picker] mode``
-#: shadow/model), ``media/`` (image overviews), ``gate-fallback/``,
-#: ``proxy/window.json``, ``relay/``, ``tasks/``, and ``store/`` only when
-#: the state directory is not writable.
+#: shadow/model), ``decider.jsonl`` and ``decider-memo.jsonl`` (only with
+#: ``[decider] mode`` shadow/on; hashes and answers), ``job-polls.json``
+#: (status polls of a job, by session and job id), ``media/`` (image
+#: overviews), ``gate-fallback/``, ``proxy/window.json``, ``relay/``,
+#: ``tasks/``, and ``store/`` only when the state directory is not writable.
 WORKSPACE_FOOTPRINT = (
     ".gitignore", "coverage.jsonl", "engagement.json", "<session>.count", "edit-outcomes.jsonl",
     "guard-failures.jsonl", "failure-available.json", "eval-adoption.jsonl",
     "records-adoption.jsonl", "collapse.jsonl", "route.jsonl", "plan-emissions.jsonl",
-    "picker.jsonl", "media/", "gate-fallback/", "proxy/window.json", "relay/", "tasks/", "store/ (fallback)",
+    "picker.jsonl", "decider.jsonl", "decider-memo.jsonl", "job-polls.json", "media/",
+    "gate-fallback/", "proxy/window.json", "relay/", "tasks/", "store/ (fallback)",
 )

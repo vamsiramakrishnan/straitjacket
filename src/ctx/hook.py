@@ -80,9 +80,16 @@ Two-layer steering design ("rewrite, don't reject"):
   ``updatedInput`` (https://code.claude.com/docs/en/hooks). Decisions
   without a ``rewrite`` pass through the emitters unchanged.
 
-Never rewritten: ctx-routed commands (already allowed), secret-path and
+Never rewritten: ctx-routed commands (already allowed; the wait steering may
+only re-aim a ctx wait or a poll loop, see ``_wait_steer``), secret-path and
 outside-workspace force_asks, and interactive-suspect commands (pagers,
 bare REPLs, stdin consumers, ``head -f``).
+
+Wait steering (cache-aware waiting, docs/WAITING.md): a long-runner the guard
+captures backgrounds after the ``[jobs] wait_slice_s`` slice (``ctx run
+--bg-after P``), Claude Code's Bash timeout is raised above it (raise-only),
+ctx's own waits stay within the slice, and ``sleep N; ctx job <id>`` or a
+second plain ``ctx job <id>`` in a row becomes ``ctx job <id> --wait``.
 
 Session read ledger ("death by a thousand small reads"): single native reads
 under ``max_inline_bytes`` pass raw, but a session that walks a codebase
@@ -218,6 +225,11 @@ from ctx.proxywindow import budget_pct, finite_number, pressure_factor, read_win
 from ctx.sessiondir import LEDGER_DIR_NAME as _LEDGER_DIR_NAME
 from ctx.sessiondir import session_reads_dir
 from ctx.secretpaths import CREDENTIAL_PATTERN as _CREDENTIAL_PATTERN
+
+# Cache-aware waiting (docs/WAITING.md): the one definition of the wait slice.
+# ctx.cachettl imports nothing, so the single source of truth costs nothing.
+from ctx.cachettl import MAX_WAIT_SLICE_S as _MAX_WAIT_SLICE_S
+from ctx.cachettl import WAIT_SLICE_S as _WAIT_SLICE_S
 
 # Media reads (ctx.mediaread): what the read guard does with an image, video
 # or audio file. That module is imported only once a path's suffix says it
@@ -734,6 +746,10 @@ def _load_guard_policy(workspace_root: str | None) -> dict[str, Any]:
         "media_image_read": "advise",
         "media_video_read": "steer",
         "media_redirect_budget_ms": 6000,
+        # [jobs] wait_slice_s (ctx.config.JobsPolicy): the bound on one
+        # `ctx job <id> --wait`, which the wait steering below aims at. The
+        # environment (CTX_JOB_WAIT_SLICE_S) is read per call, never cached.
+        "job_wait_slice_s": _WAIT_SLICE_S,
         # Provenance of the guard section, NOT a setting: "default" (no
         # ctx.toml), "ok" (parsed), "failed" (present but unreadable /
         # unparseable). The internal-error policy needs to tell "the config
@@ -768,7 +784,8 @@ def _load_guard_policy(workspace_root: str | None) -> dict[str, Any]:
     cache_path = session_reads_dir(workspace_root, _POLICY_CACHE_NAME)
     key = _policy_cache_key([path, ppath]) + [
         ["env:unknown_command", default_unknown],
-        ["schema", "v3"],
+        # v4: [jobs] wait_slice_s joined the parsed keys; a v3 cache lacks it.
+        ["schema", "v4"],
     ]
     try:
         with open(cache_path, encoding="utf-8") as fh:
@@ -809,6 +826,14 @@ def _load_guard_policy(workspace_root: str | None) -> dict[str, Any]:
                 budget_ms = media.get("redirect_budget_ms")
                 if isinstance(budget_ms, int) and not isinstance(budget_ms, bool):
                     policy["media_redirect_budget_ms"] = max(500, min(budget_ms, 8000))
+            # [jobs] on its own too, for the same reason: it reads only its own
+            # section and cannot raise. A value that is not a number keeps the
+            # default (ctx.config._jobs_policy does the same).
+            jobs = raw.get("jobs")
+            if isinstance(jobs, dict) and "wait_slice_s" in jobs:
+                got = _clamp_wait_slice(jobs.get("wait_slice_s"))
+                if got is not None:
+                    policy["job_wait_slice_s"] = got
             red = raw.get("redaction")
             if isinstance(red, dict):
                 # Only what the guard's own messages need: whether redaction
@@ -5011,17 +5036,28 @@ def _apply_rewrite(
 ) -> dict[str, Any]:
     """Convert the layer-1 ``_rewrite`` hint into the public ``rewrite``
     field, preserving the original tool_input key names and every unrelated
-    field (description, timeout, …) untouched in ``updatedInput``."""
+    field (description, timeout, …) untouched in ``updatedInput``.
+
+    A hint may also carry ``timeout`` (Claude Code's Bash, milliseconds),
+    alone or beside ``command``. It only ever RAISES the call's timeout
+    (:func:`_raises_host_timeout`): it is not a cap and never goes through
+    the ``_CAP_FIELDS`` narrowing below. A hint whose only change is a
+    timeout the call already meets produces no rewrite at all."""
     _decay_taught_reason(decision, _APPLY_ROOT.get("root"))
     decision.pop("_safety", None)
     hint = decision.pop("_rewrite", None)
     if not hint:
         return decision
     updated = dict(tool_input)
+    raise_to = hint.get("timeout")
+    raises = isinstance(raise_to, int) and _raises_host_timeout(tool_input.get("timeout"), raise_to)
     if "command" in hint:
         if not command_key:
             return decision  # no command field to substitute: keep plain decision
         updated[command_key] = hint["command"]
+    elif "timeout" in hint and "fields" not in hint:
+        if not raises:
+            return decision  # nothing to change: the call already waits long enough
     else:
         for key, cap in hint.get("fields", {}).items():
             own = tool_input.get(key)
@@ -5038,6 +5074,18 @@ def _apply_rewrite(
                 # guard that exists to bound them.
                 continue
             updated[key] = cap
+    if raises:
+        updated["timeout"] = raise_to
+    if hint.get("steer"):
+        # A re-aimed ctx command (_wait_steer): the gates treat it apart from
+        # a capture rewrite (_claude_permission_gate). Advice for the model
+        # rides as context; `_steer_context` lets a path that withholds the
+        # rewrite drop it again (_untouched).
+        decision["_steer"] = "1"
+        note = hint.get("context")
+        if isinstance(note, str) and note and not decision.get("context"):
+            decision["context"] = note
+            decision["_steer_context"] = note
     decision["rewrite"] = {"updatedInput": updated, "reason": hint["reason"]}
     if updated.get("limit") != tool_input.get("limit") and not decision.get("context"):
         # A read the guard just narrowed must SAY so to the model. The reason
@@ -5057,6 +5105,748 @@ def _apply_rewrite(
         # contained command in a deny reason instead (see _to_antigravity_schema).
         decision["rewrite"]["command"] = hint["command"]
     return decision
+
+
+# ---------------------------------------------------------------- wait steering
+# Cache-aware waiting (docs/WAITING.md, A-HOOK-7). A blocking call that runs
+# past the prompt cache's lifetime leaves the agent's next request cold, and
+# a `sleep N; ctx job <id>` loop pays one request per look. The guard aims
+# both at one bounded wait: a long-runner it already captures backgrounds
+# after the slice (`ctx run --bg-after P`), ctx's own waits stay within the
+# slice, and a poll loop becomes `ctx job <id> --wait`. Only Claude Code's
+# Bash has a known timeout field; other hosts get the command changes only.
+
+#: ``[jobs] wait_slice_s`` from the environment; it wins over ctx.toml, as in
+#: ctx.config._jobs_policy (ctx.config.JOB_WAIT_SLICE_ENV).
+_JOB_WAIT_SLICE_ENV = "CTX_JOB_WAIT_SLICE_S"
+#: ctx.config.MIN_WAIT_SLICE_S restated: ctx.config imports dataclasses, which
+#: the hot path may not (tests/test_hook_wait_steering.py pins them equal).
+_MIN_WAIT_SLICE_S = 30
+#: Claude Code's Bash ``timeout`` (milliseconds): its default and its maximum.
+_CC_BASH_DEFAULT_TIMEOUT_MS = 120_000
+_CC_BASH_MAX_TIMEOUT_MS = 600_000
+#: The host timeout is set this far above a bounded wait or a --bg-after
+#: window, so the host cannot stop the call before ctx returns or backgrounds.
+_HOST_TIMEOUT_MARGIN_S = 30
+#: A --bg-after window stays this far under a call's own timeout, and no shorter
+#: than the floor.
+_OWN_TIMEOUT_MARGIN_S = 15
+_MIN_PATIENCE_S = 5
+#: The longest bound one Claude Code Bash call can hold (its maximum timeout,
+#: less the margin).
+_CC_BASH_MAX_BOUND_S = _CC_BASH_MAX_TIMEOUT_MS // 1000 - _HOST_TIMEOUT_MARGIN_S
+#: Plain status polls per (session, job) since the job's last wait.
+_JOB_POLLS_FILE = "job-polls.json"
+_JOB_POLLS_MAX = 64
+_JOB_POLLS_READ_CAP = 65536
+#: A job id as `ctx job` accepts it (ctx.jobs.resolve_job_id).
+_JOB_ID_RE = re.compile(r"(?:job:)?[0-9a-fA-F]{6,12}")
+#: One `sleep` operand: a number with an optional unit.
+_SLEEP_ARG_RE = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)[smhd]?")
+#: `ctx job` flags this steering reads; any other flag leaves the call alone.
+_JOB_BOOL_FLAGS = frozenset({"--wait", "--kill", "--announce", "--done-only"})
+_JOB_VALUE_FLAGS = frozenset({"--tail", "--timeout", "--match", "--until", "--stall"})
+#: What makes a `ctx job` call a wait (--match/--until/--stall/--done-only imply --wait).
+_JOB_WAIT_BOOLS = frozenset({"--wait", "--done-only"})
+_JOB_WAIT_VALUES = frozenset({"--match", "--until", "--stall"})
+#: The capture rewrite (_capture_command without --bg) a long-runner can carry.
+_CAPTURE_PREFIX = "ctx run" + _REWRITE_FLAGS + " --shell -- "
+#: Programs that run long whatever their arguments.
+_LONG_RUNNER_PROGS = frozenset({
+    "pytest", "py.test", "tox", "nox", "make", "ninja", "jest", "vitest", "mvn",
+    "gradle", "gradlew", "bazel", "bazelisk", "xcodebuild", "sbt", "rspec",
+    "phpunit", "ctest",
+})
+_JS_LONG = frozenset({"install", "ci", "test", "build", "run"})
+_JSX_LONG = frozenset({"jest", "vitest", "playwright", "tsc"})
+#: Programs that run long with one of these subcommands.
+_LONG_RUNNER_SUBS: dict[str, frozenset[str]] = {
+    "cargo": frozenset({"build", "test", "run", "bench", "check", "clippy", "nextest"}),
+    "go": frozenset({"build", "test"}),
+    "npm": _JS_LONG, "pnpm": _JS_LONG, "yarn": _JS_LONG, "bun": _JS_LONG,
+    "npx": _JSX_LONG, "pnpx": _JSX_LONG, "bunx": _JSX_LONG,
+    "pip": frozenset({"install"}), "pip3": frozenset({"install"}),
+    "poetry": frozenset({"install"}),
+    "terraform": frozenset({"plan", "apply"}),
+    "dotnet": frozenset({"build", "test"}),
+    "swift": frozenset({"build", "test"}),
+    "mix": frozenset({"test"}),
+}
+#: Flags that make any of these programs print and exit (help, a version,
+#: a dry run): such a call is short, so it is not backgrounded.
+_INFO_FLAGS = frozenset({"-h", "--help", "-help", "--version", "-version", "--dry-run"})
+_PYTEST_INFO = frozenset({"-V", "--co", "--collect-only", "--fixtures", "--markers"})
+#: Per program: flags that make a call informational or a dry run (`make -n`
+#: prints the commands without running them, `go test -list` lists tests,
+#: `pytest --co` collects without running). Not every program's: `-v` is a
+#: version only where listed (pytest's `-v` is verbose), and `-n` is a dry
+#: run only for make, ninja and go (pytest's `-n` is xdist).
+_INFO_BY_PROG: dict[str, frozenset[str]] = {
+    "make": frozenset({"-v", "-n", "--dry-run", "--just-print", "--recon", "-q", "--question"}),
+    "ninja": frozenset({"-n", "-t"}),
+    "go": frozenset({"-n", "-list"}),
+    "pytest": _PYTEST_INFO, "py.test": _PYTEST_INFO,
+    "mvn": frozenset({"-v"}),
+    "gradle": frozenset({"-v", "-m", "--dry-run"}),
+    "gradlew": frozenset({"-v", "-m", "--dry-run"}),
+    "jest": frozenset({"-v", "--listTests", "--showConfig"}),
+    "vitest": frozenset({"-v"}),
+    "npx": frozenset({"-v"}), "pnpx": frozenset({"-v"}), "bunx": frozenset({"-v"}),
+    "tox": frozenset({"-l", "-a", "--listenvs", "--listenvs-all", "--showconfig"}),
+    "nox": frozenset({"-l", "--list", "--list-sessions"}),
+    "ctest": frozenset({"-N", "--show-only"}),
+    "phpunit": frozenset({"--list-tests", "--list-tests-xml", "--list-groups", "--list-suites",
+                          "--list-test-files"}),
+    "xcodebuild": frozenset({"-list", "-showsdks", "-showBuildSettings", "-showdestinations",
+                             "-showTestPlans", "-usage"}),
+}
+#: Per program: subcommands or targets that only print help, a version or a
+#: listing (every one named must be such; `mvn help:<goal>` too).
+_INFO_SUBS: dict[str, frozenset[str]] = {
+    "bazel": frozenset({"version", "info", "help"}),
+    "bazelisk": frozenset({"version", "info", "help"}),
+    "gradle": frozenset({"tasks", "help", "projects", "properties"}),
+    "gradlew": frozenset({"tasks", "help", "projects", "properties"}),
+    "make": frozenset({"help"}),
+}
+
+
+def _info_sub(prog: str, args: list[str]) -> bool:
+    """Are the call's subcommands or targets all listings (``bazel
+    version``, ``gradle tasks``, ``make help``, ``mvn help:describe``)?"""
+    words = [a for a in args if not a.startswith("-")]
+    if "--" in args or not words:
+        return False
+    if prog == "mvn":
+        return all(w.startswith("help:") for w in words)
+    known = _INFO_SUBS.get(prog)
+    return known is not None and all(w in known for w in words)
+#: `npm run` and the like with no script name list the scripts and exit.
+_JS_RUNNERS = frozenset({"npm", "pnpm", "yarn", "bun"})
+#: Their subcommands for which ``--dry-run`` is read as a dry run (bun's is
+#: one; pnpm refuses the flag; npm's still runs the project's own install
+#: scripts). Any other runs a script (`npm test`, `yarn build`, `bun run x`)
+#: whatever it says: npm applies ``--dry-run`` to installs only, and pnpm,
+#: yarn and bun pass it on to the script. yarn reads it for no subcommand:
+#: yarn 1 ignores it, so `yarn install --dry-run` is a real install.
+_JS_DRY_RUN_SUBS = frozenset({"install", "ci"})
+
+
+def _informational(prog: str, args: list[str], *, dry_run: bool = True) -> bool:
+    """Does ``prog args`` only print help, a version, a listing or a dry run?
+    Arguments after ``--`` belong to something else and are not read.
+    ``dry_run`` False: ``--dry-run`` is not read as one (a script runs)."""
+    extra = _INFO_BY_PROG.get(prog, frozenset())
+    for tok in args:
+        if tok == "--":
+            return False
+        if tok == "--dry-run" and not dry_run:
+            continue
+        if tok in _INFO_FLAGS or tok.partition("=")[0] in extra:
+            return True
+    return False
+
+
+#: Options that take a value before the subcommand (skipped to find it).
+_SUB_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "cargo": frozenset({"--manifest-path", "-C", "-Z", "--config", "--color"}),
+    "go": frozenset({"-C"}),
+    "npm": frozenset({"--prefix", "-w", "--workspace"}),
+    "pnpm": frozenset({"-C", "--dir", "--filter", "-F"}),
+    "yarn": frozenset({"--cwd"}),
+    "bun": frozenset({"--cwd"}),
+    "docker": frozenset({"-H", "--host", "--context", "-c", "--config", "--log-level",
+                         "-f", "--file", "-p", "--project-name", "--profile",
+                         "--env-file", "--project-directory"}),
+    "uv": frozenset({"--directory", "--project", "--with", "--python", "-p",
+                     "--package", "--group", "--extra"}),
+    "poetry": frozenset({"-C", "--directory"}),
+    "bundle": frozenset(),
+}
+
+
+def _clamp_wait_slice(value: Any) -> int | None:
+    """:func:`ctx.config.clamp_wait_slice`, stdlib only: 0 (no slice) or
+    30..3540 seconds; None when ``value`` is not a number."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if f != f or f in (float("inf"), float("-inf")):
+        return None
+    if f <= 0:
+        return 0
+    return max(_MIN_WAIT_SLICE_S, min(int(min(f, _MAX_WAIT_SLICE_S)), _MAX_WAIT_SLICE_S))
+
+
+def _job_wait_slice(policy: dict[str, Any]) -> int:
+    """The wait slice in force: ``CTX_JOB_WAIT_SLICE_S`` when it is a number,
+    else ``[jobs] wait_slice_s`` (default 240). 0 turns the steering off."""
+    env = os.environ.get(_JOB_WAIT_SLICE_ENV, "").strip()
+    if env:
+        got = _clamp_wait_slice(env)
+        if got is not None:
+            return got
+    got = _clamp_wait_slice(policy.get("job_wait_slice_s", _WAIT_SLICE_S))
+    return _WAIT_SLICE_S if got is None else got
+
+
+def _subcommand(prog: str, rest: list[str]) -> tuple[str, list[str]]:
+    """The first word of ``rest`` that is not an option (nor the value of one
+    this table knows, nor cargo's ``+toolchain``), and what follows it."""
+    takes_value = _SUB_VALUE_FLAGS.get(prog, frozenset())
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok.startswith("-"):
+            i += 2 if tok in takes_value else 1
+            continue
+        if prog == "cargo" and tok.startswith("+"):
+            i += 1
+            continue
+        return tok, rest[i + 1:]
+    return "", []
+
+
+def _is_long_runner(argv: list[str], _depth: int = 0) -> bool:
+    """Does this one simple command run a build, a test suite or an install
+    (docs/WAITING.md lists them)? Wrappers (env, time, nice, …) are looked
+    through; ``sh -c`` is not. A miss only means the old behaviour."""
+    argv = _unwrap(argv)
+    if not argv or _depth > 2:
+        return False
+    prog = os.path.basename(argv[0])
+    rest = argv[1:]
+    if prog in _LONG_RUNNER_PROGS:
+        return not _informational(prog, rest) and not _info_sub(prog, rest)
+    if _PY_PROG_RE.match(prog):
+        for i, tok in enumerate(rest):
+            if tok == "-m":
+                return (rest[i + 1:i + 2] in (["pytest"], ["py.test"])
+                        and not _informational("pytest", rest[i + 2:]))
+            if not tok.startswith("-"):
+                return False
+        return False
+    if prog == "cmake":
+        return "--build" in rest and not _informational(prog, rest)
+    sub, after = _subcommand(prog, rest)
+    if prog in _LONG_RUNNER_SUBS:
+        dry_run = prog not in _JS_RUNNERS or (prog != "yarn" and sub in _JS_DRY_RUN_SUBS)
+        if sub not in _LONG_RUNNER_SUBS[prog] or _informational(prog, rest, dry_run=dry_run):
+            return False
+        if prog in _JS_RUNNERS and sub == "run":
+            return bool(_subcommand(prog, after)[0])  # no script: it lists them
+        if prog in ("npx", "pnpx", "bunx"):
+            return not _informational(sub, after)
+        return True
+    if _informational(prog, rest):
+        return False
+    if prog == "docker":
+        if sub == "build":
+            return True
+        return sub == "compose" and _subcommand(prog, after)[0] in ("up", "build")
+    if prog == "uv":
+        if sub == "sync":
+            return True
+        if sub == "pip":
+            return _subcommand(prog, after)[0] == "install"
+        if sub == "run":
+            nxt, tail = _subcommand(prog, after)
+            return bool(nxt) and _is_long_runner([nxt, *tail], _depth + 1)
+        return False
+    if prog == "bundle" and sub == "exec":
+        return _is_long_runner(after, _depth + 1)
+    return False
+
+
+def _runs_long(command: str) -> bool:
+    """Does any simple command of ``command`` (its ``&&``/``;``/``|`` parts,
+    ctx.shsplit) run a long-runner? Unsplittable text: no (the old behaviour)."""
+    from ctx.shsplit import split_segments
+
+    segments = split_segments(command.strip())
+    for seg in (segments or [])[:32]:
+        try:
+            argv = shlex.split(seg)
+        except ValueError:
+            continue
+        if _is_long_runner(argv):
+            return True
+    return False
+
+
+def _own_timeout_ms(tool_input: dict[str, Any]) -> int | None:
+    """The call's own Claude Code Bash ``timeout`` (ms), or None if it set
+    none (or something that is not a positive number)."""
+    own = tool_input.get("timeout")
+    if isinstance(own, bool) or not isinstance(own, (int, float)):
+        return None
+    if not math.isfinite(own) or own <= 0:
+        return None
+    return int(own)
+
+
+def _raises_host_timeout(own: Any, want: int) -> bool:
+    """Would ``want`` (ms) RAISE the call's timeout? Measured against its own
+    value, else Claude Code's default: a hint never lowers either."""
+    current = _CC_BASH_DEFAULT_TIMEOUT_MS
+    if not isinstance(own, bool) and isinstance(own, (int, float)) and math.isfinite(own) and own > 0:
+        current = own
+    return want > current
+
+
+def _host_field_ms(bound_s: float) -> int:
+    """The timeout (ms) that outlasts a call bounded at ``bound_s`` seconds."""
+    return min(_CC_BASH_MAX_TIMEOUT_MS,
+               (math.ceil(max(0.0, bound_s)) + _HOST_TIMEOUT_MARGIN_S) * 1000)
+
+
+def _patience(slice_s: int, claude: bool, own_ms: int | None) -> int | None:
+    """P, the --bg-after window: the slice; on Claude Code no longer than its
+    maximum timeout allows, and with the call's own timeout, 15 s under it,
+    so the host never stops the call before ctx backgrounds it. None when
+    that leaves less than 5 s (a call timeout under 20 s): the call is
+    then not backgrounded at all, as a window the host's timeout cuts short
+    would leave a job whose handle was never printed."""
+    p = slice_s
+    if claude:
+        p = min(p, _CC_BASH_MAX_BOUND_S)
+        if own_ms is not None:
+            p = min(p, own_ms // 1000 - _OWN_TIMEOUT_MARGIN_S)
+            if p < _MIN_PATIENCE_S:
+                return None
+    return p
+
+
+def _steer_hint(reason: str, *, command: str | None = None, timeout_ms: int | None = None,
+                context: bool = False) -> dict[str, Any]:
+    """A ``_rewrite`` hint for a re-aimed ctx command. Every part of the
+    reason is bounded (a job id by its grammar, numbers as formatted), so it
+    stays within 240 characters (tests/test_hook_wait_steering.py)."""
+    hint: dict[str, Any] = {"reason": reason, "steer": True}
+    if command is not None:
+        hint["command"] = command
+    if timeout_ms is not None:
+        hint["timeout"] = timeout_ms
+    if context:
+        hint["context"] = reason
+    return hint
+
+
+def _steer_capture(decision: dict[str, Any], command: str, patience: int,
+                   claude: bool, own_ms: int | None) -> None:
+    """(a, b) A capture rewrite of a long-runner backgrounds after P seconds,
+    and on Claude Code a call with no timeout of its own gets one above P."""
+    rw = decision.get("_rewrite")
+    if not (isinstance(rw, dict) and isinstance(rw.get("command"), str)
+            and rw["command"].startswith(_CAPTURE_PREFIX) and _runs_long(command)):
+        return
+    rw["command"] = f"ctx run --bg-after {patience}" + rw["command"][len("ctx run"):]
+    if claude and own_ms is None:
+        rw["timeout"] = _host_field_ms(patience)
+
+
+def _ctx_call(command: str, cwd: str | None, verb: str) -> tuple[list[str], list[str]] | None:
+    """``(raw words, words)`` of exactly one plain ``ctx <verb> …`` call
+    (:func:`_ctx_words`, :func:`_is_ctx_invocation`), else None. The raw
+    words keep the caller's quoting, so a changed call re-joins them."""
+    text = command.strip(" \t")
+    words = _ctx_words(text)
+    if not words or len(words) < 3 or words[1] != verb or not _is_ctx_invocation(text, cwd):
+        return None
+    raw = [m.group(1) for m in _WORD_RE.finditer(text)]
+    if len(raw) != len(words):
+        return None
+    return raw, words
+
+
+def _job_args(words: list[str]) -> dict[str, Any] | None:
+    """The flags and the one job id of ``ctx job <id> …``; None for anything
+    this steering does not read (another flag, an abbreviation, two ids)."""
+    out: dict[str, Any] = {"id": None, "at": 0, "flags": set(), "values": {}, "value_at": {}}
+    i = 2
+    while i < len(words):
+        w = words[i]
+        if w.startswith("--"):
+            name, eq, val = w.partition("=")
+            if name in _JOB_BOOL_FLAGS and not eq:
+                out["flags"].add(name)
+                i += 1
+                continue
+            if name in _JOB_VALUE_FLAGS:
+                if eq:
+                    out["values"][name], out["value_at"][name] = val, (i, True)
+                    i += 1
+                    continue
+                if i + 1 >= len(words):
+                    return None
+                out["values"][name], out["value_at"][name] = words[i + 1], (i + 1, False)
+                i += 2
+                continue
+            return None
+        if w.startswith("-") or out["id"] is not None or not _JOB_ID_RE.fullmatch(w):
+            return None
+        out["id"], out["at"] = w, i
+        i += 1
+    return out if out["id"] is not None else None
+
+
+def _job_key(job_id: str) -> str:
+    return job_id.lower().removeprefix("job:")
+
+
+def _same_job(a: str, b: str) -> bool:
+    """Can two typed job ids name one job (one is a prefix of the other)?"""
+    return bool(a) and bool(b) and (a.startswith(b) or b.startswith(a))
+
+
+def _job_polls(ws_root: str | None, session: str, job_id: str | None, *, reset: bool) -> int:
+    """Plain status polls of ``job_id`` in this session in a row
+    (``job-polls.json`` in the session directory, at most 64 entries).
+    ``reset`` forgets them (a wait was issued); otherwise one more is counted
+    and the new count returned. A look at another job does not break the
+    run (a model may watch two jobs); ``job_id`` None forgets every count of
+    the session (another shell command ran between). Fail-open: 0 on any
+    error, so a broken file can only leave a poll a poll."""
+    if not ws_root:
+        return 0
+    try:
+        import stat as _stat
+
+        path = session_reads_dir(ws_root, _JOB_POLLS_FILE)
+        polls: dict[str, int] = {}
+        try:
+            if job_id is None and not os.path.lexists(path):
+                return 0  # nothing counted anywhere: the common case, no read
+            if _stat.S_ISREG(os.lstat(path).st_mode):
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                with os.fdopen(fd, "rb") as fh:
+                    blob = fh.read(_JOB_POLLS_READ_CAP + 1)
+                doc = json.loads(blob.decode("utf-8")) if len(blob) <= _JOB_POLLS_READ_CAP else {}
+                rows = doc.get("polls") if isinstance(doc, dict) else None
+                if isinstance(rows, dict):
+                    polls = {str(k): v for k, v in rows.items()
+                             if isinstance(v, int) and not isinstance(v, bool) and 0 < v < 1000}
+        except (OSError, ValueError, UnicodeDecodeError):
+            polls = {}
+        # `ctx job` takes a unique prefix of an id, so one job can be typed
+        # as abc123 and as abc123def456: an id and any prefix of it (or one it
+        # is a prefix of) count as the same job, for a poll and for a reset.
+        sess = _safe_id(session, 64)
+        mine = [k for k in polls if k.partition(" ")[0] == sess]
+        if job_id is None:
+            if not mine:
+                return 0  # nothing counted in this session: nothing to write
+            for k in mine:
+                polls.pop(k)
+            count = 0
+        else:
+            jid = _job_key(job_id)
+            key = f"{sess} {jid}"
+            same = [k for k in mine if _same_job(k.partition(" ")[2], jid)]
+            old = max((polls.pop(k) for k in same), default=0)
+            if reset:
+                if not old:
+                    return 0  # nothing counted: nothing to write
+                count = 0
+            else:
+                count = old + 1
+                polls[key] = count
+        polls = dict(list(polls.items())[-_JOB_POLLS_MAX:])
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"schema": "ctx.job-polls/v1", "polls": polls}, fh)
+        os.replace(tmp, path)
+        return count
+    except Exception:  # fail-open: bookkeeping; a broken counter leaves a poll a poll
+        return 0
+
+
+def _wait_command(raw: list[str], at: int, claude: bool, slice_s: int) -> tuple[str, int]:
+    """``ctx job <id> --wait`` (the id as typed) and its bound; on Claude Code
+    a slice longer than one call can hold gets an explicit --timeout."""
+    cap = min(slice_s, _CC_BASH_MAX_BOUND_S) if claude else slice_s
+    parts = [raw[0], "job", raw[at], "--wait"]
+    if cap < slice_s:
+        parts += ["--timeout", str(cap)]
+    return " ".join(parts), cap
+
+
+def _steer_sleep_poll(command: str, cwd: str | None, ws_root: str | None, session: str,
+                      claude: bool, slice_s: int) -> dict[str, Any] | None:
+    """(d) ``sleep N; ctx job <id> [--tail K]`` or ``sleep N && ctx job <id> …``
+    → ``ctx job <id> --wait``. Exactly those two commands, nothing else."""
+    whole = command.strip()
+    try:
+        chars = list(_shell_chars(whole))
+    except ValueError:
+        return None
+    cut = None
+    i = 0
+    while i < len(chars):
+        at, ch = chars[i]
+        width = 0
+        if ch == ";":
+            width = 1
+        elif ch == "&" and i + 1 < len(chars) and chars[i + 1] == (at + 1, "&"):
+            width = 2
+        if width:
+            if cut is not None:
+                return None
+            cut = (at, at + width)
+            i += width
+            continue
+        if ch in _SECOND_PROGRAM_CHARS or ch == "$":
+            return None
+        i += 1
+    if cut is None:
+        return None
+    try:
+        left = shlex.split(whole[:cut[0]])
+    except ValueError:
+        return None
+    if (len(left) < 2 or left[0] != "sleep"
+            or not all(_SLEEP_ARG_RE.fullmatch(a) for a in left[1:])):
+        return None
+    found = _ctx_call(whole[cut[1]:], cwd, "job")
+    if found is None:
+        return None
+    raw, words = found
+    job = _job_args(words)
+    if job is None or not job["flags"] <= {"--wait"} or not set(job["values"]) <= {"--tail"}:
+        return None
+    _job_polls(ws_root, session, job["id"], reset=True)
+    cmd, bound = _wait_command(raw, job["at"], claude, slice_s)
+    reason = (f"CTX_CONTEXT_GUARD: `ctx job {job['id']} --wait` instead of sleeping and "
+              f"polling: it returns when the job finishes or needs attention, at most "
+              f"{bound}s a call.")
+    return _steer_hint(reason, command=cmd, context=True,
+                       timeout_ms=_host_field_ms(bound) if claude else None)
+
+
+def _note_job_call(command: str, cwd: str | None, ws_root: str | None, session: str) -> None:
+    """The poll count of a ``ctx job`` call left as typed: a wait on the job
+    resets it, a plain look counts one more (what :func:`_steer_ctx_job`
+    counts, without steering)."""
+    found = _ctx_call(command, cwd, "job")
+    if found is None:
+        return
+    job = _job_args(found[1])
+    if job is None or job["flags"] & {"--kill", "--announce"}:
+        return
+    if job["flags"] & _JOB_WAIT_BOOLS or set(job["values"]) & _JOB_WAIT_VALUES:
+        _job_polls(ws_root, session, job["id"], reset=True)
+    elif not job["flags"] and set(job["values"]) <= {"--tail"}:
+        _job_polls(ws_root, session, job["id"], reset=False)
+
+
+def _steer_ctx_job(command: str, cwd: str | None, ws_root: str | None, session: str,
+                   claude: bool, slice_s: int) -> dict[str, Any] | None:
+    """(c, d) A ``ctx job`` wait keeps within the slice and the host timeout
+    above it; the second plain status poll of a job in a row becomes a wait."""
+    found = _ctx_call(command, cwd, "job")
+    if found is None:
+        return None
+    raw, words = found
+    job = _job_args(words)
+    if job is None or job["flags"] & {"--kill", "--announce"}:
+        return None
+    jid = job["id"]
+    waits = bool(job["flags"] & _JOB_WAIT_BOOLS or set(job["values"]) & _JOB_WAIT_VALUES)
+    if not waits:
+        if job["flags"] or not set(job["values"]) <= {"--tail"}:
+            return None
+        if _job_polls(ws_root, session, jid, reset=False) < 2:
+            return None  # the first look stays a look
+        _job_polls(ws_root, session, jid, reset=True)
+        cmd, bound = _wait_command(raw, job["at"], claude, slice_s)
+        reason = (f"CTX_CONTEXT_GUARD: second status poll of job {jid}: `ctx job {jid} "
+                  f"--wait` returns when it finishes or needs attention, at most {bound}s "
+                  f"a call, so no polling loop is needed.")
+        return _steer_hint(reason, command=cmd, context=True,
+                           timeout_ms=_host_field_ms(bound) if claude else None)
+    _job_polls(ws_root, session, jid, reset=True)
+    cap = min(slice_s, _CC_BASH_MAX_BOUND_S) if claude else slice_s
+    tokens = list(raw)
+    typed = job["values"].get("--timeout")
+    reason = ""
+    if typed is not None:
+        try:
+            limit = float(typed)
+        except ValueError:
+            return None  # ctx job rejects it itself
+        if math.isnan(limit):
+            return None
+        if limit > cap:
+            idx, inline = job["value_at"]["--timeout"]
+            tokens[idx] = f"--timeout={cap}" if inline else str(cap)
+            bound = float(cap)
+            reason = (f"CTX_CONTEXT_GUARD: one wait is at most {cap}s (--timeout {limit:g} "
+                      f"lowered) so it returns while the prompt cache is warm; run "
+                      f"`ctx job {jid} --wait` again to keep waiting.")
+        else:
+            bound = max(0.0, limit)
+    else:
+        bound = slice_s
+        if cap < slice_s:
+            tokens += ["--timeout", str(cap)]
+            bound = cap
+            reason = (f"CTX_CONTEXT_GUARD: one wait is at most {cap}s here so the tool "
+                      f"timeout cannot stop it first; run `ctx job {jid} --wait` again to "
+                      f"keep waiting.")
+    field = _host_field_ms(bound) if claude else None
+    if reason:
+        return _steer_hint(reason, command=" ".join(tokens), context=True, timeout_ms=field)
+    if field is None:
+        return None
+    return _steer_hint(
+        f"CTX_CONTEXT_GUARD: tool timeout raised to {field // 1000}s so the host does not "
+        f"stop this wait (at most {math.ceil(bound)}s) first.", timeout_ms=field)
+
+
+def _steer_ctx_run(command: str, cwd: str | None, claude: bool, patience: int,
+                   own_ms: int | None) -> dict[str, Any] | None:
+    """(c) A model-typed ``ctx run … -- <long-runner>`` with no --bg,
+    --bg-after or --json gets ``--bg-after P``; a typed --bg-after longer
+    than P is lowered to P."""
+    found = _ctx_call(command, cwd, "run")
+    if found is None:
+        return None
+    raw, words = found
+    if "--" not in words[2:]:
+        return None
+    sep = words.index("--", 2)
+    flags = words[2:sep]
+    if "--bg" in flags or any(f.startswith("--j") for f in flags):
+        return None  # backgrounds at once, or a JSON result a script reads
+    at = None
+    for i in range(2, sep):
+        w = words[i]
+        if w == "--bg-after":
+            at = (i + 1, False)
+        elif w.startswith("--bg-after="):
+            at = (i, True)
+        elif w.startswith("--bg"):
+            return None  # an abbreviation this does not read
+    tokens = list(raw)
+    reason = ""
+    if at is not None:
+        idx, inline = at
+        if idx >= sep:
+            return None
+        typed = words[idx].partition("=")[2] if inline else words[idx]
+        try:
+            window = float(typed)
+        except ValueError:
+            return None
+        if math.isnan(window):
+            return None
+        bound = max(0.0, min(window, patience))
+        if window > patience:
+            tokens[idx] = f"--bg-after={patience}" if inline else str(patience)
+            reason = (f"CTX_CONTEXT_GUARD: --bg-after {window:g} lowered to {patience}s so the "
+                      f"call returns while the prompt cache is warm; then `ctx job <id> "
+                      f"--wait` returns when it is done.")
+    else:
+        inner = words[sep + 1:]
+        if "--shell" in flags and len(inner) == 1:
+            long_running = _runs_long(inner[0])
+        else:
+            long_running = _is_long_runner(inner)
+        if not long_running:
+            return None
+        tokens[2:2] = ["--bg-after", str(patience)]
+        bound = patience
+        reason = (f"CTX_CONTEXT_GUARD: long-running command: it backgrounds if still "
+                  f"running after {patience}s; then `ctx job <id> --wait` returns when it "
+                  f"finishes or needs attention.")
+    field = _host_field_ms(bound) if claude and own_ms is None else None
+    if reason:
+        return _steer_hint(reason, command=" ".join(tokens), context=True, timeout_ms=field)
+    if field is None:
+        return None
+    return _steer_hint(
+        f"CTX_CONTEXT_GUARD: tool timeout raised to {field // 1000}s so the host does not "
+        f"stop this call before it backgrounds after {math.ceil(bound)}s.",
+        timeout_ms=field)
+
+
+def _wait_steer(decision: dict[str, Any], command: str, command_key: str | None,
+                tool_name: str, tool_input: dict[str, Any], policy: dict[str, Any],
+                payload: dict[str, Any], ws_root: str | None,
+                cwd: str | None) -> dict[str, Any]:
+    """Aim long and repeated waits at one cache-aware wait (docs/WAITING.md).
+
+    a. A long-runner the guard already captures (``ctx run --passthrough
+       --shell -- …``) gets ``--bg-after P``.
+    b. On Claude Code's Bash a call with no ``timeout`` of its own gets one of
+       ``(P + 30) * 1000`` (at most 600000); with its own, P stays 15 s under
+       it and the field is left alone, and under 20 s nothing is backgrounded.
+       Another host's call that set a timeout of its own is left as typed.
+    c. ctx's own commands: a ``ctx job`` wait keeps its ``--timeout`` within
+       the slice and the host timeout above the wait; a ``ctx run … --
+       <long-runner>`` gets ``--bg-after P``. They stay ALLOW (A-HOOK-4) and
+       are re-aimed only where the host applies a rewrite of the call.
+    d. ``sleep N; ctx job <id>`` and the second plain ``ctx job <id>`` in a
+       row (no other shell command between, one run in the background
+       included) become ``ctx job <id> --wait``.
+
+    Never for a call with ``run_in_background: true``, under ``steering =
+    "deny"``, or with ``[jobs] wait_slice_s = 0``. Fail-open: any error
+    leaves the decision as classified."""
+    try:
+        if not isinstance(decision, dict) or not command or not _steering_allows(policy):
+            return decision
+        slice_s = _job_wait_slice(policy)
+        if slice_s <= 0:
+            return decision
+        flavor = str(policy.get("_flavor") or "")
+        claude = flavor == "claude-code" and tool_name == "Bash" and command_key == "command"
+        session = _hook_session_id(payload)
+        if _ctx_call(command, cwd, "job") is None:
+            # Any other shell command, one the host runs in the background
+            # too, ends a run of status polls: only the second look in a
+            # row is steered into a wait.
+            _job_polls(ws_root, session, None, reset=True)
+        if tool_input.get("run_in_background") is True:
+            _note_job_call(command, cwd, ws_root, session)  # never steered, still counted
+            return decision
+        if not claude and tool_input.get("timeout") is not None:
+            # This host's call has a timeout of its own, in a unit and with a
+            # maximum ctx does not know and cannot raise: a wait or a window
+            # sized to the slice could outlast it, and the host would stop
+            # the call before ctx returns. The call keeps its 1.8 behaviour,
+            # but still counts as a look at, or a wait on, its job.
+            _note_job_call(command, cwd, ws_root, session)
+            return decision
+        own_ms = _own_timeout_ms(tool_input) if claude else None
+        patience = _patience(slice_s, claude, own_ms)
+        if patience is not None:
+            for holder in (decision, decision.get("_base")):
+                if isinstance(holder, dict):
+                    _steer_capture(holder, command, patience, claude, own_ms)
+        if (decision.get("decision") != "allow" or "_rewrite" in decision
+                or not can_rewrite_call(flavor, tool_name or None, payload)):
+            return decision
+        hint = _steer_sleep_poll(command, cwd, ws_root, session, claude, slice_s)
+        if hint is None:
+            hint = _steer_ctx_job(command, cwd, ws_root, session, claude, slice_s)
+        if hint is None and patience is not None:
+            hint = _steer_ctx_run(command, cwd, claude, patience, own_ms)
+        if hint is not None:
+            if not claude:
+                hint.pop("context", None)
+                hint.pop("timeout", None)
+            if "command" in hint or "timeout" in hint:
+                decision["_rewrite"] = hint
+        return decision
+    except Exception:  # fail-open: steering is advice; the classified decision stands
+        return decision
 
 
 def classify(
@@ -5324,6 +6114,10 @@ def classify(
                     policy["_media_note"] = "media:shell_hint"
             except Exception:
                 pass
+        # Cache-aware waiting: a long-runner's capture backgrounds after the
+        # slice, ctx's own waits stay within it, a poll loop becomes one wait.
+        decision = _wait_steer(decision, command, command_key, tool_name, tool_input,
+                               policy, payload, workspace_root, cwd or workspace_root)
         if isinstance(decision.get("_base"), dict):
             # The decision a host allow rule may restore (_host_allow_keeps_base)
             # is emitted like any other: its capture rewrite converted too.
@@ -5520,9 +6314,15 @@ def _claude_permission_gate(
     * R4: a volume ask or deny on a shell command (unknown output bound, a
       compound ctx cannot vouch for) is not emitted where output can be
       replaced; safety asks and denies stay (:func:`_is_safety_ask`).
+    * R5: a re-aimed ctx command (:func:`_wait_steer`: ``ctx job <id>
+      --wait`` for a poll loop, a ctx wait kept within the slice) is not a
+      wrapper -- the host judges the ctx command it gets by its own rules --
+      so it is sent under any steering, with no decision. ctx.ccperm refuses
+      it as R3 does: where a visible rule would deny or ask about the
+      original, the original goes to the host as typed.
     * a plain allow is emitted only for ctx's own verbs
-      (:func:`_ctx_self_approved`); a field rewrite (Read ``limit``) and a
-      media redirect carry no decision.
+      (:func:`_ctx_self_approved`); a field rewrite (Read ``limit``, a raised
+      ``timeout``) and a media redirect carry no decision.
     """
     if not isinstance(decision, dict):
         return decision
@@ -5538,6 +6338,10 @@ def _claude_permission_gate(
                 steering != "deny" or decision.get("decision") == "force_ask"):
             return _untouched(decision, ws_root)
         return decision
+    if decision.get("_steer"):
+        # R5, a steer that only raises the timeout included: a parameter rule
+        # on `timeout` may refuse the raised one.
+        return _steer_gate(decision, payload, ws_root, policy, command)
     if "command" not in rewrite:
         out = dict(decision)
         out["_permission"] = "none"
@@ -5563,6 +6367,86 @@ def _claude_permission_gate(
     out = dict(decision)
     out["_permission"] = "none"  # R1: a rewrite never carries an approval
     return out
+
+
+def _unsteered(decision: dict[str, Any]) -> dict[str, Any]:
+    """``decision`` without its wait steer: the classified decision as it
+    was before :func:`_wait_steer` re-aimed the call (the advice that came
+    with the steer goes too)."""
+    plain = {k: v for k, v in decision.items() if k not in ("rewrite", "_steer")}
+    if plain.get("context") == plain.get("_steer_context"):
+        plain.pop("context", None)
+    plain.pop("_steer_context", None)
+    return plain
+
+
+def _steer_gate(decision: dict[str, Any], payload: dict[str, Any], ws_root: str | None,
+                policy: dict[str, Any] | None, command: str | None) -> dict[str, Any] | None:
+    """R5 of :func:`_claude_permission_gate`: a re-aimed ctx command goes out
+    with no decision unless a visible rule would deny or ask about the
+    original or the rewritten call (its command, or a parameter such as the
+    raised ``timeout``), or an allow rule that covers the original does not
+    cover the rewritten command (the host would then ask about, or refuse,
+    a call it used to run unasked); in each case the steer is dropped and
+    the original is judged as typed."""
+    try:
+        from ctx import ccperm
+
+        ti = payload.get("tool_input") or payload.get("toolInput") or {}
+        cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else ws_root
+        rules = ccperm.cached_rules(ws_root, cwd)
+        verdict, _why = ccperm.refusal_verdict(
+            command or "", {**payload, "tool_input": ti if isinstance(ti, dict) else {}},
+            ws_root, rules)
+        if verdict == "none":
+            rewrite = decision.get("rewrite") or {}
+            updated = rewrite.get("updatedInput") or {}
+            new_cmd = updated.get("command")
+            if not isinstance(new_cmd, str):
+                new_cmd = command
+            if new_cmd != command and _allow_lost(command or "", new_cmd,
+                                                  list(rules.get("allow_any") or ())):
+                verdict = "allow-lost"
+            elif updated:
+                # A deny or ask rule that matches only the re-aimed call
+                # would refuse a call the user's rules ran as typed: the
+                # host judges the rewritten input, its raised timeout
+                # included (a parameter rule on `timeout`).
+                new_ti = {**(ti if isinstance(ti, dict) else {}), **updated}
+                again, _why = ccperm.refusal_verdict(
+                    new_cmd or "", {**payload, "tool_input": new_ti}, ws_root, rules)
+                if again != "none":
+                    verdict = "rewrite-refused"
+    except Exception:  # fail-open: unreadable rules keep the call exactly as typed
+        verdict = "ask"
+    if verdict == "none":
+        out = dict(decision)
+        out["_permission"] = "none"  # R1: a rewrite never carries an approval
+        return out
+    return _claude_permission_gate(_unsteered(decision), payload, ws_root, policy)
+
+
+def _allow_lost(original: str, rewritten: str, allows: list[str]) -> bool:
+    """Does an explicit ``Bash(...)`` allow rule (any layer Claude Code
+    honours) cover every part of ``original`` but not every part of
+    ``rewritten``? Then the rewrite would turn a call the host runs unasked
+    into one it asks about."""
+    if not allows:
+        return False
+    from ctx import ccperm
+    from ctx.shsplit import split_segments
+
+    def covered(cmd: str) -> bool:
+        segments = split_segments(cmd)
+        if not segments:
+            return False
+        for seg in segments:
+            words = ccperm._strip(ccperm._words(seg))
+            if not words or not ccperm.explicitly_allowed(words, allows):
+                return False
+        return True
+
+    return covered(original) and not covered(rewritten)
 
 
 def _is_volume_refusal(decision: dict[str, Any], command: str) -> bool:
@@ -5620,7 +6504,8 @@ def _untouched(decision: dict[str, Any], ws_root: str | None = None) -> dict[str
     """No rewrite, no decision; advice for the model (``context``) kept. A
     media hint that rode an ask (which is not emitted) becomes context."""
     out: dict[str, Any] = {"decision": "allow", "_permission": "none", "_untouched": "1"}
-    if decision.get("context"):
+    # Advice that came with a wait steer describes the rewrite withheld here.
+    if decision.get("context") and decision["context"] != decision.get("_steer_context"):
         out["context"] = decision["context"]
     pending = decision.get("_media_hint")
     if isinstance(pending, list) and len(pending) == 3 and not out.get("context"):
@@ -6354,10 +7239,20 @@ def _agy_overwrite(decision: dict[str, Any], payload: dict[str, Any] | None,
         return None
     verdict, why = "allow", ""
     if "command" in rewrite:
-        from ctx.agyperm import rewrite_verdict
+        from ctx.agyperm import rewrite_verdict, steer_kept
 
         old_cmd = next((str(original[k]) for k in ("CommandLine", "command", "cmd")
                         if isinstance(original.get(k), str)), "")
+        if decision.get("_steer") and not steer_kept(old_cmd, str(rewrite["command"])):
+            # A re-aimed ctx command (_wait_steer) is not a capture wrapper:
+            # the original is itself a ctx command, which 1.8 allowed as
+            # typed (A-HOOK-4) and agy's own rules judge as typed. Where the
+            # rewrite cannot be shown to keep the user's rules (a deny, an
+            # ask or a lost allow rule, on either form), the steer is
+            # dropped and the original goes out exactly as before: never a
+            # question or a refusal of a call that ran without it.
+            decision["_agy_sent"] = "unsteered"
+            return _to_antigravity_schema(_unsteered(decision), payload, ws_root)
         verdict, why = rewrite_verdict(old_cmd, str(rewrite["command"]))
         if verdict == "deny":
             decision["_agy_sent"] = "deny"
@@ -8076,6 +8971,9 @@ def _pre_decision_label(decision: dict[str, Any] | None, flavor: str,
     if isinstance(d.get("rewrite"), dict):
         if flavor == "antigravity":
             # What the emitter actually sent (_to_antigravity_schema notes it).
+            if d.get("_agy_sent") == "unsteered":
+                # A dropped wait steer: the call went out as classified.
+                return _pre_decision_label(_unsteered(d), flavor, payload)
             return {"allow": "rewritten", "force_ask": "rewritten_asked"}.get(
                 str(d.get("_agy_sent", "")), "denied")
         name = str((payload or {}).get("tool_name") or (payload or {}).get("toolName") or "")

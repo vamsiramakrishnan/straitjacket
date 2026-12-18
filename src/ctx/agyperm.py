@@ -279,3 +279,75 @@ def rewrite_verdict(original: str, rewritten: str, home: str | None = None) -> t
     if any(_proves_allowed(b, line) for b in rules["global"]["allow"]):
         return "allow", ""
     return "force_ask", ASK_REASON
+
+
+def steer_kept(original: str, rewritten: str, home: str | None = None) -> bool:
+    """May a re-aimed ctx command (``rewritten``, the hook's wait steering)
+    go out with a plain ``allow`` in place of ``original``, a ctx command
+    agy would have judged as typed? Only when nothing the user's rules say
+    changes: :func:`rewrite_verdict` allows it, no deny or ask rule could
+    match the rewritten line either, and no allow rule that could have run
+    the original unasked is lost (one that could match the original but is
+    not proven to allow the rewritten line; ctx's own wait options added to
+    a plain ``ctx`` command are no obstacle to that proof,
+    :func:`_proves_steered`). Otherwise the steer is dropped and the
+    original goes out as typed."""
+    if rewrite_verdict(original, rewritten, home)[0] != "allow":
+        return False
+    line = (original or "").strip()
+    rules, unknown = load_rules(home)
+    if unknown:
+        return False
+    every = {v: rules["global"][v] + rules["project"][v] for v in ("allow", "deny", "ask")}
+    if any(_could_match(b, rewritten) for b in every["deny"] + every["ask"]):
+        return False
+    if any(_could_match(b, line) for b in every["allow"]):
+        return any(_proves_allowed(b, rewritten) or _proves_steered(b, line, rewritten)
+                   for b in rules["global"]["allow"])
+    return True
+
+
+#: The options the hook's wait steering adds to a ``ctx`` command. They run
+#: nothing, unlike the options :func:`_plain_words` keeps out (``git -c``).
+_STEER_FLAGS = frozenset({"--wait"})
+_STEER_VALUES = frozenset({"--timeout", "--bg-after"})
+_STEER_NUMBER = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+
+
+def _proves_steered(body: str, original: str, rewritten: str) -> bool:
+    """Does allow rule ``body`` certainly allow ``rewritten``, a plain ``ctx``
+    command (``original``, proven allowed by ``body``) with only ctx's own
+    wait options added (``--wait``, ``--timeout N``, ``--bg-after N``)? Yes
+    for ``command(*)`` and for a literal rule whose words still start the
+    rewritten line; never for a regex rule (one token per word of the
+    original cannot match the longer line)."""
+    words = _plain_words(original)
+    if words is None or os.path.basename(words[0]) != "ctx" or not _proves_allowed(body, original):
+        return False
+    new = [w for w in rewritten.split(" ") if w]
+    if not all(_PLAIN_WORD.match(w) for w in new):
+        return False
+    rest: list[str] = []
+    i = 0
+    while i < len(new):
+        name, eq, value = new[i].partition("=")
+        if name in _STEER_FLAGS and not eq:
+            i += 1
+            continue
+        if name in _STEER_VALUES:
+            if not eq:
+                value = new[i + 1] if i + 1 < len(new) else ""
+            if not _STEER_NUMBER.match(value):
+                return False
+            i += 1 if eq else 2
+            continue
+        rest.append(new[i])
+        i += 1
+    if rest != words:
+        return False
+    if body == "*":
+        return True
+    if body.startswith("regex:"):
+        return False
+    want = body.split()
+    return bool(want) and new[:len(want)] == want

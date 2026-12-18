@@ -17,7 +17,11 @@ active profile; OMP and OpenCode use project files, and DSH uses a launch overla
 straitjacket reads **exactly one file: `ctx.toml` at the workspace root.** There
 is no upward search and no user-global or machine-global config — configuration
 is per-workspace and committed with the repo. `ctx init` (or `ctx setup`)
-writes a starter `ctx.toml` and a `.ctxignore`.
+writes a starter `ctx.toml` and a `.ctxignore`. The one exception is anything
+that sends text off the machine: [`[picker]`](#picker-who-chooses-which-messages-are-expanded)
+and [`[decider]`](#decider-a-hosted-yesno-choice-and-score-judge) can only be
+turned on from a file in your account's home directory, and a workspace can
+only turn them down.
 
 The workspace root is resolved in this order: an explicit `--workspace` flag →
 the path your host passes in → the nearest ancestor directory containing a
@@ -153,7 +157,7 @@ listed + not listed = distinct messages.
 |---|---|---|
 | `mode` | `"local"` | `local`: the deterministic rule above; nothing is sent anywhere and no network module is loaded (the choice is still recorded locally). `shadow`: the decision endpoint is asked too, both choices are recorded, the digest is the local one byte for byte. `model`: the endpoint's yes/no relevance scores choose the expanded excerpts. Anything else means `local`. |
 | `endpoint` | `https://generativelanguage.googleapis.com/v1beta/decisions` | The decisions endpoint (a compatible self-hosted server can be named; plain `http://` is accepted only for a loopback address). |
-| `model` | `"gemini-decision-1"` | Model name sent in the request body. |
+| `model` | `"gemini-decision-2"` | Model name sent in the request body. The default was `"gemini-decision-1"` before 1.9.0; a home file that names `model` keeps its own. Google advises recalibrating thresholds per question type when moving from v1 to v2, and the default `threshold` has not been recalibrated against the live v2 model. |
 | `api_key_env` | `"GEMINI_API_KEY"` | NAME of the environment variable holding the key: one of `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `CTX_PICKER_API_KEY`. The value is read at call time, sent only in the `x-goog-api-key` header, and never logged, stored or shown. |
 | `timeout_ms` | `3000` | Hard deadline for the whole call. |
 | `threshold` | `0.5` | Minimum P(yes) for a candidate to be expanded by the model; free slots follow the local order. |
@@ -228,6 +232,75 @@ A model-picked digest's run id also records the scores that chose it
 (`digest.picker` in the manifest): digest identity stays a pure function of
 the rendered bytes, and a local and a model rendering never share an id.
 
+## `[decider]`: a hosted yes/no, choice and score judge
+
+The decider asks a hosted decision model (Google's Decisions API) one request
+of yes/no, choice or score questions about a text. A cache-aware
+`ctx job <id> --wait` uses it to judge new output, and `ctx decide` uses it to
+answer a question about a log or file. [Waiting](WAITING.md#the-decider) says
+what it asks, what it sends and what it costs. **It is off by default, and off
+sends nothing.**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `mode` | `"off"` | `off`: nothing is sent and no network module is loaded. `shadow`: a job wait asks and records the answer in `.ctx-session-reads/decider.jsonl` but never acts on it, and `ctx decide` refuses. `on`: answers are used. Anything else means `off`, so a typo never turns sending on. |
+| `endpoint` | `https://generativelanguage.googleapis.com/v1beta/decisions` | As the picker's: plain `http://` only for a loopback address, and no redirects. |
+| `model` | `"gemini-decision-2"` | Model name sent in the request body. |
+| `api_key_env` | `"GEMINI_API_KEY"` | NAME of the variable holding the key: one of `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `CTX_PICKER_API_KEY`. Any other name keeps the decider off. The value is read at call time, sent only in the `x-goog-api-key` header, and never logged, stored or shown. |
+| `timeout_ms` | `2000` | Hard deadline for one request, clamped to 100–10000. A job wait also cuts it to the time left before its bound. |
+| `min_interval_s` | `15` | A job wait asks at most once per interval, and only about new output. Clamped to 5–600. |
+| `max_input_bytes` | `6000` | The most bytes of the text asked about that are sent. The tail is kept, because a log's conclusion is at its end. Clamped to 256–20000. The fixed framing and the question texts are sent besides. |
+| `threshold` | `0.8` | A job wait wakes when P(yes) is at least this. Clamped to 0.5–0.99. Not calibrated against the live model. |
+| `proxy` | `""` | Home file only, as the picker's. |
+| `ca_file` | `""` | Home file only, as the picker's. |
+
+**Where it can be turned on.** Exactly as the
+[picker](#picker-who-chooses-which-messages-are-expanded): only `[decider]` in
+`.config/ctx/config.toml` under the account's home directory, as the OS account
+database reports it, and only if that file belongs to you and is not writable
+by group or others. It can turn the decider on and set `endpoint`, `model`,
+`api_key_env`, `threshold`, `proxy` and `ca_file`. A workspace `[decider]` and
+the environment may only:
+
+- turn it off: `mode` set to `off`, `local`, `0`, `false`, `no`, `none` or
+  `disabled`, in any case (TOML `false` and `0`, unquoted, count too), or
+  `CTX_DECIDER_MODE` set to one of those;
+- lower `on` to `shadow`;
+- lower `timeout_ms` and `max_input_bytes` (`CTX_DECIDER_TIMEOUT_MS`,
+  `CTX_DECIDER_MAX_INPUT_BYTES`);
+- raise `min_interval_s` (`CTX_DECIDER_MIN_INTERVAL_S`).
+
+Anything else there, including `CTX_DECIDER_ENDPOINT`, `CTX_DECIDER_MODEL`,
+`CTX_DECIDER_API_KEY_ENV`, `CTX_DECIDER_THRESHOLD` and a value that is not a
+number, is ignored and recorded once in `.ctx-session-reads/guard-failures.jsonl`
+(stage `decider`). `ctx doctor` prints a `decider` row with the effective
+mode, the file it came from, the model, endpoint, key variable and limits when
+it is not off, and why any setting was ignored.
+
+What is sent is always redacted with every one of ctx's secret patterns,
+whatever the workspace's [`[redaction]`](#redaction-secret-redaction) says: a
+workspace may narrow what the agent is shown, not what leaves the machine.
+
+```toml
+# ~/.config/ctx/config.toml (the account's home; owned by you, mode 600)
+[decider]
+mode = "on"
+api_key_env = "GEMINI_API_KEY"
+```
+
+## `[jobs]`: how long one wait blocks
+
+| Key | Default | Meaning |
+|---|---|---|
+| `wait_slice_s` | `240` | The most seconds one `ctx job <id> --wait` blocks before it returns a short "still running" status (exit 124) when no `--timeout` is given. The default is a minute under the shortest prompt-cache lifetime (5 minutes), so the agent's next request still reads its cached prefix ([why 240 s](WAITING.md#why-240-seconds)). `0` or less means no slice: a wait is then bounded only by its `--timeout`, and still wakes early; add `--done-only` for the unbounded wait of 1.8. Any other value, a fraction under 1 included, is clamped to 30–3540, and a value that is not a finite number is ignored. |
+
+`CTX_JOB_WAIT_SLICE_S` overrides the workspace value. Both may set it: it only
+changes how long a local wait blocks, and nothing leaves the machine. The guard
+hook reads the same value. It keeps a `ctx job --wait` within it, backgrounds a
+long-runner it captures after it, and raises Claude Code's Bash timeout above
+it. `wait_slice_s = 0` turns that steering off too
+([What the hook steers](WAITING.md#what-the-hook-steers)).
+
 ## `[guard]` — how commands are steered
 
 The guard is the PreToolUse classifier that decides what happens to each command
@@ -249,7 +322,7 @@ before it runs.
 
 | Value | Claude Code | Codex | Antigravity |
 |---|---|---|---|
-| `auto` (default) | The command is **not rewritten and not approved**. It reaches the host exactly as written, with no decision, and the host's rules and prompts apply as they would without ctx. The output gate bounds the result after the command runs. | Same: commands run as written under Codex's own approval and a large output is replaced after the fact. Not run live on Codex. | The command is rewritten in place to `ctx run --passthrough --shell -- '<original>'`, because the host cannot replace output. The user's permission rules are checked against the original (see [Host capabilities](HOST-CAPABILITIES.md#antigravity-agy-155)). |
+| `auto` (default) | The command is **not rewritten and not approved**. It reaches the host exactly as written, with no decision, and the host's rules and prompts apply as they would without ctx. The output gate bounds the result after the command runs. The one exception is the wait steering: a few calls of ctx's own (`sleep N; ctx job <id>`, a second plain `ctx job <id>` in a row, a `ctx run -- <long-runner>` with no window, a `--wait` longer than the slice) are re-aimed at a bounded wait, still with no decision ([What the hook steers](WAITING.md#what-the-hook-steers)); `[jobs] wait_slice_s = 0` turns that off. | Same: commands run as written under Codex's own approval and a large output is replaced after the fact. Not run live on Codex. | The command is rewritten in place to `ctx run --passthrough --shell -- '<original>'`, because the host cannot replace output. The user's permission rules are checked against the original (see [Host capabilities](HOST-CAPABILITIES.md#antigravity-agy-155)). |
 | `rewrite` | Capture at birth: the command is rewritten as above with **no decision**. The host's prompts and rules then concern the `ctx run` wrapper, and a rule from a source ctx cannot read (managed policy) does not see the original. ctx refuses only where a visible rule would deny or ask about the original. | Rewrites are withheld on Codex; behaves as `auto`. | As `auto`. |
 | `deny` | A flooding command is refused with the `ctx run` form named; nothing runs until you re-issue it. | Same. | Same. |
 

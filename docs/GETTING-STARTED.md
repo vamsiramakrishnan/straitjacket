@@ -134,7 +134,7 @@ Inspect the [integration options](#configure-the-repository) for your host.
 
 | Host | Before execution | Can it replace a large result? |
 |---|---|---|
-| Claude Code | Output bounded after the command runs; command not rewritten by default (`steering = "rewrite"` captures at birth) | Yes |
+| Claude Code | Output bounded after the command runs; command not rewritten by default, except a few `ctx job` and `ctx run` calls re-aimed at a bounded wait ([waiting](WAITING.md#what-the-hook-steers)); `steering = "rewrite"` captures at birth | Yes |
 | Codex | Commands run as written under Codex's own approval; rewrites withheld | Implemented and contract-tested; live CLI receipt pending |
 | Antigravity | Rewrite by default (it cannot replace output): `run_command` and `read_file` in place when the payload carries `hookEventName` (added in `agy` 1.5.4; observed on 1.5.5 only); deny and name the bounded command for other tools | No |
 | Hermes, OMP, OpenCode | Native plugin argument rewrite | Text-output replacement; contract-tested |
@@ -272,7 +272,10 @@ ctx job <id> --wait
 ctx job <id> --kill
 ```
 
-A completed job becomes an ordinary `run:` artifact.
+`--wait` returns when the job ends, when its new output needs you (a prompt, a
+server-ready line), or after 240 seconds with a short status and exit 124; run it
+again to keep waiting. The 240 seconds keep each wait under the prompt cache's
+lifetime ([Waiting](WAITING.md)). A completed job becomes an ordinary `run:` artifact.
 
 ## Repository questions
 

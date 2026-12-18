@@ -90,6 +90,9 @@ EXEMPT = {
     "lsp": "needs a language server; its JSON and site/hover output pass the pipeline "
            "(commands/retrieve.py cmd_lsp: redact_strings / model_visible)",
     "semantic": "calls a model; prints through _emit (sanitize_for_model)",
+    "decide": "calls the decision endpoint (off unless the home config turns it on); prints "
+              "a verdict, a probability and the caller's own choice ids or levels; what it "
+              "sends is redacted (tests/test_decider.py)",
     "surface": "the agent's tool/skill surface from host config, not workspace or artifacts",
     "prune": "defers host tools/skills; prints their names",
     "gain": "token accounting numbers",

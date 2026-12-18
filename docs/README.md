@@ -44,6 +44,7 @@ to distinguish a smaller prompt from a better patch.
 | Understand content-stable repository addresses | [Anchors](ANCHORS.md) |
 | Route work across hosts and models | [Routing](ROUTING.md) |
 | Run or resume multi-agent work | [Task ledger](TASK-LEDGER.md) |
+| Wait on a long build or server without polling, and ask a decision model | [Waiting](WAITING.md) |
 | Tell another harness something between turns | [Relay](RELAY.md) |
 | Compare worker transports and handoffs | [Harness collaboration](HARNESS-COLLABORATION.md) |
 | Analyze frozen evidence with explicit model calls | [Semantic analysis](SEMANTIC.md) |
@@ -110,6 +111,8 @@ path is clear.
   and budget state.
 - [Relay](RELAY.md) — the cross-harness signal queue: subscriptions, delivery
   at hook boundaries, tool-call-boundary interrupts, and the bounds on each.
+- [Waiting](WAITING.md) — the cache-aware `ctx job --wait`, its wake rules, the
+  opt-in decider, and what the hook steers toward it.
 - [Harness collaboration](HARNESS-COLLABORATION.md) — worker transports, addressed handoffs, and session lifetime.
 - [Prewalk](PREWALK.md) — hand a frontier model's validated first edit off to
   a cheaper model, opt-in.

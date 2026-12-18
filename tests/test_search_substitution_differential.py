@@ -280,4 +280,7 @@ def test_rewrite_never_edits_the_command(tmp_path):
         d = hook.classify({"tool_name": "Bash", "cwd": str(tmp_path),
                            "tool_input": {"command": command}})
         cmd = d["rewrite"]["updatedInput"]["command"]
-        assert cmd == "ctx run --passthrough --shell -- " + shlex.quote(command), cmd
+        # A long-runner's capture also backgrounds after the wait slice
+        # (hook._wait_steer); the command itself is still carried verbatim.
+        bg = " --bg-after 240" if command == "pytest -q" else ""
+        assert cmd == f"ctx run{bg} --passthrough --shell -- " + shlex.quote(command), cmd

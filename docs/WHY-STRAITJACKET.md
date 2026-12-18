@@ -80,8 +80,9 @@ The Claude Code path first rewrote recognized noisy commands transparently. That
 was retired: a rewrite could change the command's answer (a glob quoted so it never
 expanded, a recursive `grep` answered by a symbol lookup that returned one of three
 matches), and on Claude Code an `allow` sent with a rewrite overrode the user's deny
-and ask rules. By default ctx now leaves a shell command exactly as written, the host
-decides about it, and the output is bounded after it runs; capture at birth is opt-in
+and ask rules. By default ctx now leaves a shell command exactly as written (since 1.9.0 it re-aims
+only a few calls of its own, `ctx job` polls and a `ctx run` of a long-runner, at a
+bounded wait: [Waiting](WAITING.md#what-the-hook-steers)), the host decides about it, and the output is bounded after it runs; capture at birth is opt-in
 (`steering = "rewrite"`). The Codex path is contract-tested only and still lacks a live
 CLI receipt. Antigravity first had to deny and name the
 bounded replacement, because its published hook contract listed no argument

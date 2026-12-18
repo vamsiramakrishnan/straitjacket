@@ -1204,6 +1204,19 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
            if pk.mode != "local" else "")
         + "".join(f"; {n}" for n in pk.notes),
     )
+    dc = ws.config.decider
+    check(
+        "decider",
+        True,
+        f"mode={dc.mode} (from {dc.source})"
+        + (f" model={dc.model} endpoint={_safe_url(dc.endpoint)} key from ${dc.api_key_env}"
+           f" threshold={dc.threshold:g} min_interval={dc.min_interval_s:g}s"
+           f" max_input={dc.max_input_bytes}B timeout={dc.timeout_ms}ms"
+           f" proxy={_safe_url(dc.proxy) if dc.proxy not in ('', 'env') else (dc.proxy or 'none')}"
+           f" ca_file={dc.ca_file or 'built-in trust store'}"
+           if dc.mode != "off" else "")
+        + "".join(f"; {n}" for n in dc.notes),
+    )
 
     try:
         from ctx.store import Store

@@ -47,7 +47,7 @@ per host.
 
 | host | birth gate | output gate | how |
 |---|---|---|---|
-| <img src="https://raw.githubusercontent.com/vamsiramakrishnan/straitjacket/main/assets/agents/claude.svg" width="24" height="24" alt=""> **claude** (Claude Code) | Able to rewrite; by default ctx does not, and runs no command differently (`steering = "auto"`) | ✅ replaces the result, in the tool's own result shape | `updatedInput` / `updatedToolOutput` |
+| <img src="https://raw.githubusercontent.com/vamsiramakrishnan/straitjacket/main/assets/agents/claude.svg" width="24" height="24" alt=""> **claude** (Claude Code) | Able to rewrite; by default ctx does not rewrite a command as you typed it (`steering = "auto"`), and re-aims only a few `ctx job` and `ctx run` calls at a bounded wait ([waiting](WAITING.md#what-the-hook-steers)) | ✅ replaces the result, in the tool's own result shape | `updatedInput` / `updatedToolOutput` |
 | <img src="https://raw.githubusercontent.com/vamsiramakrishnan/straitjacket/main/assets/agents/codex.svg" width="24" height="24" alt=""> **codex** (Codex CLI) | Rewrites withheld: commands run as written under Codex's own approval | 🧪 implemented + contract-tested | live CLI receipt pending |
 | <img src="../assets/agents/antigravity.png" width="24" height="24" alt=""> **antigravity** (`agy` CLI) | ✅ rewrites by default (it cannot replace output) `run_command` and `read_file` in place when the payload carries `hookEventName` (added in `agy` 1.5.4; observed on 1.5.5 only); other tools **deny** and name the command | ❌ **none** | `overwrite`; see below |
 | **antigravity-sdk** (ctx's own agent) | ✅ bounded inside the tool | ✅ bounded inside the tool | see below |
@@ -71,7 +71,9 @@ canonical-value rewrite rather than substituting stale presentation text.
 These paths still have explicit `ctx run` and verified edit tools available.
 
 On Claude Code and Codex, by default (`[guard] steering = "auto"`), ctx does not rewrite
-or approve a shell command. You type `pytest -q`, the command reaches the host exactly
+or approve a shell command. (The one exception, on Claude Code only: a few calls of
+ctx's own, such as `sleep 30; ctx job <id>` or `ctx run -- pytest`, are re-aimed at a
+bounded wait, with no decision; see [Waiting](WAITING.md#what-the-hook-steers).) You type `pytest -q`, the command reaches the host exactly
 as written, the host decides about it exactly as it would without ctx, and ctx bounds
 the output after the command runs: a large result is replaced by a digest with a
 retrieval handle. On Claude Code the full output is read from the host's saved copy;

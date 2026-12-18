@@ -64,14 +64,22 @@ def test_bg_after_fast_command_matches_foreground_digest_bytes(ws_store, capsys)
 
 
 def test_bg_failed_launch_reports_error(ws_store, capsys):
+    """A missing program inside the --bg-after window reads as it does in the
+    foreground: the same message and 127, the documented "command not found"
+    (the hook now adds --bg-after to model-typed `ctx run -- <long-runner>`,
+    which must not turn a missing pytest into a ctx internal error)."""
     from ctx.cli import main
 
     ws, _ = ws_store
-    rc = main(
-        ["--workspace", str(ws.root), "run", "--bg-after", "10", "--", "ctx-no-such-cmd-xyz"]
-    )
-    assert rc == 1
-    assert "command not found: ctx-no-such-cmd-xyz" in capsys.readouterr().err
+    for extra in ([], ["--passthrough"]):
+        fg_rc = main(["--workspace", str(ws.root), "run", *extra, "--", "ctx-no-such-cmd-xyz"])
+        fg = capsys.readouterr()
+        rc = main(["--workspace", str(ws.root), "run", "--bg-after", "10", *extra, "--",
+                   "ctx-no-such-cmd-xyz"])
+        bg = capsys.readouterr()
+        assert rc == fg_rc == 127
+        assert bg.err == fg.err == "ctx run: command not found: ctx-no-such-cmd-xyz\n"
+        assert bg.out == fg.out == ""
 
 
 # ------------------------------------------------------------- slow runner
