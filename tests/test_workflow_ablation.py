@@ -67,3 +67,12 @@ def test_estimates_require_all_input_cache_candidate_and_thinking_counts():
     assert ablation.estimated_cost(usage, rates) == 3.1
     usage["derived"]["thinking_output"] = None
     assert ablation.estimated_cost(usage, rates) is None
+
+
+def test_headless_trials_approve_command_tools(tmp_path):
+    lock = {"model": "pinned-model", "timeout_seconds": 60, "input_semantics": "unknown",
+            "profiles": dict(ablation.PROFILES)}
+    for arm, flags in ablation.PROFILES.items():
+        argv = ablation.agent_argv(tmp_path / "python", "fix it", lock, arm)
+        assert argv[:4] == [str(tmp_path / "python"), "-m", "ctx.data.ctx_agy", "-p"]
+        assert "--approve-commands" in argv and argv[-len(flags):] == flags

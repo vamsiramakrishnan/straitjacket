@@ -354,6 +354,12 @@ tool implementations: the flooding builtins (`RUN_COMMAND`, `VIEW_FILE`,
 equivalents that return bounded output by construction. Nothing needs to be
 substituted afterwards because nothing was ever unbounded.
 
+Unattended also means nobody confirms a command: unless it is launched with
+`--approve-commands`, the worker's SDK policy refuses `run_command`,
+`ctx_repair` and `ctx_code` and tells the model why
+([safety policy](../contrib/ctx-agy/README.md#commands-and-the-safety-policy)).
+`ctx orchestrate` launches its nodes without that flag.
+
 Trade-off worth stating: it is *our* agent, not Google's. When Antigravity ships
 a feature, this shim does not have it. Use `agy` for interactive work; use
 `antigravity-sdk` when something needs to run unattended.

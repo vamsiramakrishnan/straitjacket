@@ -147,6 +147,54 @@ Both views are sanitized and budgeted. Any further body cut declares omitted
 bytes and a continuation. The model view has the same 512-byte metadata floor
 as the JSON view. Complete captured streams remain available at the run address.
 
+## Run a Python script
+
+```python
+result = await session.eval("print(len(ws.files('**/*.py')))")
+view = await session.eval_model(script, timeout_seconds=120)
+```
+
+`eval` and `eval_model` mirror `run` and `run_model`: the same `CommandResult`,
+termination fields, delivery, working-directory confinement, cancellation,
+durable operation keys and telemetry. A large output becomes a digest whose
+`run:` address `get` and `search` read. The script runs in a fresh
+`python -I` process (`sys.executable`), fed on stdin and stored as a blob. The
+manifest records `python3 -I -` and an `eval` section with `script`
+(`sha256:` of the script blob), `lines` and `files` (`sha256:` of the list of
+files the script could see), as `ctx py` records its scripts. No host path
+reaches the manifest or the digest. Telemetry and `metrics` count an eval as a
+call, not a retrieval.
+
+The script finds `ws` in its globals:
+
+| Call | Returns |
+|---|---|
+| `ws.files(glob="**/*")` | Sorted repository-relative paths that match `glob` |
+| `ws.read(path, start=1, end=None)` | Lines `start..end` of one file, as a string |
+| `ws.search(pattern, path="", glob=None)` | `[{"path", "line", "text"}]`, one per line the regex matches; `glob` filters the paths below `path` |
+
+The file set is computed in the calling process with ctx's rules: the corpus
+files (`.gitignore` in a git workspace, `.ctxignore`, the built-in deny list),
+without credential files and without `.ctx-session-reads/` or `.agdata/`. The
+child never imports ctx; it receives the list in a temporary file outside the
+workspace, which is deleted after the run. `ws.read` and `ws.search` refuse a
+path outside that set with a `PermissionError`. A traceback shows only the
+script's own `<stdin>` frames.
+
+A glob is read in ctx's one dialect (`ctx.pathglob`), as `ctx search --glob`
+and `corpus --glob` read it: `*` and `?` stay within one directory, `**`
+crosses directories, and a pattern without `/` matches a file name at any
+depth, so `ws.files("*.py")` lists every Python file. The child runs that
+module's source, which is stdlib only, in a private namespace.
+
+The child's environment drops every variable whose name looks like a
+credential, by ctx's existing rule (`*API_KEY*`, `*TOKEN*`, `*SECRET*`,
+`*PASSWORD*`, `*CREDENTIAL*`, `*_KEY` and the like). Values are never read for
+anything else or logged. The session's `env` overlay is applied afterwards, so
+a variable passed on purpose is kept. `run` is unchanged and still passes the
+caller's environment. The script has the caller's OS authority, as a command
+does: `ws` confines what the script reads through it, not what `open` reaches.
+
 ## Navigate and compose
 
 ```python
@@ -244,7 +292,15 @@ The Antigravity shim uses compact delivery by default. Its `command-output`
 profile replaces command execution and adds `ctx_get`, `ctx_search`, `ctx_repair`,
 `ctx_navigate`, `ctx_query` and `ctx_investigate`; native file tools stay available.
 `--tool-profile full` also replaces file discovery and viewing.
+`--tool-profile code` (opt-in) drops `view_file` and `search_dir` from `full` and
+adds `ctx_code`, which runs a script through `eval_model`; the
+[ctx-agy README](../contrib/ctx-agy/README.md#the-code-profile-opt-in) gives the
+evidence and what is unmeasured.
 `find_file` uses the corpus file-set operator so empty files are discoverable.
+Without `--approve-commands`, `run_command`, `ctx_repair` and `ctx_code` are
+refused by the SDK policy with a reason the model sees, because a print-mode
+run has nobody to confirm them; see
+[Commands and the safety policy](../contrib/ctx-agy/README.md#commands-and-the-safety-policy).
 `--evidence-output` exports the session capsule. `--usage-input-semantics` labels
 usage assumptions; default `unknown` preserves raw reports.
 

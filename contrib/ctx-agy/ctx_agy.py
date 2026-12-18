@@ -11,8 +11,19 @@ What is replaced
 The command-output profile replaces RUN_COMMAND and exposes ctx_get/ctx_search.
 File reading, search and editing stay native. --tool-profile full also replaces
 VIEW_FILE, SEARCH_DIR, LIST_DIR and FIND_FILE through the same public ToolSession.
+--tool-profile code (opt-in) is full without view_file and search_dir, plus
+ctx_code, which runs one Python script through ToolSession.eval.
 All tools are async; command termination is typed and cancellation belongs to
 shared capture. No private manifest directory or printed-header parsing.
+
+Safety policy
+-------------
+google-antigravity refuses to start an agent with write tools and no policy.
+A print-mode run has nobody to confirm a command, so unless the caller passes
+policies=, the tools that execute commands or code (COMMAND_TOOLS) are denied
+with a reason the model sees, and every other tool is allowed by a wildcard
+rule that is not named "allow_all" (that name alone switches off the SDK's
+workspace containment). --approve-commands approves COMMAND_TOOLS instead.
 
 Install
 -------
@@ -38,6 +49,37 @@ import sys
 
 # Provider imports are inside run(); local tool tests need no vendor SDK.
 FLOODING_BUILTINS = ("RUN_COMMAND", "VIEW_FILE", "SEARCH_DIR", "LIST_DIR", "FIND_FILE")
+TOOL_PROFILES = ("command-output", "full", "code")
+
+#: Tools that execute commands or code: ctx's run_command (and, under
+#: --no-contain, the native builtin of the same name), ctx_repair and ctx_code.
+COMMAND_TOOLS = ("run_command", "ctx_repair", "ctx_code")
+
+#: Default ctx_code timeout in seconds; never above the run's timeout.
+CODE_TIMEOUT = 120.0
+
+
+def command_refusal(tool: str) -> str:
+    """The deny reason the model sees for a command tool without approval."""
+    return (f"{tool} is refused: this print-mode run was started without --approve-commands, "
+            "so tools that run commands or code are refused. Answer with the read-only tools.")
+
+
+def default_policies(policy, *, approve_commands=False) -> list:
+    """The policy list run() applies when the caller passes none.
+
+    ``policy`` is ``google.antigravity.hooks.policy``. Each command tool is
+    denied with :func:`command_refusal` (or, with ``approve_commands``,
+    approved by name); a wildcard rule allows the rest. No rule is named
+    ``allow_all``, so the SDK keeps workspace containment on.
+    """
+    if approve_commands:
+        rules = [policy.allow(tool, name="approve_commands") for tool in COMMAND_TOOLS]
+    else:
+        rules = [policy.deny(tool, name="confirm_commands", reason=command_refusal(tool))
+                 for tool in COMMAND_TOOLS]
+    return [*rules, policy.allow("*", name="allow_other_tools")]
+
 
 SYSTEM = (
     "Shell results name the underlying command exit status, signal and timeout. "
@@ -61,7 +103,7 @@ def make_tools(root: pathlib.Path, *, timeout=600.0, profile="command-output", s
                result_format="compact", navigation=True, composition=True):
     """Async tools on the public, provider-independent Straitjacket runtime."""
     from ctx.sdk import ToolSession
-    if profile not in {"command-output", "full"}:
+    if profile not in TOOL_PROFILES:
         raise ValueError("unknown tool profile")
     if result_format not in {"compact", "json"}:
         raise ValueError("unknown result format")
@@ -140,14 +182,34 @@ def make_tools(root: pathlib.Path, *, timeout=600.0, profile="command-output", s
         import shlex
         return await session.query(f"corpus --glob {shlex.quote(name)}")
 
-    return [*tools, view_file, search_dir, list_dir, find_file]
+    if profile == "full":
+        return [*tools, view_file, search_dir, list_dir, find_file]
+
+    async def ctx_code(script: str, timeout_seconds: float = min(CODE_TIMEOUT, timeout, session.timeout)) -> str:
+        """Run one Python 3 script in a fresh interpreter; returns its exit status and
+        output (large output: a digest and a run address for ctx_get). The script has `ws`:
+        ws.files(glob='**/*') -> sorted repo-relative paths (globs as in find_file);
+        ws.read(path, start=1, end=None) -> lines start..end as one str;
+        ws.search(pattern, path='', glob=None) -> [{'path','line','text'}] per-line regex hits.
+        ws skips ignored, credential and ctx state files. The standard library (ast, re,
+        json, collections, pathlib) is available; cwd is the workspace root; credential-like
+        environment variables are removed. timeout_seconds: default 120, at most the run's.
+        Search, filter and count in the script and print only the answer."""
+        if result_format == "compact":
+            return await session.eval_model(script, timeout_seconds=timeout_seconds)
+        return (await session.eval(script, timeout_seconds=timeout_seconds)).to_json()
+
+    return [*tools, list_dir, find_file, ctx_code]
 
 
 async def run(prompt: str, root: pathlib.Path, model: str, timeout: float,
               contain: bool, profile="command-output", usage_semantics="unknown", evidence_output=None,
               result_format="compact", navigation=True, composition=True, task_id=None, context_epoch=None,
-              policies=None) -> dict:
+              policies=None, approve_commands=False) -> dict:
+    if policies is not None and approve_commands:
+        raise ValueError("pass policies= or approve_commands=True, not both")
     from google.antigravity import Agent, CapabilitiesConfig, LocalAgentConfig
+    from google.antigravity.hooks import policy as sdk_policy
     from google.antigravity.types import BuiltinTools
     from ctx.sdk import ToolSession
     from ctx.tooltelemetry import usage_record
@@ -158,18 +220,22 @@ async def run(prompt: str, root: pathlib.Path, model: str, timeout: float,
         task_id=task_id, limits=None if task_id else limits, context_epoch=context_epoch) if contain else None
     tools = make_tools(root, timeout=timeout, profile=profile, session=session,
         result_format=result_format, navigation=navigation, composition=composition) if contain else []
-    names = FLOODING_BUILTINS if profile == "full" else ("RUN_COMMAND",)
+    names = FLOODING_BUILTINS if profile in {"full", "code"} else ("RUN_COMMAND",)
     disabled = [getattr(BuiltinTools, name) for name in names] if contain else []
+    if policies is not None:
+        chosen, policy_label = list(policies), "caller"
+    else:
+        chosen = default_policies(sdk_policy, approve_commands=approve_commands)
+        policy_label = "approve-commands" if approve_commands else "confirm-commands"
     cfg = LocalAgentConfig(
         model=model,
         api_key=os.environ["GEMINI_API_KEY"],
         workspaces=[str(root)],
         tools=tools,
         capabilities=CapabilitiesConfig(disabled_tools=disabled),
-        # Keep the SDK's default human-in-the-loop confirmation policies active
-        # for shell-executing tools (run_command, ctx_repair); callers may pass
-        # explicitly narrowed policies if desired.
-        policies=list(policies) if policies is not None else [],
+        # The SDK refuses write tools with no policy and no decide hook, so
+        # default_policies() applies whenever the caller passes none.
+        policies=chosen,
         system_instructions=system_instructions(navigation=navigation, composition=composition) if contain else None,
         app_data_dir=str(root / ".agdata"),
     )
@@ -197,6 +263,7 @@ async def run(prompt: str, root: pathlib.Path, model: str, timeout: float,
         **(session.metrics if session else {"custom_tool_calls": 0, "delivered_bytes": 0, "retrieval_calls": 0}),
         "all_tool_calls": None,  # Native edits/other builtins are not intercepted.
         "delivery": {"format": result_format, "navigation": navigation, "composition": composition},
+        "policy": policy_label,
         "timed_out": timed_out,
         "error": error,
     }
@@ -215,7 +282,13 @@ def main() -> int:
     ap.add_argument("--no-contain", action="store_true",
                     help="run with the native builtins instead of the ctx-backed "
                          "tools (the uncontained baseline, for A/B only)")
-    ap.add_argument("--tool-profile", choices=("command-output", "full"), default="command-output")
+    ap.add_argument("--tool-profile", choices=TOOL_PROFILES, default="command-output",
+                    help="command-output (default), full, or code: full without view_file and "
+                         "search_dir, plus ctx_code (opt-in)")
+    ap.add_argument("--approve-commands", action="store_true",
+                    help="let run_command, ctx_repair and ctx_code (and, with --no-contain, the "
+                         "native run_command) run without confirmation. Without it those tools "
+                         "are refused, because a print-mode run has nobody to confirm them")
     ap.add_argument("--result-format", choices=("compact", "json"), default="compact")
     ap.add_argument("--no-navigation", action="store_true")
     ap.add_argument("--no-composition", action="store_true")
@@ -233,7 +306,7 @@ def main() -> int:
     result = asyncio.run(run(ns.prompt, root, ns.model, ns.timeout, not ns.no_contain,
         profile=ns.tool_profile, usage_semantics=ns.usage_input_semantics, evidence_output=ns.evidence_output,
         result_format=ns.result_format, navigation=not ns.no_navigation, composition=not ns.no_composition,
-        task_id=ns.task_id, context_epoch=ns.context_epoch))
+        task_id=ns.task_id, context_epoch=ns.context_epoch, approve_commands=ns.approve_commands))
     print(result["text"])
     if ns.json:
         print(json.dumps({k: v for k, v in result.items() if k != "text"}))
