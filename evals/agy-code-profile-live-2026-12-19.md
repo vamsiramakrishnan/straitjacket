@@ -69,5 +69,14 @@ s); the model provider answered with HTTP 503 ("high demand") during r3, and
 scripts came 68 to 87 s apart, with one gap of 255 s. They measure that
 afternoon's provider, not ctx. No output contained the API key.
 
-Not done: no change to the shell hook was run live on any host. Both live
-checks ran the SDK worker, which does not use the hook.
+Not done: no decision of ctx's shell hook ran live on any host. Both live
+checks ran the SDK worker, which does not run those decisions. It does
+call the wrapper unwrapping the hook uses (`gate_policy.unwrap_argv`,
+which the pull request extends to take off `time -p`): `run_command` uses
+it to recognise re-runs, and `run_command` and `ctx_code` use it to size
+inline output. Neither record holds a command with a wrapper for it to take
+off: in each check r2's prompt asked `run_command` to run exactly
+`python3 -c "print(6*7)"` (it printed 42, and the second check's answer
+quotes the line), and `ctx_code` ran each r3 script as `python3 -I -`.
+Unwrapping leaves both as they are with 1.9.0's code and with each commit
+named above.
