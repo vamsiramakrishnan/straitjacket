@@ -644,8 +644,13 @@ def _unread_note(
     how many files it did not read, the subtrees they are in (the first
     :data:`_UNREAD_NAMED`, then how many more), and the search of the first
     subtree, with the same patterns, filters and flags, which reads it under
-    a cap of its own; the same search of each other subtree reads that one."""
+    a cap of its own; the same search of each other subtree reads that one.
+    Each reference keeps the searched one's ``ws:<alias>/`` prefix: without
+    it, the search named from the aliasing workspace looked in that
+    workspace, where the subtree does not exist."""
     import shlex
+
+    ws_prefix = f"ws:{ref.workspace_alias}/" if ref.workspace_alias else ""
 
     subs = _unread_subtrees(unread, roots if roots is not None else [ref.path or ""])
     if len(subs) <= _UNREAD_NAMED:
@@ -662,14 +667,14 @@ def _unread_note(
         argv += ["--glob", glob]
     if any(t.startswith("-") for t in tokens):
         argv.append("--")  # a pattern such as `-file:x` is not an option
-    argv += [f"repo:{subs[0]}", *tokens]
+    argv += [f"{ws_prefix}repo:{subs[0]}", *tokens]
     if len(subs) == 1:
         others = ""
     elif len(subs) <= _UNREAD_NAMED:
-        others = (", and " + " or ".join(f"repo:{sub}" for sub in subs[1:])
+        others = (", and " + " or ".join(f"{ws_prefix}repo:{sub}" for sub in subs[1:])
                   + " in its place each of the others")
     else:
-        others = ", and repo:<subtree> in its place each of the others"
+        others = f", and {ws_prefix}repo:<subtree> in its place each of the others"
     k = len(unread)
     return (
         f"  capped: the walk reads the first {fmt_int(REPO_SCAN_MAX_FILES)} files in path "

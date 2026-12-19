@@ -1964,6 +1964,59 @@ def test_search_declares_the_files_its_capped_walk_did_not_read(
     assert not any(ln.startswith("  capped:") for ln in out)
 
 
+def test_search_capped_note_keeps_the_workspace_alias(
+    state_home, workspace_dir, tmp_path, monkeypatch
+):
+    """A search through a workspace alias (`ctx search ws:big/repo: …`) whose
+    walk stopped at its cap named `ctx search repo:billing …` and
+    `repo:zzz`, without the alias; run from the aliasing workspace, as
+    named, it failed with `no such path in workspace: billing`. Every
+    reference the line names keeps the searched one's `ws:big/` now, and
+    the named searches find the accesses from there."""
+    import shlex
+
+    from _cli_harness import run_ctx_inproc
+
+    monkeypatch.setenv("CTX_SEARCH_ENGINE", "python")
+    make_ws(workspace_dir)
+    (workspace_dir / "aaa").mkdir()
+    for i in range(5000):
+        (workspace_dir / "aaa" / f"f{i:04}.py").write_text(f"X{i} = {i}\n", encoding="utf-8")
+    _seed_charge(workspace_dir, {"zzz/late.py": "def late(gw):\n    return gw.charge(9)\n"})
+    front = tmp_path / "front"
+    front.mkdir()
+    (front / "ctx.toml").write_text(
+        f'version = 1\n\n[aliases]\nbig = "../{workspace_dir.name}"\n', encoding="utf-8"
+    )
+
+    def search(argv):
+        done = run_ctx_inproc(argv, cwd=front)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.splitlines()
+
+    out = search(["search", "ws:big/repo:", "\\.charge\\b", "lang:python"])
+    named = "ctx search ws:big/repo:billing '\\.charge\\b' lang:python"
+    assert (
+        "  capped: the walk reads the first 5,000 files in path order; 3 files were not "
+        f"searched, in billing and zzz ({named} searches billing under a cap of its own, "
+        "and ws:big/repo:zzz in its place each of the others)"
+    ) in out, out
+    assert "  L2:     return gw.charge(1)" in search(shlex.split(named)[1:])
+    zzz = named.replace("repo:billing", "repo:zzz")
+    assert "  L2:     return gw.charge(9)" in search(shlex.split(zzz)[1:])
+    # Past three subtrees the others are counted, under the same prefix.
+    for d in ("yyy", "yyz"):
+        (workspace_dir / d).mkdir()
+        (workspace_dir / d / "m.py").write_text("Y = 1\n", encoding="utf-8")
+    out = search(["search", "ws:big/repo:", "\\.charge\\b", "lang:python"])
+    assert (
+        "  capped: the walk reads the first 5,000 files in path order; 5 files were not "
+        "searched, in billing, yyy, yyz and 1 more after yyz in path order "
+        f"({named} searches billing under a cap of its own, and ws:big/repo:<subtree> in "
+        "its place each of the others)"
+    ) in out, out
+
+
 def test_cmd_refs_path_counts_the_header_inside_the_path(state_home, workspace_dir, monkeypatch):
     """The label was computed before `--path` narrowed the sites: the header
     said 31 `.charge` accesses were added over a coverage line counting 1,

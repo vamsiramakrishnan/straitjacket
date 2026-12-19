@@ -462,7 +462,9 @@ flags included:
 ```
 
 A subtree that is still over the cap names the subtrees below it in turn.
-Past three subtrees the others are counted, not named. The index and ripgrep
+Past three subtrees the others are counted, not named. A search through a
+workspace alias (`ws:<alias>/repo:`) names each subtree with the same
+`ws:<alias>/` prefix, so the search it names runs from the same workspace. The index and ripgrep
 have no file cap: once `ctx index --text` has built the index, the default
 engine answers a pattern with three literal bytes from it, over every file.
 
