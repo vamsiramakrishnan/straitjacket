@@ -711,13 +711,18 @@ so with the search, scoped the same way and under the same cap. Each note
 appears whether or not anything was added, so a census of 1 from a definition
 the scan could not read still carries its caveat. However long the notes
 grow (long paths, several kinds of skipped file, a small result budget such
-as an MCP client's `maxTokens`), the header takes only what the budget leaves
-after the engine's sites, the coverage block and the snapshots (the added
-rows take what it leaves), and keeps at least 512 bytes: past that it shows
-its head and then
+as an MCP client's `maxTokens`), the label takes only what the budget leaves
+after the engine's sites, the coverage block and the snapshots, and keeps at
+least 512 bytes: past that it shows its head and then
 `label cut at <k> of <n> bytes; the rest: ctx get blob:<id> --bytes <k+1>:<n>`,
-which reads the rest over the CLI or the MCP `get` op. `ctx q` cuts the
-disclosure line under its census to what its rows leave, the same way.
+which reads the rest over the CLI or the MCP `get` op. A label that cut would
+not shorten stays whole. A secret the cut falls inside (a file named like a
+token) shows as `*` up to the cut, at the same width, so `<k>` still counts
+the label's own bytes, and the read of the rest masks its side. The added
+rows take what the label leaves. `ctx q` cuts the disclosure line under its
+census to what its other lines leave: every row it shows (candidates
+included), the more-rows line and the `--trace` lines, measured as printed,
+redaction included.
 
 Limits: the pass is Python-only, and it looks for member accesses only. A name
 used bare is not searched: `charge(subscription.amount)` through a parameter

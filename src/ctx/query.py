@@ -1663,17 +1663,26 @@ def _render(
         lines.extend(f"  {t}" for t in trace)
     if out.disclosure:
         # The disclosure takes what the result budget leaves after the other
-        # lines, the rows among them; past it, its head and a handle to the
-        # rest. A refs label naming 20 NUL files at 200-character paths
-        # filled the budget alone, and the rows under it were what was cut.
+        # lines, the rows, the more-rows line and the trace among them; past
+        # it, its head and a handle to the rest. A refs label naming 20 NUL
+        # files at 200-character paths filled the budget alone, and the rows
+        # under it were what was cut. Measured as emitted (redacted, with the
+        # `redaction: applied` line `run_query` adds), as `cmd_refs` measures.
         from ctx.bounds import budget_bytes
-        from ctx.codeverbs import clip_label
-        from ctx.textutil import encode_exact
+        from ctx.codeverbs import fit_label
+        from ctx.textutil import encode_exact, sanitize_for_model
+
+        def size(disclosure: str) -> int:
+            text = "\n".join([*lines[:disclosed_at], disclosure, *lines[disclosed_at + 1:]])
+            text, fired = sanitize_for_model(text, ws.config.redaction)
+            if fired:
+                text += "\nredaction: applied [" + ", ".join(fired) + "]"
+            return len(encode_exact(text))
 
         limit = budget_bytes(ws.config.budgets.result_tokens)
-        rest = len(encode_exact("\n".join(lines))) - len(encode_exact(out.disclosure))
-        if rest + len(encode_exact(out.disclosure)) > limit:
-            lines[disclosed_at] = clip_label(store, out.disclosure, limit - rest)
+        lines[disclosed_at] = fit_label(
+            store, out.disclosure, limit, size, ws.config.redaction
+        )
     return "\n".join(lines)
 
 

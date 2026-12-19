@@ -1109,7 +1109,7 @@ def _under(rel: str, path: str | None) -> bool:
 _LABEL_FLOOR_BYTES = 512
 
 
-def clip_label(store: Store, label: str, room: int) -> str:
+def clip_label(store: Store, label: str, room: int, policy=None) -> str:
     """``label`` whole when it fits in ``room`` bytes (UTF-8); else its head,
     cut at a character boundary, and after it how many bytes of it are shown
     and the ``ctx get blob:<id> --bytes`` that reads the rest. The whole
@@ -1121,7 +1121,14 @@ def clip_label(store: Store, label: str, room: int) -> str:
     small result budget) is what is cut, not the exact answer under it. The
     head keeps at least :data:`_LABEL_FLOOR_BYTES` (the answer's own lines
     are then cut as they always were, when the budget is smaller than they
-    are). A label that fits is returned unchanged."""
+    are). A label that fits, or whose cut and handle would take as many
+    bytes as it does, is returned unchanged.
+
+    The head is cut with :func:`clip_redacting` under ``policy`` (the
+    workspace's ``[redaction]`` section): a secret that straddles the cut
+    (a token in a NUL file's path) is blanked to ``*`` at the same width,
+    as the emission pass cannot match a prefix shorter than its pattern.
+    Characters, and so the ``--bytes`` offsets, stay where they were."""
     data = encode_exact(label)
     total = len(data)
     if total <= room:
@@ -1137,8 +1144,39 @@ def clip_label(store: Store, label: str, room: int) -> str:
         return label
     while keep > 0 and data[keep] & 0xC0 == 0x80:  # not mid-character
         keep -= 1
+    # A cut that is no shorter than the label hides its end for nothing.
+    if keep + len(encode_exact(tail(keep, "0" * 12))) >= total:
+        return label
+    # How many characters the first `keep` bytes hold (a measure, never shown).
+    chars = len(decode_exact(data[:keep]))
     short = short_id(store.put_blob(data))
-    return decode_exact(data[:keep]) + tail(keep, short)
+    return clip_redacting(label, chars, policy) + tail(keep, short)
+
+
+def fit_label(store: Store, label: str, limit: int, measure, policy=None) -> str:
+    """``label``, or the :func:`clip_label` cut of it that keeps an answer
+    inside ``limit`` bytes, where ``measure(head)`` is the size of the
+    answer, as emitted, with ``head`` in the label's place.
+
+    The room is what the answer takes with an empty label. Redaction can
+    then make the answer longer than the head's own bytes (a secret wholly
+    in the head becomes its marker, and the ``redaction: applied`` line
+    follows), so a head that leaves the answer over is cut again by the
+    excess, twice at most; the floor of :func:`clip_label` still holds."""
+    if measure(label) <= limit:
+        return label
+    room = limit - measure("")
+    head = clip_label(store, label, room, policy)
+    for _ in range(2):
+        over = measure(head) - limit
+        if over <= 0 or head == label:
+            break
+        room -= over
+        again = clip_label(store, label, room, policy)
+        if again == head:
+            break
+        head = again
+    return head
 
 
 def member_pass_noted(label: str) -> bool:
@@ -1406,9 +1444,9 @@ def cmd_refs(
     # the rest (`clip_label`). A label of member-pass notes naming 20 files
     # at 200-character paths filled the budget alone, and the engine's own
     # site, the line it is the label of, was what the budget cut.
-    head = label
-    if size(render(0, label)[0]) > limit:
-        head = clip_label(store, label, limit - size(render(0, "")[0]))
+    head = fit_label(
+        store, label, limit, lambda h: size(render(0, h)[0]), ws.config.redaction
+    )
     # The candidates take what the budget leaves: the most that keep the
     # whole answer (engine lines, coverage, snapshots) inside it. With no
     # candidates this is the one render the command always made.

@@ -2065,6 +2065,94 @@ def test_refs_label_past_the_budget_is_cut_with_the_rest_one_get_away(
     assert full[0] == f"[ctx refs charge · engine {label}]"
 
 
+# ------------------------------- refs: the label's cut after review (round 5)
+#: A GitHub-token shape the redaction knows (not a real token), as a file name.
+_PATH_TOKEN = "ghp_" + "Q7rT9xLm2V" * 4
+_CUT_LINE = re.compile(r"(.*)… \(label cut at ([\d,]+) of ([\d,]+) bytes; the rest: "
+                       r"ctx get blob:[0-9a-f]{12} --bytes (\d+):(\d+)\)")
+
+
+def test_clip_label_blanks_a_secret_the_cut_straddles(state_home, workspace_dir):
+    """The head was the label's first bytes, redacted only on the way out,
+    where a token's prefix shorter than its pattern no longer matches. A
+    token the cut lands in shows as `*` now, at the same width."""
+    from ctx import codeverbs
+
+    store = make_store(make_ws(workspace_dir))
+    label = "a" * 499 + "/" + _PATH_TOKEN + "b" * 1000
+    m = _CUT_LINE.fullmatch(codeverbs.clip_label(store, label, 0))
+    assert m and m.group(2) == "512", m
+    assert m.group(1) == "a" * 499 + "/" + "*" * 12
+
+
+def test_clip_label_leaves_a_label_whole_when_the_cut_saves_nothing(state_home, workspace_dir):
+    """A label of 513 to about 600 bytes came back longer than it went in:
+    512 bytes of it, then a handle to the one to 90 bytes left."""
+    from ctx import codeverbs
+
+    store = make_store(make_ws(workspace_dir))
+    for n in (513, 560, 600):
+        assert codeverbs.clip_label(store, "x" * n, 300) == "x" * n
+    cut = codeverbs.clip_label(store, "x" * 700, 300)
+    m = _CUT_LINE.fullmatch(cut)
+    assert m and (m.group(2), m.group(3)) == ("512", "700") and len(cut.encode()) < 700, cut
+
+
+def test_refs_and_q_label_cut_never_shows_a_token_prefix(state_home, workspace_dir, monkeypatch):
+    """A NUL file named for a token shape: the whole answer redacts its path,
+    while at maxTokens 204 and 206 the MCP `refs` op's cut header ended
+    `…/ghp_Q7rT9x…` and `…/ghp_Q7rT9xLm2Vb8Nc…`, with no redaction line, and
+    the `q` op did the same at 196 and 198. At every budget that cuts the
+    label inside the token now, its visible part is `*`, and `label cut at
+    <k>` still counts the label's own bytes. `q` measures the disclosure as
+    emitted, too: where the head holds the token whole, its marker and the
+    `redaction: applied` line no longer push the answer past the budget."""
+    from ctx import codeverbs
+    from ctx.mcp import _dispatch
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    rel = f"gen/{'a' * 200}/{'b' * 200}/{_PATH_TOKEN}.py"
+    _seed_charge(workspace_dir, {rel: b"def s(gw):\n    return gw.charge(0)\nX = '\x00'\n"})
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+    _, label = codeverbs.resolve_refs(store, ws, "charge")
+    full = _dispatch({"op": "refs", "workspace": str(workspace_dir),
+                      "options": {"symbol": "charge"}})
+    assert "/[ctx:redacted:github-token:" in full and "ghp_" not in full
+    assert "redaction: applied [github-token]" in full
+    seen = {"refs": set(), "q": set()}
+    for op, options, at_line, text in (
+        ("refs", {"symbol": "charge"}, 0, label),
+        ("q", {"pipeline": "refs charge"}, 2, f"refs engine: {label}"),
+    ):
+        data = text.encode()
+        at = data.index(_PATH_TOKEN.encode())
+        for tokens in range(222, 340, 2):
+            out = _dispatch({"op": op, "workspace": str(workspace_dir), "options": options,
+                             "maxTokens": tokens})
+            assert "ghp_" not in out, (op, tokens, out[:900])
+            assert "repo:billing/gateway.py:L2:" in out, (op, tokens, out)
+            assert "[ctx:truncated" not in out, (op, tokens, out)
+            line = out.splitlines()[at_line]
+            if op == "refs":
+                line = line.removeprefix("[ctx refs charge · engine ").removesuffix("]")
+            m = _CUT_LINE.fullmatch(line)
+            if m is None:
+                continue
+            head, k = m.group(1), int(m.group(2).replace(",", ""))
+            if k <= at:
+                seen[op].add("before")
+                assert head.encode() == data[:k]
+            elif k < at + len(_PATH_TOKEN):
+                seen[op].add("inside")
+                assert head.encode() == data[:at] + b"*" * (k - at), (op, tokens)
+            else:
+                seen[op].add("after")
+                assert "/[ctx:redacted:github-token:" in head, (op, tokens)
+                assert "redaction: applied [github-token]" in out, (op, tokens)
+    assert seen == {"refs": {"before", "inside", "after"}, "q": {"before", "inside", "after"}}
+
+
 @pytest.mark.skipif(shutil.which("grep") is None, reason="the remedy runs grep")
 def test_refs_nul_note_does_not_promise_a_binary_digest_past_8_kib(
     state_home, workspace_dir, monkeypatch
