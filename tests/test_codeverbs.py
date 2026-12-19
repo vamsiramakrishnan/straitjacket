@@ -1790,6 +1790,65 @@ def test_refs_nul_byte_grep_shows_every_line_for_twenty_long_paths(
     assert shown == want
 
 
+def test_refs_nul_note_says_when_the_grep_prints_binary(state_home, workspace_dir, monkeypatch):
+    """A line grep prints can hold the NUL byte itself: an access on the
+    NUL's line, or any line of a file with CR-only line ends, which grep
+    reads as one line. Its output is then binary, and `ctx run` printed a
+    binary digest with no line, while the note said the grep "lists the
+    accesses as text" and sent the reader to `ctx get run:<id>#stdout`,
+    which refuses binary content without `--bytes`. The note now names those
+    files and the read that shows the lines, `--bytes 1:<n>` with the byte
+    count the digest prints. A file whose NUL is on a line of its own keeps
+    the text form."""
+    import shlex
+
+    from _cli_harness import run_ctx_inproc
+
+    from ctx import codeverbs
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    _seed_charge(workspace_dir, {
+        "gen/a.py": b"def s(gw):\n    return gw.charge('\x00')\n",
+        "gen/cr.py": b"def t(gw):\r    return gw.charge(2)\rX = '\x00'\r",
+        "gen/ok.py": b"def u(gw):\n    return gw.charge(3)\nX = '\x00'\n",
+    })
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+
+    def run(command):
+        return run_ctx_inproc(shlex.split(command)[1:], cwd=workspace_dir)
+
+    _, label = codeverbs.resolve_refs(store, ws, "charge")
+    grep = ("ctx run --passthrough --cwd . -- grep -an -e '\\.charge\\b' -- gen/a.py "
+            "gen/cr.py gen/ok.py")
+    assert (
+        f"{grep} lists the accesses, but a line it prints holds the NUL byte (gen/a.py, "
+        "gen/cr.py), so the run prints a binary digest and ctx get run:<id>#stdout "
+        "--bytes 1:<n>, n the bytes it counts, shows them; without ctx run, "
+    ) in label, label
+    done = run(grep)
+    assert done.returncode == 0, done.stderr
+    head = re.match(r"\[ctx run:([0-9a-f]{12}) profile=binary/v1\]", done.stdout)
+    assert head, done.stdout
+    assert "return gw.charge" not in done.stdout  # the digest shows no line
+    handle = f"ctx get run:{head.group(1)}#stdout"
+    refused = run(handle)
+    assert refused.returncode != 0 and "--bytes" in refused.stdout + refused.stderr
+    n = re.search(r"^bytes: ([\d,]+) ", done.stdout, re.MULTILINE)
+    assert n, done.stdout
+    shown = run(f"{handle} --bytes 1:{n.group(1).replace(',', '')}")
+    assert shown.returncode == 0, shown.stderr
+    for access in ("gw.charge('\x00')", "gw.charge(2)", "gw.charge(3)"):
+        assert access in shown.stdout, shown.stdout
+    # A NUL on a line of its own leaves grep's output text, and the note as
+    # it was.
+    for rel in ("gen/a.py", "gen/cr.py"):
+        (workspace_dir / rel).unlink()
+    _, label = codeverbs.resolve_refs(store, ws, "charge")
+    ok = "ctx run --passthrough --cwd . -- grep -an -e '\\.charge\\b' -- gen/ok.py"
+    assert f"(gen/ok.py L2; {ok}{_GREP_LISTS}; without ctx run, " in label, label
+
+
 def test_refs_nul_byte_note_cites_the_line_and_a_span_around_it(
     state_home, workspace_dir, monkeypatch
 ):

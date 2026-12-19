@@ -656,10 +656,17 @@ accesses. Its note names
 every such file, the ones past the three it names too, so the grep prints
 their accesses and nothing else (`-e` and `--` keep a file named `-n.py` an
 operand). `--passthrough` prints grep's own lines, whole, while they fit the
-inline budget (16 KiB and 240 lines by default); past it the run prints its
-digest, which shows some of them, and the note says that
-`ctx get run:<id>#stdout`, with the id from the run's header, holds every
-line. Past 20 files it names
+inline budget (16 KiB and 240 lines by default, less when the context window
+is under pressure); past it the run prints its digest, which may show few of
+them or none, and the note says that `ctx get run:<id>#stdout`, with the id
+from the run's header, holds every line. A line grep prints can hold the NUL
+byte itself (an access on the NUL's line, or a file with CR-only line ends,
+which grep reads as one line); grep's output is then binary, the run prints a
+binary digest with no line, and `ctx get` refuses that output without
+`--bytes`. The note names such files and says so, with
+`ctx get run:<id>#stdout --bytes 1:<n>`, `n` being the byte count the digest
+prints; that read pages through the output with `next:`, and the span the
+note names with each file shows its first access at once. Past 20 files it names
 `ctx run --passthrough --cwd . -- grep -anr '--include=*.py' '--include=*.pyi' -e '\.charge\b' -- .`
 (or the `--path` subtree in place of `.`), which reads them among every other
 Python file under the tree, files the pass's walk leaves out (`.gitignore`,

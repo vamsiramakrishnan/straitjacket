@@ -539,12 +539,14 @@ def member_grep_command(name: str, files: list[str], scope: str | None = None) -
     ``-n.py`` is a file to grep, not an option.
 
     ``--passthrough`` prints grep's own lines, whole, when they fit the
-    inline budget (16 KiB and 240 lines by default; grep is never given
-    less). The run digest it printed without it shows a search's first 8
-    matches, and with 20 long paths it spent its budget on the echoed
-    command line and showed none. Past the budget it still prints that
-    digest, and ``ctx get run:<id>#stdout`` holds every line, which the
-    note says."""
+    inline budget (16 KiB and 240 lines by default, less when the context
+    window is under pressure). The run digest it printed without it shows a
+    search's first 8 matches, and with 20 long paths it spent its budget on
+    the echoed command line and showed none. Past the budget it still prints
+    that digest, and ``ctx get run:<id>#stdout`` holds every line, which the
+    note says. A line grep prints that holds the NUL byte makes its output
+    binary, which ``ctx run`` shows as a binary digest with no line; the
+    note says that too, with the ``--bytes`` read ``ctx get`` needs then."""
     rx = rf"\.{name}\b"
     # `run + [...]`, not `[*run, ...]`: a list whose head is starred reads,
     # to the source scan in tests/test_no_cwd_shadowing.py, as an
@@ -596,7 +598,7 @@ class _MemberScan:
 
     __slots__ = (
         "accesses", "counts", "defined", "unparsed", "binary", "binary_at",
-        "considered", "read",
+        "binary_printed", "considered", "read",
     )
 
     def __init__(self) -> None:
@@ -622,6 +624,10 @@ class _MemberScan:
         # reads (it refuses binary content without `--bytes`, and over MCP,
         # which has no `run`, it is the only way to read one).
         self.binary_at: dict[str, tuple[int, int, int]] = {}
+        # Those of them in which a line holding a member access holds the NUL
+        # byte too (a CR-only file is one line): `grep -a` prints that line,
+        # NUL and all, so `ctx run` shows a binary digest, not its lines.
+        self.binary_printed: set[str] = set()
         self.considered = 0  # Python files in the scanned tree
         self.read = 0  # Python files actually read (<= the cap)
 
@@ -727,6 +733,7 @@ def _python_member_scan(
     # dropped with the binaries it was neither read nor counted. It is not
     # "unparsed": that note's remedy, `ctx search`, skips it too.
     nul: set[str] = set()
+    member = re.compile(rf"\.{re.escape(name)}\b")  # the grep's pattern
     for rel in binary:
         try:
             data = (ws.root / rel).read_bytes()
@@ -737,6 +744,8 @@ def _python_member_scan(
         if at is not None:
             nul.add(rel)
             scan.binary_at[rel] = at
+            if any("\x00" in ln and member.search(ln) for ln in text.split("\n")):
+                scan.binary_printed.add(rel)
     scan.binary = sorted(nul)
     for t in targets:
         # Substring first (C speed over every file), the word boundary only
@@ -882,7 +891,8 @@ def _add_unresolved_members(
     ``grep -a`` handed every such file (up to :data:`_GREP_FILES_MAX`),
     run with ``--passthrough`` so its lines print whole while they fit the
     inline budget (past it, ``ctx get run:<id>#stdout`` holds them, which the
-    note says). Each file the note names comes with the line the name first
+    note says; when a line it prints holds the NUL byte, its output is
+    binary and the note names ``--bytes 1:<n>`` for that handle). Each file the note names comes with the line the name first
     occurs on and a ``--bytes`` span centred on it, which ``ctx get`` reads
     over the CLI or MCP (no `run` there) without paging from byte 1. A scan
     capped at ``_MEMBER_SCAN_MAX_FILES`` names ``--path``, which scans a
@@ -988,6 +998,21 @@ def _add_unresolved_members(
             line, a, b = scan.binary_at[rel]
             return f"{rel} L{line}" + (f" --bytes {a}:{b}" if k > 1 else "")
 
+        # A line grep prints that holds the NUL byte makes its output binary:
+        # `ctx run` then prints a binary digest with no line, and `ctx get`
+        # refuses that output without `--bytes`.
+        printed = [rel for rel in binary if rel in scan.binary_printed]
+        if printed:
+            listing = (
+                f"{grep} lists the accesses, but a line it prints holds the NUL byte "
+                f"({_named(printed)}), so the run prints a binary digest and ctx get "
+                f"run:<id>#stdout --bytes 1:<n>, n the bytes it counts, shows them"
+            )
+        else:
+            listing = (
+                f"{grep} lists the accesses as text (all of them at ctx get run:<id>#stdout "
+                f"when it prints a digest instead)"
+            )
         if k == 1:
             line, a, b = scan.binary_at[binary[0]]
             get = (f"ctx get {shlex.quote('repo:' + binary[0])} --bytes {a}:{b} "
@@ -998,9 +1023,8 @@ def _add_unresolved_members(
         notes.append(
             f"member-access pass skipped {fmt_int(k)} python file{'s' if k != 1 else ''} "
             f"naming {name} that hold{'s' if k == 1 else ''} a NUL byte, which ctx search "
-            f"skips as binary ({_named([at(rel) for rel in binary])}; {grep} lists the "
-            f"accesses as text (all of them at ctx get run:<id>#stdout when it prints a "
-            f"digest instead); without ctx run, {get})"
+            f"skips as binary ({_named([at(rel) for rel in binary])}; {listing}; "
+            f"without ctx run, {get})"
         )
     if capped:
         # The searches share this cap (the first 5,000 Python files in path
