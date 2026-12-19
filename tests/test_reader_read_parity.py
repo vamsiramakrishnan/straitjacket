@@ -221,7 +221,7 @@ AGY_UNCHANGED = {
 'head -n 2 "$F"': "captured",
     "cat $(echo /etc/shadow)": "captured", "cat $TMPDIR/x": "captured",
     "cat /dev/null": "captured", "cat < /dev/null": "captured",
-    "cd $X && cat hosts": "captured", "gzip /tmp/x": "force_ask",
+    "gzip /tmp/x": "force_ask",
 }
 
 
@@ -529,8 +529,18 @@ CD_LANDS_ELSEWHERE = (
 )
 
 
+#: Lines whose cd leaves the directory lost under the flat-list rule
+#: (round 5), though the read lands in the workspace or never runs: each
+#: ran with no question at ae50cd6 (`cd $X && cat hosts` was captured).
+CD_LOST_IN_WORKSPACE = (
+    "cd nosuchdir && head -n 3 ../outside.log", "cd .. && cd ws; head -n 3 a.txt",
+    "true | cd sub; head -n 3 a.txt", "cd -@ sub && head -n 3 ../a.txt", "cd $X && cat hosts",
+)
+
+
 @pytest.mark.parametrize("command", [*CD_LANDS_ELSEWHERE, "CDPATH=/ cd etc && head -n 3 hosts",
-                                     'cd "$X" && env -C .. head -n 3 outside.log'])
+                                     'cd "$X" && env -C .. head -n 3 outside.log',
+                                     *CD_LOST_IN_WORKSPACE])
 def test_a_read_after_a_cd_that_may_land_elsewhere_is_judged_everywhere_it_may_run(world,
                                                                                    command):
     """V4-3 (pre-existing in the Read rule). The Read rule judged a part's
@@ -543,10 +553,14 @@ def test_a_read_after_a_cd_that_may_land_elsewhere_is_judged_everywhere_it_may_r
     outer shell's: one inside double quotes left every later part judged
     as if in the substitution). Each ran with no question on Antigravity
     (both payload shapes), dsh, Claude Code and Codex. A part is judged
-    now from every directory the shell may be in, and asked about as
-    outside on every host. V4-9: `cd "$X" && env -C .. head -n 3
-    outside.log` moves the program from a directory the hook cannot name,
-    and is asked about as outside too (it was captured whole)."""
+    now, and asked about as outside on every host. V4-9: `cd "$X" && env
+    -C .. head -n 3 outside.log` moves the program from a directory the
+    hook cannot name, and is asked about as outside too (it was captured
+    whole). Round 5 replaces "every directory the shell may be in" with
+    one rule: such a cd loses the directory, and every relative read after
+    it is asked about, also where it would land in the workspace
+    (CD_LOST_IN_WORKSPACE: a deliberate change from ae50cd6, which let
+    those lines run)."""
     for host in READ_HOSTS:
         kind, text = _ask_kind(host, world, command)
         want = "deny" if host == "codex" else "ask"
@@ -567,13 +581,13 @@ def test_the_lines_the_read_rule_judges_everywhere_read_outside(world, command):
 
 @pytest.mark.parametrize("command", [
     "cd sub; head -n 3 ../a.txt", "cd sub && cd .. && head -n 3 a.txt",
-    "cd nosuchdir && head -n 3 ../outside.log", "cd .. && cd ws; head -n 3 a.txt",
-    "true | cd sub; head -n 3 a.txt", "cd -@ sub && head -n 3 ../a.txt",
+    "cd .. && cd ws && head -n 3 a.txt", "test -d sub && cd sub && head -n 3 ../a.txt",
 ])
 def test_a_read_after_a_cd_that_lands_in_the_workspace_keeps_base(world, command):
-    """V4-3 guard: wherever the shell may be, a workspace file read keeps
-    base's decision; a part `&&` guards runs only where its cd succeeded
-    (`cd nosuchdir && ...` never runs the read)."""
+    """V4-3 guard: after cds the hook follows, a workspace file read keeps
+    base's decision; a part `&&` guards runs only where its cd succeeded.
+    (Round 5 moved the lines whose cd the flat-list rule does not follow to
+    CD_LOST_IN_WORKSPACE, where they are asked about.)"""
     for host in READ_HOSTS:
         assert _ask_kind(host, world, command)[0] == "pass", (host, command)
 

@@ -164,29 +164,49 @@ def _first_program(words: list[str]) -> str:
 
 
 class _Splitter:
-    def __init__(self) -> None:
+    def __init__(self, top: str) -> None:
+        self.top = top
         self.segments: list[str] = []
+        #: Per segment, the offsets in ``top`` of each of its characters:
+        #: ``(start, end)`` of the text it stands for (a ``_`` stands for the
+        #: whole substitution, a rewritten function head for its words).
+        self.offsets: list[list[tuple[int, int]]] = []
         self.functions: set[str] = set()
 
-    def run(self, cmd: str, depth: int) -> None:
+    def run(self, cmd: str, depth: int, base: int = 0) -> None:
+        """Split ``cmd``, which is ``self.top[base:base + len(cmd)]``."""
         if depth > MAX_DEPTH:
             raise _Unsplittable("depth")
         cur: list[str] = []
+        at: list[tuple[int, int]] = []  # where each fragment of cur stands in cmd
         heredocs: list[tuple[str, bool, bool]] = []
         word_start = True
         i, n = 0, len(cmd)
+
+        def add(text: str, start: int, end: int) -> None:
+            cur.append(text)
+            at.append((start, end))
 
         def flush() -> None:
             # Escaped blanks are stored as a whole fragment (backslash + blank).
             while cur and cur[-1] in (" ", "\t"):
                 cur.pop()
-            text = "".join(cur).lstrip(" \t")
+                at.pop()
+            chars: list[tuple[int, int]] = []
+            for text, (start, end) in zip(cur, at):
+                literal = cmd[start:end] == text
+                chars.extend((base + start + k, base + start + k + 1) if literal
+                             else (base + start, base + end) for k in range(len(text)))
+            whole = "".join(cur)
+            text = whole.lstrip(" \t")
             cur.clear()
+            at.clear()
             if text:
                 self.segments.append(text)
+                self.offsets.append(chars[len(whole) - len(text):])
 
-        def sub(inner: str) -> None:
-            self.run(inner, depth + 1)
+        def sub(inner: str, start: int) -> None:
+            self.run(inner, depth + 1, base + start)
 
         while i < n:
             c = cmd[i]
@@ -194,7 +214,7 @@ class _Splitter:
                 if cmd.startswith("\\\n", i):
                     i += 2
                     continue
-                cur.append(cmd[i:i + 2])
+                add(cmd[i:i + 2], i, i + 2)
                 i += 2
                 word_start = False
                 continue
@@ -202,7 +222,7 @@ class _Splitter:
                 j = cmd.find("'", i + 1)
                 if j < 0:
                     raise _Unsplittable("quote")
-                cur.append(cmd[i:j + 1])
+                add(cmd[i:j + 1], i, j + 1)
                 i = j + 1
                 word_start = False
                 continue
@@ -225,7 +245,7 @@ class _Splitter:
                         continue
                     if body.startswith("$(", k):
                         close = _match_close(body, k + 1)
-                        sub(body[k + 2:close])
+                        sub(body[k + 2:close], i + 1 + k + 2)
                         kept.append("_")
                         k = close + 1
                         continue
@@ -236,14 +256,14 @@ class _Splitter:
                         continue
                     if body[k] == "`":
                         close = body.find("`", k + 1)
-                        sub(body[k + 1:close])
+                        sub(body[k + 1:close], i + 1 + k + 1)
                         kept.append("_")
                         k = close + 1
                         continue
                     kept.append(body[k])
                     k += 1
                 kept.append('"')
-                cur.append("".join(kept))
+                add("".join(kept), i, end + 1)
                 i = end + 1
                 word_start = False
                 continue
@@ -257,6 +277,7 @@ class _Splitter:
                 word_start = True
                 for delim, strip_tabs, feeds_shell in heredocs:
                     body: list[str] = []
+                    body_at = i
                     while True:
                         if i >= n:
                             raise _Unsplittable("heredoc")
@@ -267,7 +288,7 @@ class _Splitter:
                             break
                         body.append(line)
                     if feeds_shell:
-                        sub("\n".join(body))
+                        sub("\n".join(body), body_at)
                 heredocs = []
                 continue
             if cmd.startswith(("&&", "||", "|&", ";;"), i):
@@ -284,14 +305,14 @@ class _Splitter:
                 continue
             if cmd.startswith("$((", i):
                 close = _match_close(cmd, i + 1)
-                cur.append(cmd[i:close + 1])
+                add(cmd[i:close + 1], i, close + 1)
                 i = close + 1
                 word_start = False
                 continue
             if cmd.startswith(("$(", "<(", ">("), i):
                 close = _match_close(cmd, i + 1)
-                sub(cmd[i + 2:close])
-                cur.append("_")
+                sub(cmd[i + 2:close], i + 2)
+                add("_", i, close + 1)
                 i = close + 1
                 word_start = False
                 continue
@@ -299,14 +320,14 @@ class _Splitter:
                 close = cmd.find("`", i + 1)
                 if close < 0:
                     raise _Unsplittable("backtick")
-                sub(cmd[i + 1:close])
-                cur.append("_")
+                sub(cmd[i + 1:close], i + 1)
+                add("_", i, close + 1)
                 i = close + 1
                 word_start = False
                 continue
             if cmd.startswith("${", i):
                 close = _match_brace(cmd, i + 1)
-                cur.append(cmd[i:close + 1])
+                add(cmd[i:close + 1], i, close + 1)
                 i = close + 1
                 word_start = False
                 continue
@@ -319,7 +340,9 @@ class _Splitter:
                     words = words[:-1]
                 if words and words[0] == "function":
                     words = words[1:]
+                head = (at[0][0], at[-1][1]) if at else (i, i)
                 cur[:] = [" ".join(words)] if words else []
+                at[:] = [head] if words else []
                 flush()
                 i = cmd.index(")", i) + 1
                 word_start = True
@@ -328,7 +351,7 @@ class _Splitter:
                 text = "".join(cur)
                 if text.endswith("="):  # array literal: arr=(a b c)
                     close = _match_close(cmd, i)
-                    cur.append(cmd[i:close + 1])
+                    add(cmd[i:close + 1], i, close + 1)
                     i = close + 1
                     word_start = False
                     continue
@@ -358,7 +381,7 @@ class _Splitter:
                     raise _Unsplittable("heredoc")
                 words = "".join(cur).split()
                 heredocs.append((m.group(2), strip_tabs, _first_program(words) in _SHELLS))
-                cur.append(" ")  # the body is stdin: data, unless a shell reads it
+                add(" ", i, j + m.end())  # the body is stdin: data, unless a shell reads it
                 i = j + m.end()
                 word_start = False
                 continue
@@ -368,7 +391,7 @@ class _Splitter:
                     if redirect.group() == "<<<":
                         # A here-string can itself be a shell program.
                         raise _Unsplittable("here-string")
-                    cur.append(redirect.group())
+                    add(redirect.group(), i, redirect.end())
                     i = redirect.end()
                     word_start = True
                     continue
@@ -376,7 +399,7 @@ class _Splitter:
                 i += 1
                 word_start = True
                 continue
-            cur.append(c)
+            add(c, i, i + 1)
             word_start = c in " \t"
             i += 1
         if heredocs:
@@ -384,35 +407,56 @@ class _Splitter:
         flush()
 
 
+def _tidy_start(segment: str) -> int | None:
+    """Where the command of ``segment`` starts, past leading keywords; None
+    for a segment that runs nothing."""
+    words = list(re.finditer(r"\S+", segment))
+    while words and words[0].group() in _LEAD:
+        words = words[1:]
+    if not words or (len(words) == 1 and words[0].group() in _CLOSE):
+        return None
+    first = words[0].group()
+    if first in ("for", "select", "function"):
+        return None  # a loop header's words are data; its substitutions were split out
+    if first in ("case", "coproc"):
+        raise _Unsplittable(first)
+    return words[0].start()
+
+
 def _tidy(segment: str) -> str | None:
     """Drop leading keywords; None for a segment that runs nothing."""
-    words = segment.split()
-    while words and words[0] in _LEAD:
-        words = words[1:]
-    if not words or (len(words) == 1 and words[0] in _CLOSE):
+    start = _tidy_start(segment)
+    return None if start is None else segment[start:]
+
+
+def split_spans(command: str) -> list[tuple[str, int, int]] | None:
+    """The simple commands ``command`` runs, in order, each with the offsets
+    in ``command`` where it starts and ends (past its leading keywords), or
+    None when it cannot be split with confidence. A command inside a
+    substitution comes before the command it stands in, and its span lies
+    inside that command's span; spans of commands that do not hold one
+    another do not overlap, and come in the order of the list. Calls of
+    functions the command itself defines are dropped (their bodies are
+    among the segments)."""
+    sp = _Splitter(command)
+    try:
+        sp.run(command, 0)
+        out = []
+        for seg, chars in zip(sp.segments, sp.offsets):
+            start = _tidy_start(seg)
+            if start is None:
+                continue
+            seg = seg[start:]
+            if seg.split()[0] in sp.functions:
+                continue
+            out.append((seg, chars[start][0], chars[-1][1]))
+        return out
+    except (_Unsplittable, ValueError, IndexError):
         return None
-    if words[0] in ("for", "select", "function"):
-        return None  # a loop header's words are data; its substitutions were split out
-    if words[0] in ("case", "coproc"):
-        raise _Unsplittable(words[0])
-    return segment[segment.index(words[0]):]
 
 
 def split_segments(command: str) -> list[str] | None:
     """The simple commands ``command`` runs, in order, or None when it cannot
-    be split with confidence. Calls of functions the command itself defines
-    are dropped (their bodies are among the segments)."""
-    sp = _Splitter()
-    try:
-        sp.run(command, 0)
-        out = []
-        for seg in sp.segments:
-            seg = _tidy(seg)
-            if seg is None:
-                continue
-            if seg.split()[0] in sp.functions:
-                continue
-            out.append(seg)
-        return out
-    except (_Unsplittable, ValueError, IndexError):
-        return None
+    be split with confidence (:func:`split_spans` without the offsets)."""
+    spans = split_spans(command)
+    return None if spans is None else [seg for seg, _start, _end in spans]

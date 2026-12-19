@@ -258,25 +258,26 @@ bound still counts); literal variables and `for` lists assigned earlier in the s
 command (a `for` list may use such variables), `${v:-d}`, `${v:=d}`, `${v:+d}` with the
 shell's own rules when `v` is literal, and otherwise every literal path inside the
 expansion, nested ones too (`${a:-${b:-/etc/x}}`), `$HOME`/`${HOME}`/`~` (the account's home from the system, never a changed
-`$HOME`) and `$PWD`; relative paths after a literal `cd`, `pushd DIR` or `popd` in the
-same command, also behind `!`, assignments, `command`, `builtin` or `eval` (`command cd ..
-&& head -n 3 outside.txt` and `FOO=1 cd .. && cat outside.txt` read the parent's
-`outside.txt` and are asked about; before, those forms were read as no change of
-directory and allowed), judged from every directory the shell may be in at that point,
-the strictest decision winning: a `cd` that may fail or not run leaves the shell where
-it was too (`cd nosuchdir; head -n 3 ../outside.txt` and a failing `cd -@ sub; ...` read
-the file beside the workspace), `CDPATH` may send a `cd` elsewhere (`CDPATH=/ cd etc &&
-head -n 3 hosts` reads `/etc/hosts`), `cd -` and `popd` go back where the command's own
-`cd` or `pushd` left, and a `cd` that ends a pipeline runs in the shell under zsh and
-bash's `lastpipe` (`true | cd ..; head -n 3 outside.txt`); before, these lines were
-allowed. A part after `&&` runs only where the `cd` before it succeeded. Where the hook
-cannot name the directory (`cd ~` with `HOME` set in the command, `popd` past what the
-command pushed, a relative `cd` in a loop, a `cd` after a function definition, a wrapper
-that moves the program on from a `cd "$X"`: `cd "$X" && env -C .. head -n 3
-outside.txt`), relative paths are asked about as outside. A `cd` inside `( … )`, `$( … )`
-(wherever it stands, inside double quotes too: `echo "$(cd sub)"; head -n 3
-../outside.txt` is judged from the workspace), a pipeline it does not end, or a
-background job `cd x &` ends there. The target of an output redirect
+`$HOME`) and `$PWD`; relative paths from the directory the shell is in at that point.
+The hook follows that directory only through a flat list of simple commands joined by
+`;`, `&&`, `||`, `|` or a newline: there a `cd` to one literal directory that exists
+moves it, also behind `NAME=VALUE`, `command`, `builtin` or `--` (`command cd .. && head
+-n 3 outside.txt` reads the parent's `outside.txt` and is asked about), and a part after
+`&&` runs only where that `cd` succeeded. Every other change of directory loses it from
+there until a `cd` to an absolute directory: `cd -`, `cd` alone, `cd ~`, a `cd` with an
+option or a name made at run time, `pushd`, `popd`, a `cd` behind `!`, `time`, `||` or in
+a pipeline, behind an assignment to `CDPATH`, `OLDPWD` or `HOME`, or to a name an
+inherited `CDPATH` may redirect, and the end of an `&&` list a `cd` was part of. A line
+that names `cd`, `pushd`, `popd`, `OLDPWD`, `CDPATH` or `HOME` and holds anything else (a
+subshell, a substitution, backticks, a group, a here-document, a background `&`, a
+comment, `if`, `while`, `for` or `case`, `exec`), or runs `eval`, `source`, `.`,
+`alias`, `trap`, `enable` or a word made at run time, loses it for the whole line, and so
+does a `bash -c` or `sh -c` script that starts behind a wrapper option or in a lost
+directory. Where the directory is lost, every relative path is asked about as outside
+(refused on Codex), even one that would be inside: `if false; then cd sub; fi; head -n
+3 ../outside.txt`, ``echo `cd sub`; head -n 3 ../outside.txt`` and `cd "$X" && sh -c
+'head -n 3 ../outside.txt'` read the file beside the workspace and are asked about;
+before, these lines were allowed. The target of an output redirect
 (`> f`, `2> f`, `&> f`, `>& f`) is never a read. `sudo`, `doas`, `run0`, `exec`,
 `builtin`, `!`, `nice`, `ionice`, `env`, `time`, `timeout`, `stdbuf` and `ctx run` (with
 or without `--` before the command: ctx run hands the command every word from the first

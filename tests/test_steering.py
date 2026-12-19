@@ -1101,21 +1101,26 @@ def test_a_file_too_large_to_scan_is_not_capped(tmp_path):
         assert (_legacy_agy(f"grep -m 5 worker {name}", tmp_path) == {"decision": "allow"}) is bounded
 
 
-@pytest.mark.parametrize("command", [
-    "cd packages/web && grep -m 3 foo index.js", "cd packages/web && grep -m 3 -n foo index.js",
-    "cd packages/web; grep -m 1 foo index.js", "cd packages/web\ngrep -m 1 foo index.js",
-    "(cd packages/web && grep -m 1 foo index.js)", "cd packages && grep -m 1 foo web/index.js",
-    'cd "$X" && grep -m 1 foo index.js',
+@pytest.mark.parametrize("command,outcome", [
+    ("cd packages/web && grep -m 3 foo index.js", "captured"),
+    ("cd packages/web && grep -m 3 -n foo index.js", "captured"),
+    ("cd packages/web; grep -m 1 foo index.js", "captured"),
+    ("cd packages/web\ngrep -m 1 foo index.js", "captured"),
+    ("cd packages && grep -m 1 foo web/index.js", "captured"),
+    ("(cd packages/web && grep -m 1 foo index.js)", "outside"),
+    ('cd "$X" && grep -m 1 foo index.js', "outside"),
 ])
-def test_a_grep_after_cd_is_measured_where_it_runs(tmp_path, command):
+def test_a_grep_after_cd_is_measured_where_it_runs(tmp_path, command, outcome):
     """NEW-1. The byte bound (V2-1) measured the file in the shell's
     directory, not where a `cd` earlier in the same command moves grep. In
     a monorepo with a 4-byte index.js at the root, `cd packages/web && grep
     -m 3 foo index.js` ran as typed on Antigravity (both payload shapes)
-    and dsh and printed the 3 MB one-line bundle in packages/web. The file
-    is measured where grep runs now, and after a `cd` the hook cannot
-    follow it is not measured at all: the whole line is captured, as at
-    7be3f50."""
+    and dsh and printed the 3 MB one-line bundle in packages/web. Round 5:
+    the bound applies only to a grep that is the whole line, so a grep
+    after a cd is captured whole, as at 7be3f50. A cd in a subshell, or to
+    a directory the hook cannot name, loses the directory for the whole
+    line: grep's relative file is asked about as outside (refused on
+    Codex), where 7be3f50 captured the line."""
     (tmp_path / "index.js").write_text("foo\n", encoding="utf-8")
     web = tmp_path / "packages" / "web"
     web.mkdir(parents=True)
@@ -1124,20 +1129,33 @@ def test_a_grep_after_cd_is_measured_where_it_runs(tmp_path, command):
         assert len(_sh(command, tmp_path)[1]) > 3_000_000
     captured = _captured(command)
     legacy = _legacy_agy(command, tmp_path)
+    new = _agy_new(command, tmp_path)
+    blocked = _dsh(command, tmp_path)
+    if outcome == "outside":
+        for d in (legacy, new):
+            assert d["decision"] == "force_ask" and "resolves outside" in d["reason"], d
+        assert blocked["action"] == "ask" and "resolves outside" in blocked["reason"], blocked
+        return
     assert legacy["decision"] == "deny", legacy
     assert legacy["reason"].rsplit("Re-run it as: ", 1)[1] == captured, legacy
-    new = _agy_new(command, tmp_path)
     assert new.get("overwrite") == {"CommandLine": captured}, new
-    blocked = _dsh(command, tmp_path)
     assert json.loads(blocked["reason"].rsplit("Retry with: ", 1)[1])["command"] == captured
 
 
-def test_a_grep_after_cd_over_a_small_file_keeps_its_own_cap(tmp_path):
-    """NEW-1 guard: measured where it runs, a small file keeps the self-cap,
-    and a one-line count runs as typed."""
+def test_a_grep_after_cd_over_a_small_file_is_captured_whole(tmp_path):
+    """NEW-1, round 5. The byte bound applies only to a grep that is the
+    whole line: `cd sub && grep -m 1 foo small.js` ran as typed at ae50cd6
+    and is captured whole now (refused with the capture named where the
+    payload takes no rewrite). A one-line count after the cd still runs as
+    typed, and so does the grep with its own cap when it is the whole line."""
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "small.js").write_text("foo\n" * 10, encoding="utf-8")
-    for command in ("cd sub && grep -m 1 foo small.js", "cd sub && grep -c foo small.js"):
+    command = "cd sub && grep -m 1 foo small.js"
+    legacy = _legacy_agy(command, tmp_path)
+    assert legacy["decision"] == "deny", legacy
+    assert legacy["reason"].rsplit("Re-run it as: ", 1)[1] == _captured(command), legacy
+    assert _dsh(command, tmp_path)["action"] == "block", command
+    for command in ("cd sub && grep -c foo small.js", "grep -m 1 foo sub/small.js"):
         assert _legacy_agy(command, tmp_path) == {"decision": "allow"}, command
         assert _dsh(command, tmp_path)["action"] == "allow", command
 
@@ -1495,56 +1513,57 @@ def test_a_grep_after_a_cd_the_hook_did_not_follow_is_captured(tmp_path, monkeyp
             assert _named_line(reason) == _captured(command), (host, got)
 
 
-@pytest.mark.parametrize("command", [
+#: A cd the hook follows, with a grep after it; a huge f.js at the root, a
+#: small one in sub/.
+CD_FOLLOWED_FORMS = [
     "command cd sub && grep -m 1 foo f.js", "FOO=1 cd sub && grep -m 1 foo f.js",
     "X=1 Y=2 cd sub; grep -m 1 foo f.js", "cd sub || true; grep -m 1 foo f.js",
     "cd sub && false || grep -m 1 foo f.js", "cd sub && command grep -m 1 foo f.js",
     "cd sub; bash -c 'grep -m 1 foo f.js'", "cd -- sub && grep -m 1 foo f.js",
-])
-def test_a_grep_after_a_cd_the_hook_follows_keeps_its_own_cap(tmp_path, monkeypatch, command):
-    """B guard: a cd at the head of its list, also behind `NAME=VALUE` or
-    `command`, is followed, and a small file where grep runs keeps its own
-    cap on Antigravity and dsh (a huge f.js stays at the root)."""
+]
+
+
+@pytest.mark.parametrize("command", CD_FOLLOWED_FORMS)
+def test_a_grep_after_a_cd_the_hook_follows_is_captured_whole(tmp_path, monkeypatch, command):
+    """B guard, round 5. A cd at the head of its list, also behind
+    `NAME=VALUE` or `command`, is followed, but the grep byte bound now
+    applies only to a grep that is the whole line: each of these ran as
+    typed at ae50cd6 and is captured whole now on Antigravity and dsh (a
+    deliberate change). The same line with a one-line count in place of
+    `-m 1` still runs as typed: its file is vouched for in sub/, where the
+    hook followed the cd."""
     ws = _cd_world(tmp_path, huge_at_root=True)
     assert len(_bash(command, ws)) < 100, command
-    for host, (kind, _reason, runs) in _hosts(command, ws, monkeypatch,
+    got = _hosts(command, ws, monkeypatch, hosts=("agy", "agy-legacy", "dsh"))
+    assert {host: kind for host, (kind, _r, _ran) in got.items()} == {
+        "agy": "allow", "agy-legacy": "deny", "dsh": "deny"}, got
+    _assert_captured_or_asked(command, ws, monkeypatch)
+    count = command.replace("grep -m 1", "grep -c")
+    for host, (kind, _reason, runs) in _hosts(count, ws, monkeypatch,
                                               hosts=("agy", "agy-legacy", "dsh")).items():
-        assert (kind, runs) == ("allow", command), host
+        assert (kind, runs) == ("allow", count), host
 
 
-def test_pushd_and_popd_follow_the_stack_the_command_builds(tmp_path):
-    """B, V4-3. `popd` and `pushd` with no directory move along the
-    directory stack. 2e169e6 kept no stack and left the directory unproven
-    after either, and the Read rule judged paths where the shell was before
-    them. The hook now keeps the stack the command builds: `pushd sub;
-    popd` is back at the root, and `pushd sub; pushd` swaps back to it. A
-    `popd` past what the command pushed, or a rotation (`pushd +1`), lands
-    in the stack the shell had before the command, which the hook does not
-    know: the shell may be anywhere (asked about as an outside read), until
-    a cd to an absolute directory. A script (`bash -c`) starts with an empty
-    stack, where such a popd fails and stays."""
-    from ctx import hook
-
+@pytest.mark.parametrize("command", [
+    "pushd sub; popd; head -n 3 a.txt", "pushd sub; pushd; head -n 3 a.txt",
+    "pushd sub && head -n 3 a.txt", "cd sub && popd; head -n 3 a.txt",
+    "pushd -- sub; head -n 3 a.txt", "cd sub; cd ..; cd -; head -n 3 a.txt",
+])
+def test_pushd_popd_and_cd_back_lose_the_directory(tmp_path, monkeypatch, command):
+    """V4-3, round 5. ae50cd6 kept the directory stack the command builds
+    and followed `popd`, `pushd` and `cd -` through it. A `popd` past what
+    the command pushed, or a rotation, lands where the hook cannot know,
+    and keeping the stack right took special cases. The simpler rule:
+    after `pushd`, `popd` or `cd -` the directory is lost until a cd to an
+    absolute directory, and a relative read is asked about as outside on
+    every host (refused on Codex). `pushd sub; popd; head -n 3 a.txt` was
+    judged at the root and ran at ae50cd6 (a deliberate change)."""
     ws = _cd_world(tmp_path, huge_at_root=True)
-    sub = str(ws / "sub")
-    for parts, lost, at in ((["pushd sub", "popd"], False, str(ws)),
-                            (["pushd sub", "pushd"], False, str(ws)),
-                            (["pushd sub", "pushd", "pushd"], False, sub),
-                            (["pushd sub", "pushd +1"], True, None),
-                            (["cd sub", "popd"], True, None),
-                            (["cd sub", "popd", f"cd {ws}"], False, str(ws)),
-                            (["pushd sub"], False, sub), (["pushd -- sub"], False, sub),
-                            (["cd sub", "cd ..", "cd -"], False, sub)):
-        ctx = hook._shell_context_start("; ".join(parts), str(ws), None)
-        for part in parts:
-            ctx = hook._shell_context_step(ctx, part)
-        assert bool(ctx.get("cwd_lost")) is lost, (parts, ctx)
-        assert not ctx.get("cwd_alts"), (parts, ctx)
-        if at is not None:
-            assert (ctx["cwd"], ctx["cwd_dynamic"]) == (at, False), (parts, ctx)
-    inner = hook._shell_context_start("popd", str(ws), {"cwd": sub})
-    inner = hook._shell_context_step(inner, "popd")
-    assert (inner["cwd"], inner["cwd_lost"]) == (sub, False), inner
+    (ws / "a.txt").write_text("a\n", encoding="utf-8")
+    (ws / "sub" / "a.txt").write_text("a\n", encoding="utf-8")
+    for host, (kind, reason, _runs) in _hosts(command, ws, monkeypatch).items():
+        want = "deny" if host == "codex" else "ask"
+        assert kind == want and "resolves outside" in reason, (host, kind, reason)
 
 
 @pytest.mark.parametrize("command", ["time cd sub; grep -m 1 foo f.js",
@@ -1571,9 +1590,9 @@ def test_a_cd_behind_time_leaves_the_directory_unproven(tmp_path, monkeypatch, c
 def test_an_inherited_cdpath_leaves_the_directory_unproven(tmp_path, monkeypatch):
     """B. A CDPATH the shell inherits sends `cd sub` to its first directory
     that holds sub: with CDPATH=cdp, `cd sub && grep -m 1 foo f.js` reads
-    cdp/sub/f.js. Where it is set, the hook does not measure a relative
-    file after such a cd; `cd ./sub` (which no CDPATH redirects) is
-    followed as before."""
+    cdp/sub/f.js. Where it is set, such a cd loses the directory; `cd
+    ./sub` (which no CDPATH redirects) is followed as before: a one-line
+    count and a read after it run as typed."""
     ws = _cd_world(tmp_path, huge_at_root=True)
     monkeypatch.setenv("CDPATH", "cdp")
     command = "cd sub && grep -m 1 foo f.js"
@@ -1581,11 +1600,14 @@ def test_an_inherited_cdpath_leaves_the_directory_unproven(tmp_path, monkeypatch
     for host, (kind, _reason, runs) in _hosts(command, ws, monkeypatch,
                                               hosts=("agy", "agy-legacy", "dsh")).items():
         assert runs != command, host
-    command = "cd ./sub && grep -m 1 foo f.js"
-    assert len(_bash(command, ws, CDPATH="cdp")) < 100
-    for host, (kind, _reason, runs) in _hosts(command, ws, monkeypatch,
-                                              hosts=("agy", "agy-legacy", "dsh")).items():
-        assert (kind, runs) == ("allow", command), host
+    for command in ("cd ./sub && grep -c foo f.js", "cd ./sub && head -n 3 f.js"):
+        assert len(_bash(command, ws, CDPATH="cdp")) < 100
+        for host, (kind, _reason, runs) in _hosts(command, ws, monkeypatch,
+                                                  hosts=("agy", "agy-legacy", "dsh")).items():
+            assert (kind, runs) == ("allow", command), host
+    # Round 5: a grep with its own cap after the cd is captured whole (it
+    # ran as typed at ae50cd6): the byte bound applies only to a whole line.
+    _assert_captured_or_asked("cd ./sub && grep -m 1 foo f.js", ws, monkeypatch)
 
 
 #: A cd that ends a pipeline: bash runs it in a subshell, zsh (and bash
@@ -1652,38 +1674,58 @@ def test_a_grep_after_a_cd_that_may_fail_is_captured(tmp_path, monkeypatch, comm
     _assert_captured_or_asked(command, ws, monkeypatch)
 
 
-@pytest.mark.parametrize("command", [
-    "cd -@ sub && grep -m 1 foo f.js", "test -d sub && cd sub && grep -m 1 foo f.js",
-    "cd sub && cd .. && cd sub && grep -m 1 foo f.js", "cd sub; cd ..; cd -; grep -m 1 foo f.js",
-    "true | cd ..; cd sub && grep -m 1 foo f.js", "true | cd ..; cd ABS; grep -m 1 foo f.js",
+@pytest.mark.parametrize("command,outcome", [
+    ("test -d sub && cd sub && grep -m 1 foo f.js", "captured"),
+    ("cd sub && cd .. && cd sub && grep -m 1 foo f.js", "captured"),
+    ("true | cd ..; cd ABS; grep -m 1 foo f.js", "captured"),
+    ("cd -@ sub && grep -m 1 foo f.js", "outside"),
+    ("cd sub; cd ..; cd -; grep -m 1 foo f.js", "outside"),
+    ("true | cd ..; cd sub && grep -m 1 foo f.js", "outside"),
 ])
-def test_a_grep_a_cd_guards_keeps_its_own_cap(tmp_path, monkeypatch, command):
-    """V4-5 guard: a part after `&&` runs only where the cd before it
-    succeeded, so the cd is followed there even where it may fail or be
-    skipped; `cd -` goes back where the command's last cd left; a cd to an
-    absolute directory, or one that cannot fail, ends the doubt. Over a
-    small f.js in sub/ (a huge one at the root) the line keeps its own cap
-    on Antigravity and dsh."""
+def test_a_grep_with_its_own_cap_after_a_cd_is_captured_or_asked(tmp_path, monkeypatch,
+                                                                  command, outcome):
+    """V4-5, round 5. Each of these ran as typed at ae50cd6 over a small
+    f.js in sub/ (a huge one at the root). The byte bound applies only to a
+    grep that is the whole line now, so where the hook follows every cd the
+    line is captured whole; a cd with an option, `cd -`, or a cd after a
+    piped one loses the directory, and grep's relative file is asked about
+    as outside on every host (refused on Codex). A cd to an absolute
+    directory finds it again. A deliberate change."""
     ws = _cd_world(tmp_path, huge_at_root=True)
     command = command.replace("ABS", shlex.quote(str(ws / "sub")))
-    for host, (kind, _reason, runs) in _hosts(command, ws, monkeypatch,
-                                              hosts=("agy", "agy-legacy", "dsh")).items():
-        assert (kind, runs) == ("allow", command), (host, kind, _reason)
+    _assert_captured_or_asked(command, ws, monkeypatch)
+    got = _hosts(command, ws, monkeypatch)
+    for host, (kind, reason, _runs) in got.items():
+        if outcome == "outside":
+            want = "deny" if host == "codex" else "ask"
+            assert kind == want and "resolves outside" in reason, (host, got)
+        else:
+            assert "resolves outside" not in reason, (host, got)
 
 
-#: One-line greps after a cd that may not run: they print one line
-#: wherever they run.
-ONE_LINE_AFTER_MAYBE_CD = [
-    "test -d sub && cd sub && grep -c foo f.js", "true && cd sub; grep -l foo f.js",
-    "if true; then cd sub; fi; grep -q foo f.js", "cd sub && cd .. && grep -c foo f.js",
-    "make && cd sub && grep -l foo f.js", "true | cd sub; grep -c foo f.js",
-    "cd -@ sub; grep -c foo f.js",
+#: One-line greps after a cd the hook follows: they print one line.
+ONE_LINE_AFTER_FOLLOWED_CD = [
+    "test -d sub && cd sub && grep -c foo f.js", "cd sub && cd .. && grep -c foo f.js",
+    "make && cd sub && grep -l foo f.js",
+]
+#: One-line greps after a cd that may not run or may land elsewhere.
+ONE_LINE_AFTER_LOST_CD = [
+    "true && cd sub; grep -l foo f.js", "if true; then cd sub; fi; grep -q foo f.js",
+    "true | cd sub; grep -c foo f.js", "cd -@ sub; grep -c foo f.js",
 ]
 
 
+def _one_line_world(tmp_path: Path, steering: str) -> Path:
+    ws = _cd_world(tmp_path, huge_at_root=True)
+    (ws / "ctx.toml").write_text(
+        f'version = 1\n[guard]\nsteering = "{steering}"\nallow_commands = ["make"]\n',
+        encoding="utf-8")
+    return ws
+
+
 @pytest.mark.parametrize("steering", ["auto", "deny", "rewrite"])
-@pytest.mark.parametrize("command", ONE_LINE_AFTER_MAYBE_CD)
-def test_a_one_line_grep_after_a_cd_that_may_not_run_runs_as_typed(tmp_path, monkeypatch,
+@pytest.mark.parametrize("command", ONE_LINE_AFTER_FOLLOWED_CD)
+def test_a_one_line_grep_after_a_cd_the_hook_follows_runs_as_typed(tmp_path, monkeypatch,
                                                                     command, steering):
     """V4-6 (introduced by 2e169e6). A grep that prints one line (-c, -l,
     -q) over one regular file runs as typed in every steering mode
@@ -1691,17 +1733,29 @@ def test_a_one_line_grep_after_a_cd_that_may_not_run_runs_as_typed(tmp_path, mon
     not sure of, so `test -d sub && cd sub && grep -c foo f.js` was
     captured on Antigravity and refused with a retry on legacy Antigravity
     and dsh under auto, asked about under deny, and rewritten on Claude
-    Code under rewrite. Its file is vouched for where it is a regular file
-    in every directory the shell may be in (or absent there: grep prints
-    one error line), and the line runs as typed on every host. (`make`
-    stands for a program the hook does not know: allowed here by a rule.)"""
-    ws = _cd_world(tmp_path, huge_at_root=True)
-    (ws / "ctx.toml").write_text(
-        f'version = 1\n[guard]\nsteering = "{steering}"\nallow_commands = ["make"]\n',
-        encoding="utf-8")
+    Code under rewrite. Its file is vouched for where the hook follows the
+    shell, and the line runs as typed on every host. (`make` stands for a
+    program the hook does not know: allowed here by a rule.)"""
+    ws = _one_line_world(tmp_path, steering)
     for host, (kind, _reason, runs) in _hosts(command, ws, monkeypatch).items():
         want = "none" if host in ("claude-code", "codex") else "allow"
         assert (kind, runs) == (want, command), (host, kind, _reason)
+
+
+@pytest.mark.parametrize("steering", ["auto", "deny", "rewrite"])
+@pytest.mark.parametrize("command", ONE_LINE_AFTER_LOST_CD)
+def test_a_one_line_grep_after_a_cd_that_may_not_run_is_asked_about(tmp_path, monkeypatch,
+                                                                    command, steering):
+    """V4-6, round 5. ae50cd6 vouched for the file in every directory the
+    shell might be in after a cd that may not run (`true && cd sub; ...`,
+    an `if` body, a cd that ends a pipeline, a cd with an option), and the
+    line ran as typed. Under the flat-list rule such a cd loses the
+    directory: the grep's relative file is asked about as outside on every
+    host in every steering mode (refused on Codex). A deliberate change."""
+    ws = _one_line_world(tmp_path, steering)
+    for host, (kind, reason, _runs) in _hosts(command, ws, monkeypatch).items():
+        want = "deny" if host == "codex" else "ask"
+        assert kind == want and "resolves outside" in reason, (host, kind, reason)
 
 
 def test_a_one_line_grep_is_not_vouched_where_another_directory_holds_a_fifo(tmp_path,

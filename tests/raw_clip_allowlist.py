@@ -53,6 +53,7 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("ccperm.py", "spec[:-2]"): "permission-rule grammar parsing (drops a trailing ':*'), never rendered",
     ("hook.py", "raw[: len(raw) - len(_unwrap(raw))]"): "argv token list (env-prefix check)",
     ("hook.py", "value[:4096]"): "encoded-value classifier input, never rendered",
+    ("hook.py", "argv[:end]"): "argv list (the `time` keyword and its options kept in front of advice)",
     ("collab.py", "raw[:-len(tail)]"): "string surgery on a known suffix",
     ("collab.py", "argv[:-1]"): "argv list",
     ("media.py", "argv[:i + 1]"): "argv list",
