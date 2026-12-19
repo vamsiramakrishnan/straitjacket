@@ -368,7 +368,9 @@ def test_unwrap_takes_the_value_of_env_options_with_them(command, program):
     ("time -p cat f", ["cat", "f"]),
     ("time -f %e cat f", ["cat", "f"]),
     ("time --format %e cat f", ["cat", "f"]),
-    ("time -o out.txt -a cat f", ["cat", "f"]),
+    ("time -q --verbose cat f", ["cat", "f"]),
+    # (`time -o out.txt -a cat f` was here, read through to cat: time
+    # writes out.txt, so it keeps time as the program now, A below)
     ("sudo -n env -C sub cat f", ["cat", "f"]),
     ("sudo -N --no-up cat f", ["cat", "f"]),
     ("env -L root cat f", ["cat", "f"]),
@@ -412,6 +414,26 @@ def test_unwrap_keeps_a_wrapper_whose_options_pick_the_program(command):
     options that change who runs the program or what it is given are looked
     through now; any other keeps the wrapper as the program, and so do
     options that leave no program."""
+    import shlex
+
+    argv = shlex.split(command)
+    assert gate_policy.unwrap_argv(argv) == argv
+
+
+@pytest.mark.parametrize("command", [
+    "time -o .env true", "/usr/bin/time -o .env true", "time --output .env true",
+    "time --output=.env true", "time --o .env true", "time --out=.env true", "time -ao .env true",
+    "time -a -o .env true", "time --append -o .env true", "time -f %e -o .env true",
+    "time -p -o out.txt cat f", "time -o out.txt -a cat f", "time -oout.txt cat f",
+    "time -a true", "time --append true", "time --ap cat f",
+])
+def test_unwrap_keeps_time_when_it_writes_a_file(command):
+    """A (introduced by aa58481). GNU time's `-o FILE`/`--output=FILE`
+    overwrites FILE with its report and `-a`/`--append` appends to it. They
+    were looked through, so `time -o .env true` was the harmless program
+    true and approved on every host, where 7be3f50 asked about the secret
+    path. No rule judges the file time writes, so these keep time as the
+    program, and the hook judges the line as written."""
     import shlex
 
     argv = shlex.split(command)

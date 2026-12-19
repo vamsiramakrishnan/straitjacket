@@ -147,7 +147,10 @@ _WRAPPER_GETOPT: dict[str, tuple[frozenset[str], dict[str, bool]]] = {
 #: ``-v``, ``-k``, ``-K``, ``-h``, ``-V`` (``-U``, ``-a``, ``--host``) list,
 #: validate, help or pick a host or an authentication program; doas's
 #: ``-s``, ``-a``, ``-C`` and ``-L`` the same; time's ``-V``/``--help``
-#: run nothing.
+#: run nothing, and its ``-o FILE``/``--output`` and ``-a``/``--append``
+#: write a file (``time -o .env true`` overwrites ``.env``) that no rule
+#: here judges as written: the line stays time's, and a secret path among
+#: its words is asked about as one.
 _WRAPPER_THROUGH: dict[str, frozenset[str]] = {
     "sudo": frozenset({
         "n", "E", "H", "P", "S", "B", "N", "u", "g", "p", "C", "T", "D", "r", "t", "c",
@@ -155,8 +158,7 @@ _WRAPPER_THROUGH: dict[str, frozenset[str]] = {
         "no-update", "user", "group", "prompt", "close-from", "command-timeout", "chdir",
         "role", "type", "login-class"}),
     "doas": frozenset({"n", "u"}),
-    "time": frozenset({"a", "f", "o", "p", "q", "v", "append", "format", "output",
-                       "portability", "quiet", "verbose"}),
+    "time": frozenset({"f", "p", "q", "v", "format", "portability", "quiet", "verbose"}),
 }
 
 

@@ -472,6 +472,89 @@ def test_a_wrapper_directory_the_hook_cannot_follow_keeps_base_for_a_workspace_f
         assert _run(world, flavor, command) == "pass", (flavor, command)
 
 
+def _ask_kind(host: str, world, command: str) -> tuple[str, str]:
+    """``(ask | deny | pass, the decision's text)`` on ``host``: the
+    Antigravity payloads from 1.5.4 on (agy) and from before (agy-legacy),
+    dsh, Claude Code and Codex."""
+    ws = world["ws"]
+    if host == "agy-legacy":
+        flavor, payload = "antigravity", {
+            "tool_name": "run_command", "tool_input": {"CommandLine": command, "Cwd": str(ws)},
+            "workspacePaths": [str(ws)], "session_id": SESSION}
+    elif host == "dsh":
+        flavor, payload = "dsh", {"tool_name": "bash", "tool_input": {"command": command},
+                                  "cwd": str(ws), "session_id": SESSION}
+    else:
+        flavor = "antigravity" if host == "agy" else host
+        payload = _payload(flavor, world, command=command)
+    out = _emit(flavor, payload)
+    if flavor == "dsh":
+        return {"ask": "ask", "block": "deny"}.get(out.get("action"), "pass"), json.dumps(out)
+    return _kind(flavor, out), json.dumps(out)
+
+
+READ_HOSTS = ("agy", "agy-legacy", "dsh", "claude-code", "codex")
+
+
+@pytest.mark.parametrize("command", [
+    "command cd .. && head -n 3 outside.log", "FOO=1 cd .. && cat outside.log",
+    "X=1 Y=2 cd ..; head -n 3 outside.log", "builtin cd .. && cat outside.log",
+    "command -- cd ..; head -n 3 outside.log", "! cd ..; head -n 3 outside.log",
+    "cd -- .. && head -n 3 outside.log", "CDPATH= cd .. && head -n 3 outside.log",
+])
+def test_a_read_after_a_cd_behind_a_prefix_is_judged_where_it_runs(world, command):
+    """B (pre-existing in the Read rule). Only a part whose first word was
+    `cd` moved the directory relative paths are judged in: `command cd ..
+    && head -n 3 outside.log` and `FOO=1 cd .. && cat outside.log` were
+    judged in the workspace, where no outside.log exists, and read the file
+    beside it with no question on Antigravity (both payload shapes), dsh
+    and Claude Code. A cd behind `NAME=VALUE`, `!`, `command` or `builtin`
+    (and `cd -- DIR`) is followed now, and the read is asked about as
+    outside on every host."""
+    for host in READ_HOSTS:
+        kind, text = _ask_kind(host, world, command)
+        want = "deny" if host == "codex" else "ask"
+        assert kind == want and "path resolves outside" in text, (host, command, text)
+
+
+#: Wrappers that move the program twice, one of the moves to a directory
+#: the hook cannot resolve: where the program reads is not known.
+NESTED_DYNAMIC = (
+    'env -C "$X" env -C .. head -n 3 outside.log', 'env -C .. env -C "$X" head -n 3 outside.log',
+    'env -C "$X" env -C sub head -n 3 a.txt', 'sudo -D "$X" env -C .. head -n 3 outside.log',
+    'env -C "$X" ctx run -- env -C .. head -n 3 outside.log',
+    """env -C "$X" env -C .. bash -c 'cat outside.log'""",
+)
+
+
+@pytest.mark.parametrize("command", NESTED_DYNAMIC)
+def test_nested_wrapper_directories_with_one_unknown_are_asked_about(world, command):
+    """G (pre-existing). V2-2 judged a program's paths where it starts when
+    env -C names a directory the hook cannot resolve; nested in a second
+    env -C they escaped that: `env -C "$X" env -C .. head -n 3 outside.log`
+    was judged in the workspace and read $X/../outside.log with no question
+    (and `env -C .. env -C "$X" ...` the same). Where wrappers move a
+    program more than once and one move cannot be followed, where it reads
+    is not known: its relative paths, and a script's, are asked about as
+    outside on every host."""
+    for host in READ_HOSTS:
+        kind, text = _ask_kind(host, world, command)
+        want = "deny" if host == "codex" else "ask"
+        assert kind == want and "path resolves outside" in text, (host, command, text)
+
+
+@pytest.mark.parametrize("command", [
+    'env -C "$X" head -n 3 a.txt', "env -C sub env -C .. head -n 3 a.txt",
+    """env -C "$X" env -C .. bash -c 'cd / && cat /dev/null'""",
+])
+def test_nested_wrapper_directories_the_hook_follows_keep_base(world, command):
+    """G guard: one unresolvable directory alone is judged where the program
+    starts (V2-2), nested literal ones are followed, and a script that cds
+    to an absolute directory first is judged there."""
+    for host in ("claude-code", "codex"):
+        assert _ask_kind(host, world, command)[0] == "pass", (host, command)
+
+
 @pytest.mark.parametrize("command", [
     "env -P /usr/bin head -n 3 ../outside.log", "env -P/usr/bin head -n 3 ../outside.log",
     "env -iP /usr/bin cat ../outside.log", "env -L root head -n 3 ../outside.log",

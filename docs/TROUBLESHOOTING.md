@@ -258,8 +258,11 @@ bound still counts); literal variables and `for` lists assigned earlier in the s
 command (a `for` list may use such variables), `${v:-d}`, `${v:=d}`, `${v:+d}` with the
 shell's own rules when `v` is literal, and otherwise every literal path inside the
 expansion, nested ones too (`${a:-${b:-/etc/x}}`), `$HOME`/`${HOME}`/`~` (the account's home from the system, never a changed
-`$HOME`) and `$PWD`; relative paths after a literal `cd` in the same command (a `cd`
-inside `( … )`, `$( … )`, a pipeline or a background job `cd x &` ends there). The target of an output redirect
+`$HOME`) and `$PWD`; relative paths after a literal `cd` or `pushd DIR` in the same
+command, also behind `!`, assignments, `command` or `builtin` (`command cd .. && head -n
+3 outside.txt` and `FOO=1 cd .. && cat outside.txt` read the parent's `outside.txt` and
+are asked about; before, those forms were read as no change of directory and allowed;
+a `cd` inside `( … )`, `$( … )`, a pipeline or a background job `cd x &` ends there). The target of an output redirect
 (`> f`, `2> f`, `&> f`, `>& f`) is never a read. `sudo`, `doas`, `run0`, `exec`,
 `builtin`, `!`, `nice`, `ionice`, `env`, `time`, `timeout`, `stdbuf` and `ctx run` (with
 or without `--` before the command: ctx run hands the command every word from the first
@@ -283,7 +286,10 @@ were resolved against the shell's directory, and a bounded reader of a file outs
 workspace was allowed with no question. A directory ctx cannot follow (`env -C "$X"`,
 `env -C "$(pwd)"`, `sudo -D "$X"`) leaves the operands resolved against the shell's
 directory, as before, so `env -C "$(pwd)" head -n 3 ../outside.txt` is still asked
-about. `sudo -R DIR` (a chroot) is not followed: the operands are judged as if it were
+about. Wrappers that move it more than once, where one of those directories cannot be
+followed (`env -C "$X" env -C .. head -n 3 outside.txt`, `env -C .. env -C "$X" head
+...`), leave the directory unknown, and a relative path there is asked about as outside;
+before, these lines were allowed. `sudo -R DIR` (a chroot) is not followed: the operands are judged as if it were
 not there. Outside this rule, an option that picks the program keeps the line from
 being read as that program at all (see the next section).
 
@@ -314,16 +320,24 @@ after any `sudo`, `doas`, `env`, `time` or `timeout` in front and their options 
 reads. Only the options that change who runs the program, where, what it is given or
 how sudo asks for a password are looked through: sudo's `-n`, `-E`, `-H`, `-P`, `-S`, `-B`,
 `-N`, `-u`, `-g`, `-p`, `-C`, `-T`, `-D`, `-r`, `-t`, `-c` and their long forms, doas's
-`-n` and `-u`, and time's `-a`, `-f`, `-o`, `-p`, `-q`, `-v` and their long forms. Any
+`-n` and `-u`, and time's `-f`, `-p`, `-q`, `-v` and their long forms. Any
 other option keeps the wrapper as the program, and so the line is asked about as
 written: sudo's `-s`/`--shell` and `-i`/`--login` (a root shell; with a command, `-i`
 runs it from the target user's home), `-e` (an editor), `-A`/`--askpass` (sudo runs the
 program `SUDO_ASKPASS` names to read the password), `-R`/`--chroot DIR` (the program
 found inside DIR), `-b`, `-l`, `-v`, `-k`, `-K`, `-h`, `-V`, `-U`, `-a` and `--host`;
-doas's `-s`, `-a`, `-C` and `-L`; time's `-V` and `--help`; and BSD env's `-P ALTPATH`
-(env looks for the program in ALTPATH, so `env -P ./bin head` runs `./bin/head`), as
-`env -S` already was. So are options with no program after them (`sudo -n`, `sudo -n
-env`, `time -p`). You can change `[guard]
+doas's `-s`, `-a`, `-C` and `-L`; time's `-o FILE`/`--output` and `-a`/`--append`, in
+every spelling (`-oFILE`, `-ao FILE`, `--output=FILE`, `--o FILE`), which write the
+timing to a file no rule here judges as written (`time -o .env true` overwrites `.env`,
+and a secret path such as `time -o ~/.ssh/authorized_keys true` is asked about as one;
+before, these lines were allowed as the bare program after them); time's `-V` and
+`--help`; and BSD env's `-P ALTPATH` (env looks for the program in ALTPATH, so `env -P
+./bin head` runs `./bin/head`), as `env -S` already was. So are options with no program
+after them (`sudo -n`, `sudo -n env`, `time -p`, `time -o x`). sudo's `-h`/`--help` and
+`-V`/`--version` and time's `-V`/`--version` and `--help` on their own, with nothing
+after them, are allowed: they print help or a version and run nothing. Followed by a
+command (`sudo -V x`, `time --help cat f`), they keep the wrapper as the program and
+the line is asked about. You can change `[guard]
 unknown_command` (`allow` / `deny` / `ask` / `force_ask`), but a blanket `allow`
 removes the review boundary for both unclassified reads and unclassified mutations.
 Common read-only text tools (`nl`, `sort`, `cut`, `base64`, …) run on their own are

@@ -334,7 +334,11 @@ after it: the whole line, env included, is captured, and under steering = "deny"
 `ctx run --` line the refusal names keeps env and its options, as it keeps `sudo` and
 `doas` with theirs (an assignment in front,
 `FOO=1 env -C sub ...`, goes behind an `env` there: `ctx run --` runs no shell, and the
-line as typed would run a program named `FOO=1`). With `env -S STRING`
+line as typed would run a program named `FOO=1`). A `time` in front with no option
+but `-p` stays in front of `ctx run` there (`time -p env -C sub cat big.log` is refused
+with `time -p ctx run -- env -C sub cat big.log`): bash's `time` is a keyword, not a
+program `ctx run` can start, and before, the line named `ctx run -- time -p ...`, which
+failed with "command not found: time" where GNU time is not installed. With `env -S STRING`
 (`--split-string`) env takes the program from the string, so the line is judged as the
 program `env`, an unknown command (asked about under the default `unknown_command`),
 with a `ctx run --` line that runs it as typed; before, `env -S'cat big.log'` was
@@ -362,18 +366,35 @@ and a grep's own `-m` are trusted only when the most grep can print fits
 `max_inline_bytes` (16,384 by default, less as the context fills): the lines it can
 print (N, or 25 for the cap, each with its `-B` context) at the file's longest line,
 plus what grep puts in front of each line (`-H` the file's name, counted in bytes, `-n`,
-`-b`, `-T`) and the separator lines. A file small enough to fit whole, with those,
+`-b`, `-T`) and the separator lines (`--`, or the `--group-separator` text, counted in
+bytes: `€` is three). A file small enough to fit whole, with those,
 passes by its size; otherwise the hook reads it, up to 4 MiB, to check that no line is
 longer than its share (655 bytes for 25 plain lines). A larger file, a longer line, or `--color`
 other than `never` (escape sequences around every match) is not proven: the line is
 captured whole on every host, and the refusal on agy before 1.5.4 and dsh names the
-`ctx run` line. The file measured is the one grep opens: after a literal `cd` earlier in
-the same command, in that directory (`cd packages/web && grep -m 3 foo index.js` is
-`packages/web/index.js`, not an `index.js` beside the shell); after a `cd` the hook
-cannot follow (`cd "$X"`), a relative name is not measured, and the line is captured
-whole. So `grep foo
-big.log` over a 50 MB log is captured whole, where Claude Code under steering =
-"rewrite" used to cap it. Options are read as grep reads them: `-ec` is the pattern
+`ctx run` line. So `grep foo big.log` over a 50 MB log is captured whole, where Claude
+Code under steering = "rewrite" used to cap it. The file measured is the one grep opens. Every directory change earlier
+in the same command is followed, or leaves a relative name unmeasured. A literal `cd` or
+`pushd DIR` (with `-P`, `-L` or `--`), also behind `!`, assignments, `command` or
+`builtin` (`command cd sub`, `FOO=1 cd sub`), moves it:
+`cd packages/web && grep -m 3 foo index.js` measures `packages/web/index.js`, not an
+`index.js` beside the shell, and the script of a `bash -c` or `sh -c` there is measured
+from that directory too (behind a wrapper with an option, such as `env -C sub bash -c
+'…'` or `sudo -D sub sh -c '…'`, it is not measured). A relative name is not measured,
+and the line is captured whole,
+after a `cd` the hook cannot follow (`cd "$X"`, `cd -`), one that may not run (after
+`&&` or `||`, inside `if`, `while`, `for` or `case`, or in a function body: `false && cd
+sub; grep -m 1 foo f.js` greps the `f.js` beside the shell), `popd` and a `pushd` along
+the stack (`pushd`, `pushd +1`), a `cd` with an option or a `command`/`builtin` option
+the hook does not read, a `cd` behind `time` (bash's keyword moves the shell, sh's
+`time` program does not), a `cd ~` with `HOME` set in the command, a
+`cd ..` that a symbolic link sends elsewhere, and a `cd` to a name that `CDPATH` can
+redirect while `CDPATH` is set: in the hook's own environment, assigned or exported
+earlier in the command, or in front of the `cd` (`CDPATH=lib cd sub`; an absolute name
+and one that starts with `.` or `..` ignore `CDPATH`). Before, `command cd sub`,
+`FOO=1 cd sub`, `CDPATH= cd sub` and `env -C sub bash -c '…'` were read as no change of directory, a `cd` that
+may not run as one that did, and `popd` as none, so a `grep -m 1` over a 2 MB one-line
+`f.js` the hook had not measured ran as typed. Options are read as grep reads them: `-ec` is the pattern
 `c`, and `-C3` is context. An option after the file is captured whole either way: under
 `POSIXLY_CORRECT` grep reads it as a second file (`grep worker big.log -c` then prints
 every match), and the hook cannot see whether that is set (an outer `sh -c` prefix, an

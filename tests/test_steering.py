@@ -1326,6 +1326,312 @@ def test_env_split_string_is_judged_as_env(tmp_path, command):
     assert d["reason"].endswith(f"run: ctx run -- {shlex.join(shlex.split(command))}"), d
 
 
+def _hosts(command: str, ws: Path, monkeypatch, hosts=None) -> dict:
+    """``{host: (kind, reason, runs)}`` for ``command`` decided in process, as
+    ``ctx hook <flavor> pre-tool-use`` decides it: kind is allow, ask, deny
+    or none (no decision: the host decides), runs the line the host runs
+    when it is allowed (an overwrite or updatedInput, else as typed)."""
+    from ctx.hook import dispatch_hook
+
+    home = ws.parent / "home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CTX_STATE_HOME", str(ws.parent / "state"))
+    out = {}
+    for host in hosts or ("agy", "agy-legacy", "dsh", "claude-code", "codex"):
+        if host == "agy":
+            flavor, payload = "antigravity", {
+                "conversationId": "00000000-0000-4000-8000-000000000000", "cwd": str(ws),
+                "hookEventName": "PreToolUse", "workspacePaths": [str(ws)],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": command,
+                                                            "Cwd": str(ws)}, "id": "c1"}}
+        elif host == "agy-legacy":
+            flavor, payload = "antigravity", {
+                "tool_name": "run_command", "tool_input": {"CommandLine": command, "Cwd": str(ws)},
+                "workspacePaths": [str(ws)]}
+        elif host == "dsh":
+            flavor, payload = "dsh", {"tool_name": "bash", "tool_input": {"command": command},
+                                      "cwd": str(ws), "session_id": "s1"}
+        else:
+            flavor, payload = host, {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                     "tool_input": {"command": command}, "cwd": str(ws),
+                                     "session_id": "s1"}
+        d = json.loads(dispatch_hook(flavor, "pre-tool-use", json.dumps(payload)))
+        if flavor == "antigravity":
+            word = d.get("decision")
+            kind = {"allow": "allow", "deny": "deny"}.get(word, "ask" if word else "none")
+            runs = (d.get("overwrite") or {}).get("CommandLine", command)
+            reason = d.get("reason", "")
+        elif flavor == "dsh":
+            kind = {"allow": "allow", "ask": "ask", "block": "deny"}[d["action"]]
+            runs, reason = command, d.get("reason", "")
+        else:
+            hso = d.get("hookSpecificOutput") or {}
+            kind = hso.get("permissionDecision") or ("allow" if "updatedInput" in hso else "none")
+            runs = (hso.get("updatedInput") or {}).get("command", command)
+            reason = hso.get("permissionDecisionReason", "")
+        out[host] = (kind, reason, runs if kind in ("allow", "none") else None)
+    return out
+
+
+#: GNU time's report written to a file: `-o FILE`, `--output[=]FILE` and its
+#: abbreviations, `-a` (append) in a cluster; with whether FILE is a secret.
+TIME_WRITES = [
+    ("/usr/bin/time -o .env true", True), ("time --output .env true", True),
+    ("time --o .env true", True), ("time -ao .env true", True),
+    ("time -f %e -o .env true", True), ("time -o ~/.ssh/authorized_keys true", True),
+    ("time --output=.env true", False), ("time -o src/main.py head -n 3 a.txt", False),
+    ("command time -o x true", False), ("time -o ../outw.txt true", False),
+]
+
+
+@pytest.mark.parametrize("command,secret", TIME_WRITES)
+def test_a_time_that_writes_a_file_is_judged_as_written(tmp_path, monkeypatch, command, secret):
+    """A (introduced by aa58481). GNU time's `-o FILE` overwrites FILE with
+    its report (`-a` appends). aa58481 read those options through to the
+    program, so `/usr/bin/time -o .env true` was the program true and
+    approved on every host: Antigravity (both payload shapes) and dsh
+    allowed it, Claude Code and Codex had no decision. At 7be3f50 each was
+    asked about, as a secret path where the file is one. They are again:
+    the program stays time, a secret among its words is asked about (denied
+    on Codex), and anything else is an unknown program, asked about on
+    Antigravity and dsh and left to Claude Code and Codex."""
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / ".env").write_text("TOKEN=x\n", encoding="utf-8")
+    (ws / "a.txt").write_text("a\n", encoding="utf-8")
+    (ws / "src" / "main.py").write_text("x = 1\n", encoding="utf-8")
+    got = _hosts(command, ws, monkeypatch)
+    if secret:
+        want = {"agy": "ask", "agy-legacy": "ask", "dsh": "ask", "claude-code": "ask",
+                "codex": "deny"}
+        for host, (kind, reason, _ran) in got.items():
+            assert (kind, "secret-bearing path" in reason) == (want[host], True), (host, got)
+    else:
+        for host in ("agy", "agy-legacy", "dsh"):
+            kind, reason, _ran = got[host]
+            assert kind == "ask" and "unknown output bound for 'time'" in reason, (host, got)
+        assert got["claude-code"][0] == got["codex"][0] == "none", got
+
+
+#: A huge one-line f.js in sub/, a small one at the root.
+CD_FORMS = [
+    "command cd sub && grep -m 1 foo f.js", "builtin cd sub; grep -m 1 foo f.js",
+    "FOO=1 cd sub && grep -m 1 foo f.js", "X=1 Y=2 cd sub; grep -m 1 foo f.js",
+    "CDPATH= cd sub && grep -m 1 foo f.js", "command cd sub && grep -m 25 foo f.js",
+    "command -p cd sub && grep -m 1 foo f.js", "command -- cd sub; grep -m 1 foo f.js",
+    "! cd sub; grep -m 1 foo f.js", "time cd sub; grep -m 1 foo f.js",
+    "cd sub && bash -c 'grep -m 1 foo f.js'", "cd sub && sh -c 'grep -m 1 foo f.js'",
+    "FOO=1 cd sub && bash -c 'grep -m 1 foo f.js'",
+    "env -C sub bash -c 'grep -m 1 foo f.js'", "env --chdir=sub sh -c 'grep -m 1 foo f.js'",
+    "nice env -C sub bash -c 'grep -m 1 foo f.js'",
+]
+#: The other way round: a huge f.js at the root, a small one in sub/ (and a
+#: huge one in cdp/sub/): a cd the hook followed, that may not run or may
+#: land elsewhere.
+CD_MAYBE_FORMS = [
+    "false && cd sub; grep -m 1 foo f.js", "true || cd sub; grep -m 1 foo f.js",
+    "if false; then cd sub; fi; grep -m 1 foo f.js", "f() { cd sub; }; grep -m 1 foo f.js",
+    "while false; do cd sub; done; grep -m 1 foo f.js", "test -f nope && cd sub\ngrep -m 1 foo f.js",
+    "cd . || cd sub; grep -m 1 foo f.js", "cd . && true || cd sub; grep -m 1 foo f.js",
+    "CDPATH=cdp; cd sub && grep -m 1 foo f.js", "export CDPATH=cdp; cd sub && grep -m 1 foo f.js",
+    "typeset CDPATH=cdp; cd sub && grep -m 1 foo f.js",
+    "CDPATH=cdp cd sub && grep -m 1 foo f.js", "CDPATH=cdp; cd sub && bash -c 'grep -m 1 foo f.js'",
+    "CDPATH=cdp bash -c 'cd sub && grep -m 1 foo f.js'",
+]
+
+
+def _cd_world(tmp_path: Path, huge_at_root: bool) -> Path:
+    ws = tmp_path / "ws"
+    (ws / "sub").mkdir(parents=True)
+    (ws / "cdp" / "sub").mkdir(parents=True)
+    small, huge = "small foo\n", BUNDLE.replace("function foo", "function foo")
+    (ws / "f.js").write_text(huge if huge_at_root else small, encoding="utf-8")
+    (ws / "sub" / "f.js").write_text(small if huge_at_root else huge, encoding="utf-8")
+    (ws / "cdp" / "sub" / "f.js").write_text(huge, encoding="utf-8")
+    return ws
+
+
+def _named_line(reason: str) -> str | None:
+    """The line a refusal names to run instead (agy before 1.5.4, dsh)."""
+    if "Retry with: " in reason:
+        return json.loads(reason.rsplit("Retry with: ", 1)[1])["command"]
+    if "Re-run it as: " in reason:
+        return reason.rsplit("Re-run it as: ", 1)[1]
+    return None
+
+
+def _bash(command: str, cwd: Path, **env: str) -> bytes:
+    return subprocess.run(["bash", "-c", command], cwd=cwd, capture_output=True, timeout=60,
+                          env={**os.environ, **env}, check=False).stdout
+
+
+@pytest.mark.parametrize("command,huge_at_root",
+                         [(c, False) for c in CD_FORMS] + [(c, True) for c in CD_MAYBE_FORMS])
+def test_a_grep_after_a_cd_the_hook_did_not_follow_is_captured(tmp_path, monkeypatch, command,
+                                                                huge_at_root):
+    """B (introduced). The grep byte bound measured the file where a
+    literal `cd` or `pushd` first in its part moved the shell, and nowhere
+    else: `command cd sub && grep -m 1 foo f.js`, `FOO=1 cd sub && ...`,
+    `CDPATH= cd sub && ...`, `cd sub && bash -c 'grep ...'` and `env -C
+    sub bash -c 'grep ...'` were taken for no cd at all, and a cd that may
+    not run (`false && cd sub; grep
+    ...`, a function or `if` body), `popd`, or a CDPATH that sends `cd sub`
+    elsewhere was taken as run, so the hook measured the small f.js while
+    grep printed the 2 MB one. Each ran as typed on Antigravity (both
+    payload shapes) and dsh; 7be3f50 captured them. A cd behind
+    `NAME=VALUE`, `command` or `builtin` is followed now; one the hook
+    cannot follow, or cannot tell ran or where it landed, leaves the
+    directory unproven: no host runs the line as typed, and where the hook
+    captures it, the capture runs the line as typed."""
+    ws = _cd_world(tmp_path, huge_at_root)
+    assert len(_bash(command, ws)) > 2_000_000, command
+    got = _hosts(command, ws, monkeypatch, hosts=("agy", "agy-legacy", "dsh"))
+    for host, (kind, reason, runs) in got.items():
+        assert runs != command, (host, got)
+        if kind == "allow":
+            assert runs == _captured(command), (host, got)
+        elif kind == "deny":
+            assert _named_line(reason) == _captured(command), (host, got)
+
+
+@pytest.mark.parametrize("command", [
+    "command cd sub && grep -m 1 foo f.js", "FOO=1 cd sub && grep -m 1 foo f.js",
+    "X=1 Y=2 cd sub; grep -m 1 foo f.js", "cd sub || true; grep -m 1 foo f.js",
+    "cd sub && false || grep -m 1 foo f.js", "cd sub && command grep -m 1 foo f.js",
+    "cd sub; bash -c 'grep -m 1 foo f.js'", "cd -- sub && grep -m 1 foo f.js",
+])
+def test_a_grep_after_a_cd_the_hook_follows_keeps_its_own_cap(tmp_path, monkeypatch, command):
+    """B guard: a cd at the head of its list, also behind `NAME=VALUE` or
+    `command`, is followed, and a small file where grep runs keeps its own
+    cap on Antigravity and dsh (a huge f.js stays at the root)."""
+    ws = _cd_world(tmp_path, huge_at_root=True)
+    assert len(_bash(command, ws)) < 100, command
+    for host, (kind, _reason, runs) in _hosts(command, ws, monkeypatch,
+                                              hosts=("agy", "agy-legacy", "dsh")).items():
+        assert (kind, runs) == ("allow", command), host
+
+
+def test_popd_and_pushd_along_the_stack_leave_the_directory_unproven(tmp_path):
+    """B. `popd` and `pushd` with no directory (or `+N`) move along the
+    directory stack, which the hook does not keep: `pushd sub; popd; grep
+    -m 1 foo f.js` greps the root's f.js, and the hook measured sub's. They
+    leave the directory where grep runs unproven, and a later cd to an
+    absolute directory proves it again. (Both are programs the hook asks
+    about on their own, so this is what the grep part sees.)"""
+    from ctx import hook
+
+    ws = _cd_world(tmp_path, huge_at_root=True)
+    for parts, unsure in ((["pushd sub", "popd"], True), (["pushd sub", "pushd"], True),
+                          (["pushd sub", "pushd +1"], True), (["cd sub", "popd", f"cd {ws}"], False),
+                          (["pushd sub"], False), (["pushd -- sub"], False)):
+        ctx = hook._shell_context_start("; ".join(parts), str(ws), None)
+        for part in parts:
+            ctx = hook._shell_context_step(ctx, part)
+        assert bool(ctx.get("cwd_unsure")) is unsure, (parts, ctx)
+
+
+@pytest.mark.parametrize("command", ["time cd sub; grep -m 1 foo f.js",
+                                     "time -p cd sub; grep -m 1 foo f.js"])
+def test_a_cd_behind_time_leaves_the_directory_unproven(tmp_path, monkeypatch, command):
+    """B. bash's `time` keyword runs `time cd sub` in the shell, which
+    moves; under sh `time` is a program (or missing, as on this machine)
+    and the shell stays where it was, so `time cd sub; grep -m 1 foo f.js`
+    greps the 2 MB f.js beside the shell while the hook measured sub's
+    small one and let the line run as typed on Antigravity and dsh. Such a
+    cd leaves the directory unproven now."""
+    ws = _cd_world(tmp_path, huge_at_root=True)
+    moved = subprocess.run(["sh", "-c", "time cd sub; pwd"], cwd=ws, capture_output=True,
+                           timeout=60, check=False).stdout.decode().strip()
+    if moved == str(ws):
+        out = subprocess.run(["sh", "-c", command], cwd=ws, capture_output=True, timeout=60,
+                             check=False).stdout
+        assert len(out) > 2_000_000, command
+    for host, (kind, reason, runs) in _hosts(command, ws, monkeypatch,
+                                             hosts=("agy", "agy-legacy", "dsh")).items():
+        assert runs != command, (host, kind, reason)
+
+
+def test_an_inherited_cdpath_leaves_the_directory_unproven(tmp_path, monkeypatch):
+    """B. A CDPATH the shell inherits sends `cd sub` to its first directory
+    that holds sub: with CDPATH=cdp, `cd sub && grep -m 1 foo f.js` reads
+    cdp/sub/f.js. Where it is set, the hook does not measure a relative
+    file after such a cd; `cd ./sub` (which no CDPATH redirects) is
+    followed as before."""
+    ws = _cd_world(tmp_path, huge_at_root=True)
+    monkeypatch.setenv("CDPATH", "cdp")
+    command = "cd sub && grep -m 1 foo f.js"
+    assert len(_bash(command, ws, CDPATH="cdp")) > 2_000_000
+    for host, (kind, _reason, runs) in _hosts(command, ws, monkeypatch,
+                                              hosts=("agy", "agy-legacy", "dsh")).items():
+        assert runs != command, host
+    command = "cd ./sub && grep -m 1 foo f.js"
+    assert len(_bash(command, ws, CDPATH="cdp")) < 100
+    for host, (kind, _reason, runs) in _hosts(command, ws, monkeypatch,
+                                              hosts=("agy", "agy-legacy", "dsh")).items():
+        assert (kind, runs) == ("allow", command), host
+
+
+#: 100 groups of 15 filler lines and a match, each line 36 bytes: -B14
+#: prints 25 groups of 15 lines (13,500 bytes) and 24 separator lines.
+SPREAD = "".join(("y" * 35 + "\n") * 15 + "MATCH" + "z" * 30 + "\n" for _ in range(100))
+
+
+def test_the_group_separator_is_counted_in_bytes(tmp_path):
+    """C (introduced). The bound counted --group-separator in characters:
+    a separator of 100 euro signs is 300 bytes, and `grep -m 25 -B14
+    --group-separator=<it> MATCH s.log` printed 20,724 bytes against a
+    budget of 16,384 while the hook let it run as typed. It is counted in
+    bytes now, and the line is captured whole. Guard: a separator of 100
+    ASCII letters fits, and the line runs."""
+    (tmp_path / "s.log").write_text(SPREAD, encoding="utf-8")
+    for sep, bounded in (("\u20ac" * 100, False), ("x" * 100, True)):
+        command = f"grep -m 25 -B14 --group-separator={sep} MATCH s.log"
+        printed = subprocess.run(["grep", "-m", "25", "-B14", f"--group-separator={sep}",
+                                  "MATCH", "s.log"], cwd=tmp_path, capture_output=True,
+                                 timeout=60, check=False).stdout
+        assert (len(printed) <= 16384) is bounded, len(printed)
+        d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+        assert (d == {"decision": "allow"}) is bounded, (sep[:3], d)
+        if not bounded:
+            assert _runs(d, command) == _captured(command), d
+
+
+@pytest.mark.parametrize("command,advice", [
+    ("time -p env -C sub cat big.log", "time -p ctx run -- env -C sub cat big.log"),
+    ("time env -C sub cat big.log", "time ctx run -- env -C sub cat big.log"),
+    ("time -- env -C sub cat big.log", "time -- ctx run -- env -C sub cat big.log"),
+])
+def test_a_deny_line_keeps_the_time_keyword_in_front(tmp_path, monkeypatch, command, advice):
+    """E (pre-existing). `time` first on a line is bash's keyword, and there
+    may be no time program: the advice `ctx run -- time -p env -C sub cat
+    big.log` failed with "ctx run: command not found: time" (7be3f50 named
+    `ctx run -- -p ...`). The keyword and the options it takes stay in
+    front of ctx run, and the advised line runs under bash: the report on
+    stderr, the capture of sub/big.log on stdout."""
+    ws = tmp_path / "ws"
+    (ws / "sub").mkdir(parents=True)
+    (ws / "sub" / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    (ws / "ctx.toml").write_text('version = 1\n[guard]\nsteering = "deny"\n', encoding="utf-8")
+    for host, (kind, reason, _ran) in _hosts(command, ws, monkeypatch,
+                                               hosts=("agy", "agy-legacy", "dsh",
+                                                      "claude-code")).items():
+        assert kind == "deny" and f"Run it as: {advice}\n" in reason, (host, reason)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    shim = bin_dir / "ctx"
+    shim.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -m ctx \"$@\"\n",
+                    encoding="utf-8")
+    shim.chmod(0o755)
+    ran = subprocess.run(["bash", "-c", advice], cwd=ws, capture_output=True, text=True,
+                         timeout=60, check=False,
+                         env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                              "PYTHONPATH": str(SRC), "CTX_STATE_HOME": str(tmp_path / "state")})
+    assert ran.returncode == 0, (ran.stdout, ran.stderr)
+    assert "real" in ran.stderr, ran.stderr
+    assert "[ctx run:" in ran.stdout and "command: env -C sub cat big.log" in ran.stdout, ran.stdout
+
+
 # ------------------------------------------------- text tools (M-K5.3)
 def test_sed_range_read_runs_as_itself_under_capture(tmp_path):
     """`sed -n 'A,Bp' <file>` is captured whole, not swapped for `ctx get`.
