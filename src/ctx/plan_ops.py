@@ -364,8 +364,11 @@ def _op_q_pipe(pc: PlanContext, args: dict, _inp) -> dict[str, Any]:
         stage_stats.append((name, n_in, len(stream.rows), stream.note))
     public = [{k: v for k, v in r.items() if not k.startswith("_")} for r in stream.rows]
     # The plan's coverage section prints each node's engine; a source caveat
-    # (refs' unresolved-receiver candidates) rides it there.
+    # (refs' unresolved-receiver candidates) rides it there, and so does the
+    # note `ctx q` prints after its answer (refs' NUL note).
     engine = f"q · {stream.disclosure}" if stream.disclosure else "q"
+    if stream.trailer:
+        engine += f" · {stream.trailer}"
     meta: dict[str, Any] = {"engine": engine, "stages": len(parsed)}
     # A 0-row answer says where the stream went empty and why, in the line
     # `ctx q` prints: the note a stage attached (`fails last` with no captured

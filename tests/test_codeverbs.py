@@ -1353,14 +1353,6 @@ def test_refs_member_pass_reads_a_file_saved_with_a_byte_order_mark(
 _CHARGE_DEF = ("billing/gateway.py", 2, "    def charge(self, amount):")
 _CHARGE_USE = ("billing/use.py", 2, "    return gw.charge(1)")
 _MEMBER_SEARCH = "ctx search repo: '\\.charge\\b' lang:python"
-#: What the NUL note says after the grep it names: where its lines are when
-#: `ctx run --passthrough` prints a digest instead of them.
-_GREP_LISTS = (" lists the accesses as text (all of them at ctx get run:<id>#stdout when it "
-               "prints a digest instead)")
-#: What it says instead when a line the grep prints holds the NUL byte,
-#: before naming those files.
-_GREP_LISTS_NUL = (" lists the accesses (all of them at ctx get run:<id>#stdout when it "
-                   "prints a digest instead); a line it prints holds the NUL byte")
 
 
 def _seed_charge(root, extra=None):
@@ -1473,6 +1465,48 @@ def test_refs_unparsed_note_names_the_files_and_a_search_that_reads_them(
         assert found[at + 1] == f"  {line}", (rel, found)
 
 
+def test_refs_unparsed_note_for_long_paths_names_no_file(state_home, workspace_dir, monkeypatch):
+    """The unparsed note named its first three files whatever their length:
+    at 1,400-character paths the label passed the result budget alone, and
+    the cut that kept the engine's site in the answer was the label's own
+    (a special case this round deletes). The note names files only while it
+    is at most 512 bytes now, as the NUL note does, so the label stays short
+    and the site is the line under it, at the CLI's budget and at maxTokens
+    300; the search it names still lists every file's access."""
+    import shlex
+
+    from _cli_harness import run_ctx_inproc
+
+    from ctx import codeverbs
+    from ctx.mcp import _dispatch
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    broken = {
+        f"gen/{i}_" + ("d" * 200 + "/") * 7 + "f.py": f"def b(gw):\n    return gw.charge({i})\n\nif (\n"
+        for i in range(3)
+    }
+    assert min(len(rel) for rel in broken) > 1400
+    _seed_charge(workspace_dir, broken)
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+
+    _, label = codeverbs.resolve_refs(store, ws, "charge")
+    assert label.endswith(
+        " · member-access pass skipped 3 python files naming charge that did not parse "
+        f"({_MEMBER_SEARCH} finds the accesses as text)"
+    ), label[-300:]
+    assert len(label.encode()) < 600
+    done = run_ctx_inproc(["refs", "charge"], cwd=workspace_dir)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines()[:2] == [f"[ctx refs charge · engine {label}]", _DEF_LINE]
+    out = _dispatch({"op": "refs", "workspace": str(workspace_dir),
+                     "options": {"symbol": "charge"}, "maxTokens": 300}).splitlines()
+    assert out[:2] == [f"[ctx refs charge · engine {label}]", _DEF_LINE], out[:3]
+    found = run_ctx_inproc(shlex.split(_MEMBER_SEARCH)[1:], cwd=workspace_dir).stdout.splitlines()
+    for i, rel in enumerate(broken):
+        assert found[found.index(f"{rel}:") + 1] == f"  L2:     return gw.charge({i})", rel
+
+
 def test_refs_member_pass_counts_accesses_and_the_lines_they_are_on(
     state_home, workspace_dir, monkeypatch
 ):
@@ -1514,12 +1548,15 @@ def test_refs_member_pass_counts_a_python_file_holding_a_nul_byte(
     code string cannot contain null bytes") that names the symbol got no
     count and no note, while the same file with the NUL past 8 KiB was
     counted as "did not parse". Both are counted and named now, each with a
-    command that reads it (the early-NUL file has a note of its own: `ctx
-    search` skips it as binary too; see the test after this one)."""
+    command that reads it. The early-NUL file's note is not on the label's
+    line: it rides the label as its trailer, which `ctx refs` and `ctx q`
+    print last (see the tests after this one)."""
     import shlex
 
     from _cli_harness import run_ctx_inproc
+
     from ctx import codeverbs
+    from ctx.plan_ops import OPS, PlanContext
 
     ws = make_ws(workspace_dir)
     store = make_store(ws)
@@ -1530,16 +1567,18 @@ def test_refs_member_pass_counts_a_python_file_holding_a_nul_byte(
         "other/blob.py": b"X = '\x00'\n",
     })
     _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
-    grep = "ctx run --passthrough --cwd . -- grep -an -e '\\.charge\\b' -- billing/nul.py"
-    get = f"ctx get repo:billing/nul.py --bytes 1:{len(body)}"
 
     sites, label = codeverbs.resolve_refs(store, ws, "charge")
     assert sites == [_CHARGE_DEF, _CHARGE_USE]
-    assert label.endswith(
-        " · member-access pass skipped 1 python file naming charge that holds a NUL byte, "
-        f"which ctx search skips as binary (billing/nul.py L2; {grep}{_GREP_LISTS}; "
-        f"without ctx run, {get} shows the text around L2)"
-    )
+    assert "NUL" not in label
+    m = _NUL_NOTE.fullmatch(f"note: {label.trailer}")
+    assert m and m.group(1, 2, 3) == ("1", "charge", "billing/nul.py L2"), label.trailer
+    # The plan surfaces print the engine with the note after it.
+    pc = PlanContext(ws=ws, store=store)
+    node = OPS["code.refs"].fn(pc, {"symbol": "charge"}, None)
+    assert node["meta"]["engine"] == f"{label} · {label.trailer}"
+    piped = OPS["q.pipe"].fn(pc, {"query": "refs charge"}, None)
+    assert piped["meta"]["engine"] == f"q · refs engine: {label} · note: {label.trailer}"
     # The same file with the NUL past the walk's 8 KiB sniff is read as text,
     # does not parse, and the search the note names finds its access.
     (workspace_dir / "billing" / "nul.py").write_bytes(b"#" * 9000 + b"\n" + body)
@@ -1549,10 +1588,129 @@ def test_refs_member_pass_counts_a_python_file_holding_a_nul_byte(
         " · member-access pass skipped 1 python file naming charge that did not parse "
         f"(billing/nul.py; {_MEMBER_SEARCH} finds the accesses as text)"
     )
+    assert getattr(label, "trailer", None) is None
     done = run_ctx_inproc(shlex.split(_MEMBER_SEARCH)[1:], cwd=workspace_dir)
     assert done.returncode == 0, done.stderr
     found = done.stdout.splitlines()
     assert found[found.index("billing/nul.py:") + 1] == "  L3:     return gw.charge(1)"
+
+
+# ------------------------- refs: the NUL note, bounded by construction (round 5)
+# The note used to name a grep over every file and a `ctx get` span per file
+# on the label's own line; it grew with the files' paths, and the label's cut
+# that held it to the budget needed a redaction-aware special case that
+# missed one (redaction lengthens AKIA keys). It is a count, the files' names
+# and lines only while the note is at most 512 bytes, and one `ctx get
+# blob:<id>` of a stored listing, printed after everything else.
+_NUL_NOTE = re.compile(
+    r"note: member-access pass skipped ([\d,]+) python files? naming (\w+) that holds? a NUL "
+    r"byte, which ctx search skips as binary(?: \((.*)\))?; ctx get (blob:[0-9a-f]{12}) "
+    r"lists (?:it|them) with the commands that read (?:it|each)"
+)
+
+
+def _nul_head(k: int) -> str:
+    """The first line of the listing a NUL note names, for ``k`` files."""
+    return (
+        f"member-access pass: {k} python file{'s' if k != 1 else ''} naming charge "
+        f"{'hold' if k != 1 else 'holds'} a NUL byte, which ctx search skips as binary. For "
+        "each: the line charge first occurs on (a .charge access first); ctx get of the bytes "
+        "around it, over the CLI or the MCP get op; and a grep that lists every .charge in it "
+        "as text (ctx run, a CLI verb: past the inline budget it prints a digest, and ctx get "
+        "run:<id>#stdout pages every line)."
+    )
+
+
+def _nul_grep(rel: str) -> str:
+    """The grep the listing names for ``rel``."""
+    import shlex
+
+    return ("ctx run --passthrough --cwd . -- grep -ano -e "
+            f"'[^[:cntrl:]]*\\.charge\\b[^[:cntrl:]]*' -- {shlex.quote(rel)}")
+
+
+def _get_page(command: str, cwd, *, mcp: bool = False, tokens: int | None = None) -> str:
+    """One `ctx get` page: the CLI's from ``cwd``, or the MCP `get` op's on the
+    workspace ``cwd`` (``tokens``: its maxTokens)."""
+    import shlex
+
+    from _cli_harness import run_ctx_inproc
+
+    from ctx.mcp import _dispatch
+
+    argv = shlex.split(command)
+    assert argv[:2] == ["ctx", "get"], command
+    if not mcp:
+        done = run_ctx_inproc(argv[1:], cwd=cwd)
+        assert done.returncode == 0, (command, done.stdout, done.stderr)
+        return done.stdout
+    req: dict = {"op": "get", "workspace": str(cwd), "ref": argv[2]}
+    if tokens is not None:
+        req["maxTokens"] = tokens
+    for flag in ("--lines", "--bytes"):
+        if flag in argv:
+            req["selector"] = {flag[2:]: argv[argv.index(flag) + 1]}
+    return _dispatch(req)
+
+
+def _follow_lines(first: str, cwd, **via) -> dict[int, str]:
+    """The ``L<n>: `` lines of ``first`` and of every page its ``next:``
+    names, by number; a ``next:`` that names a page already read fails."""
+    shown: dict[int, str] = {}
+    seen: set[str] = set()
+    command: str | None = first
+    while command:
+        assert command not in seen, f"next: names a page already read: {command}"
+        seen.add(command)
+        page = _get_page(command, cwd, **via)
+        for m in re.finditer(r"^L(\d+): (.*)$", page, re.MULTILINE):
+            shown[int(m.group(1))] = m.group(2)
+        nxt = re.findall(r"^next: (ctx get .*)$", page, re.MULTILINE)
+        command = nxt[-1] if nxt else None
+    return shown
+
+
+def _nul_listing(cwd, note: str, **via):
+    """A NUL note's match, and the listing it names, read whole by following
+    ``next:``: its first line, and per file the line it cites and the two
+    commands it gives (``get`` absent when `ctx get` refuses the file)."""
+    m = _NUL_NOTE.fullmatch(note)
+    assert m, note
+    shown = _follow_lines(f"ctx get {m.group(4)}", cwd, **via)
+    assert sorted(shown) == list(range(1, len(shown) + 1)), sorted(shown)
+    text = [shown[n] for n in sorted(shown)]
+    entries: dict[str, dict] = {}
+    cur: dict = {}
+    for ln in text[1:]:
+        if ln.startswith("  ctx get "):
+            cur["get"] = ln[2:]
+        elif ln.startswith("  ctx run "):
+            cur["grep"] = ln[2:]
+        else:
+            rel, _, n = ln.rpartition(" L")
+            cur = entries[rel] = {"line": int(n)}
+    return m, text[0], entries
+
+
+def _note_line(out: list[str]) -> str:
+    """The NUL note's line of an answer: the last line but a ``next:``."""
+    at = [i for i, ln in enumerate(out) if ln.startswith("note: member-access pass skipped ")]
+    assert len(at) == 1, out
+    assert all(ln.startswith("next: ") for ln in out[at[0] + 1:]), out[at[0]:]
+    return out[at[0]]
+
+
+def _run_lines(command: str, cwd) -> list[str]:
+    """The CLI's stdout lines for ``command`` (a ``ctx ...`` line), rc 0."""
+    import shlex
+
+    from _cli_harness import run_ctx_inproc
+
+    argv = shlex.split(command)
+    assert argv[0] == "ctx", command
+    done = run_ctx_inproc(argv[1:], cwd=cwd)
+    assert done.returncode == 0, (command, done.stdout, done.stderr)
+    return done.stdout.splitlines()
 
 
 @pytest.mark.skipif(shutil.which("grep") is None, reason="the remedy runs grep")
@@ -1562,97 +1720,59 @@ def test_refs_nul_byte_note_names_a_command_that_reads_the_file(
     """A .py file with a NUL byte in its first 8 KiB was counted as "did not
     parse", with `ctx search repo: '\\.charge\\b' lang:python` as the way to
     find its accesses as text; but the search shares the walk that set the
-    file aside, and listed none of them (`1 binary skipped`), with every
-    engine. The file has a note of its own now, and the command it names
-    reads the file: run here from a subdirectory, as a reader might."""
-    import shlex
-
-    from _cli_harness import run_ctx_inproc
+    file aside, and listed none of them (`1 binary skipped`). The note names
+    a listing now, and for each file the listing gives a `ctx get` of the
+    bytes around its line and a grep of the file alone: both run here from a
+    subdirectory, as a reader might, and both show the access."""
     from ctx import codeverbs
 
     ws = make_ws(workspace_dir)
     store = make_store(ws)
-    _seed_charge(workspace_dir, {
-        "billing/nul.py": b"def settle2(gw):\n    return gw.charge(1)\nX = '\x00'\n",
-    })
+    body = b"def settle2(gw):\n    return gw.charge(1)\nX = '\x00'\n"
+    _seed_charge(workspace_dir, {"billing/nul.py": body})
     _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+    sub = workspace_dir / "billing"
 
-    def run(command):
-        argv = shlex.split(command)
-        assert argv[0] == "ctx"
-        done = run_ctx_inproc(argv[1:], cwd=workspace_dir / "billing")
-        assert done.returncode == 0, done.stderr
-        return done.stdout
-
-    _, label = codeverbs.resolve_refs(store, ws, "charge")
-    note = label.split(" · member-access pass skipped 1 python file naming charge ", 1)[1]
-    assert note.startswith(
-        "that holds a NUL byte, which ctx search skips as binary (billing/nul.py L2; "
-    )
+    out = _run_lines("ctx refs charge", sub)
+    note = _note_line(out)
     assert _MEMBER_SEARCH not in note
-    command, sep, get = note.split("; ", 1)[1].removesuffix(
-        " shows the text around L2)"
-    ).partition(f"{_GREP_LISTS}; without ctx run, ")
-    assert sep and get.startswith("ctx get "), note
-    assert "2:    return gw.charge(1)" in run(command).splitlines()
-    assert "    return gw.charge(1)" in run(get).splitlines()
+    m, head, entries = _nul_listing(sub, note)
+    assert m.group(1, 3) == ("1", "billing/nul.py L2")
+    assert head == _nul_head(1)
+    assert list(entries) == ["billing/nul.py"]
+    entry = entries["billing/nul.py"]
+    assert entry["line"] == 2 and entry["grep"] == _nul_grep("billing/nul.py")
+    assert re.fullmatch(rf"ctx get blob:[0-9a-f]{{12}} --bytes 1:{len(body)}", entry["get"])
+    found = _run_lines(entry["grep"], sub)
+    assert found[:-1] == ["2:    return gw.charge(1)"], found
+    assert re.fullmatch(r"\[ctx run:[0-9a-f]{12} · exit 0\]", found[-1]), found
+    assert "    return gw.charge(1)" in _run_lines(entry["get"], sub)
     # What the search the note no longer names reports for the same file.
-    assert "billing/nul.py" not in run(_MEMBER_SEARCH)
+    assert "billing/nul.py" not in "\n".join(_run_lines(_MEMBER_SEARCH, sub))
 
-    # Past the three files the note names, grep is still handed every one
-    # of them, so it prints their accesses and nothing else: the recursive
-    # grep named here before printed every Python file's `.charge` too
-    # (billing/use.py's below; 600 of a virtualenv's in a probe), and its
-    # run digest showed those and omitted the NUL files' lines.
+    # Five files: the note names each with its line (it is short), the
+    # listing gives each its own read and grep, and each prints its access
+    # and nothing else.
     more = {f"zz/n{i}.py": f"def s{i}(gw):\n    return gw.charge({i})\nX = '\x00'\n".encode()
             for i in range(4)}
     _seed_charge(workspace_dir, more)
     nul = ["billing/nul.py", *more]
-    size = {rel: len((workspace_dir / rel).read_bytes()) for rel in nul}
-    _, label = codeverbs.resolve_refs(store, ws, "charge")
-    grep = "ctx run --passthrough --cwd . -- grep -an -e '\\.charge\\b' -- " + " ".join(nul)
-    # Each named file with its line and a span around it (the whole of a
-    # file this small).
-    named = ", ".join(f"{rel} L2 --bytes 1:{size[rel]}" for rel in nul[:3])
-    assert label.endswith(
-        " · member-access pass skipped 5 python files naming charge that hold a NUL byte, "
-        f"which ctx search skips as binary ({named} and 2 more; {grep}{_GREP_LISTS}; "
-        "without ctx run, ctx get repo:<file> --bytes <the span named with it> shows the "
-        "text around that line)"
-    )
-    lines = [("billing/nul.py", "    return gw.charge(1)"),
-             *((f"zz/n{i}.py", f"    return gw.charge({i})") for i in range(4))]
-    out = run(grep)
-    found = out.splitlines()
-    # `--passthrough` prints grep's own lines, whole, and the run handle
-    # after them: the behaviour change is the point (the digest it printed
-    # before, `output (complete)` here, showed 8 of 20 lines, or none).
-    assert found[:-1] == [f"{rel}:2:{line}" for rel, line in lines], found
-    assert re.fullmatch(r"\[ctx run:[0-9a-f]{12} · exit 0\]", found[-1]), found
-    for rel, line in lines:
-        assert line in run(f"ctx get repo:{rel} --bytes 1:{size[rel]}").splitlines()
-
-    # Past _GREP_FILES_MAX files the command reads every Python file under
-    # the tree, these among them.
-    monkeypatch.setattr(codeverbs, "_GREP_FILES_MAX", 3)
-    _, label = codeverbs.resolve_refs(store, ws, "charge")
-    grep = ("ctx run --passthrough --cwd . -- grep -anr '--include=*.py' '--include=*.pyi' "
-            "-e '\\.charge\\b' -- .")
-    assert f"and 2 more; {grep}{_GREP_LISTS}; without ctx run, " in label
-    found = run(grep).splitlines()
-    for rel, line in lines:
-        assert f"./{rel}:2:{line}" in found, (rel, found)
-    # Under --path the note and its command are the subtree's.
-    scoped = codeverbs.cmd_refs(store, ws, "charge", "zz").splitlines()[0]
-    grep_zz = grep.removesuffix(" .") + " zz"
-    named_zz = ", ".join(f"zz/n{i}.py L2 --bytes 1:{size[f'zz/n{i}.py']}" for i in range(3))
-    assert scoped.endswith(
-        "member-access pass skipped 4 python files naming charge that hold a NUL byte, "
-        f"which ctx search skips as binary ({named_zz} and 1 more; {grep_zz}{_GREP_LISTS}; "
-        "without ctx run, ctx get repo:<file> --bytes <the span named with it> shows the "
-        "text around that line)]"
-    )
-    assert sum(1 for ln in run(grep_zz).splitlines() if ln.startswith("zz/n")) == 4
+    note = _note_line(_run_lines("ctx refs charge", sub))
+    m, head, entries = _nul_listing(sub, note)
+    assert m.group(1, 3) == ("5", ", ".join(f"{rel} L2" for rel in nul)), note
+    assert note.endswith("lists them with the commands that read each")
+    assert head == _nul_head(5) and list(entries) == nul
+    lines = {"billing/nul.py": "    return gw.charge(1)",
+             **{f"zz/n{i}.py": f"    return gw.charge({i})" for i in range(4)}}
+    for rel, entry in entries.items():
+        assert entry["grep"] == _nul_grep(rel)
+        assert _run_lines(entry["grep"], sub)[:-1] == [f"2:{lines[rel]}"], rel
+        assert lines[rel] in _run_lines(entry["get"], sub), rel
+    # Under --path the note and its listing are the subtree's.
+    scoped = codeverbs.cmd_refs(store, ws, "charge", "zz").splitlines()
+    m, head, entries = _nul_listing(sub, _note_line(scoped))
+    assert m.group(1, 3) == ("4", ", ".join(f"zz/n{i}.py L2" for i in range(4)))
+    assert head == _nul_head(4) and list(entries) == list(more)
 
 
 @pytest.mark.skipif(shutil.which("grep") is None, reason="the remedy runs grep")
@@ -1661,19 +1781,15 @@ def test_refs_nul_byte_grep_reads_a_file_named_like_an_option(
 ):
     """The NUL note named `grep -an '\\.charge\\b' -n.py …`: grep read
     `-n.py` as options (`invalid option -- '.'`, exit 2) and listed no
-    access at all. The pattern goes after `-e` and the files after `--`
-    now, so a dash-leading name, a stub and a name with spaces are all
-    files to read. `ctx run` is a CLI verb the MCP tool lacks; the `ctx get`
-    span the note also names reads each file over MCP's `get` op."""
-    import shlex
-
-    from _cli_harness import run_ctx_inproc
-
-    from ctx import codeverbs
+    access at all. The pattern goes after `-e` and the file after `--`, so a
+    dash-leading name, a stub and a name with spaces are all files to read.
+    `ctx run` is a CLI verb the MCP tool lacks; the `ctx get` the listing
+    names with each file reads it over MCP's `get` op, and the listing
+    itself is read there too."""
     from ctx.mcp import _dispatch
 
     ws = make_ws(workspace_dir)
-    store = make_store(ws)
+    make_store(ws)
     nul = {
         "-n.py": b"def a(gw):\n    return gw.charge(2)\nX = '\x00'\n",
         "billing/stub.pyi": b"def b(gw):\n    return gw.charge(3)\nX = '\x00'\n",
@@ -1682,56 +1798,34 @@ def test_refs_nul_byte_grep_reads_a_file_named_like_an_option(
     _seed_charge(workspace_dir, nul)
     _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
 
-    label = _dispatch({
+    out = _dispatch({
         "op": "refs", "workspace": str(workspace_dir), "options": {"symbol": "charge"},
-    }).splitlines()[0]
-    grep = ("ctx run --passthrough --cwd . -- grep -an -e '\\.charge\\b' -- -n.py "
-            "billing/stub.pyi 'my dir/nul a.py'")
-    assert label.endswith(
-        "skipped 3 python files naming charge that hold a NUL byte, which ctx search skips "
-        "as binary (-n.py L2 --bytes 1:43, billing/stub.pyi L2 --bytes 1:43, my dir/nul a.py "
-        f"L2 --bytes 1:43; {grep}{_GREP_LISTS}; without ctx run, ctx get repo:<file> --bytes "
-        "<the span named with it> shows the text around that line)]"
-    )
-    done = run_ctx_inproc(shlex.split(grep)[1:], cwd=workspace_dir / "billing")
-    assert done.returncode == 0, done.stderr
-    found = done.stdout.splitlines()
+    }).splitlines()
+    m, head, entries = _nul_listing(workspace_dir, _note_line(out), mcp=True)
+    assert m.group(1, 3) == ("3", "-n.py L2, billing/stub.pyi L2, my dir/nul a.py L2")
+    assert head == _nul_head(3) and list(entries) == list(nul)
+    assert entries["my dir/nul a.py"]["grep"].endswith(" -- 'my dir/nul a.py'")
     for rel, data in nul.items():
-        assert f"{rel}:2:{data.splitlines()[1].decode()}" in found, (rel, found)
-    for rel, data in nul.items():
-        shown = _dispatch({
-            "op": "get", "workspace": str(workspace_dir), "ref": f"repo:{rel}",
-            "selector": {"bytes": "1:43"},
-        })
-        assert data.splitlines()[1].decode() in shown.splitlines(), (rel, shown)
-    # One file: the note names it in the `ctx get` it gives.
-    for rel in ("billing/stub.pyi", "my dir/nul a.py"):
-        (workspace_dir / rel).unlink()
-    _, label = codeverbs.resolve_refs(store, ws, "charge")
-    assert label.endswith(
-        f"{_GREP_LISTS}; without ctx run, ctx get repo:-n.py --bytes 1:43 "
-        "shows the text around L2)"
-    )
-    done = run_ctx_inproc(["get", "repo:-n.py", "--bytes", "1:43"], cwd=workspace_dir)
-    assert done.returncode == 0, done.stderr
-    assert "    return gw.charge(2)" in done.stdout.splitlines()
+        line = data.splitlines()[1].decode()
+        entry = entries[rel]
+        assert entry["grep"] == _nul_grep(rel)
+        assert _run_lines(entry["grep"], workspace_dir / "billing")[:-1] == [f"2:{line}"], rel
+        assert re.fullmatch(r"ctx get blob:[0-9a-f]{12} --bytes 1:43", entry["get"]), entry
+        shown = _get_page(entry["get"], workspace_dir, mcp=True)
+        assert line in shown.splitlines(), (rel, shown)
 
 
 @pytest.mark.skipif(shutil.which("grep") is None, reason="the remedy runs grep")
 def test_refs_nul_byte_grep_shows_every_line_for_twenty_long_paths(
     state_home, workspace_dir, monkeypatch
 ):
-    """The grep the NUL note names for 20 files at long paths ran under a
-    `ctx run` digest that echoed its 2 KB command line, spent its budget on
-    it and showed no access line at all (`[ctx:truncated …]`, `next: ctx
-    map`); with 11 to 20 short paths it showed the first 8. It runs with
-    `--passthrough` now, which prints grep's own lines whole while they fit
-    the inline budget. Past it the run prints a digest, and the note says
-    where every line is: `ctx get run:<id>#stdout`, which holds them."""
-    import shlex
-
-    from _cli_harness import run_ctx_inproc
-
+    """The grep the NUL note named for 20 files at long paths ran under a
+    `ctx run` digest that echoed its 2 KB command line and showed no access
+    line at all. Each file has a grep of its own now, in the listing, and
+    the note names none of them (twenty paths pass 512 bytes): each grep
+    prints its file's access whole. Past `ctx run`'s inline budget a grep
+    prints a digest, and `ctx get run:<id>#stdout`, which the listing names,
+    pages every line."""
     from ctx import codeverbs
 
     ws = make_ws(workspace_dir)
@@ -1743,26 +1837,18 @@ def test_refs_nul_byte_grep_shows_every_line_for_twenty_long_paths(
     }
     _seed_charge(workspace_dir, nul)
     _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
-
-    def run(command):
-        argv = shlex.split(command)
-        assert argv[0] == "ctx"
-        done = run_ctx_inproc(argv[1:], cwd=workspace_dir / "billing")
-        assert done.returncode == 0, done.stderr
-        return done.stdout.splitlines()
+    sub = workspace_dir / "billing"
 
     _, label = codeverbs.resolve_refs(store, ws, "charge")
-    grep = re.search(r" and 17 more; (ctx run .*?) lists the accesses as text", label)
-    assert grep, label
-    found = run(grep.group(1))
-    assert found[:-1] == [f"{rel}:2:    return gw.charge({i})" for i, rel in enumerate(nul)]
-    assert re.fullmatch(r"\[ctx run:[0-9a-f]{12} · exit 0\]", found[-1]), found[-1]
-    assert grep.group(1) == ("ctx run --passthrough --cwd . -- grep -an -e '\\.charge\\b' -- "
-                             + " ".join(shlex.quote(rel) for rel in nul))
-    assert f"{grep.group(1)}{_GREP_LISTS}; " in label
+    m, head, entries = _nul_listing(sub, f"note: {label.trailer}")
+    assert m.group(1) == "20" and m.group(3) is None, label.trailer
+    assert len(label.trailer.encode()) < 300
+    assert head == _nul_head(20) and list(entries) == list(nul)
+    for i, (rel, entry) in enumerate(entries.items()):
+        assert _run_lines(entry["grep"], sub)[:-1] == [f"2:    return gw.charge({i})"], rel
 
     # Past the inline budget (240 lines) the run prints a digest; the
-    # handle the note names, with the run's id, holds every line.
+    # handle the listing names, with the run's id, holds every line.
     for rel in nul:
         (workspace_dir / rel).unlink()
     many = b"X = '\x00'\n" + b"".join(
@@ -1770,89 +1856,62 @@ def test_refs_nul_byte_grep_shows_every_line_for_twenty_long_paths(
     )
     _seed_charge(workspace_dir, {"zz/many.py": many})
     _, label = codeverbs.resolve_refs(store, ws, "charge")
-    grep = label.split("(zz/many.py L3; ", 1)[1].split(_GREP_LISTS, 1)[0]
-    out = run(grep)
-    head = re.match(r"\[ctx run:([0-9a-f]{12}) ", out[0])
-    assert head, out[0]
+    m, _, entries = _nul_listing(sub, f"note: {label.trailer}")
+    assert m.group(3) == "zz/many.py L3"
+    out = _run_lines(entries["zz/many.py"]["grep"], sub)
+    run = re.match(r"\[ctx run:([0-9a-f]{12}) ", out[0])
+    assert run, out[0]
     want = [f"{2 * i + 3}:    return gw.charge({i})" for i in range(300)]
     assert sum(1 for ln in out if ln in want) < 300  # the digest shows some
-    # A page names the next one, or says how many lines there are
-    # (`selector: --lines 134:266 of 300`), which the reader asks for next.
-    handle = f"ctx get run:{head.group(1)}#stdout"
-    shown: list[str] = []
-    command: str | None = handle
-    while command:
-        page = run(command)
-        shown += [ln.split(": ", 1)[1] for ln in page if re.match(r"L\d+: ", ln)]
-        nxt = [ln.removeprefix("next:").strip() for ln in page
-               if ln.removeprefix("next:").strip().startswith(handle)]
-        sel = re.fullmatch(r"selector: --lines \d+:(\d+) of (\d+)", page[1])
-        assert sel, page[:2]
-        last, total = int(sel.group(1)), int(sel.group(2))
-        command = nxt[0] if nxt else (f"{handle} --lines {last + 1}:{total}"
-                                      if last < total else None)
-    assert shown == want
+    shown = _follow_lines(f"ctx get run:{run.group(1)}#stdout", sub)
+    assert [shown[n] for n in sorted(shown)] == want
 
 
-def test_refs_nul_note_says_when_the_grep_prints_binary(state_home, workspace_dir, monkeypatch):
-    """A line grep prints can hold the NUL byte itself: an access on the
+@pytest.mark.skipif(shutil.which("grep") is None, reason="the remedy runs grep")
+def test_refs_nul_grep_prints_text_when_a_line_holds_the_nul_byte(
+    state_home, workspace_dir, monkeypatch
+):
+    """A line grep prints could hold the NUL byte itself: an access on the
     NUL's line, or any line of a file with CR-only line ends, which grep
-    reads as one line. Its output is then binary, and `ctx run` printed a
-    binary digest with no line, while the note said the grep "lists the
-    accesses as text" and sent the reader to `ctx get run:<id>#stdout`,
-    which refuses binary content without `--bytes`. The note now names those
-    files and the read that shows the lines, `--bytes 1:<n>` with the byte
-    count the digest prints. A file whose NUL is on a line of its own keeps
-    the text form."""
-    import shlex
-
-    from _cli_harness import run_ctx_inproc
-
+    reads as one line. `ctx run` then printed a binary digest with no line
+    in it, the note had to say when, and a recursive form (long paths)
+    could print another file's NUL and say nothing. The grep each file gets
+    now prints each `.charge` up to the control bytes around it (`-o` with
+    `[^[:cntrl:]]*`), never a NUL: its output is text, the CR-only file's
+    accesses print one per line, and 150 lines past 8 KiB print whole."""
     from ctx import codeverbs
 
     ws = make_ws(workspace_dir)
     store = make_store(ws)
+    big = b"X = '\x00'\n" + b"".join(
+        b"def f%d(gw):\n    return gw.charge(%d)  # padding padding padding\n" % (i, i)
+        for i in range(150)
+    )
     _seed_charge(workspace_dir, {
         "gen/a.py": b"def s(gw):\n    return gw.charge('\x00')\n",
-        "gen/cr.py": b"def t(gw):\r    return gw.charge(2)\rX = '\x00'\r",
+        "gen/big.py": big,
+        "gen/cr.py": b"def t(gw):\r    return gw.charge(2)\r    gw.charge(4)\rX = '\x00'\r",
         "gen/ok.py": b"def u(gw):\n    return gw.charge(3)\nX = '\x00'\n",
     })
     _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
 
-    def run(command):
-        return run_ctx_inproc(shlex.split(command)[1:], cwd=workspace_dir)
-
     _, label = codeverbs.resolve_refs(store, ws, "charge")
-    grep = ("ctx run --passthrough --cwd . -- grep -an -e '\\.charge\\b' -- gen/a.py "
-            "gen/cr.py gen/ok.py")
-    # The digest is binary only when a NUL is in the first 8 KiB of grep's
-    # output (here it is), which the note now says rather than asserts.
-    assert (
-        f"{grep}{_GREP_LISTS_NUL} (gen/a.py, gen/cr.py), and when one falls in the first "
-        "8 KiB of its output the run prints a binary digest and ctx get run:<id>#stdout "
-        "--bytes 1:<n>, n the bytes it counts, shows them; without ctx run, "
-    ) in label, label
-    done = run(grep)
-    assert done.returncode == 0, done.stderr
-    head = re.match(r"\[ctx run:([0-9a-f]{12}) profile=binary/v1\]", done.stdout)
-    assert head, done.stdout
-    assert "return gw.charge" not in done.stdout  # the digest shows no line
-    handle = f"ctx get run:{head.group(1)}#stdout"
-    refused = run(handle)
-    assert refused.returncode != 0 and "--bytes" in refused.stdout + refused.stderr
-    n = re.search(r"^bytes: ([\d,]+) ", done.stdout, re.MULTILINE)
-    assert n, done.stdout
-    shown = run(f"{handle} --bytes 1:{n.group(1).replace(',', '')}")
-    assert shown.returncode == 0, shown.stderr
-    for access in ("gw.charge('\x00')", "gw.charge(2)", "gw.charge(3)"):
-        assert access in shown.stdout, shown.stdout
-    # A NUL on a line of its own leaves grep's output text, and the note as
-    # it was.
-    for rel in ("gen/a.py", "gen/cr.py"):
-        (workspace_dir / rel).unlink()
-    _, label = codeverbs.resolve_refs(store, ws, "charge")
-    ok = "ctx run --passthrough --cwd . -- grep -an -e '\\.charge\\b' -- gen/ok.py"
-    assert f"(gen/ok.py L2; {ok}{_GREP_LISTS}; without ctx run, " in label, label
+    m, _, entries = _nul_listing(workspace_dir, f"note: {label.trailer}")
+    assert m.group(3) == "gen/a.py L2, gen/big.py L3, gen/cr.py L1, gen/ok.py L2"
+    want = {
+        "gen/a.py": ["2:    return gw.charge('"],
+        "gen/big.py": [f"{2 * i + 3}:    return gw.charge({i})  # padding padding padding"
+                       for i in range(150)],
+        "gen/cr.py": ["1:    return gw.charge(2)", "1:    gw.charge(4)"],
+        "gen/ok.py": ["2:    return gw.charge(3)"],
+    }
+    assert len("\n".join(want["gen/big.py"]).encode()) > 8192
+    for rel, lines in want.items():
+        out = _run_lines(entries[rel]["grep"], workspace_dir)
+        assert "profile=binary" not in "\n".join(out), (rel, out[:2])
+        assert out[:-1] == lines, (rel, out[:3])
+        assert re.fullmatch(r"\[ctx run:[0-9a-f]{12} · exit 0\]", out[-1]), out[-1]
+        assert "gw.charge(" in "\n".join(_run_lines(entries[rel]["get"], workspace_dir)), rel
 
 
 def test_refs_nul_byte_note_cites_the_line_and_a_span_around_it(
@@ -1860,17 +1919,12 @@ def test_refs_nul_byte_note_cites_the_line_and_a_span_around_it(
 ):
     """The note named `ctx get repo:<file> --bytes 1:<size>` for a NUL file,
     which pages from byte 1, about 4.5 KB a page: over MCP, which has no
-    `run`, a 577 KB file's access was some 127 calls away. For each file it
-    names, the note now cites the line the name first occurs on (a member
-    access first) and a byte span centred on that match, which `ctx get`
-    reads at once through the CLI and the MCP `get` op. The span is the
-    file's own bytes, whatever invalid UTF-8 comes before the match."""
-    import shlex
-
-    from _cli_harness import run_ctx_inproc
-
+    `run`, a 577 KB file's access was some 127 calls away. The listing
+    cites, for each file, the line the name first occurs on (a member access
+    first) and a byte span centred on that match, which `ctx get` reads at
+    once through the CLI and the MCP `get` op. The span is the file's own
+    bytes, whatever invalid UTF-8 comes before the match."""
     from ctx import codeverbs
-    from ctx.mcp import _dispatch
 
     ws = make_ws(workspace_dir)
     store = make_store(ws)
@@ -1879,7 +1933,7 @@ def test_refs_nul_byte_note_cites_the_line_and_a_span_around_it(
     # The name in a comment first, invalid UTF-8 before the access.
     odd = (b"X = '\x00'\n# charge table\nY = b'\xff\xfe\xc3'\n" + filler
            + b"def other(gw):\n    return gw.charge(78)\n")
-    _seed_charge(workspace_dir, {"gen/big.py": big})
+    _seed_charge(workspace_dir, {"gen/big.py": big, "gen/odd.py": odd})
     _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
 
     def expect(data: bytes, access: bytes) -> tuple[int, int, int]:
@@ -1890,37 +1944,19 @@ def test_refs_nul_byte_note_cites_the_line_and_a_span_around_it(
         half = 512  # about 1 KiB around the match, as docs/CLI.md says
         return line, max(1, mid - half), min(len(data), mid + half)
 
-    def shows(rel: str, span: str, line: str) -> None:
-        done = run_ctx_inproc(["get", f"repo:{rel}", "--bytes", span], cwd=workspace_dir)
-        assert done.returncode == 0, done.stderr
-        assert line in done.stdout.splitlines(), done.stdout
-        mcp = _dispatch({"op": "get", "workspace": str(workspace_dir), "ref": f"repo:{rel}",
-                         "selector": {"bytes": span}})
-        assert line in mcp.splitlines(), mcp
-
-    line, a, b = expect(big, b"    return gw.charge(77)")
-    assert line == 6003 and a > 1 and b - a <= 1024
     _, label = codeverbs.resolve_refs(store, ws, "charge")
-    get = f"ctx get repo:gen/big.py --bytes {a}:{b}"
-    assert label.endswith(f"without ctx run, {get} shows the text around L6003)")
-    assert "(gen/big.py L6003; " in label
-    shows("gen/big.py", f"{a}:{b}", "    return gw.charge(77)")
-    done = run_ctx_inproc(shlex.split(get)[1:], cwd=workspace_dir / "gen")
-    assert "    return gw.charge(77)" in done.stdout.splitlines()
-
-    # Several files: each named one carries its own line and span.
-    _seed_charge(workspace_dir, {"gen/odd.py": odd})
-    line2, c, d = expect(odd, b"    return gw.charge(78)")
-    assert line2 == 6005
-    _, label = codeverbs.resolve_refs(store, ws, "charge")
-    assert (f"(gen/big.py L6003 --bytes {a}:{b}, gen/odd.py L6005 --bytes {c}:{d}; "
-            in label), label
-    assert label.endswith(
-        "without ctx run, ctx get repo:<file> --bytes <the span named with it> shows the "
-        "text around that line)"
-    )
-    shows("gen/big.py", f"{a}:{b}", "    return gw.charge(77)")
-    shows("gen/odd.py", f"{c}:{d}", "    return gw.charge(78)")
+    m, _, entries = _nul_listing(workspace_dir / "gen", f"note: {label.trailer}")
+    assert m.group(3) == "gen/big.py L6003, gen/odd.py L6005", label.trailer
+    for rel, data, access in (("gen/big.py", big, "    return gw.charge(77)"),
+                              ("gen/odd.py", odd, "    return gw.charge(78)")):
+        line, a, b = expect(data, access.encode())
+        assert b - a <= 1024 and a > 1
+        entry = entries[rel]
+        assert entry["line"] == line
+        span = re.fullmatch(r"ctx get blob:[0-9a-f]{12} --bytes (\d+):(\d+)", entry["get"])
+        assert span and (int(span.group(1)), int(span.group(2))) == (a, b), entry
+        assert access in _run_lines(entry["get"], workspace_dir / "gen"), rel
+        assert access in _get_page(entry["get"], workspace_dir, mcp=True).splitlines(), rel
 
 
 def _deep_nul_files(n: int, plen: int) -> dict[str, bytes]:
@@ -1944,16 +1980,12 @@ def test_refs_nul_note_for_long_paths_leaves_the_engine_site_in_the_answer(
     state_home, workspace_dir, monkeypatch, plen
 ):
     """The NUL note handed grep all 20 files by name, so at 200-character
-    paths its command was 4 KB, and with the files it names the label
-    passed the 4,800-byte result budget alone: `ctx refs`, the MCP `refs`
-    op and `ctx q 'refs charge'` printed a first line cut mid-path, then
-    `[ctx:truncated …]`, and the engine's own site, the coverage block, the
-    `ctx get run:` pointer and the span clause were gone. Past 2 KiB the
-    note names the recursive grep over the files' deepest common directory
-    now, whose length does not grow with theirs, and every surface shows
-    the whole label, the site under it and a grep that lists all 20."""
-    import shlex
-
+    paths its command was 4 KB, and the label passed the 4,800-byte result
+    budget alone: the engine's own site and the coverage block were cut.
+    The note is short now whatever the paths (it names no file past 512
+    bytes), and it is the answer's last line: every surface shows the
+    label, the site under it and the coverage block, then the note, whose
+    listing gives each of the 20 files a grep that lists its access."""
     from _cli_harness import run_ctx_inproc
 
     from ctx import codeverbs
@@ -1966,191 +1998,197 @@ def test_refs_nul_note_for_long_paths_leaves_the_engine_site_in_the_answer(
     _seed_charge(workspace_dir, nul)
     _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
 
-    def run(argv, cwd=workspace_dir):
-        done = run_ctx_inproc(argv, cwd=cwd)
-        assert done.returncode == 0, done.stderr
-        return done.stdout.splitlines()
-
     _, label = codeverbs.resolve_refs(store, ws, "charge")
-    cli = run(["refs", "charge"])
+    done = run_ctx_inproc(["refs", "charge"], cwd=workspace_dir)
+    assert done.returncode == 0, done.stderr
+    cli = done.stdout.splitlines()
     mcp = _dispatch({"op": "refs", "workspace": str(workspace_dir),
                      "options": {"symbol": "charge"}}).splitlines()
     for out in (cli, mcp):
         assert out[0] == f"[ctx refs charge · engine {label}]", out[0][-300:]
         assert out[1] == _DEF_LINE, out[:3]
-        assert "  sites: 2 · shown: 2 · via ast (receiver unchecked): 1" in out, out
+        cov = out.index("  sites: 2 · shown: 2 · via ast (receiver unchecked): 1")
+        assert out.index(_note_line(out)) > cov
         assert not any(ln.startswith("[ctx:truncated") for ln in out), out
-    q = run(["q", "refs charge"])
+    q = _run_lines("ctx q 'refs charge'", workspace_dir)
     assert f"refs engine: {label}" in q, q[:3]
     assert "repo:billing/gateway.py:L2: def charge(self, amount):" in q, q
-    grep = ("ctx run --passthrough --cwd . -- grep -anr '--include=*.py' '--include=*.pyi' "
-            "-e '\\.charge\\b' -- gen")
-    assert f" and 17 more; {grep}{_GREP_LISTS}; without ctx run, ctx get repo:<file> " in label
-    first = next(iter(nul))
-    assert f"({first} L2 --bytes 1:{len(nul[first])}, " in label, label
-    # The grep the note names lists every one of the 20 files' accesses,
+    m, _, entries = _nul_listing(workspace_dir, _note_line(q))
+    assert m.group(1) == "20" and m.group(3) is None
+    assert list(entries) == list(nul)
+    # The greps the listing names list every one of the 20 files' accesses,
     # run from a subdirectory as a reader might.
-    found = run(shlex.split(grep)[1:], cwd=workspace_dir / "billing")
-    assert sorted(found[:-1]) == sorted(
-        f"{rel}:2:    return gw.charge({i})" for i, rel in enumerate(nul)
-    ), found
-    assert re.fullmatch(r"\[ctx run:[0-9a-f]{12} · exit 0\]", found[-1]), found[-1]
+    for i, (rel, entry) in enumerate(entries.items()):
+        found = _run_lines(entry["grep"], workspace_dir / "billing")
+        assert found[:-1] == [f"2:    return gw.charge({i})"], (rel, found)
 
 
-def test_refs_label_past_the_budget_is_cut_with_the_rest_one_get_away(
+#: Python files with a NUL byte at secret-shaped paths, by name: redaction
+#: lengthens an AKIA key and shortens a ghp_ token. Not real credentials.
+_NUL_SECRET_TREES = {
+    # 20 files the note does not name (their names pass 512 bytes); the
+    # label at 7be3f50..fd640c5 named a grep over all 20, which redaction
+    # lengthened past the budget: the site was lost at maxTokens 337-417.
+    "aws20": {f"gen/{i:02}-AKIA{i:02}ABCDEFGHIJKLMN.py": i for i in range(20)},
+    # One file at a 450-character path: the cut label's redaction line was
+    # lost at refs 478-480 and q 470-472.
+    "ghp_long": {f"gen/{'a' * 200}/{'b' * 200}/00-ghp_{'Q7rT9xLm2V' * 4}.py": 0},
+    # Short paths the note names, so the answer holds redacted text.
+    "aws1": {f"gen/AKIA{0:02}ABCDEFGHIJKLMN/f0.py": 0},
+    "ghp1": {f"gen/ghp_{'Q7rT9xLm2V' * 4}/f0.py": 0},
+}
+
+
+@pytest.mark.parametrize("tree", sorted(_NUL_SECRET_TREES))
+def test_refs_and_q_keep_the_site_and_redaction_line_above_the_nul_note(
+    state_home, workspace_dir, monkeypatch, tree
+):
+    """Across MCP budgets from the 64-token minimum up, `refs` and `q` on a
+    tree of NUL files at secret-shaped paths: no key prefix shows; an answer
+    that shows a redaction marker shows the `redaction: applied` line; the
+    engine's site shows from 128 tokens up; a budget larger than the answer
+    above the note (the site, the coverage block, the redaction line) shows
+    all of that, whatever the note's size; the note is the last line; and an
+    answer the budget cuts ends at a read that pages all of it, the note
+    included, without naming a page twice. Before, the label held the note
+    and was cut to fit as raw bytes, so redaction that lengthened it cut the
+    site (aws20, maxTokens 337-417) and the redaction line (ghp_long, 478-480)
+    instead (NEW-1), and the read of a cut answer named itself at maxTokens
+    64 (NEW-3)."""
+    from ctx.bounds import budget_bytes
+    from ctx.mcp import _dispatch
+
+    ws = make_ws(workspace_dir)
+    make_store(ws)
+    files = _NUL_SECRET_TREES[tree]
+    _seed_charge(workspace_dir, {
+        rel: f"def s(gw):\n    return gw.charge({i})\nX = '\x00'\n".encode()
+        for rel, i in files.items()
+    })
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+    named = tree in ("aws1", "ghp1")
+    budgets = range(64, 300, 5) if named else range(64, 520, 4)
+    site = {"refs": _DEF_LINE, "q": "repo:billing/gateway.py:L2: def charge(self, amount):"}
+    whole_read = 0
+    for op in ("refs", "q"):
+        options = {"symbol": "charge"} if op == "refs" else {"pipeline": "refs charge"}
+        # The answer under the default budget: everything above the note is
+        # its head, which any budget larger than it must show whole (checked
+        # after the sweep's own checks, which hold for any shape of answer).
+        lines = _dispatch({"op": op, "workspace": str(workspace_dir),
+                           "options": options}).splitlines()
+        note = [ln for ln in lines if ln.startswith("note: member-access pass skipped ")]
+        note_at = lines.index(note[0]) if note else len(lines)
+        head = "\n".join(lines[:note_at])
+        for tokens in budgets:
+            text = _dispatch({"op": op, "workspace": str(workspace_dir),
+                              "options": options, "maxTokens": tokens})
+            text.encode("utf-8")  # strict: no lone surrogate either
+            where = (op, tokens)
+            assert "AKIA" not in text and "ghp_" not in text, (where, text)
+            out = text.splitlines()
+            if tokens >= 128:
+                assert site[op] in out, (where, text)
+            if "[ctx:redacted:" in text:
+                assert any(ln.startswith("redaction: applied [") for ln in out), (where, text)
+            if note and budget_bytes(tokens) > len(head.encode()):
+                assert text.startswith(head + "\n"), (where, text)
+            if "[ctx:truncated" not in text:
+                if note:
+                    assert out[len(head.splitlines())] == note[0], (where, text)
+                continue
+            # Cut: its last line is a read that pages the whole answer.
+            assert out[-2].startswith("[ctx:truncated "), (where, out[-3:])
+            read = re.fullmatch(r"next: (ctx get blob:[0-9a-f]{12} --bytes 1:\d+)", out[-1])
+            assert read, (where, out[-1])
+            if whole_read < 6:
+                whole_read += 1
+                body: list[str] = []
+                seen: set[str] = set()
+                command: str | None = read.group(1)
+                while command:
+                    assert command not in seen, (where, command)
+                    seen.add(command)
+                    page = _get_page(command, workspace_dir, mcp=True, tokens=tokens)
+                    rest = page.split("\n", 2)[2]
+                    nxt = re.search(r"\nnext: (ctx get blob:\S+ --bytes \S+)$", rest)
+                    shown = rest[: nxt.start()] if nxt else rest
+                    # A page that shows redacted text says so after it.
+                    body.append(re.sub(r"\nredaction: applied \[[^\]\n]*\]\Z", "", shown))
+                    command = nxt.group(1) if nxt else None
+                whole = "".join(body)
+                assert "AKIA" not in whole and "ghp_" not in whole, where
+                assert site[op] in whole.splitlines(), (where, whole)
+                assert "\nnote: member-access pass skipped " in whole, (where, whole)
+        # The note is the answer's last line, under the site, the coverage
+        # block and the redaction line.
+        assert note_at == len(lines) - 1 and lines[note_at] == _note_line(lines), lines
+        assert site[op] in lines[:note_at]
+        if op == "refs":
+            assert lines.index("coverage:") < note_at
+        if named:
+            assert "[ctx:redacted:" in lines[note_at]
+            assert lines[note_at - 1].startswith("redaction: applied [")
+    assert whole_read, "no budget cut the answer: the sweep starts too high"
+
+
+def test_refs_cut_at_the_smallest_budget_ends_at_a_read_of_the_whole_answer(
     state_home, workspace_dir, monkeypatch
 ):
-    """However short the note is made, a small result budget (an MCP
-    client's `maxTokens`, here 300: 1,200 bytes) can leave the label less
-    room than it takes. The label is what gets cut then, not the engine's
-    site and the coverage block under it: the header shows the label's head
-    and `label cut at <k> of <n> bytes; the rest: ctx get blob:<id> --bytes
-    <k+1>:<n>`, which reads the rest over the CLI and the MCP `get` op.
-    `ctx q` cuts the disclosure line under its census the same way, so its
-    rows stay in the answer."""
+    """Under MCP maxTokens 150 (600 bytes) the label's 512-byte floor and
+    its handle left no room for the engine's site: the answer ended at
+    `[ctx:truncated …]`. With the note out of the label, that answer shows
+    both sites and the coverage block, and the cut takes the note. At the
+    64-token minimum the header alone nearly fills the budget, and the cut
+    answer ends at `next: ctx get blob:<id> --bytes 1:<n>`, which pages the
+    whole answer, its site, coverage block and note included, over MCP at
+    that same budget; before, that read named itself as `next:` at 64 and
+    was a loop."""
     import shlex
 
     from _cli_harness import run_ctx_inproc
 
-    from ctx import codeverbs
     from ctx.mcp import _dispatch
 
     ws = make_ws(workspace_dir)
-    store = make_store(ws)
+    make_store(ws)
     _seed_charge(workspace_dir, _deep_nul_files(20, 300))
     _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
-    _, label = codeverbs.resolve_refs(store, ws, "charge")
-    assert len(label.encode()) > 1200
 
-    def rest_of(text: str, line: str) -> None:
-        """``line`` is ``text``'s head and a handle that reads its rest."""
-        m = re.fullmatch(r"(.*)… \(label cut at ([\d,]+) of ([\d,]+) bytes; the rest: "
-                         r"(ctx get (blob:[0-9a-f]{12}) --bytes (\d+):(\d+))\)", line)
-        assert m, line[-200:]
-        head, k, n = m.group(1), int(m.group(2).replace(",", "")), int(m.group(3).replace(",", ""))
-        data = text.encode()
-        assert (len(head.encode()), n) == (k, len(data))
-        assert data.startswith(head.encode()) and k >= 512
-        assert (int(m.group(6)), int(m.group(7))) == (k + 1, n)
-        done = run_ctx_inproc(shlex.split(m.group(4))[1:], cwd=workspace_dir)
-        assert done.returncode == 0, done.stderr
-        lines = done.stdout.splitlines()
-        assert lines[1] == f"selector: --bytes {k + 1}:{n} of {n:,}", lines[:2]
-        assert "\n".join(lines[2:]).encode() == data[k:]
-        mcp = _dispatch({"op": "get", "workspace": str(workspace_dir), "ref": m.group(5),
-                         "selector": {"bytes": f"{k + 1}:{n}"}, "maxTokens": 300})
-        assert "\n".join(mcp.splitlines()[2:]).encode() == data[k:], mcp
+    def refs(tokens: int) -> list[str]:
+        return _dispatch({"op": "refs", "workspace": str(workspace_dir),
+                          "options": {"symbol": "charge"}, "maxTokens": tokens}).splitlines()
 
-    out = _dispatch({"op": "refs", "workspace": str(workspace_dir),
-                     "options": {"symbol": "charge"}, "maxTokens": 300}).splitlines()
-    assert _DEF_LINE in out, out
-    assert out[0].startswith("[ctx refs charge · engine ") and out[0].endswith("]"), out[0]
-    rest_of(label, out[0].removeprefix("[ctx refs charge · engine ").removesuffix("]"))
-    assert out[1] == _DEF_LINE, out[:3]
-    # The candidate takes what the label leaves, which is nothing here; the
-    # coverage line counts it, and `next:` narrows.
-    assert out[2:4] == [
-        "coverage:", "  sites: 2 · shown: 1 · truncated · via ast (receiver unchecked): 1, 0 shown",
-    ], out
-    assert out[-1].startswith("next: ctx refs charge --path <subtree> "), out
-    assert not any(ln.startswith("[ctx:truncated") for ln in out), out
-    q = _dispatch({"op": "q", "workspace": str(workspace_dir),
-                   "options": {"pipeline": "refs charge"}, "maxTokens": 300}).splitlines()
-    rest_of(f"refs engine: {label}", q[2])
-    assert "repo:billing/gateway.py:L2: def charge(self, amount):" in q, q
-    assert not any(ln.startswith("[ctx:truncated") for ln in q), q
-    # Under the default budget the same label is whole.
-    full = _dispatch({"op": "refs", "workspace": str(workspace_dir),
-                      "options": {"symbol": "charge"}}).splitlines()
-    assert full[0] == f"[ctx refs charge · engine {label}]"
-
-
-# ------------------------------- refs: the label's cut after review (round 5)
-#: A GitHub-token shape the redaction knows (not a real token), as a file name.
-_PATH_TOKEN = "ghp_" + "Q7rT9xLm2V" * 4
-_CUT_LINE = re.compile(r"(.*)… \(label cut at ([\d,]+) of ([\d,]+) bytes; the rest: "
-                       r"ctx get blob:[0-9a-f]{12} --bytes (\d+):(\d+)\)")
-
-
-def test_clip_label_blanks_a_secret_the_cut_straddles(state_home, workspace_dir):
-    """The head was the label's first bytes, redacted only on the way out,
-    where a token's prefix shorter than its pattern no longer matches. A
-    token the cut lands in shows as `*` now, at the same width."""
-    from ctx import codeverbs
-
-    store = make_store(make_ws(workspace_dir))
-    label = "a" * 499 + "/" + _PATH_TOKEN + "b" * 1000
-    m = _CUT_LINE.fullmatch(codeverbs.clip_label(store, label, 0))
-    assert m and m.group(2) == "512", m
-    assert m.group(1) == "a" * 499 + "/" + "*" * 12
-
-
-def test_clip_label_leaves_a_label_whole_when_the_cut_saves_nothing(state_home, workspace_dir):
-    """A label of 513 to about 600 bytes came back longer than it went in:
-    512 bytes of it, then a handle to the one to 90 bytes left."""
-    from ctx import codeverbs
-
-    store = make_store(make_ws(workspace_dir))
-    for n in (513, 560, 600):
-        assert codeverbs.clip_label(store, "x" * n, 300) == "x" * n
-    cut = codeverbs.clip_label(store, "x" * 700, 300)
-    m = _CUT_LINE.fullmatch(cut)
-    assert m and (m.group(2), m.group(3)) == ("512", "700") and len(cut.encode()) < 700, cut
-
-
-def test_refs_and_q_label_cut_never_shows_a_token_prefix(state_home, workspace_dir, monkeypatch):
-    """A NUL file named for a token shape: the whole answer redacts its path,
-    while at maxTokens 204 and 206 the MCP `refs` op's cut header ended
-    `…/ghp_Q7rT9x…` and `…/ghp_Q7rT9xLm2Vb8Nc…`, with no redaction line, and
-    the `q` op did the same at 196 and 198. At every budget that cuts the
-    label inside the token now, its visible part is `*`, and `label cut at
-    <k>` still counts the label's own bytes. `q` measures the disclosure as
-    emitted, too: where the head holds the token whole, its marker and the
-    `redaction: applied` line no longer push the answer past the budget."""
-    from ctx import codeverbs
-    from ctx.mcp import _dispatch
-
-    ws = make_ws(workspace_dir)
-    store = make_store(ws)
-    rel = f"gen/{'a' * 200}/{'b' * 200}/{_PATH_TOKEN}.py"
-    _seed_charge(workspace_dir, {rel: b"def s(gw):\n    return gw.charge(0)\nX = '\x00'\n"})
-    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
-    _, label = codeverbs.resolve_refs(store, ws, "charge")
-    full = _dispatch({"op": "refs", "workspace": str(workspace_dir),
-                      "options": {"symbol": "charge"}})
-    assert "/[ctx:redacted:github-token:" in full and "ghp_" not in full
-    assert "redaction: applied [github-token]" in full
-    seen = {"refs": set(), "q": set()}
-    for op, options, at_line, text in (
-        ("refs", {"symbol": "charge"}, 0, label),
-        ("q", {"pipeline": "refs charge"}, 2, f"refs engine: {label}"),
-    ):
-        data = text.encode()
-        at = data.index(_PATH_TOKEN.encode())
-        for tokens in range(222, 340, 2):
-            out = _dispatch({"op": op, "workspace": str(workspace_dir), "options": options,
-                             "maxTokens": tokens})
-            assert "ghp_" not in out, (op, tokens, out[:900])
-            assert "repo:billing/gateway.py:L2:" in out, (op, tokens, out)
-            assert "[ctx:truncated" not in out, (op, tokens, out)
-            line = out.splitlines()[at_line]
-            if op == "refs":
-                line = line.removeprefix("[ctx refs charge · engine ").removesuffix("]")
-            m = _CUT_LINE.fullmatch(line)
-            if m is None:
-                continue
-            head, k = m.group(1), int(m.group(2).replace(",", ""))
-            if k <= at:
-                seen[op].add("before")
-                assert head.encode() == data[:k]
-            elif k < at + len(_PATH_TOKEN):
-                seen[op].add("inside")
-                assert head.encode() == data[:at] + b"*" * (k - at), (op, tokens)
-            else:
-                seen[op].add("after")
-                assert "/[ctx:redacted:github-token:" in head, (op, tokens)
-                assert "redaction: applied [github-token]" in out, (op, tokens)
-    assert seen == {"refs": {"before", "inside", "after"}, "q": {"before", "inside", "after"}}
+    out = refs(150)
+    assert out[1] == _DEF_LINE, out
+    assert out[out.index("coverage:") + 1] == (
+        "  sites: 2 · shown: 2 · via ast (receiver unchecked): 1"), out
+    assert out[-2].startswith("[ctx:truncated ") and out[-1].startswith("next: ctx get blob:")
+    assert not any(ln.startswith("note: ") for ln in out), out
+    out = refs(64)
+    assert out[-2].startswith("[ctx:truncated "), out
+    m = re.fullmatch(r"next: (ctx get (blob:[0-9a-f]{12}) --bytes 1:(\d+))", out[-1])
+    assert m, out[-1]
+    pages: list[str] = []
+    sel: str | None = f"1:{m.group(3)}"
+    seen: set[str] = set()
+    while sel:
+        assert sel not in seen, sel
+        seen.add(sel)
+        page = _dispatch({"op": "get", "workspace": str(workspace_dir), "ref": m.group(2),
+                          "selector": {"bytes": sel}, "maxTokens": 64})
+        body, _, nxt = page.split("\n", 2)[2].partition(f"\nnext: ctx get {m.group(2)} --bytes ")
+        pages.append(body)
+        sel = nxt or None
+    whole = "".join(pages)
+    assert f"\n{_DEF_LINE}\ncoverage:\n  sites: 2 · shown: " in whole, whole[:600]
+    assert re.search(r"\nnote: member-access pass skipped 20 python files naming charge "
+                     r"that hold a NUL byte, [^\n]*\nnext: ctx refs charge --path <subtree> "
+                     r"[^\n]*\Z", whole), whole[-400:]
+    # The CLI reads the same bytes in one call.
+    done = run_ctx_inproc(shlex.split(m.group(1))[1:], cwd=workspace_dir)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split("\n", 2)[2].rstrip("\n") == whole
 
 
 def test_refs_sizes_the_engine_sites_to_the_budget_and_counts_the_rest(
@@ -2184,92 +2222,6 @@ def test_refs_sizes_the_engine_sites_to_the_budget_and_counts_the_rest(
                        "sites omitted, 1 of them via ast candidates)"), out[-1]
     body = done.stdout[: done.stdout.rindex("\nnext: ")]
     assert len(body.encode()) <= budget_bytes(ws.config.budgets.result_tokens)
-
-
-def test_refs_cut_under_the_label_floor_ends_at_a_read_of_the_whole_answer(
-    state_home, workspace_dir, monkeypatch
-):
-    """Under MCP maxTokens 150 (600 bytes) the label's 512-byte floor and
-    its handle leave no room for the engine's site: the answer ended at
-    `[ctx:truncated …]` with no address, the label's own handle cut with
-    it. It ends at `next: ctx get blob:<id> --bytes 1:<n>` now, which pages
-    the whole answer, its site and coverage block included."""
-    import shlex
-
-    from _cli_harness import run_ctx_inproc
-
-    from ctx.mcp import _dispatch
-
-    ws = make_ws(workspace_dir)
-    make_store(ws)
-    _seed_charge(workspace_dir, _deep_nul_files(20, 300))
-    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
-    out = _dispatch({"op": "refs", "workspace": str(workspace_dir),
-                     "options": {"symbol": "charge"}, "maxTokens": 150}).splitlines()
-    assert out[-2].startswith("[ctx:truncated "), out
-    m = re.fullmatch(r"next: (ctx get (blob:[0-9a-f]{12}) --bytes 1:(\d+))", out[-1])
-    assert m, out[-1]
-    pages, sel = [], f"1:{m.group(3)}"
-    while sel:
-        page = _dispatch({"op": "get", "workspace": str(workspace_dir), "ref": m.group(2),
-                          "selector": {"bytes": sel}, "maxTokens": 150})
-        body, _, nxt = page.split("\n", 2)[2].partition(f"\nnext: ctx get {m.group(2)} --bytes ")
-        pages.append(body)
-        sel = nxt
-    whole = "".join(pages)
-    assert f"\n{_DEF_LINE}\ncoverage:\n  sites: 2 · shown: 1 · truncated" in whole, whole[-400:]
-    assert whole.endswith("(narrow scope; 1 sites omitted, all of them via ast candidates)")
-    # The CLI reads the same bytes in one call.
-    done = run_ctx_inproc(shlex.split(m.group(1))[1:], cwd=workspace_dir)
-    assert done.returncode == 0, done.stderr
-    assert done.stdout.split("\n", 2)[2].rstrip("\n") == whole
-
-
-@pytest.mark.skipif(shutil.which("grep") is None, reason="the remedy runs grep")
-def test_refs_nul_note_does_not_promise_a_binary_digest_past_8_kib(
-    state_home, workspace_dir, monkeypatch
-):
-    """`ctx run` looks for a NUL in the first 8 KiB of an output only. With
-    9 KB of gen/a.py's accesses first (its NUL on a line of its own), the
-    NUL that gen/b.py's access line holds came later: the run printed every
-    line as text, while the note said it "prints a binary digest". The note
-    says when the digest is binary now, and names both reads."""
-    import shlex
-
-    from _cli_harness import run_ctx_inproc
-
-    from ctx import codeverbs
-
-    ws = make_ws(workspace_dir)
-    store = make_store(ws)
-    a = b"X = '\x00'\n" + b"".join(
-        b"def f%d(gw):\n    return gw.charge(%d)  # padding padding padding\n" % (i, i)
-        for i in range(150)
-    )
-    _seed_charge(workspace_dir, {
-        "gen/a.py": a,
-        "gen/b.py": b"def s(gw):\n    return gw.charge('\x00')\n",
-    })
-    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
-
-    _, label = codeverbs.resolve_refs(store, ws, "charge")
-    grep = "ctx run --passthrough --cwd . -- grep -an -e '\\.charge\\b' -- gen/a.py gen/b.py"
-    assert (
-        f"{grep}{_GREP_LISTS_NUL} (gen/b.py), and when one falls in the first 8 KiB of its "
-        "output the run prints a binary digest and ctx get run:<id>#stdout --bytes 1:<n>, "
-        "n the bytes it counts, shows them; without ctx run, "
-    ) in label, label
-    assert "so the run prints a binary digest" not in label
-    done = run_ctx_inproc(shlex.split(grep)[1:], cwd=workspace_dir)
-    assert done.returncode == 0, done.stderr
-    assert "profile=binary" not in done.stdout
-    found = done.stdout.splitlines()
-    want = [f"gen/a.py:{2 * i + 3}:    return gw.charge({i})  # padding padding padding"
-            for i in range(150)]
-    assert found[:150] == want, found[:3]
-    assert len("\n".join(want).encode()) > 8192
-    assert found[150].startswith("gen/b.py:2:    return gw.charge("), found[150:]
-    assert re.fullmatch(r"\[ctx run:[0-9a-f]{12} · exit 0\]", found[-1]), found[-1]
 
 
 def test_get_lines_names_the_next_window_until_the_last_line(state_home, workspace_dir):
@@ -2345,6 +2297,168 @@ def test_get_lines_names_the_next_window_until_the_last_line(state_home, workspa
     shown = follow(handle)
     assert shown == [f"line {i:05d} value" for i in (*range(1, head + 1),
                                                      *range(tail_first, 2001))]
+
+
+def _follow_every_line(first: str, cwd, **via) -> dict[int, str]:
+    """Every line ``first`` (a `ctx get --lines` read) and the pages its
+    ``next:`` names show, by number. A line too long for one page is shown
+    cut and named as ``ctx get REF --bytes P:Q (all of L<n>), then <the next
+    --lines read>``: its bytes are read past Q, page by page, and joined. No
+    page may be read twice, and only such a page may be cut."""
+    shown: dict[int, str] = {}
+    seen: set[str] = set()
+
+    def page_of(command: str) -> str:
+        assert command not in seen, f"next: names a page already read: {command}"
+        seen.add(command)
+        page = _get_page(command, cwd, **via)
+        if "[ctx:truncated" in page:
+            assert re.search(r"^next: .* \(all of L\d+\), then ", page, re.MULTILINE), (
+                command, page[-300:])
+        return page
+
+    command: str | None = first
+    while command:
+        page = page_of(command)
+        for m in re.finditer(r"^L(\d+): (.*)$", page, re.MULTILINE):
+            shown.setdefault(int(m.group(1)), m.group(2))
+        nxt = re.findall(r"^next: (ctx get .*)$", page, re.MULTILINE)
+        command = nxt[-1] if nxt else None
+        if command is None or ", then " not in command:
+            continue
+        read, command = command.split(", then ", 1)
+        m = re.fullmatch(r"(ctx get \S+ --bytes (\d+):(\d+)) \(all of L(\d+)\)", read)
+        assert m, read
+        end, data = int(m.group(3)), []
+        part: str | None = m.group(1)
+        while part:
+            got = page_of(part)
+            data.append(got.split("\n", 2)[2].rsplit("\nnext: ", 1)[0])
+            more = re.findall(r"^next: (ctx get \S+ --bytes (\d+):\d+)$", got, re.MULTILINE)
+            part = more[-1][0] if more and int(more[-1][1]) <= end else None
+        # A --bytes page names the next window as wide as itself, so the
+        # last one read can run past Q: the line ends at its newline.
+        shown[int(m.group(4))] = "".join(data).split("\n", 1)[0]
+    return shown
+
+
+def test_get_lines_reaches_every_line_when_one_line_passes_the_budget(
+    state_home, workspace_dir
+):
+    """`ctx get run:<id>#stdout` of an output whose line 1 is 10,000
+    characters showed part of line 1 and named `--lines 241:300` next:
+    lines 2 to 240 were never shown (before that change, it named its own
+    page). When not even one line of a window fits, the page names a
+    `--bytes` read of all of that line, then the `--lines` window after it,
+    so following `next:` from the first page reaches every line: over the
+    CLI, over MCP at the 64-token minimum, and for a worktree file."""
+    from ctx.execution import run_capture
+    from ctx.textutil import short_id
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    want = {1: "A" * 10_000, **{n: f"row {n}" for n in range(2, 301)}}
+    script = "print('A' * 10000); print('\\n'.join(f'row {i}' for i in range(2, 301)))"
+    m = run_capture(ws, [sys.executable, "-c", script], store=store).manifest
+    handle = f"ctx get run:{short_id(m['id'])}#stdout"
+    assert _follow_every_line(handle, workspace_dir) == want
+    page = _get_page(handle, workspace_dir).splitlines()
+    assert page[1] == "selector: --lines 1:1 of 300", page[:2]
+    assert re.fullmatch(
+        rf"next: {re.escape(handle)} --bytes 1:10001 \(all of L1\), then "
+        rf"{re.escape(handle)} --lines 2:\d+", page[-1]), page[-1]
+    assert _follow_every_line(handle, workspace_dir, mcp=True, tokens=64) == want
+    # A window that starts on the long line, and a worktree file.
+    assert _follow_every_line(f"{handle} --lines 1:50", workspace_dir) == want
+    (workspace_dir / "long.txt").write_text(
+        "".join(f"{want[n]}\n" for n in range(1, 301)), encoding="utf-8")
+    assert _follow_every_line("ctx get repo:long.txt", workspace_dir) == want
+    assert _follow_every_line("ctx get repo:long.txt", workspace_dir, mcp=True, tokens=64) == want
+
+
+def test_get_bytes_never_names_its_own_window_as_next(state_home, workspace_dir):
+    """`ctx get --bytes` sized its page on raw bytes; redaction that
+    lengthened them (an AKIA key's marker is longer than the key) or the
+    64-token minimum left the page past the budget, and the fallback
+    `next:` named the same selector: following it was a loop. The page is
+    sized as emitted now, so each `next:` starts after the last byte the
+    page showed, and following it reads every byte once, with no key
+    shown."""
+    from ctx.textutil import short_id
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    data = "".join(f"key {i:03} AKIA{i:04}ABCDEFGHIJKL end\n" for i in range(240)).encode()
+    ref = f"blob:{short_id(store.put_blob(data))}"
+    for via in ({}, {"mcp": True}, {"mcp": True, "tokens": 64}, {"mcp": True, "tokens": 65}):
+        sel: str | None = f"1:{len(data)}"
+        upto = 0
+        while sel:
+            command = f"ctx get {ref} --bytes {sel}"
+            page = _get_page(command, workspace_dir, **via)
+            assert "AKIA" not in page, (via, command)
+            shown = re.search(r"^selector: --bytes (\d+):(\d+) of ", page, re.MULTILINE)
+            assert shown and int(shown.group(1)) == upto + 1, (via, command, page[:200])
+            upto = int(shown.group(2))
+            nxt = re.findall(rf"^next: ctx get {ref} --bytes (\d+:\d+)$", page, re.MULTILINE)
+            assert not nxt or nxt[-1] != sel, (via, command)
+            sel = nxt[-1] if nxt else None
+        assert upto == len(data), via
+
+
+def test_bounded_cuts_at_a_character_boundary():
+    """`bounded` cut at the budget's byte, inside a multibyte character when
+    one straddled it, and decode_exact kept the character's first bytes as
+    lone surrogates: a strict encode (telemetry, a JSON writer) raised
+    UnicodeEncodeError, which `ctx refs` reported as a failure. The cut moves
+    back to the character's start now, at every offset; bytes that are not
+    UTF-8 at all (a `--bytes` answer's) are cut where they were."""
+    from ctx.textutil import bounded, decode_exact
+
+    for lead in range(4):
+        text = "x" * lead + "…é€😀" * 300
+        for tokens in range(1, 160):
+            out = bounded(text, tokens)
+            out.encode("utf-8")
+            assert not any(0xD800 <= ord(c) <= 0xDFFF for c in out), (lead, tokens)
+            assert text.startswith(out.split("\n", 1)[0]), (lead, tokens)
+    raw = decode_exact(b"\xff\xfe" * 600)
+    assert bounded(raw, 10).startswith(raw[:40])
+
+
+def test_bounded_keeps_a_line_the_cut_ends_exactly_at():
+    """A cut that fell just before a newline was trimmed back to the newline
+    before it, when that one lay in the cut's second half: the last line
+    that fit was dropped, a refs answer's redaction line among them when the
+    budget ended exactly at it. It is kept now."""
+    from ctx.textutil import bounded
+
+    text = "a" * 15 + "\n" + "b" * 4 + "\n" + "c" * 50
+    for tokens in (5, 6):  # the cut at the b line's end, then inside the c line
+        out = bounded(text, tokens).split("\n")
+        assert out[:2] == ["a" * 15, "b" * 4] and out[2].startswith("[ctx:truncated "), out
+
+
+def test_refs_and_q_cut_answers_stay_valid_utf8(state_home, workspace_dir, monkeypatch):
+    """Across the budgets where the cut label's `…` used to fall at the cut
+    (maxTokens 135 on twenty NUL files at 300-character paths), `ctx refs`
+    raised UnicodeEncodeError and `q` returned a lone surrogate. Every
+    answer in that range is valid UTF-8 now, and holds the engine's site."""
+    from ctx.mcp import _dispatch
+
+    ws = make_ws(workspace_dir)
+    make_store(ws)
+    _seed_charge(workspace_dir, _deep_nul_files(20, 300))
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+    missing = []
+    for op, options in (("refs", {"symbol": "charge"}), ("q", {"pipeline": "refs charge"})):
+        for tokens in range(124, 196):
+            out = _dispatch({"op": op, "workspace": str(workspace_dir), "options": options,
+                             "maxTokens": tokens})
+            out.encode("utf-8")
+            if "repo:billing/gateway.py:L2:" not in out:
+                missing.append((op, tokens))
+    assert not missing, missing
 
 
 def test_refs_capped_scan_qualifies_the_bare_name_search(state_home, workspace_dir, monkeypatch):

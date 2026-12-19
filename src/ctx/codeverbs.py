@@ -13,11 +13,11 @@ from __future__ import annotations
 from ctx.textutil import clip_redacting  # redaction-aware clips
 import ast
 import os
-import posixpath
 import re
 import shlex
 import warnings
 from pathlib import Path
+from typing import Self
 
 from ctx import anchors
 from ctx.execution import snapshot_file
@@ -31,7 +31,6 @@ from ctx.retrieval import (
 from ctx.store import Store
 from ctx.textutil import (
     EVIDENCE_LINE_CHARS,
-    decode_exact,
     encode_exact,
     fmt_bytes,
     fmt_int,
@@ -516,6 +515,28 @@ class UnresolvedSite(tuple):
         return super().__new__(cls, (rel, line, text))
 
 
+class RefsLabel(str):
+    """An engine label that carries a note to print AFTER the answer.
+
+    Compared, hashed and printed as the label alone, so every caller that
+    treats the label as a string (the header line, ``ctx q``'s disclosure,
+    equality in tests) is unchanged. ``trailer`` is the member pass's NUL
+    note (:func:`_nul_note`) or None: :func:`cmd_refs` and ``ctx q`` print
+    it after the sites, the coverage block and the redaction line, so a
+    budget cut reaches it before any of them. In the label's line it grew
+    with the files' paths and pushed the engine's own sites out of the
+    budget. A plain ``str`` label (a stand-in rung) has no trailer:
+    ``getattr(label, "trailer", None)``.
+    """
+
+    trailer: str | None
+
+    def __new__(cls, label: str, trailer: str | None = None) -> Self:
+        obj = super().__new__(cls, label)
+        obj.trailer = trailer
+        return obj
+
+
 #: How a row added by the member-access pass is marked downstream (the ``via``
 #: field of a ``ctx q`` row, the ``· via ast`` suffix of a ``ctx refs`` line).
 MEMBER_VIA = "ast"
@@ -536,73 +557,36 @@ def member_search_command(name: str, *, bare: bool = False, path: str | None = N
     return f"ctx search {shlex.quote('repo:' + (path or ''))} {shlex.quote(rx)} lang:python"
 
 
-def member_grep_command(name: str, files: list[str], scope: str | None = None) -> str:
-    """The ``ctx run -- grep -a`` that lists every textual ``.name`` in
-    ``files``: the remedy for Python files `ctx search` skips as binary (a
-    NUL byte in the first 8 KiB), which ``grep -a`` reads as text. With no
-    ``files``, every ``.py``/``.pyi`` file under ``scope`` (the repository
-    when None) is read, so files the note counts but does not name are read
-    too. ``--cwd .`` runs it at the workspace root, where the repo-relative
-    paths resolve, from whatever directory the reader is in. The pattern
-    goes after ``-e`` and the operands after ``--``, so a file named
-    ``-n.py`` is a file to grep, not an option.
+def member_grep_command(name: str, rel: str) -> str:
+    """The ``ctx run -- grep`` that lists every textual ``.name`` in one
+    file, ``rel``: the remedy for a Python file `ctx search` skips as binary
+    (a NUL byte in its first 8 KiB), which ``grep -a`` reads as text. The
+    NUL note's listing (:func:`_nul_note`) names one per file, so no
+    command grows with the number of files or the length of their paths.
 
-    ``--passthrough`` prints grep's own lines, whole, when they fit the
-    inline budget (16 KiB and 240 lines by default, adjusted to the context
-    window: lower under pressure, higher when it has room, from the base
-    ``[budgets]`` sets). The run digest it printed without it shows a
-    search's first 8 matches, and with 20 long paths it spent its budget on
-    the echoed command line and showed none. Past the budget it still prints
-    that digest, and ``ctx get run:<id>#stdout`` holds every line, which the
-    note says. A line grep prints that holds the NUL byte makes its output
-    binary when it falls in the output's first 8 KiB, which is all ``ctx
-    run`` sniffs: it then shows a binary digest with no line. The note says
-    that too, with the ``--bytes`` read ``ctx get`` needs then.
-
-    ``files`` are named only while there are at most :data:`_GREP_FILES_MAX`
-    of them and the command stays within :data:`_GREP_COMMAND_MAX_BYTES`.
-    Past either bound the command reads every Python file under the deepest
-    directory that holds them all (``scope``, or the repository, when they
-    share none), so its length no longer grows with theirs: 20 files at
-    200-character paths made a 4 KB command, and the label that carried it
-    overflowed the result budget, cutting the command mid-path and the
-    engine's own sites after it."""
-    rx = rf"\.{name}\b"
+    ``-o`` with ``[^[:cntrl:]]*`` on either side of the pattern prints each
+    match up to the control bytes around it, never a NUL byte: a printed
+    NUL made the output binary, and ``ctx run`` then showed a digest with no
+    line in it. A file saved with CR-only line ends, which grep reads as one
+    line, prints each access on a line of its own; a tab ends a match too.
+    ``--cwd .`` runs it at the workspace root, where the repo-relative path
+    resolves; the pattern goes after ``-e`` and the file after ``--``, so a
+    file named ``-n.py`` is a file to grep. ``--passthrough`` prints grep's
+    own lines while they fit the inline budget; past it the run prints a
+    digest and ``ctx get run:<id>#stdout`` pages every line."""
+    rx = rf"[^[:cntrl:]]*\.{name}\b[^[:cntrl:]]*"
     # `run + [...]`, not `[*run, ...]`: a list whose head is starred reads,
     # to the source scan in tests/test_no_cwd_shadowing.py, as an
-    # interpreter's argv, and `--include=*.py` as the script it runs.
+    # interpreter's argv.
     run = ["ctx", "run", "--passthrough", "--cwd", ".", "--", "grep"]
-    if files and len(files) <= _GREP_FILES_MAX:
-        named = shlex.join(run + ["-an", "-e", rx, "--", *files])
-        if len(encode_exact(named)) <= _GREP_COMMAND_MAX_BYTES:
-            return named
-    where = _common_dir(files) or scope or "."
-    return shlex.join(
-        run + ["-anr", "--include=*.py", "--include=*.pyi", "-e", rx, "--", where]
-    )
+    return shlex.join(run + ["-ano", "-e", rx, "--", rel])
 
 
-def _common_dir(rels: list[str]) -> str | None:
-    """The deepest directory that holds every one of ``rels`` (repo-relative
-    POSIX paths), or None when there is none short of the root."""
-    dirs = [posixpath.dirname(rel) for rel in rels]
-    if not dirs or not all(dirs):
-        return None
-    return posixpath.commonpath(dirs) or None
-
-
-#: How many NUL-byte files the member pass's note hands to ``grep`` by name.
-#: Up to this many the grep reads exactly those files, so its output is
-#: their accesses alone; past it, the recursive form reads every Python file
-#: under the deepest directory that holds them, the NUL files' lines among
-#: the rest.
-_GREP_FILES_MAX = 20
-#: The longest grep command, in bytes, that names its files: past it the
-#: recursive form is named instead, whose length does not grow with the
-#: files'. 20 files at 76-character paths fit; at 120 characters they do
-#: not. The default result budget is 4,800 bytes, and the label that
-#: carries the command shares it with the engine's own sites.
-_GREP_COMMAND_MAX_BYTES = 2048
+#: The longest member-pass note, in bytes, that names its files: past it a
+#: note gives their count and the command that reads them, so its length does
+#: not grow with the files' number or their paths', and the label that holds
+#: the notes needs no cutting to leave the engine's sites in the budget.
+_NOTE_NAMED_MAX = 512
 #: Bytes on each side of the middle of a NUL file's first match in the
 #: ``ctx get --bytes`` span the note names with that file: about 1 KiB of
 #: text around the line, where a span from byte 1 paged a large file from
@@ -637,7 +621,7 @@ class _MemberScan:
 
     __slots__ = (
         "accesses", "counts", "defined", "unparsed", "binary", "binary_at",
-        "binary_printed", "considered", "read",
+        "considered", "read",
     )
 
     def __init__(self) -> None:
@@ -663,10 +647,6 @@ class _MemberScan:
         # reads (it refuses binary content without `--bytes`, and over MCP,
         # which has no `run`, it is the only way to read one).
         self.binary_at: dict[str, tuple[int, int, int]] = {}
-        # Those of them in which a line holding a member access holds the NUL
-        # byte too (a CR-only file is one line): `grep -a` prints that line,
-        # NUL and all, so `ctx run` shows a binary digest, not its lines.
-        self.binary_printed: set[str] = set()
         self.considered = 0  # Python files in the scanned tree
         self.read = 0  # Python files actually read (<= the cap)
 
@@ -772,7 +752,6 @@ def _python_member_scan(
     # dropped with the binaries it was neither read nor counted. It is not
     # "unparsed": that note's remedy, `ctx search`, skips it too.
     nul: set[str] = set()
-    member = re.compile(rf"\.{re.escape(name)}\b")  # the grep's pattern
     for rel in binary:
         try:
             data = (ws.root / rel).read_bytes()
@@ -783,8 +762,6 @@ def _python_member_scan(
         if at is not None:
             nul.add(rel)
             scan.binary_at[rel] = at
-            if any("\x00" in ln and member.search(ln) for ln in text.split("\n")):
-                scan.binary_printed.add(rel)
     scan.binary = sorted(nul)
     for t in targets:
         # Substring first (C speed over every file), the word boundary only
@@ -924,23 +901,19 @@ def _add_unresolved_members(
     and does not parse (syntax newer than this interpreter's ``ast``,
     broken, too deeply nested for the parser, or holding a NUL byte past
     its first 8 KiB) is counted and named (the first
-    :data:`_UNPARSED_NAMED`, then how many more) with the search that reads
-    it as text. A file with a NUL byte inside its first 8 KiB is counted in
-    a note of its own: `ctx search` skips it as binary, so its remedy is a
-    ``grep -a`` handed every such file (up to :data:`_GREP_FILES_MAX`, in
-    a command of at most :data:`_GREP_COMMAND_MAX_BYTES`; past either, the
-    recursive form over the deepest directory that holds them), run with
-    ``--passthrough`` so its lines print whole while they fit the inline
-    budget (past it, ``ctx get run:<id>#stdout`` holds them, which the note
-    says; when a line it prints holds the NUL byte, its output can be
-    binary, and the note names ``--bytes 1:<n>`` for that handle). Each file the note names comes with the line the name first
-    occurs on and a ``--bytes`` span centred on it, which ``ctx get`` reads
-    over the CLI or MCP (no `run` there) without paging from byte 1. A scan
-    capped at ``_MEMBER_SCAN_MAX_FILES`` names ``--path``, which scans a
-    subtree on its own (the searches share the cap, and the bare-name one
-    says so), and a scan that failed names the search. Each note appears
-    whether or not anything was added. Nothing to add and nothing skipped
-    leaves sites and label byte-identical.
+    :data:`_UNPARSED_NAMED`, then how many more, while the note is at most
+    :data:`_NOTE_NAMED_MAX` bytes) with the search that reads it as text.
+    A file with a NUL byte inside its first 8 KiB is counted in
+    a note of its own, :func:`_nul_note`: `ctx search` skips it as binary,
+    so the note names a listing that reads each such file another way. That
+    note is not part of the label's line: it rides the returned label as
+    :attr:`RefsLabel.trailer`, which a renderer prints after the answer
+    (its sites, coverage and redaction line), so a budget cut reaches it
+    first. A scan capped at ``_MEMBER_SCAN_MAX_FILES`` names ``--path``,
+    which scans a subtree on its own (the searches share the cap, and the
+    bare-name one says so), and a scan that failed names the search. Each
+    note appears whether or not anything was added. Nothing to add and
+    nothing skipped leaves sites and label byte-identical.
 
     The count is exact on both axes a reader sees: a row cites a line, and a
     line can hold several accesses (``gw.charge(1) + alt.charge(2)``), so the
@@ -1014,63 +987,17 @@ def _add_unresolved_members(
         # The search reads every one of them as text, the named and the
         # rest; `ctx diag`, named here before, checks `.py` files only, the
         # first 200 of them, so a stub or a file past the 200th was "none".
-        notes.append(
+        # The files are named only while the note stays short: three paths
+        # of 1,500 characters filled the result budget, and the engine's
+        # site under the label was what a cut took.
+        head = (
             f"member-access pass skipped {fmt_int(k)} python file{'s' if k != 1 else ''} "
-            f"naming {name} that did not parse ({_named(unparsed)}; "
-            f"{member_search_command(name, path=path)} finds the accesses as text)"
+            f"naming {name} that did not parse ("
         )
-    if binary:
-        k = len(binary)
-        # `ctx search` shares the walk that set these aside, so the search
-        # the note above names listed none of their accesses; `grep -a`
-        # reads them. It is handed every one of them by name, the ones the
-        # note does not name too, so its output is their accesses alone;
-        # only past _GREP_FILES_MAX files, or a command past
-        # _GREP_COMMAND_MAX_BYTES, does it read every Python file under the
-        # deepest directory that holds them, with these among the rest.
-        grep = member_grep_command(name, binary, scope=path)
-        # `ctx run` is a CLI verb (the MCP tool has no `run` op); `ctx get`
-        # reads such a file over either, given a byte span (it refuses
-        # binary content without one). Each named file comes with the line
-        # its first match is on and a span centred there, so a reader goes
-        # straight to it instead of paging a large file from byte 1.
-        def at(rel: str) -> str:
-            line, a, b = scan.binary_at[rel]
-            return f"{rel} L{line}" + (f" --bytes {a}:{b}" if k > 1 else "")
-
-        # A line grep prints that holds the NUL byte can make its output
-        # binary: `ctx run` sniffs the first 8 KiB of a stream for a NUL, and
-        # when it finds one prints a binary digest with no line, which `ctx
-        # get` refuses without `--bytes`. Past those 8 KiB the output is
-        # text. Which of the two a run gets is not predicted (the recursive
-        # form reads files in directory order), so the note says both.
-        printed = [rel for rel in binary if rel in scan.binary_printed]
-        if printed:
-            listing = (
-                f"{grep} lists the accesses (all of them at ctx get run:<id>#stdout when "
-                f"it prints a digest instead); a line it prints holds the NUL byte "
-                f"({_named(printed)}), and when one falls in the first 8 KiB of its "
-                f"output the run prints a binary digest and ctx get run:<id>#stdout "
-                f"--bytes 1:<n>, n the bytes it counts, shows them"
-            )
-        else:
-            listing = (
-                f"{grep} lists the accesses as text (all of them at ctx get run:<id>#stdout "
-                f"when it prints a digest instead)"
-            )
-        if k == 1:
-            line, a, b = scan.binary_at[binary[0]]
-            get = (f"ctx get {shlex.quote('repo:' + binary[0])} --bytes {a}:{b} "
-                   f"shows the text around L{line}")
-        else:
-            get = ("ctx get repo:<file> --bytes <the span named with it> shows the "
-                   "text around that line")
-        notes.append(
-            f"member-access pass skipped {fmt_int(k)} python file{'s' if k != 1 else ''} "
-            f"naming {name} that hold{'s' if k == 1 else ''} a NUL byte, which ctx search "
-            f"skips as binary ({_named([at(rel) for rel in binary])}; {listing}; "
-            f"without ctx run, {get})"
-        )
+        tail = f"{member_search_command(name, path=path)} finds the accesses as text)"
+        note = f"{head}{_named(unparsed)}; {tail}"
+        notes.append(note if len(encode_exact(note)) <= _NOTE_NAMED_MAX else head + tail)
+    trailer = _nul_note(store, ws, name, binary, scan.binary_at) if binary else None
     if capped:
         # The searches share this cap (the first 5,000 Python files in path
         # order), so "ctx search ... for the rest" found none of the rest.
@@ -1080,9 +1007,9 @@ def _add_unresolved_members(
             f"{fmt_int(scan.considered)} python files (the first in path order; "
             f"ctx refs {symbol} --path <subtree> scans a subtree alone)"
         )
-    if not notes:
+    if not notes and trailer is None:
         return sites, label
-    return [*sites, *added], label + "".join(f" · {n}" for n in notes)
+    return [*sites, *added], RefsLabel(label + "".join(f" · {n}" for n in notes), trailer)
 
 
 def _named(rels: list[str]) -> str:
@@ -1097,85 +1024,69 @@ def _named(rels: list[str]) -> str:
 _UNPARSED_NAMED = 3
 
 
+def _nul_note(
+    store: Store, ws: Workspace, name: str, rels: list[str],
+    at: dict[str, tuple[int, int, int]],
+) -> str:
+    """The note for Python files naming ``name`` that hold a NUL byte in
+    their first 8 KiB (``rels``, sorted), which the member pass cannot parse
+    and `ctx search` skips as binary.
+
+    Bounded by construction: the count of files, their names and lines only
+    when the whole note is at most :data:`_NOTE_NAMED_MAX` bytes, and
+    one short command, ``ctx get blob:<id>``, which reads a stored listing
+    over the CLI and the MCP ``get`` op alike (redacted when read, as every
+    answer is). For each file the listing gives the line where the name
+    first occurs (a ``.name`` access first), a ``ctx get blob:<id> --bytes
+    A:B`` of the 1 KiB around it, and the grep that lists every ``.name`` in
+    the file (:func:`member_grep_command`; ``ctx run`` is a CLI verb). The
+    read names the file's content by its blob, not its path, so a long or
+    secret-shaped path leaves it short and runnable. A file ``ctx get``
+    would refuse (excluded by policy, gone since the scan) is listed with
+    its grep alone.
+
+    It used to carry a grep naming every file, which grew with their paths
+    (20 files at 200-character paths made a 4 KB command) and filled the
+    result budget alone; cut to fit, the cut had to be redaction-aware, and
+    a recursive form for long paths printed other files' binary output and
+    missed upper-case suffixes."""
+    from ctx.execution import ExecutionError
+    from ctx.workspace import WorkspaceError
+
+    k = len(rels)
+    listing = [(
+        f"member-access pass: {fmt_int(k)} python file{'s' if k != 1 else ''} naming "
+        f"{name} {'hold' if k != 1 else 'holds'} a NUL byte, which ctx search skips as "
+        f"binary. For each: the line {name} first occurs on (a .{name} access first); "
+        "ctx get of the bytes around it, over the CLI or the MCP get op; and a grep that "
+        f"lists every .{name} in it as text (ctx run, a CLI verb: past the inline budget "
+        "it prints a digest, and ctx get run:<id>#stdout pages every line)."
+    )]
+    for rel in rels:
+        line, a, b = at[rel]
+        listing.append(f"{rel} L{line}")
+        try:
+            blob = str(snapshot_file(store, ws, rel)["blob"]).removeprefix("sha256:")
+            listing.append(f"  ctx get blob:{short_id(blob)} --bytes {a}:{b}")
+        except (ExecutionError, WorkspaceError, OSError):
+            pass  # ctx get refuses it; the grep below still reads it
+        listing.append(f"  {member_grep_command(name, rel)}")
+    short = short_id(store.put_blob(encode_exact("\n".join(listing) + "\n")))
+    head = (
+        f"member-access pass skipped {fmt_int(k)} python file{'s' if k != 1 else ''} "
+        f"naming {name} that {'hold' if k != 1 else 'holds'} a NUL byte, which ctx "
+        "search skips as binary"
+    )
+    tail = (f"; ctx get blob:{short} lists {'it' if k == 1 else 'them'} with the "
+            f"commands that read {'it' if k == 1 else 'each'}")
+    named = f"{head} ({', '.join(f'{rel} L{at[rel][0]}' for rel in rels)}){tail}"
+    return named if len(encode_exact(named)) <= _NOTE_NAMED_MAX else head + tail
+
+
 def _under(rel: str, path: str | None) -> bool:
     """True when ``rel`` is ``path`` or inside it (``None``: everything) --
     the test `ctx refs --path` filters its sites with."""
     return path is None or rel == path or rel.startswith(path + "/")
-
-
-#: The fewest bytes of a label :func:`clip_label` keeps, however little room
-#: the rest of an answer leaves it: the engine's name and its first note. A
-#: label this long or shorter is never cut.
-_LABEL_FLOOR_BYTES = 512
-
-
-def clip_label(store: Store, label: str, room: int, policy=None) -> str:
-    """``label`` whole when it fits in ``room`` bytes (UTF-8); else its head,
-    cut at a character boundary, and after it how many bytes of it are shown
-    and the ``ctx get blob:<id> --bytes`` that reads the rest. The whole
-    label is stored as that blob, and ``--bytes`` pages it with ``next:``
-    through the CLI and the MCP ``get`` op alike.
-
-    A renderer gives it the room its answer leaves after the engine's sites
-    and coverage, so a long label (many member-pass notes, long paths, a
-    small result budget) is what is cut, not the exact answer under it. The
-    head keeps at least :data:`_LABEL_FLOOR_BYTES` (``cmd_refs`` then holds
-    the engine's sites to what it leaves). A label that fits, or whose cut
-    and handle would take as many bytes as it does, is returned unchanged.
-
-    The head is cut with :func:`clip_redacting` under ``policy`` (the
-    workspace's ``[redaction]`` section): a secret that straddles the cut
-    (a token in a NUL file's path) is blanked to ``*`` at the same width,
-    as the emission pass cannot match a prefix shorter than its pattern.
-    Characters, and so the ``--bytes`` offsets, stay where they were."""
-    data = encode_exact(label)
-    total = len(data)
-    if total <= room:
-        return label
-
-    def tail(n: int, short: str) -> str:
-        return (f"… (label cut at {fmt_int(n)} of {fmt_int(total)} bytes; the rest: "
-                f"ctx get blob:{short} --bytes {n + 1}:{total})")
-
-    # The tail at its widest (the numbers at their largest) sizes the head.
-    keep = max(_LABEL_FLOOR_BYTES, room - len(encode_exact(tail(total, "0" * 12))))
-    if keep >= total:
-        return label
-    while keep > 0 and data[keep] & 0xC0 == 0x80:  # not mid-character
-        keep -= 1
-    # A cut that is no shorter than the label hides its end for nothing.
-    if keep + len(encode_exact(tail(keep, "0" * 12))) >= total:
-        return label
-    # How many characters the first `keep` bytes hold (a measure, never shown).
-    chars = len(decode_exact(data[:keep]))
-    short = short_id(store.put_blob(data))
-    return clip_redacting(label, chars, policy) + tail(keep, short)
-
-
-def fit_label(store: Store, label: str, limit: int, measure, policy=None) -> str:
-    """``label``, or the :func:`clip_label` cut of it that keeps an answer
-    inside ``limit`` bytes, where ``measure(head)`` is the size of the
-    answer, as emitted, with ``head`` in the label's place.
-
-    The room is what the answer takes with an empty label. Redaction can
-    then make the answer longer than the head's own bytes (a secret wholly
-    in the head becomes its marker, and the ``redaction: applied`` line
-    follows), so a head that leaves the answer over is cut again by the
-    excess, twice at most; the floor of :func:`clip_label` still holds."""
-    if measure(label) <= limit:
-        return label
-    room = limit - measure("")
-    head = clip_label(store, label, room, policy)
-    for _ in range(2):
-        over = measure(head) - limit
-        if over <= 0 or head == label:
-            break
-        room -= over
-        again = clip_label(store, label, room, policy)
-        if again == head:
-            break
-        head = again
-    return head
 
 
 def member_pass_noted(label: str) -> bool:
@@ -1339,10 +1250,18 @@ def cmd_refs(
     no number of candidates can push the exact answer out of the cap. The
     candidates also get only the room the budget has left after the engine's
     lines and the coverage block, so the coverage line that counts them is
-    never what the budget cuts. The engine's sites get the room the label
-    (:func:`fit_label`) leaves, at least one, so the coverage block and the
-    ``next:`` count describe the sites printed; when even one does not fit,
-    the cut answer ends at a ``ctx get blob:<id> --bytes`` read of all of it."""
+    never what the budget cuts. The engine's sites get the room the header
+    leaves, at least one, so the coverage block and the ``next:`` count
+    describe the sites printed.
+
+    The member pass's NUL note (``label.trailer``, :class:`RefsLabel`) is
+    printed last, after the redaction line, as ``note: ...``: the budget
+    cuts it before any site, the coverage block or the redaction line, and
+    no fitting of it is needed. It takes room from no site: the sites are
+    sized as if it were not there, and it gets what they leave. When the
+    answer does not fit whole (the note, or even one site under a small
+    budget), the cut answer ends at a ``ctx get blob:<id> --bytes`` read of
+    all of it."""
     _check_refs_symbol(symbol)
     budget = ws.config.budgets
     cap = budget.max_matches
@@ -1391,10 +1310,10 @@ def cmd_refs(
     n_sites = len(ordered) + len(ordered_added)
     scope_note = f" · path {scope_path}" if scope_path else ""
 
-    def render(n_engine: int, n_added: int, head: str) -> tuple[str, str | None]:
+    def render(n_engine: int, n_added: int) -> tuple[str, str | None]:
         shown = [*shown_engine[:n_engine], *shown_added[:n_added]]
         truncated = n_sites > len(shown)
-        out = [f"[ctx refs {symbol}{scope_note} · engine {head}]"]
+        out = [f"[ctx refs {symbol}{scope_note} · engine {label}]"]
         for i, ((rel, line), text) in enumerate(shown):
             mark = f" · via {MEMBER_VIA}" if i >= n_engine else ""
             out.append(
@@ -1431,15 +1350,18 @@ def cmd_refs(
         return "\n".join(out), continuation
 
     from ctx.bounds import budget_bytes
-    from ctx.textutil import sanitize_for_model
+    from ctx.textutil import sanitize_with_trailer
 
     limit = budget_bytes(budget.result_tokens)
+    note = getattr(label, "trailer", None)
+    trailer = f"note: {note}" if note else None
+    # The note's bytes as emitted, after the redaction line.
+    after = len(encode_exact(sanitize_with_trailer("", ws.config.redaction, trailer)[1]))
 
     def size(text: str) -> int:
-        text, redactions = sanitize_for_model(text, ws.config.redaction)
-        if redactions:
-            text += "\nredaction: applied [" + ", ".join(redactions) + "]"
-        return len(encode_exact(text))
+        """The answer's bytes as emitted, up to and including its redaction
+        line, which names what the note's redaction fired too."""
+        return len(encode_exact(sanitize_with_trailer(text, ws.config.redaction, trailer)[0]))
 
     def largest(lo: int, hi: int, fits) -> int:
         """The largest k in [lo, hi] for which ``fits(k)``; ``lo`` if none."""
@@ -1451,45 +1373,42 @@ def cmd_refs(
                 hi = mid - 1
         return lo
 
-    # The label takes what the budget leaves after the engine's lines, the
-    # coverage block and the snapshots: past it, its head and a handle to
-    # the rest (`clip_label`). A label of member-pass notes naming 20 files
-    # at 200-character paths filled the budget alone, and the engine's own
-    # site, the line it is the label of, was what the budget cut.
-    n_engine = len(shown_engine)
-    head = fit_label(
-        store, label, limit, lambda h: size(render(n_engine, 0, h)[0]), ws.config.redaction
-    )
-    # The engine's sites take what the label leaves, at least one: past it,
-    # the coverage block says how many were shown and `next:` how many were
-    # not. The budget used to cut them, and the coverage block under them,
-    # while `next:` counted only what the site cap left out.
+    # The engine's sites take what the header and the coverage block leave,
+    # at least one: past it, the coverage block says how many were shown
+    # and `next:` how many were not. The budget used to cut them, and the
+    # coverage block under them, while `next:` counted only what the site
+    # cap left out.
     n_engine = largest(
-        min(1, n_engine), n_engine, lambda k: size(render(k, 0, head)[0]) <= limit
+        min(1, len(shown_engine)), len(shown_engine),
+        lambda k: size(render(k, 0)[0]) <= limit,
     )
-    # The candidates take what the budget leaves: the most that keep the
-    # whole answer (engine lines, coverage, snapshots) inside it. With no
-    # candidates this is the one render the command always made.
+    # The candidates take what is left after them: the most that keep the
+    # answer (engine lines, coverage, snapshots, redaction line) inside it.
+    # The note is not counted: it gets what the sites leave, and a cut takes
+    # it first. With no candidates this is the one render the command always
+    # made.
     n_added = 0
     if n_engine == len(shown_engine) and shown_added:
         n_added = largest(
-            0, len(shown_added), lambda k: size(render(n_engine, k, head)[0]) <= limit
+            0, len(shown_added), lambda k: size(render(n_engine, k)[0]) <= limit
         )
-    text, continuation = render(n_engine, n_added, head)
+    text, continuation = render(n_engine, n_added)
     handle = None
-    if size(text) > limit:
-        # Even one site leaves the budget short (a budget under the label's
-        # floor): the cut answer ends at a read of the whole of it, which
-        # `--bytes` pages with `next:` under any budget, whatever line the
-        # cut fell in. It used to end at the truncation marker alone.
-        whole = encode_exact(text + (f"\nnext: {continuation}" if continuation else ""))
+    if size(text) + after > limit:
+        # The note does not fit, or not even one site does (a budget under
+        # the header): the cut answer ends at a read of the whole of it,
+        # which `--bytes` pages with `next:` under any budget, whatever line
+        # the cut fell in. The note and `next:` are in it, in that order.
+        whole = encode_exact("\n".join(
+            [text, *([trailer] if trailer else []),
+             *([f"next: {continuation}"] if continuation else [])]))
         short = short_id(store.put_blob(whole))
         handle, continuation = f"blob:{short} --bytes 1:{len(whole)}", None
-    result = _emit(ws, text, budget.result_tokens, continuation, handle=handle)
+    result = _emit(ws, text, budget.result_tokens, continuation, handle=handle, trailer=trailer)
     # Input-bytes proxy for telemetry: the resolved sites' text (the engine
     # ladder abstracts away per-engine scan volume).
     scanned = sum(len(t) for _, _, t in sites)
-    record_telemetry(store, "code", scanned, len(result.encode("utf-8")))
+    record_telemetry(store, "code", scanned, len(encode_exact(result)))
     return result
 
 

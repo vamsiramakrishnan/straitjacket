@@ -11,7 +11,7 @@ from contextlib import contextmanager
 
 from ctx.refs import Ref, parse_ref
 from ctx.store import Store
-from ctx.textutil import _redaction_of, bounded, redact, sanitize_for_model
+from ctx.textutil import _redaction_of, bounded, redact, sanitize_with_trailer
 from ctx.workspace import Workspace
 
 
@@ -30,6 +30,7 @@ def _emit(
     *,
     handle: str | None = None,
     exact: bool = False,
+    trailer: str | None = None,
 ) -> str:
     """Bound a retrieval result, keeping a way back to the rest of it.
 
@@ -45,19 +46,33 @@ def _emit(
     the caller asked for verbatim. Redaction still runs -- it is a security
     control, not a presentation one, and it announces itself when it fires,
     so the one case where an exact answer is not byte-exact says so.
+
+    ``trailer`` is a note printed after the redaction line (``ctx refs``'
+    NUL note), so the budget cuts it before that line and the answer above
+    it (:func:`ctx.textutil.sanitize_with_trailer`). Not with ``exact``.
     """
+    fallback = f"ctx get {handle}" if handle else None
+    return bounded(_emitted(ws, text, exact=exact, trailer=trailer), budget_tokens,
+                   continuation, truncation_continuation=fallback)
+
+
+def _emitted(ws: Workspace, text: str, *, exact: bool = False, trailer: str | None = None) -> str:
+    """The text :func:`_emit` hands ``bounded()``: sanitized (redacted only,
+    when ``exact``), then its ``redaction: applied`` line, then ``trailer``.
+    A caller that sizes a window by what it emits measures this."""
     if exact:
+        if trailer is not None:
+            raise ValueError("_emit: an exact-bytes answer takes no trailer")
         # The exact path skips control STRIPPING, not redaction -- but it goes
         # through the same switch, so `[redaction] enabled = false` means the
         # same thing here as everywhere else.
         enabled, patterns = _redaction_of(ws.config.redaction)
         text, redactions = redact(text, patterns) if enabled else (text, [])
-    else:
-        text, redactions = sanitize_for_model(text, ws.config.redaction)
-    if redactions:
-        text += "\nredaction: applied [" + ", ".join(redactions) + "]"
-    fallback = f"ctx get {handle}" if handle else None
-    return bounded(text, budget_tokens, continuation, truncation_continuation=fallback)
+        if redactions:
+            text += "\nredaction: applied [" + ", ".join(redactions) + "]"
+        return text
+    head, tail = sanitize_with_trailer(text, ws.config.redaction, trailer)
+    return head + tail
 
 
 #: Bytes read either side of a returned range so a secret crossing its edge

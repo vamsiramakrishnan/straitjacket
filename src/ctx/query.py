@@ -147,6 +147,11 @@ class Stream:
     # for an answer that needs no caveat, which keeps those outputs
     # byte-identical.
     disclosure: str | None = None
+    # A note the renderer prints LAST, after the redaction line, carried
+    # through every stage like ``disclosure``: `refs` sets it to the member
+    # pass's NUL note (``codeverbs.RefsLabel.trailer``), whose length a
+    # budget cut must never take from the rows above it. None otherwise.
+    trailer: str | None = None
 
 
 @dataclass(frozen=True)
@@ -510,8 +515,14 @@ def _stage_refs(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
 
     rows = [row(rel, line, text) for (rel, line), text in sorted(uniq.items())]
     out = Stream("sites", rows)
-    out.note = f"engine: {engine}"
-    if added or codeverbs.member_pass_noted(engine):
+    # The member pass's NUL note: printed after the answer, not on the
+    # disclosure line (see Stream.trailer); the note channel, which the plan
+    # surfaces print as the engine, keeps the whole label.
+    trailer = getattr(engine, "trailer", None)
+    out.note = f"engine: {engine}" + (f" · {trailer}" if trailer else "")
+    if trailer:
+        out.trailer = f"note: {trailer}"
+    if added or codeverbs.member_pass_noted(engine) or trailer:
         out.disclosure = f"refs engine: {engine}"
         # Under a disclosure each of the engine's rows says so (a private
         # field: never rendered, never stored), so a later stage can count
@@ -1612,7 +1623,6 @@ def _render(
             f"engine did not resolve (where via!={vias[0]} drops them)"
         )
     lines.append(census)
-    disclosed_at = len(lines)
     if out.disclosure:
         lines.append(out.disclosure)
     if out.coverage:
@@ -1661,28 +1671,6 @@ def _render(
     if trace is not None:
         lines.append("trace:")
         lines.extend(f"  {t}" for t in trace)
-    if out.disclosure:
-        # The disclosure takes what the result budget leaves after the other
-        # lines, the rows, the more-rows line and the trace among them; past
-        # it, its head and a handle to the rest. A refs label naming 20 NUL
-        # files at 200-character paths filled the budget alone, and the rows
-        # under it were what was cut. Measured as emitted (redacted, with the
-        # `redaction: applied` line `run_query` adds), as `cmd_refs` measures.
-        from ctx.bounds import budget_bytes
-        from ctx.codeverbs import fit_label
-        from ctx.textutil import encode_exact, sanitize_for_model
-
-        def size(disclosure: str) -> int:
-            text = "\n".join([*lines[:disclosed_at], disclosure, *lines[disclosed_at + 1:]])
-            text, fired = sanitize_for_model(text, ws.config.redaction)
-            if fired:
-                text += "\nredaction: applied [" + ", ".join(fired) + "]"
-            return len(encode_exact(text))
-
-        limit = budget_bytes(ws.config.budgets.result_tokens)
-        lines[disclosed_at] = fit_label(
-            store, out.disclosure, limit, size, ws.config.redaction
-        )
     return "\n".join(lines)
 
 
@@ -1720,12 +1708,15 @@ def _advance(
     both execute through here."""
     st = STAGES[name]
     prev_coverage, prev_disclosure = stream.coverage, stream.disclosure
+    prev_trailer = stream.trailer
     prev_omitted, prev_reason = stream.omitted, stream.omitted_reason
     out = st.fn(qc, stream, args)
     if out.coverage is None and prev_coverage is not None:
         out.coverage = prev_coverage  # selection receipt survives
     if out.disclosure is None and prev_disclosure is not None:
         out.disclosure = prev_disclosure  # and so does a source caveat
+    if out.trailer is None and prev_trailer is not None:
+        out.trailer = prev_trailer  # and the note printed after the answer
     added = out.omitted - prev_omitted
     if added > 0:
         # A stage that handed the upstream reason back declared nothing of
@@ -1832,9 +1823,16 @@ def run_query(
     # library callers get a bounded digest either way.
     # The model-visible pipeline, once, for the CLI and the MCP op alike:
     # stages quote repository lines, commit subjects and run output.
-    from ctx.textutil import sanitize_for_model
+    from ctx.textutil import encode_exact, sanitize_with_trailer
 
-    rendered, redactions = sanitize_for_model(rendered, ws.config.redaction)
-    if redactions:
-        rendered += "\nredaction: applied [" + ", ".join(redactions) + "]"
-    return bounded(rendered, ws.config.budgets.result_tokens), 0
+    # A source's trailer (refs' NUL note) is printed last, after the
+    # redaction line, so a budget cut reaches it before the rows and that
+    # line. When it does not fit, the cut answer ends at a read of the whole
+    # of it, which `--bytes` pages with `next:` under any budget.
+    head, tail = sanitize_with_trailer(rendered, ws.config.redaction, stream.trailer)
+    handle = None
+    if tail and len(encode_exact(head + tail)) > bounds.budget_bytes(ws.config.budgets.result_tokens):
+        whole = encode_exact(f"{rendered}\n{stream.trailer}")
+        handle = f"ctx get blob:{short_id(store.put_blob(whole))} --bytes 1:{len(whole)}"
+    return bounded(head + tail, ws.config.budgets.result_tokens,
+                   truncation_continuation=handle), 0

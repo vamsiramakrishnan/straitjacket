@@ -9,7 +9,7 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("textutil.py", "text[:limit]"): "clip_redacting: the identity path (no secret crosses the cut)",
     ("textutil.py", "text[:start]"): "clip_redacting: the cut moved before a secret, blanked after",
     ("textutil.py", "text[: limit + REDACTION_CONTEXT_CHARS]"): "clip_redacting: its bounded regex window",
-    ("textutil.py", "raw[:budget_bytes]"): "bounded(): the emission backstop, runs AFTER redaction",
+    ("textutil.py", "raw[:end]"): "bounded(): the emission backstop, runs AFTER redaction; end is budget_bytes moved back to a character boundary",
     ("_retrieval/common.py", "raw[: start - lo]"): "context bytes before a range, input to edge masking",
     ("digest/chunkmap.py", "text[: limit - 1]"): "clip_label: callers pass text already redacted in context (SecretView)",
     ("digest/intakeprof.py", "self.text[start:end].strip()[:width]"): "redaction disabled by policy: shown as is",

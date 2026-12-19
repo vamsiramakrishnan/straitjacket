@@ -339,10 +339,19 @@ subject to the current redaction policy; an exact-byte request declares when
 redaction changed it. A region too large for the retrieval budget returns a
 bounded zoom digest with further spans. A `--lines` or `--bytes` page that
 ends before the last line or byte names the next window, as wide as itself,
-with `next:`, whether the budget cut it or it fit whole, so following
-`next:` from the first page reaches the end (`ctx get run:<id>#stdout
---lines 109:216` of a 300-line output names `--lines 217:300`; past the
-stored head of a capped capture, the next page is its tail).
+with `next:`, whether the budget cut it or it fit whole (`ctx get
+run:<id>#stdout --lines 109:216` of a 300-line output names `--lines
+217:300`; past the stored head of a capped capture, the next page is its
+tail). A page is sized by the bytes it prints, after redaction (an AKIA
+key's marker is longer than the key), so its `next:` starts after the last
+line or byte it showed and never names the page itself. When not even one
+line of a `--lines` window fits, the page shows that line cut by the budget
+and names a `--bytes` read of all of it, then the window after it:
+`next: ctx get run:<id>#stdout --bytes 1:10001 (all of L1), then ctx get run:<id>#stdout --lines 2:241`.
+Following `next:` from the first page reaches every line and byte. A
+`--bytes` read whose header leaves the budget no room for one byte is
+refused with the size of that header (`the result budget cannot hold this
+answer's header and one byte`), and names the budgets to raise.
 A span id printed in a digest is honoured
 only on the artifact the reference names: `ctx get run:A#stdout --span <id from run B>`
 is refused with "span … does not belong to …; use the reference the digest printed with
@@ -663,45 +672,39 @@ tables can have; the parser raises `MemoryError` and Python itself cannot load
 the file), or a file holding a NUL byte after its first 8 KiB. A file with a
 NUL byte inside its first 8 KiB gets a note of its own, because `ctx search`
 skips it as binary (`1 binary skipped`) and that search lists none of its
-accesses. Its note names
-`ctx run --passthrough --cwd . -- grep -an -e '\.charge\b' -- <files>` with
-every such file, the ones past the three it names too, so the grep prints
-their accesses and nothing else (`-e` and `--` keep a file named `-n.py` an
-operand). `--passthrough` prints grep's own lines, whole, while they fit the
-inline budget (16 KiB and 240 lines by default, adjusted to the context
-window: lower when it is under pressure, higher when it has room, from the
-base `[budgets]` sets); past it the run prints its digest, which may show few
-of them or none, and the note says that `ctx get run:<id>#stdout`, with the
-id from the run's header, holds every line, which its `next:` lines page
-through to the last. A line grep prints can hold the NUL byte itself (an
-access on the NUL's line, or a file with CR-only line ends, which grep reads
-as one line). `ctx run` looks for a NUL in the first 8 KiB of an output
-only: when such a line falls there, grep's output is binary, the run prints
-a binary digest with no line, and `ctx get` refuses that output without
-`--bytes`; when it falls later, the output is text. The note names such
-files and says both: `ctx get run:<id>#stdout` for a text digest, and
-`ctx get run:<id>#stdout --bytes 1:<n>`, `n` being the byte count a binary
-digest prints; that read pages through the output with `next:`, and the span
-the note names with each file shows its first access at once. Past 20 files,
-or when naming them would make the command longer than 2 KiB (20 files at
-120-character paths), it names
-`ctx run --passthrough --cwd . -- grep -anr '--include=*.py' '--include=*.pyi' -e '\.charge\b' -- <dir>`,
-`<dir>` being the deepest directory that holds them all (the `--path`
-subtree, or `.`, when they share none), which reads them among every other
-Python file under it, files the pass's walk leaves out (`.gitignore`,
-`.ctxignore`) included, so their lines come with every other file's; `--path`
-narrows it. `ctx run` needs the CLI: the MCP tool has no `run` op. Each file
-the note names comes with the line the name first occurs on, a member access
-in preference to any other spelling, counted as grep and `ctx get` count
-lines, and a byte span of about 1 KiB centred on that match and clamped to
-the file (`gen/big.py L40003 --bytes 577307:577827` among several; for a
-single file, `gen/big.py L40003` and then
-`ctx get repo:gen/big.py --bytes 577307:577827`). `ctx get` reads that span
-over the CLI or the MCP `get` op (`{bytes:'577307:577827'}`) and shows the
-line at once, where a span from byte 1 paged a large file from its start;
-it refuses binary content without `--bytes`. A later access in the same
-file, and any file past the three named, are the grep's to list, which
-needs the CLI. A file
+accesses. That note is not part of the label: `ctx refs` and `ctx q` print
+it as their last line, after the sites, the coverage block and the
+redaction line (`ctx plan`'s `code.refs` and `q` nodes add it to the engine
+they print):
+`note: member-access pass skipped 2 python files naming charge that hold a NUL byte, which ctx search skips as binary (gen/a.py L2, gen/big.py L40003); ctx get blob:<id> lists them with the commands that read each`.
+It names the files, each with the line the name first occurs on, only while
+the whole note is at most 512 bytes; past that it gives their count and the
+listing, so its length does not grow with their number or their paths.
+`ctx get blob:<id>` reads the listing over the CLI or the MCP `get` op,
+redacted like every answer and paged with `next:`. For each file it gives
+the line the name first occurs on (a member access in preference to any
+other spelling, counted as grep and `ctx get` count lines); a
+`ctx get blob:<id> --bytes A:B` of about 1 KiB of the file's own bytes,
+centred on that match and clamped to the file, which shows the line at once
+(a span from byte 1 paged a large file from its start); and
+`ctx run --passthrough --cwd . -- grep -ano -e '[^[:cntrl:]]*\.charge\b[^[:cntrl:]]*' -- <file>`,
+which lists every `.charge` in that file. `-o` with `[^[:cntrl:]]*` on each
+side prints each access up to the control bytes around it and never the NUL
+byte, so grep's output is text even when an access shares the NUL's line,
+and a file with CR-only line ends, which grep reads as one line, prints each
+access on a line of its own (a tab ends a match too). `-e` and `--` keep a
+file named `-n.py` an operand, and `--cwd .` runs grep at the workspace
+root, where the path resolves. `--passthrough` prints grep's own lines,
+whole, while they fit the inline budget (16 KiB and 240 lines by default,
+adjusted to the context window: lower when it is under pressure, higher
+when it has room, from the base `[budgets]` sets); past it the run prints
+its digest, and `ctx get run:<id>#stdout`, with the id from the run's
+header, pages every line with `next:`. `ctx run` needs the CLI: the MCP tool
+has no `run` op, and the `ctx get` of each file is its way there. That read
+names the file's content by its blob, so a long path, or one shaped like a
+key (which redaction masks in the listing, the grep's line included), leaves
+it short and runnable; a file `ctx get` would refuse (excluded by policy) is
+listed with its grep alone. A file
 saved with a UTF-8 byte-order mark parses, as it does for Python. `ctx diag`
 is not the way to find them: it checks the first 200 `.py` files and no `.pyi` stub. A scan
 that stopped at its 5,000-file cap says how many Python files it read of how
@@ -713,25 +716,20 @@ bare-name search the label names then says it `shares this pass's file cap`
 (under `--path` it is scoped to the subtree as well). A scan that failed says
 so with the search, scoped the same way and under the same cap. Each note
 appears whether or not anything was added, so a census of 1 from a definition
-the scan could not read still carries its caveat. However long the notes
-grow (long paths, several kinds of skipped file, a small result budget such
-as an MCP client's `maxTokens`), the label takes only what the budget leaves
-after the engine's sites, the coverage block and the snapshots, and keeps at
-least 512 bytes: past that it shows its head and then
-`label cut at <k> of <n> bytes; the rest: ctx get blob:<id> --bytes <k+1>:<n>`,
-which reads the rest over the CLI or the MCP `get` op. A label that cut would
-not shorten stays whole. A secret the cut falls inside (a file named like a
-token) shows as `*` up to the cut, at the same width, so `<k>` still counts
-the label's own bytes, and the read of the rest masks its side. When the
-engine's sites alone fill the budget, the label is cut to its 512 bytes and
-the sites take what it leaves, at least one: the coverage block says how many
-were shown and `next: ctx refs charge --path <subtree>` counts the rest. The
-added rows take what is left after all of the engine's. When even one site
-does not fit (a budget under the label's floor, `maxTokens` 150), the cut
-answer ends at `next: ctx get blob:<id> --bytes 1:<n>`, which pages the whole
-answer. `ctx q` cuts the disclosure line under its census to what its other
-lines leave: every row it shows (candidates included), the more-rows line and
-the `--trace` lines, measured as printed, redaction included.
+the scan could not read still carries its caveat. The unparsed note, too,
+names its files only while it is at most 512 bytes, so the label stays short
+whatever the paths. Under a small result budget, such as an MCP client's
+`maxTokens`, the sites come first: the engine's sites take what the header
+leaves, at least one, and the added rows what is left after all of the
+engine's, the coverage block and the snapshots; the coverage block says how
+many were shown and `next: ctx refs charge --path <subtree>` counts the
+rest. The NUL note takes no site's room: it gets what the answer above it
+leaves, so a cut reaches it first. When it does not fit, or not even one
+site does (the 64-token `maxTokens` minimum), the cut answer ends at
+`next: ctx get blob:<id> --bytes 1:<n>`, which pages the whole answer, the
+note included, under any budget. `ctx q` prints the note last the same way,
+after its rows, the more-rows line, the `--trace` lines and the redaction
+line, and ends a cut answer at the same kind of read.
 
 Limits: the pass is Python-only, and it looks for member accesses only. A name
 used bare is not searched: `charge(subscription.amount)` through a parameter

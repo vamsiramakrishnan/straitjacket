@@ -968,6 +968,28 @@ def sanitize_for_model(text: str, policy) -> tuple[str, list[str]]:
     return (text, []) if not enabled else redact(text, patterns)
 
 
+def sanitize_with_trailer(text: str, policy, trailer: str | None = None) -> tuple[str, str]:
+    """``(head, tail)`` of an answer whose ``trailer`` is printed after its
+    redaction line: ``head`` is :func:`sanitize_for_model` of ``text`` and,
+    when anything in ``text`` or ``trailer`` was redacted, the ``redaction:
+    applied [...]`` line naming every kind; ``tail`` is a newline and the
+    sanitized ``trailer``, or ``""``.
+
+    A budget cut is made from the end, so it reaches the trailer before the
+    redaction line and the answer above it (``ctx refs``' NUL note). Each
+    part is redacted whole, before any cut, so a cut inside the trailer
+    shows no prefix of a secret it names."""
+    head, kinds = sanitize_for_model(text, policy)
+    tail = ""
+    if trailer is not None:
+        tail, more = sanitize_for_model(trailer, policy)
+        tail = "\n" + tail
+        kinds = sorted(set(kinds) | set(more))
+    if kinds:
+        head += "\nredaction: applied [" + ", ".join(kinds) + "]"
+    return head, tail
+
+
 def fmt_int(n: int) -> str:
     """Locale-independent thousands formatting (1,204)."""
     return f"{n:,}"
@@ -1035,10 +1057,24 @@ def bounded(
         if continuation:
             return text + f"\nnext: {continuation}"
         return text
-    # "ignore" would drop a partial character at the cut; decode_exact keeps
-    # whatever is there, and the cut is declared either way.
-    cut = decode_exact(raw[:budget_bytes])
-    nl = cut.rfind("\n")
+    # The cut is at a character boundary: decode_exact kept the bytes of a
+    # character the cut fell inside as lone surrogates, which a strict
+    # encode (telemetry, a JSON writer) then refused -- `ctx refs` exited 1
+    # with UnicodeEncodeError when the cut landed in a `…`. Up to three
+    # continuation bytes are dropped (a UTF-8 character is at most four
+    # bytes long); bytes that are not UTF-8 at all (a --bytes answer's)
+    # stay as they were.
+    end = budget_bytes
+    for _ in range(3):
+        if 0 < end < len(raw) and raw[end] & 0xC0 == 0x80:
+            end -= 1
+    if 0 < end < len(raw) and raw[end] & 0xC0 == 0x80:
+        end = budget_bytes  # not one character: invalid bytes, cut anywhere
+    cut = decode_exact(raw[:end])
+    # A cut just before a newline already ends a line: trimming back to the
+    # newline before it dropped a whole line that fit (a refs answer's
+    # redaction line, when the budget ended exactly at it).
+    nl = len(cut) if raw.startswith(b"\n", end) else cut.rfind("\n")
     # Trim back to a line boundary only when that costs a LINE.
     #
     # Two bug bashes shaped this. The first found `if nl > 0`, where a
