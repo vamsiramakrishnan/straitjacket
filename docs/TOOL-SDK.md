@@ -340,8 +340,10 @@ has the same local mutation/command authority as `run_command`.
 
 The Antigravity shim uses compact delivery by default. Its `command-output`
 profile replaces command execution and adds `ctx_get`, `ctx_search`, `ctx_repair`,
-`ctx_navigate`, `ctx_query` and `ctx_investigate`; the native `view_file` stays.
-`--tool-profile full` also replaces file discovery and viewing. A contained run
+`ctx_navigate` (not with `--no-navigation`), `ctx_query` and `ctx_investigate`
+(not with `--no-composition`); the native `view_file` stays.
+`--tool-profile full` also replaces file discovery and viewing (`view_file`,
+`search_dir`, `list_dir`, `find_file`). A contained run
 keeps only the native `create_file`, `edit_file` and `finish` (and `view_file` in
 `command-output`), passed to the SDK as `enabled_tools`: every other builtin is
 off, among them `search_web`, `read_url_content`, `invoke_subagent`,

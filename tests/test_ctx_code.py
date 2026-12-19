@@ -1038,6 +1038,47 @@ def test_contained_run_keeps_only_the_native_builtins_it_names(shim, fake_sdk, s
     assert "keeps only the native `create_file`, `edit_file` and `finish`" in tool_sdk
 
 
+def test_docs_list_the_tools_each_profile_composes(shim, state_home, workspace_dir):
+    """The README said `command-output` replaced RUN_COMMAND with "three
+    asynchronous tools" (make_tools returns seven), presented ctx_query as
+    something `full` adds, and said 0.1.24 "never enables" ask_question for an
+    autonomous agent, which enabled_tools can do (the SDK only logs a
+    warning). Each doc's list is the code's, under each flag."""
+    def tools(profile, **flags):
+        return {t.__name__ for t in shim.make_tools(workspace_dir, profile=profile, **flags)}
+
+    def named(text):
+        return set(re.findall(r"`([a-z]+_[a-z_]+)`", text))
+
+    co, full = tools("command-output"), tools("full")
+    assert tools("command-output", navigation=False) == co - {"ctx_navigate"}
+    assert tools("command-output", composition=False) == co - {"ctx_query", "ctx_investigate"}
+    raw = (ROOT / "contrib/ctx-agy/README.md").read_text()
+    section = raw.split("## What it replaces\n", 1)[1].split("\n## ", 1)[0]
+    paragraphs = [_flat(p) for p in section.split("\n\n")]
+    readme_co = next(p for p in paragraphs if p.startswith("The default `command-output` profile"))
+    readme_full = next(p for p in paragraphs if p.startswith("Use `--tool-profile full`"))
+    assert named(readme_co) == co | {"view_file"}  # ctx's tools, and the native view it keeps
+    assert "`ctx_navigate` unless `--no-navigation`" in readme_co
+    assert re.search(r"`ctx_query` [^`]*and `ctx_investigate` [^`]*unless `--no-composition`", readme_co)
+    assert named(readme_full) == full - co  # only what full adds
+    tool_sdk = _flat((ROOT / "docs/TOOL-SDK.md").read_text())
+    sdk_co = tool_sdk.split("Its `command-output` profile", 1)[1].split("the native `view_file` stays.", 1)[0]
+    assert named(sdk_co) == co - {"run_command"}  # "replaces command execution"
+    assert "`ctx_navigate` (not with `--no-navigation`)" in sdk_co
+    assert "`ctx_query` and `ctx_investigate` (not with `--no-composition`)" in sdk_co
+    sdk_full = tool_sdk.split("`--tool-profile full` also replaces", 1)[1].split(".", 1)[0]
+    assert named(sdk_full) == full - co
+    # ask_question: out of 0.1.24's default set and not in NATIVE_BUILTINS
+    # (the real 0.1.24's enabled_tools can switch it on; checked offline).
+    assert "ask_question" not in sdk.DEFAULT
+    assert all("ASK_QUESTION" not in names for names in shim.NATIVE_BUILTINS.values())
+    readme = _flat(raw)
+    assert ("0.1.24 leaves `ask_question` out of its default set, and `NATIVE_BUILTINS` does not "
+            "list it, so no profile has it.") in readme
+    assert "never enables" not in readme
+
+
 def test_uncontained_run_keeps_the_sdk_default_builtins(shim, fake_sdk, state_home, workspace_dir):
     """--no-contain stays the native baseline: 0.1.24's default set."""
     run(shim.run("hi", workspace_dir, "m", 30.0, False))

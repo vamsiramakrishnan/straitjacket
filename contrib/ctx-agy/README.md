@@ -15,19 +15,23 @@ for Hydrogen, Neon, Carbon and Argon.
 
 ## What it replaces
 
-The default `command-output` profile replaces `RUN_COMMAND` with three
-asynchronous tools: `run_command`, `ctx_get`, and `ctx_search`. Native file
-reading (`view_file`) and editing remain available. A command result is one
-`ctx.command-result/v1` JSON object; small complete stdout/stderr stay separate,
-and large output remains retrievable by its full run address.
+The default `command-output` profile replaces `RUN_COMMAND` with ctx's own
+asynchronous tools: `run_command`, `ctx_get`, `ctx_search` and `ctx_repair`,
+plus `ctx_navigate` unless `--no-navigation`, and `ctx_query` (finite
+composition) and `ctx_investigate` (observe-only evidence plans) unless
+`--no-composition`. Native file reading (`view_file`) and editing remain
+available. A command result is one `ctx.command-result/v1` JSON object; small
+complete stdout/stderr stay separate, and large output remains retrievable by
+its full run address. `ctx_query` accepts the observation pipeline grammar,
+not arbitrary CLI commands, and runs none of the repository's code: `fails
+last` with no captured test run names the command to run instead of running
+the suite, which would run the repository's own `conftest.py` and tests (only
+the CLI's `ctx q` runs it).
 
 Use `--tool-profile full` to disable all five flooding builtins and add bounded
-file viewing, directory search, directory statistics, corpus file discovery and
-finite `ctx_query` composition. Empty files are discoverable. `ctx_query` accepts
-the observation pipeline grammar, not arbitrary CLI commands, and runs none of
-the repository's code: `fails last` with no captured test run names the command
-to run instead of running the suite, which would run the repository's own
-`conftest.py` and tests (only the CLI's `ctx q` runs it).
+file viewing, directory search, directory statistics and corpus file discovery
+(`view_file`, `search_dir`, `list_dir`, `find_file`) to those tools. Empty files
+are discoverable.
 
 `--tool-profile code` is opt-in and needs `--approve-commands`: `ctx_code` runs
 scripts, which the default policy refuses, and the profile has no `view_file`
@@ -55,10 +59,10 @@ turns subagents off. In google-antigravity 0.1.24 that leaves out
 network), `invoke_subagent`, `run_workflow` and `schedule` (agents and
 scheduled work outside ctx's tools), and `generate_image`. A run that disables
 only the tools ctx replaces would have all six, each allowed by the wildcard
-rule below. 0.1.24 never enables `ask_question` for an autonomous agent, so
-no profile has it. Its native `list_directory`, `search_directory` and
-`find_file` are deprecated and off by default, so `command-output` has no
-native discovery tool.
+rule below. 0.1.24 leaves `ask_question` out of its default set, and
+`NATIVE_BUILTINS` does not list it, so no profile has it. Its native
+`list_directory`, `search_directory` and `find_file` are deprecated and off by
+default, so `command-output` has no native discovery tool.
 
 ## Commands and the safety policy
 
