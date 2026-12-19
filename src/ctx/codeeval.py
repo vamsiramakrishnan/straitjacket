@@ -41,17 +41,20 @@ environment the child gets.
   before it, with each prefix resolved, so a symlink to the root counts):
   its leading run, or any spelling of the root after parts that lead to
   ``/`` (``..`` parts that climb there, or a symlink to ``/``), and the rest
-  as given. The kernel's own limits bound the work one path can cost: a
-  path longer than 4096 bytes (PATH_MAX) is refused, and so is an absolute
-  path whose reading follows more than 40 symbolic links (the ELOOP count;
-  a link that a later ``..`` cancels still counts);
-  a refusal that crosses either limit, also in its quote, quotes the path by
-  its length only (``<a path of 5000 bytes>``), never its text. Within them
-  a path is read and quoted in one pass over its parts. A path no file can
-  have (a NUL byte, or a surrogate that escapes no byte, such as
-  ``\\ud800``, in a part that a later ``..`` does not cancel) is refused
-  like any other outside the set, while a surrogate
-  escape that names a non-UTF-8 file (``caf\\udce9.py``) reads it, and on
+  as given. Three limits bound the work one path can cost. The kernel's: a
+  path longer than 4095 bytes (PATH_MAX, 4096, counts the terminating NUL)
+  is refused, and so is an absolute path whose reading follows more than 40
+  symbolic links (the ELOOP count; a link that a later ``..`` cancels still
+  counts). And ws's own: each name is looked up by its whole resolved path,
+  one lookup per part, and an absolute path whose reading would take more
+  than 262,144 lookups (a symlink into a very deep directory, followed again
+  and again) is refused too. A refusal that crosses any limit, also in its
+  quote, quotes the path by its length only (``<a path of 5000 bytes>``),
+  never its text. Within them a path is read and quoted in one pass over its
+  parts. A path no file can have (a NUL byte, or a surrogate that escapes no
+  byte, such as ``\\ud800``, in a part that a later ``..`` does not cancel)
+  is refused like any other outside the set, while a surrogate escape that
+  names a non-UTF-8 file (``caf\\udce9.py``) reads it, and on
   POSIX a backslash is a name character, so every listed name reads. The
   bootstrap writes that line and the traceback to the stderr it
   saved before the script ran, so a script that reassigns ``sys.stderr``
@@ -137,13 +140,18 @@ def _ctx_boot(spec_path):
     # names it has read with.
     root_names = frozenset(tuple(p for p in r.split("/") if p) for r in roots)
     root_lens = frozenset(len(n) for n in root_names)
-    # The kernel's own limits (PATH_MAX, and the symbolic links one lookup
-    # may follow before ELOOP). A path past either is refused, and quoted by
-    # its length only; below them a path costs one pass over its parts.
-    MAX_BYTES, MAX_LINKS = 4096, 40
+    # The kernel's own limits: the longest path it takes (4095 bytes; PATH_MAX,
+    # 4096, counts the terminating NUL) and the symbolic links one lookup may
+    # follow before ELOOP. And ws's own: a Walk looks each name up by its whole
+    # resolved path, one lookup per part of it, so a symlink into a deep
+    # directory, followed again and again, costs depth times names; past
+    # MAX_LOOKUPS in one Walk it stops. A path past any of them is refused,
+    # and quoted by its length only.
+    MAX_BYTES, MAX_LINKS, MAX_LOOKUPS = 4095, 40, 1 << 18
 
     class Unbounded(Exception):
-        """A Walk would follow more than MAX_LINKS symbolic links."""
+        """A Walk would follow more than MAX_LINKS symbolic links, or look
+        names up more than MAX_LOOKUPS times; the message says which."""
 
     def size(path):
         """The path's length in bytes, as the OS would be handed it (a lone
@@ -183,7 +191,8 @@ def _ctx_boot(spec_path):
         below a missing name, or a name no file can have), and a symlink costs
         its target's names; '..' restores the state saved before the name it
         undoes, a reference, never a copy. Past MAX_LINKS symlinks followed in
-        all it raises Unbounded, so a loop ends there too."""
+        all it raises Unbounded, so a loop ends there too, and so it does past
+        MAX_LOOKUPS lookups (the parts of each path it hands lstat, summed)."""
 
         def __init__(self, start):
             self.lex = []  # the names, read lexically
@@ -192,6 +201,7 @@ def _ctx_boot(spec_path):
             self.alive = True  # False below a name no file can have
             self.undo = []  # per lexical name: (res, known, alive) before it
             self.links = 0  # symlinks followed so far, cancelled ones included
+            self.lookups = 0  # parts of the paths handed to lstat so far
             for part in start.split("/"):
                 self.step(part)
 
@@ -217,6 +227,10 @@ def _ctx_boot(spec_path):
             base (from '/' if absolute), its '..' physically, each name by
             this same rule; nothing below a missing name is probed."""
             path = ("" if base == "/" else base) + "/" + name
+            self.lookups += path.count("/")
+            if self.lookups > MAX_LOOKUPS:
+                raise Unbounded("takes more than " + str(MAX_LOOKUPS)
+                                + " name lookups to resolve, ws's limit")
             try:
                 if not stat.S_ISLNK(os.lstat(path).st_mode):
                     return path, True
@@ -225,7 +239,7 @@ def _ctx_boot(spec_path):
                 return base, False
             self.links += 1
             if self.links > MAX_LINKS:
-                raise Unbounded()
+                raise Unbounded("follows more than " + str(MAX_LINKS) + " symbolic links, the OS limit")
             at, missing = ("/" if target.startswith("/") else base), 0
             for part in target.split("/"):
                 if part in ("", "."):
@@ -261,7 +275,7 @@ def _ctx_boot(spec_path):
         """How many leading parts of an absolute path name the workspace root,
         the shortest such run: spelled as a root (after '.', '..', doubled or
         extra leading slashes), or a symlink to it (/tmp/link). None if none.
-        One Walk; Unbounded past MAX_LINKS symlinks."""
+        One Walk; Unbounded past its bounds."""
         walk = Walk("/")
         for i, part in enumerate(parts, 1):
             walk.step(part)
@@ -323,8 +337,9 @@ def _ctx_boot(spec_path):
         root's spelling, in any of those ways, after parts that lead to '/'
         (scrub()). A repeated 'repo:' tag is quoted as given and the path
         after it like any other. The rest is as given. A path longer than
-        MAX_BYTES, or whose reading follows more than MAX_LINKS symlinks, is
-        quoted by its length only (measured()), never its text."""
+        MAX_BYTES, or whose reading crosses a Walk's bounds (more than
+        MAX_LINKS symlinks, or MAX_LOOKUPS lookups), is quoted by its length
+        only (measured()), never its text."""
         if not isinstance(path, str):
             return repr(path)
         if size(path) > MAX_BYTES:
@@ -368,9 +383,8 @@ def _ctx_boot(spec_path):
                 parts = rel.split("/")
                 try:
                     i = root_run(parts)
-                except Unbounded:
-                    raise PermissionError(who + "(" + measured(path) + "): follows more than "
-                                          + str(MAX_LINKS) + " symbolic links, the OS limit") from None
+                except Unbounded as exc:
+                    raise PermissionError(who + "(" + measured(path) + "): " + str(exc)) from None
                 below = (posixpath.normpath("/".join(parts[i:]).lstrip("/") or ".")
                          if i is not None else "..")
                 if below != ".." and not below.startswith("../"):

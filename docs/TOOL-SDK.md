@@ -205,15 +205,20 @@ and is quoted as given: with the root at `/srv`, `srv/x.py`, `lib/srvutil.py`,
 `../srvdata` and `/srv-old` are quoted as typed, and `/srv/srv/x.py` as
 `<ws>/srv/x.py`; so is a path that only the OS would resolve to the root
 (`/a/S/../srv/x.py`, with `/a/S` a symlink to `/opt`, a sibling of the root,
-is outside the workspace to `ws`, which reads it as `/a/srv/x.py`). The
-kernel's own limits bound what one path can cost: a path longer than 4096
-bytes (PATH_MAX) is refused, and so is an absolute path whose reading
-follows more than 40 symbolic links (the ELOOP count; a link that a later
-`..` cancels still counts), as in
-`ws.read(<a path of 5000 bytes>): longer than 4096 bytes, the OS limit`.
-Such a refusal, and any other whose quote would follow more than 40
-symbolic links, quotes the path by its length only, never its text; within
-those limits a path is read and quoted in one pass over its parts. On POSIX
+is outside the workspace to `ws`, which reads it as `/a/srv/x.py`). Three
+limits bound what one path can cost. Two are the kernel's: a path longer than
+4095 bytes (PATH_MAX, 4096, counts the terminating NUL) is refused, and so is
+an absolute path whose reading follows more than 40 symbolic links (the ELOOP
+count; a link that a later `..` cancels still counts), as in
+`ws.read(<a path of 5000 bytes>): longer than 4095 bytes, the OS limit`. The
+third is `ws`'s own: it looks each name up by its whole resolved path, one
+lookup per part, so a symbolic link into a very deep directory, followed again
+and again, costs that depth for every name below it; an absolute path whose
+reading would take more than 262,144 lookups is refused when it gets there
+(`… takes more than 262144 name lookups to resolve, ws's limit`). Such a
+refusal, and any other whose quote would cross the second or third limit,
+quotes the path by its length only, never its text; within them a path is
+read and quoted in one pass over its parts. On POSIX
 a backslash is part of a file name, not a separator, so every name
 `ws.files()` lists can be read. A traceback shows only
 the script's own `<stdin>` frames, and quotes the source line the compiler

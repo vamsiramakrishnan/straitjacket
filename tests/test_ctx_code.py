@@ -1088,7 +1088,12 @@ def test_ws_refusal_of_a_long_path_stays_linear(tmp_path):
     more than 40, quotes the path by its length only. Round 8 asserted the
     20000-part paths quoted in full ('a/a/a/...', '<ws>/a/a/...'); none of
     their text is echoed now. Each refusal takes well under a second, and
-    the child's peak RSS grows by less than 16 MiB over all of them."""
+    the child's peak RSS grows by less than 16 MiB over all of them.
+
+    Review round 10: the longest path Linux takes is 4095 bytes (PATH_MAX,
+    4096, counts the terminating NUL); ws took a 4096-byte path and called
+    4096 the limit. A 4096-byte path is now refused by its length, and the
+    message says "longer than 4095 bytes" (this test said 4096)."""
     real = tmp_path.resolve() / "ws"
     (real / "src").mkdir(parents=True)
     (real / "src" / "a.py").write_text("needle\n")
@@ -1109,11 +1114,15 @@ def test_ws_refusal_of_a_long_path_stays_linear(tmp_path):
             with pytest.raises(OSError) as loop:
                 os.stat(over)
             assert loop.value.errno == errno.ELOOP, over
+        for path, why in (("/" + "x/" * 2047, errno.ENOENT), ("/" + "x/" * 2047 + "y", errno.ENAMETOOLONG)):
+            with pytest.raises(OSError) as long:  # 4095 bytes, then 4096
+                os.stat(path)
+            assert long.value.errno == why, len(path)
     n = 20000
     climb = "../" * str(real).count("/")
-    repeats = (4096 - len(str(link) + "/" + chain + "/x")) // 2  # within 4096 bytes
+    repeats = (4095 - len(str(link) + "/" + chain + "/x")) // 2  # within 4095 bytes
     assert repeats > 40
-    long_text, too_many = "longer than 4096 bytes, the OS limit", "follows more than 40 symbolic links, the OS limit"
+    long_text, too_many = "longer than 4095 bytes, the OS limit", "follows more than 40 symbolic links, the OS limit"
     nv = "not a visible workspace file"
     cases = [  # (verb, path, the reason, quoted by its length)
         ("read", "a/" * n + "x", long_text, True),
@@ -1123,6 +1132,8 @@ def test_ws_refusal_of_a_long_path_stays_linear(tmp_path):
         ("read", climb + str(link).lstrip("/") + "/" + "a/" * n + "x", long_text, True),
         ("read", "/" + "x/" * n, long_text, True),
         ("search", "/" + "x/" * n, long_text, True),
+        ("read", "/" + "x/" * 2047 + "y", long_text, True),  # 4096 bytes
+        ("read", "/" + "x/" * 2047, "outside the workspace", False),  # 4095 bytes
         ("read", chain + "/L" * n + "/x", long_text, True),
         ("read", chain + "/L" * repeats + "/x", nv, True),
         ("read", str(link) + "/" + chain + "/L" * repeats + "/x", nv, True),
@@ -1162,6 +1173,67 @@ def test_ws_refusal_of_a_long_path_stays_linear(tmp_path):
         assert str(tmp_path.resolve()).lstrip("/") not in out, line[:200]
     grew_kib = int(lines[-1].split()[1])
     assert grew_kib < 16 * 1024, lines[-1]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks are POSIX only")
+def test_ws_refusal_through_links_into_a_deep_directory_is_bounded(tmp_path):
+    """Review round 10: within both kernel limits, a Walk looked each name up
+    by its whole resolved path, so a symlink into a directory chain about
+    1,960 levels deep (4,000 bytes) cost some two million part lookups each
+    time it was followed: '<d>/L/..' * 39 + '/L/x' (40 links, under 300
+    bytes) took 10 s to refuse, and 69 s on a loaded machine. A Walk now
+    stops past 262,144 lookups, and the path is refused and quoted by its
+    length only, as past the kernel's limits. Each refusal here takes well
+    under a second; a read through a link to the root still reads."""
+    real = tmp_path.resolve() / "ws"
+    (real / "src").mkdir(parents=True)
+    (real / "src" / "a.py").write_text("needle\n")
+    d = str(tmp_path.resolve())
+    base = d + "/vb"
+    chain = base + "/a" * ((4000 - len(base)) // 2)
+    assert len(chain) <= 4000
+    for k in range(len(base), len(chain) + 1, 2):  # os.makedirs recurses once per level
+        os.mkdir(chain[:k])
+    os.symlink(chain, d + "/L")
+    os.symlink(chain, str(real / "L"))
+    os.symlink(real, d + "/lr")
+    budget = "takes more than 262144 name lookups to resolve, ws's limit"
+    nv = "not a visible workspace file"
+    cases = [  # (verb, path, the reason, quoted by its length)
+        ("read", d + "/L/.." * 39 + "/L/x", budget, True),
+        ("read", d + "/L/.." * 39 + "/L" + "/q" * 1500, budget, True),
+        ("search", d + "/L/.." * 39 + "/L", budget, True),
+        ("read", d + "/L/x", budget, True),
+        ("read", "L/../" * 39 + "L/x", nv, True),
+        ("search", "L/../" * 39 + "L/x", nv, True),
+        ("read", d + "/lr/src/a.py", None, False),
+        ("read", d + "/lr/missing.py", nv, False),
+    ]
+    script = ("import json, time\n"
+              f"for verb, path in json.loads({json.dumps(json.dumps([c[:2] for c in cases]))}):\n"
+              "    start = time.monotonic()\n"
+              "    try:\n"
+              "        out = repr(ws.read(path) if verb == 'read' else ws.search('needle', path))\n"
+              "    except PermissionError as exc:\n"
+              "        out = str(exc)\n"
+              "    print(round(time.monotonic() - start, 3), out, flush=True)\n")
+    try:
+        proc = _ws_child(tmp_path, real, ["src/a.py"], script)
+    finally:  # bottom up: shutil.rmtree recurses once per level before Python 3.13
+        for k in range(chain.count("/a")):
+            os.rmdir(chain[:len(chain) - 2 * k])
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.decode().splitlines()
+    assert len(lines) == len(cases), lines
+    for (verb, path, why, by_length), line in zip(cases, lines):
+        seconds, out = line.split(" ", 1)
+        assert float(seconds) < 0.5, (verb, len(path), line[:200])
+        if why is None:
+            assert out == "'needle'", line[:200]
+            continue
+        quote = f"<a path of {len(path.encode())} bytes>" if by_length else repr("<ws>/missing.py")
+        assert out.startswith(f"ws.{verb}({quote}): {why}"), (verb, len(path), line[:200])
+        assert d.lstrip("/") not in out, line[:200]
 
 
 @pytest.mark.parametrize("query", ["fails last", "fails last | top 3"])
