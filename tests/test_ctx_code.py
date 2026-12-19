@@ -791,6 +791,72 @@ def test_launcher_refuses_the_code_profile_without_approve_commands(shim, fake_s
 
 
 # --------------------------------------------------------------- review round 4
+def test_ws_quotes_the_root_as_ws_in_every_spelling_it_accepts(state_home, workspace_dir, tmp_path):
+    """norm() took 'repo:' + an absolute path, and the root reached through a
+    symlink, but a refusal quoted such a path whole, host root included; and
+    '//' + the root, which the OS reads as '/', was refused as outside the
+    workspace. Every spelling here names the root (or its alias) with 'repo:',
+    extra leading slashes, '.', 'x/..' or a doubled slash on the way."""
+    (workspace_dir / "src").mkdir()
+    (workspace_dir / "src" / "a.py").write_text("needle\n")
+    link = tmp_path / "linked"
+    link.symlink_to(workspace_dir)
+    hosts = sorted({str(workspace_dir), os.path.realpath(workspace_dir), str(link)})
+
+    def spellings(base):
+        parts = base.split("/")
+        mids = {"plain": base,
+                "dot": "/".join(parts[:2] + ["."] + parts[2:]),
+                "up": "/".join(parts[:2] + ["x", ".."] + parts[2:]),
+                "double": "/".join(parts[:2] + [""] + parts[2:])}
+        for tag in ("", "repo:"):
+            for lead in ("", "/", "//"):
+                for mid_name, mid in mids.items():
+                    yield f"{tag}|{lead}|{mid_name}", tag, tag + lead + mid
+
+    cases = []  # (label, call, path argument, expected outcome)
+    for base in hosts:
+        for label, tag, spelled in spellings(base):
+            q = tag + "<ws>"
+            cases += [
+                (label, "read", spelled + "/src/a.py", "'needle'"),
+                (label, "read", spelled + "/src/./a.py", "'needle'"),
+                (label, "read", spelled + "//src/a.py", "'needle'"),
+                (label, "search", spelled + "/src", "1"),
+                (label, "read", spelled + "/missing.py",
+                 f"PermissionError ws.read('{q}/missing.py'): not a visible workspace file"),
+                (label, "read", spelled,
+                 f"PermissionError ws.read('{q}'): not a visible workspace file"),
+                (label, "search", spelled + "/../elsewhere",
+                 f"PermissionError ws.search('{q}/../elsewhere'): outside the workspace"),
+                (label, "search", spelled + "/src/../../elsewhere",
+                 f"PermissionError ws.search('{q}/src/../../elsewhere'): outside the workspace"),
+            ]
+    def script(batch):
+        return ("import json\n"
+                f"cases = json.loads({json.dumps(json.dumps([c[1:3] for c in batch]))})\n"
+                "for verb, path in cases:\n"
+                "    try:\n"
+                "        out = ws.read(path) if verb == 'read' else len(ws.search('needle', path))\n"
+                "        print(repr(out))\n"
+                "    except PermissionError as exc:\n"
+                "        print('PermissionError', exc)\n")
+
+    for root in (workspace_dir, link):
+        session = ToolSession(root)
+        # Batches small enough that the output stays inline (not a digest).
+        for start in range(0, len(cases), 40):
+            batch = cases[start:start + 40]
+            result = run(session.eval(script(batch)))
+            assert result.command_exit_code == 0, result.stderr
+            lines = result.stdout.splitlines()
+            assert len(lines) == len(batch), result.stdout
+            for (label, verb, path, expected), line in zip(batch, lines):
+                assert line.startswith(expected), (root == link, label, verb, line)
+            for host in hosts:
+                assert host not in result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("query", ["fails last", "fails last | top 3"])
 def test_plan_q_pipe_says_why_fails_last_is_empty(state_home, workspace_dir, query):
     """`ctx q` and ToolSession.query say that no test run was captured, that

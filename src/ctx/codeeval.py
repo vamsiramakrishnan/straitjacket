@@ -116,28 +116,61 @@ def _ctx_boot(spec_path):
     # or starts with one.
     roots = sorted({r.rstrip("/") + "/" for r in (root, os.path.realpath(root))},
                    key=len, reverse=True)
+    real_root = os.path.realpath(root)
+
+    def unrepo(path):
+        """('repo:' or '', the path without it, with '/' as the separator)."""
+        tag = "repo:" if path.startswith("repo:") else ""
+        rest = path[len(tag):]
+        # A backslash separates path parts only where the OS says so; on
+        # POSIX it is a name character, and ws.files() lists such names.
+        if os.sep != "/":
+            rest = rest.replace(os.sep, "/")
+        return tag, rest
+
+    def root_run(parts):
+        """How many leading parts of an absolute path name the workspace root,
+        the shortest such run: spelled as a root (after '.', '..', doubled or
+        extra leading slashes), or a symlink to it (/tmp/link). None if none."""
+        for i in range(1, len(parts) + 1):
+            head = posixpath.normpath("/" + "/".join(parts[:i]).lstrip("/"))
+            if head.rstrip("/") + "/" in roots or os.path.realpath(head) == real_root:
+                return i
+        return None
 
     def shown(path):
-        """The path as an error quotes it: the workspace root reads <ws>."""
-        for prefix in roots:
-            if path.startswith(prefix):
-                return repr("<ws>/" + path[len(prefix):])
-            if path == prefix.rstrip("/"):
-                return repr("<ws>")
+        """The path as an error quotes it: the leading run that names the
+        workspace root, however spelled, reads <ws>; the rest is as given."""
+        if not isinstance(path, str):
+            return repr(path)
+        tag, rest = unrepo(path)
+        if rest.startswith("/"):
+            parts = rest.split("/")
+            i = root_run(parts)
+            if i is not None:
+                tail = parts[i:]
+                return repr(tag + "<ws>" + ("/" + "/".join(tail) if tail else ""))
         return repr(path)
 
     def norm(path, who):
         if not isinstance(path, str):
             raise TypeError(who + ": path must be a str")
-        rel = path[5:] if path.startswith("repo:") else path
-        # A backslash separates path parts only where the OS says so; on
-        # POSIX it is a name character, and ws.files() lists such names.
-        if os.sep != "/":
-            rel = rel.replace(os.sep, "/")
+        _tag, rel = unrepo(path)
         if rel.startswith("/"):
-            absolute = posixpath.normpath(rel)
+            # posixpath keeps exactly two leading slashes ('//x' is not '/x'
+            # to POSIX); the OS reads them as one, and so does this.
+            absolute = posixpath.normpath("/" + rel.lstrip("/"))
             inside = [absolute[len(prefix):] for prefix in roots
                       if absolute + "/" == prefix or absolute.startswith(prefix)]
+            if not inside:
+                # The root reached through a symlink (/tmp/link -> the
+                # workspace): the rest is read below it as for the root.
+                parts = rel.split("/")
+                i = root_run(parts)
+                below = (posixpath.normpath("/".join(parts[i:]).lstrip("/") or ".")
+                         if i is not None else "..")
+                if below != ".." and not below.startswith("../"):
+                    inside = ["" if below == "." else below]
             if not inside:
                 raise PermissionError(who + "(" + shown(path) + "): outside the workspace")
             return inside[0]

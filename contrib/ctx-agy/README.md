@@ -101,8 +101,11 @@ and a `line` from `ws.search` is the line `ctx_get` returns.
 from `ws.read` names the repository-relative path, not the host path.
 
 A path is repository-relative, or absolute inside the workspace: `ws.search(p,
-os.getcwd())` searches everything. An error quotes the workspace root as
-`<ws>`. A backslash is part of a file name on POSIX, not a separator, so every
+os.getcwd())` searches everything. The root may be spelled as `os.getcwd()`
+gives it, as the session was opened, or through a symlink to it, with `repo:`,
+extra leading slashes (`//` reads as `/`, as the OS reads it), `.` or `x/..`
+on the way. An error quotes the workspace root as `<ws>` in every such
+spelling. A backslash is part of a file name on POSIX, not a separator, so every
 name `ws.files()` returns can be passed to `ws.read` and `ws.search`.
 
 `ws` sees the files ctx's corpus sees: `.gitignore`, `.ctxignore` and the
