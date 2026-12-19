@@ -265,35 +265,53 @@ point. Each is joined to the directory it is read from and resolved as the kerne
 it, links first: `head -n 3 link/../f.js` and `cd link && head -n 3 ~+/../f.js`, with
 `link` pointing outside the workspace, read the `f.js` beside where `link` points and are
 asked about as outside (before, `link/..` was dropped as text and the workspace's own
-`f.js` was judged). The hook follows that directory only through a flat list of simple commands
+`f.js` was judged). A path ctx cannot resolve that way is asked about as outside (as a
+secret when its name is one): one that holds a NUL or a lone surrogate (Node passes
+U+FFFD in its place, another name), and one that reaches `/proc`, as written or through
+a link (`/proc/self/cwd/x`, `/dev/fd/0`, a workspace link to `/proc/self/cwd`), whose
+links name the directories of the program that opens them, not ctx's: `env -C .. head
+-n 3 /proc/self/cwd/outside.txt` and even `head -n 3 /proc/self/cwd/a.txt` are asked
+about (write `head -n 3 a.txt`). A directory in that state, as a cd target or a
+wrapper's, loses where the program runs. The hook follows that directory only through a flat list of simple commands
 joined by `;`, `&&`, `||`, `|` or a newline: there a `cd` to one literal directory that
 exists moves it, also behind `NAME=VALUE`, `command` or `--` (`command cd .. && head -n
 3 outside.txt` reads the parent's `outside.txt` and is asked about), and a part after
 `&&` runs only where that `cd` succeeded. Every other change of directory loses it from
 there until a `cd` to an absolute directory: `cd -`, `cd` alone, `cd ~`, `builtin cd`, a
 `cd` with an option, a name made at run time or a redirection that may fail (`cd sub
->&5`), `chdir` (dash's and zsh's other name for `cd`), `pushd`, `popd`, a `cd` behind
-`!`, `time`, `||` or in a pipeline, behind an assignment to `CDPATH`, `OLDPWD`, `HOME`
-or `PWD`, or to a name an inherited `CDPATH` may redirect; and after a `cd` that
-follows `&&`, the end of that `&&` list. A line that names `cd`, `chdir`, `pushd`,
-`popd`, `OLDPWD`, `CDPATH`, `HOME` or `PWD` and holds anything else (a subshell, a substitution, backticks, a group or a brace expansion other than a plain
-`${NAME}`, a here-document, a background `&`, a comment, `if`, `while`, `for` or `case`,
-`exec`, `set -r`, or whitespace the shell does not split on, such as a carriage return),
-or runs `eval`, `source`, `.`, `alias`, `trap`, `enable` or a word made at run time, loses
-it for the whole line, and so does a `bash -c` or `sh -c` script that starts behind a
-wrapper option, in a restricted shell (`bash -r`) or in a lost directory. Where the
+>&5`), `chdir` (dash's and zsh's other name for `cd`) as the word a part runs (as an
+argument, `grep -c chdir f.js`, it moves nothing), `pushd`, `popd`, a `cd` behind `!`,
+`time`, `||` or in a pipeline, behind an assignment to `CDPATH`, `OLDPWD`, `HOME` or
+`PWD`, or to a name an inherited `CDPATH` may redirect; any part that names `BASH_ENV`;
+and after a `cd` that follows `&&`, the end of that `&&` list. A line that names `cd`,
+`chdir`, `pushd`, `popd`, `OLDPWD`, `CDPATH`, `HOME`, `PWD` or `BASH_ENV` and holds
+anything else (a subshell, a substitution, backticks, a group or a brace expansion
+other than a plain `${NAME}`, a here-document, a background `&`, a comment, `if`,
+`while`, `for` or `case`, `exec`, `set -r`, or whitespace the shell does not split on,
+such as a carriage return), or runs `eval`, `source`, `.`, `alias`, `trap`, `enable`,
+`mapfile` or `readarray` (whose `-C` callback runs text ctx does not see) or a word made
+at run time, also behind a redirection (`>/dev/null eval "$X"`), loses it for the whole
+line, and so does a `bash -c` or `sh -c` script that starts behind a wrapper option or
+`BASH_ENV` (the script bash runs first), in a restricted shell (`bash -r`) or in a lost
+directory. Where the
 directory is lost, every relative path, and one named through `$PWD`, is asked about
 (refused on Codex) with the reason that ctx cannot tell whether it is outside the
 workspace, even one that would be inside (see the next section for what to write
 instead); so is a path named through `$OLDPWD`, `~-` or an expansion of `PWD` the hook
 does not compute (`${PWD%/*}`, and any operator: `${PWD:-..}`), and through `$PWD` in a
 `bash -c` script once it, or a wrapper in front of it, has moved. `$PWD` and `~+` are
-the directory the hook follows only where nothing on the line may change `PWD`: a line
-that names `PWD` other than as a plain `$PWD` or `${PWD}` (`PWD=..`, `export PWD`, even
-`echo PWD`), uses `${!…}`, or runs `unset`, `export`, `declare`, `typeset`, `readonly`,
-`local`, `read`, `printf`, `mapfile`, `readarray`, `getopts` or `let` with an argument
-that is not a literal word (`X=P; Y=WD; unset "$X$Y"`, `printf -v "$N" ..`) gets the same
-question for every `$PWD` and `~+` on it.
+the directory the hook follows only where nothing on the line may change `PWD`. Every
+`$PWD` and `~+` gets the same question on a line that names `PWD` other than as a plain
+`$PWD` or `${PWD}` (`PWD=..`, `export PWD`, even `echo PWD`); that is not a flat list
+(any `${…}` other than a plain `${NAME}`, `$((…))`, `[[…]]`, a subshell, a group or a
+loop: write `head -n 3 a.txt` rather than `for f in a.txt; do head -n 3 "$PWD/$f"; done`);
+that holds arithmetic (`$[…]`, an array subscript `a[…]`, `let`), which can assign any
+name; or that has a part holding `unset`, `export`, `declare`, `typeset`, `readonly`,
+`local`, `read`, `printf`, `mapfile`, `readarray`, `getopts` or `wait` as any word,
+wherever it stands (`>/dev/null export …`, `command -- export …`, `time -p export
+…`), and an option or an argument that is not a literal word (`X=P; Y=WD; unset
+"$X$Y"`, `printf -v "$N" ..`, `wait -p "$N"`, `declare -n r`, after which `r=..` writes
+the name `r` refers to).
 `if false; then cd sub; fi; head -n 3 ../outside.txt`, ``echo `cd sub`; head -n 3
 ../outside.txt``, `cd sub >&5; head -n 3 ../outside.txt` (descriptor 5 is not open, so
 the `cd` fails) and `head -n 3 ~+/../outside.txt` read the file beside the workspace and
@@ -382,6 +400,8 @@ the prompt. Common lines:
 | `make && cd sub; cat a.txt` | a `cd` after `&&`, which may not have run | `make && env -C sub cat a.txt` |
 | `env -C sub sh -c 'head -n 3 a.txt'` | a script that starts behind a wrapper option | `env -C sub head -n 3 a.txt` |
 | `env -C "$DIR" cat a.txt` | a directory named by a variable | `env -C /path/to/dir cat a.txt` |
+| `export PATH="$PWD/bin:$PATH"; head -n 3 "$PWD/a.txt"` | `export` with a word that is not literal may set `PWD` | `export PATH="$PWD/bin:$PATH"; head -n 3 a.txt` |
+| `for f in a.txt b.txt; do head -n 3 "$PWD/$f"; done` | `$PWD` on a line that is not a flat list | `head -n 3 a.txt b.txt` |
 
 ### "unknown output bound for '`<prog>`'"
 

@@ -405,34 +405,50 @@ exists moves it (also behind `NAME=VALUE`, `command` or `--`), and a `cd` that f
 change of directory loses it from there, until a `cd` to an absolute directory: `cd -`,
 `cd` alone, `cd ~`, `builtin cd` (dash has no `builtin`), a `cd` with an option, a second
 operand, a name made at run time or a redirection that may fail (to a file, or onto a
-descriptor above 2: `cd sub >&5`), `chdir` (dash's and zsh's other name for `cd`),
-`pushd`, `popd`, a `cd` behind `!`, `time`, `||`, in a pipeline or behind an assignment to `CDPATH`, `OLDPWD`, `HOME` or `PWD` (an empty
-`CDPATH=` aside), a name a `CDPATH` set in the hook's own environment may redirect, a
-`..` through a symbolic link, and any other part that names one of those words. A line
-that names one of them and holds anything else (a backtick, `$(`, a parenthesis, a brace
-other than a plain `${NAME}`, `<<`, a lone `&` or `&>`, a comment, `$'…'`, a compound
-word such as `if`, `fi`, `while`, `for`, `case` or `done`, `[[`, `exec`, `set -r`, or
-whitespace the shell does not split on, such as a carriage return or a vertical tab), or
-that runs `eval`, `source`, `.`, `alias`, `trap`, `enable` or a word made at run time,
-loses it for the whole line. A `bash -c` or `sh -c` script starts where its shell is,
-and lost where that is lost, in a restricted shell (`bash -r`), or behind a wrapper
-option or such an assignment (`env -C sub sh -c '…'`). Where the directory is lost, a
+descriptor above 2: `cd sub >&5`), `chdir` (dash's and zsh's other name for `cd`) as
+the word a part runs, `pushd`, `popd`, a `cd` behind `!`, `time`, `||`, in a pipeline
+or behind an assignment to `CDPATH`, `OLDPWD`, `HOME` or `PWD` (an empty `CDPATH=`
+aside), a name a `CDPATH` set in the hook's own environment may redirect, a `..` through
+a symbolic link, and any other part that names `cd`, `pushd`, `popd`, `CDPATH`,
+`OLDPWD`, `HOME`, `PWD` or `BASH_ENV` (`chdir` as an argument, `grep -c chdir f.js`,
+moves nothing). A line that names one of them, or `chdir`, and holds anything else (a
+backtick, `$(`, a parenthesis, a brace other than a plain `${NAME}`, `<<`, a lone `&` or
+`&>`, a comment, `$'…'`, a compound word such as `if`, `fi`, `while`, `for`, `case` or
+`done`, `[[`, `exec`, `set -r`, or whitespace the shell does not split on, such as a
+carriage return or a vertical tab), or that runs `eval`, `source`, `.`, `alias`, `trap`,
+`enable`, `mapfile` or `readarray` (its `-C` callback) or a word made at run time, also
+behind a redirection (`>/dev/null eval "$X"`), loses it for the whole line. A `bash -c`
+or `sh -c` script starts where its shell is, and lost where that is lost, in a
+restricted shell (`bash -r`), or behind a wrapper option or such an assignment (`env -C
+sub sh -c '…'`, `BASH_ENV=s.sh bash -c '…'`). Where the directory is lost, a
 relative file and one named through `$PWD` or `~+` are asked about (refused on Codex)
 with the reason that ctx cannot tell whether the path resolves outside the workspace,
 even one that would be inside: `if false; then cd sub; fi; grep -c foo f.js` and
 `pushd sub; popd; grep -c foo f.js` are asked about. So is a file named through
 `$OLDPWD`, `~-` or any expansion of `PWD` other than a plain `$PWD` or `${PWD}`
 (`${PWD%/*}`, `${PWD:-..}`) anywhere, through `$PWD` or `~+` on a line that may set
-`PWD` itself (one that names `PWD` other than to expand it, uses `${!…}`, or runs
-`unset`, `export`, `declare`, `typeset`, `readonly`, `local`, `read`, `printf`,
-`mapfile`, `readarray`, `getopts` or `let` with a word that is not literal), and
-through `$PWD` in a `bash -c` script once the script or a wrapper in front of it has
-moved (inside double quotes the outer shell expands it). A path, the directory a
-wrapper names (`env -C`, `env --chdir`, `sudo -D`, `ctx run --cwd`) and the directory a
-`cd` reaches are judged where the kernel opens them: through symbolic links first, so
-`..` after a link climbs from the link's target (`env -C link/.. cat f.js` and `head -n
-3 link/../f.js` read beside the target, and are asked about when that is outside). A
-wrapper directory ctx cannot name (`env -C "$X"`, `env -C ~-`, `sudo -D "$X"`) loses
+`PWD` itself, and through `$PWD` in a `bash -c` script once the script or a wrapper in
+front of it has moved (inside double quotes the outer shell expands it). A line may set
+`PWD` when it names `PWD` other than to expand it, is not a flat list (any `${…}` other
+than a plain `${NAME}`, `$((…))`, `[[…]]`, a subshell, a group or a loop: `for f in a;
+do head -n 3 "$PWD/$f"; done` is asked about), holds arithmetic (`$[…]`, an array
+subscript, `let`), or has a part that holds `unset`, `export`, `declare`, `typeset`,
+`readonly`, `local`, `read`, `printf`, `mapfile`, `readarray`, `getopts` or `wait` as
+any word (also after a redirection, `command --`, `builtin` or `time -p`) and an option
+or a word that is not literal (`declare -n r` makes a later `r=..` write another name).
+A path, the directory a wrapper names (`env -C`, `env --chdir`, `sudo -D`, `ctx run
+--cwd`) and the directory a `cd` reaches are judged where the kernel opens them: through
+symbolic links first, so `..` after a link climbs from the link's target (`env -C
+link/.. cat f.js` and `head -n 3 link/../f.js` read beside the target, and are asked
+about when that is outside). A path ctx cannot place that way is asked about as outside
+(as a secret when its name is one), and a directory it cannot place loses where the
+program runs: one that holds a NUL or a lone surrogate (Node passes U+FFFD in its
+place), and one that reaches `/proc`, as written or through a link (`/proc/self/cwd`,
+`/dev/fd`, a workspace link to them), whose links name the directories of the program
+that opens them, not the hook's: `env -C .. head -n 3 /proc/self/cwd/outside.txt` is
+asked about, and so is `head -n 3 /proc/self/cwd/a.txt`; before, `cd .. && head -n 3
+/proc/self/cwd/outside.txt` ran as typed on Antigravity and dsh. A wrapper directory ctx
+cannot name (`env -C "$X"`, `env -C ~-`, `sudo -D "$X"`) loses
 the directory the program runs in, as a lost `cd` does: `env -C "$X" head -n 3 a.txt`
 is asked about (refused on Codex); before, its operands were judged where the program
 started, and `env -C "$X" cat f.js` with `X` outside was captured on Antigravity.
