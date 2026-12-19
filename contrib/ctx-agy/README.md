@@ -125,15 +125,17 @@ extra leading slashes (`//` reads as `/`, as the OS reads it), `.` or `x/..`
 on the way. An error quotes the workspace root as `<ws>` in every such
 spelling, also where one follows parts that lead to `/` (`..` parts that climb
 there, or a symlink to `/`: `../..<ws>/x`) or a repeated `repo:` tag
-(`repo:repo:<ws>/x`), and where the OS resolves the path as written to the
-root (a symlink, then `..`). Anywhere else it names another path and is
-quoted as given: with the root at `/srv`, `srv/x.py` and `lib/srvutil.py`
-stay as typed. A path no file can have (a NUL byte, or a surrogate that
-escapes no byte, such as `\ud800`) is refused with the same
-`PermissionError`; a surrogate escape that names a non-UTF-8 file
-(`caf\udce9.py`, as `ws.files()` lists it) reads that file. A backslash is
-part of a file name on POSIX, not a separator, so every name `ws.files()`
-returns can be passed to `ws.read` and `ws.search`.
+(`repo:repo:<ws>/x`). The parts are read as `ws` reads an absolute path,
+lexically: `..` undoes the name before it even where that name is a symlink,
+and a climb after the root counts from the root as it was spelled. Anywhere
+else it names another path and is quoted as given: with the root at `/srv`,
+`srv/x.py` and `lib/srvutil.py` stay as typed. A path no file can have (a NUL
+byte, or a surrogate that escapes no byte, such as `\ud800`, in a part that a
+later `..` does not cancel) is refused with the same `PermissionError`; a
+surrogate escape that names a non-UTF-8 file (`caf\udce9.py`, as `ws.files()`
+lists it) reads that file. A backslash is part of a file name on POSIX, not a
+separator, so every name `ws.files()` returns can be passed to `ws.read` and
+`ws.search`.
 
 `ws` sees the files ctx's corpus sees: `.gitignore`, `.ctxignore` and the
 built-in deny list apply, credential files are excluded, and so are

@@ -981,6 +981,135 @@ def test_ws_quotes_a_short_root_only_where_the_path_reaches_it(tmp_path):
         assert line.startswith(expected), (verb, path, line)
 
 
+def _ws_child(spec_dir, root, files, script):
+    """Run WS_BOOTSTRAP as ToolSession.eval does, on a spec file naming the
+    root and the visible files, in the resolved root; the completed process."""
+    import subprocess
+
+    from ctx import codeeval, pathglob
+    from ctx.textutil import index_lines
+    spec = spec_dir / "spec.json"
+    spec.write_text(json.dumps({"root": str(root), "files": files,
+                                "pathglob": inspect.getsource(pathglob),
+                                "index_lines": inspect.getsource(index_lines)}), encoding="utf-8")
+    return subprocess.run([sys.executable, "-I", "-c", codeeval.WS_BOOTSTRAP, str(spec)],
+                          input=script.encode(), capture_output=True, check=False,
+                          cwd=os.path.realpath(root), timeout=120)
+
+
+@pytest.mark.skipif(os.sep != "/", reason="POSIX symlinks and '..'")
+def test_ws_quotes_the_root_as_the_session_reads_the_path(tmp_path):
+    """Review round 8. The quote follows the reading ws itself uses: an
+    absolute path lexically ('..' undoes the name before it, as
+    posixpath.normpath does), each prefix resolved as root_run() resolves it.
+
+    - After a root run spelled at another depth than the resolved root
+      (/proc/self/cwd, a shallower symlink), a '..' climb was counted from the
+      resolved root, so the root after it showed the host path, although ws
+      reads '<link>/../../<root>/x' as <root>/x.
+    - A reading of the path as the OS resolves it as written (a symlink, then
+      '..') quoted as <ws> paths ws reads as another path: '<d>/S/../ws/src/a.py'
+      (S a symlink to the root's sibling) became "'<ws>/src/a.py': outside the
+      workspace", a listed file refused as outside.
+    - A symlink to '/' before the root's spelling ('up/<root>/x') counts as a
+      point at '/'; climbing back past it falls back to the point before."""
+    real = tmp_path.resolve() / "deep" / "work" / "ws"
+    (real / "src").mkdir(parents=True)
+    (real / "src" / "a.py").write_text("needle\n")
+    (real / "x").write_text("x\n")
+    other = real.parent / "other"
+    other.mkdir()
+    link = tmp_path.resolve() / "linked"  # two levels shallower than the root
+    link.symlink_to(real)
+    (tmp_path / "S").symlink_to(other)
+    (tmp_path / "deep" / "up").symlink_to("/")
+    (real / "up").symlink_to("/")
+    real, link, d = str(real), str(link), str(tmp_path.resolve())
+    R = real.lstrip("/")
+    climb = "../" * real.count("/")
+    k = link.count("/")
+    ups = "/".join([".."] * k)
+    nv, out = "not a visible workspace file", "outside the workspace"
+    cases = [  # (path, the quote, the reason)
+        # A shallower symlink to the root, then climbs that reach '/' from it.
+        (link + "/" + ups + "/" + R + "/missing.py", "<ws>/" + ups + "<ws>/missing.py", nv),
+        (climb + link.lstrip("/") + "/" + ups + "/" + R + "/x.py",
+         climb[:-1] + "<ws>/" + ups + "<ws>/x.py", out),
+        (climb + link.lstrip("/") + "/../" + R + "/x.py", climb[:-1] + "<ws>/../" + R + "/x.py", out),
+        # Quoted as given: ws reads them as another path, whatever the OS does.
+        (d + "/S/../ws/src/a.py", d + "/S/../ws/src/a.py", out),
+        (climb + d.lstrip("/") + "/S/../ws/x", climb + d.lstrip("/") + "/S/../ws/x", out),
+        ("up/../" + R + "/x", "up/../" + R + "/x", nv),
+        # A symlink to '/', then the root; and one climbed back past.
+        ("up/" + R + "/x", "up<ws>/x", nv),
+        (climb + d.lstrip("/") + "/deep/up/../work/ws/x.py", climb[:-1] + "<ws>/x.py", out),
+        ("/" + d.lstrip("/") + "/deep/up/../work/ws/missing.py", "<ws>/missing.py", nv),
+    ]
+    if os.path.islink("/proc/self/cwd"):  # Linux: the child's own cwd, three levels deep
+        cases += [
+            ("/proc/self/cwd/../../../" + R + "/missing.py", "<ws>/../../..<ws>/missing.py", nv),
+            ("/proc/self/cwd/../../../" + R + "/src/a.py", None, "needle"),
+            (climb + "proc/self/cwd/../../../" + R + "/missing.py",
+             climb[:-1] + "<ws>/../../..<ws>/missing.py", out),
+        ]
+    script = ("import json\n"
+              f"for path in json.loads({json.dumps(json.dumps([c[0] for c in cases]))}):\n"
+              "    try:\n"
+              "        print(repr(ws.read(path)))\n"
+              "    except PermissionError as exc:\n"
+              "        print(exc)\n")
+    for root in (real, link):
+        proc = _ws_child(tmp_path, root, ["src/a.py", "x"], script)
+        assert proc.returncode == 0, proc.stderr
+        lines = proc.stdout.decode().splitlines()
+        assert len(lines) == len(cases), lines
+        for (path, quote, why), line in zip(cases, lines):
+            expected = repr(why) if quote is None else f"ws.read({quote!r}): {why}"
+            assert line.startswith(expected), (root == link, path, line)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="resource is POSIX only")
+def test_ws_refusal_of_a_long_path_stays_linear(tmp_path):
+    """Review round 8: scrub() kept, per lexical prefix of a refused path, a
+    fresh tuple of every name so far, so its memory grew with the square of
+    the number of parts: a refused 'a/' * 20000 + 'x' (40 KB, as a script
+    passing file text as a path might) took 3 GB and 2.7 s. Each reading now
+    keeps one list, changed in place. The child's peak RSS may not grow by
+    more than 64 MiB over a batch of 20000-part refusals; the quote of the
+    climbing one still reads <ws>."""
+    real = tmp_path.resolve() / "ws"
+    (real / "src").mkdir(parents=True)
+    (real / "src" / "a.py").write_text("needle\n")
+    link = tmp_path.resolve() / "linked"
+    link.symlink_to(real)
+    n = 20000
+    climb = "../" * str(real).count("/")
+    script = ("import json, resource, sys\n"
+              "def peak():\n"
+              "    r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
+              "    return r // 1024 if sys.platform == 'darwin' else r\n"
+              "before = peak()\n"
+              f"tail = 'a/' * {n} + 'x'\n"
+              f"for verb, path in (('read', tail), ('search', tail), ('read', 'src/' * {n} + 'x'),\n"
+              f"                   ('read', 'src/../' * {n} + 'x'),\n"
+              f"                   ('read', {climb + str(link).lstrip('/') + '/'!r} + tail)):\n"
+              "    try:\n"
+              "        ws.read(path) if verb == 'read' else ws.search('needle', path)\n"
+              "    except PermissionError as exc:\n"
+              "        print(str(exc)[:120], '|', str(exc).rsplit('): ', 1)[1].split(' (')[0])\n"
+              "print('grew', peak() - before)\n")
+    proc = _ws_child(tmp_path, real, ["src/a.py"], script)
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.decode().splitlines()
+    assert len(lines) == 6, lines
+    assert lines[0].startswith("ws.read('a/a/a/") and lines[0].endswith("| not a visible workspace file"), lines
+    assert lines[1].startswith("ws.search('a/a/a/") and lines[1].endswith("| not a visible workspace file"), lines
+    assert lines[2].startswith("ws.read('src/src/") and lines[3].startswith("ws.read('src/../src/"), lines
+    assert lines[4].startswith(f"ws.read('{climb[:-1]}<ws>/a/a/") and lines[4].endswith("| outside the workspace"), lines
+    grew_kib = int(lines[5].split()[1])
+    assert grew_kib < 64 * 1024, lines
+
+
 @pytest.mark.parametrize("query", ["fails last", "fails last | top 3"])
 def test_plan_q_pipe_says_why_fails_last_is_empty(state_home, workspace_dir, query):
     """`ctx q` and ToolSession.query say that no test run was captured, that
@@ -1024,6 +1153,17 @@ READ_ONLY_NO_RUN = ("no captured test run (this read-only surface does not run t
 CLI_PLAN_NO_RUN = ("no captured test run (a q.pipe node does not run tests) — add a test.run "
                    "node before it (command: python -m pytest tests -q), or run: ctx run -- "
                    "python -m pytest tests -q, then re-run this plan")
+
+
+def test_is_test_runner_profile_names_the_profiles_that_extract_test_facts():
+    """Review round 8: the plan conclusion asks whether a test.run node's run
+    was a test run; the answer is the registry's, any version of a profile
+    with an extractor."""
+    from ctx.digest import is_test_runner_profile
+    for version in ("pytest/v1", "pytest/v2", "unittest/v1", "gotest/v2", "cargotest/v1", "jest/v1"):
+        assert is_test_runner_profile(version), version
+    for version in ("text/v1", "build/v1", "lint/v1", "pytest", "", None, 3):
+        assert not is_test_runner_profile(version), version
 
 
 def test_cli_plan_q_pipe_names_a_test_run_node_not_a_read_only_surface(state_home, workspace_dir,
@@ -1078,6 +1218,14 @@ def test_cli_plan_q_pipe_names_a_test_run_node_not_a_read_only_surface(state_hom
     # A join that ran before any run was captured read none: f's note stays.
     out = plan_run("census-first", q_node, j_node, t_node)
     assert f"conclusion candidates (census): 0\n  none — f: {CLI_PLAN_NO_RUN}\n" in out, out
+    # Review round 8: a test.run node whose command ran no test runner
+    # captured no test run, so the census read none and f's note stays
+    # (round 7 printed the plain line for any test.run node that succeeded).
+    for command in ("exit 3", "pytset tests -q"):
+        no_tests = {"id": "t", "op": "test.run", "args": {"command": command}}
+        out = plan_run("no-tests-" + command.split()[0], q_node, no_tests, j_node)
+        assert re.search(r"\n  t · test\.run · engine run-capture · 0 rows · run:\w+ · outcome fail", out), out
+        assert f"conclusion candidates (census): 0\n  none — f: {CLI_PLAN_NO_RUN}\n" in out, out
     # The remedy it names first: a test.run node before the q.pipe.
     out = plan_run("second", t_node, q_node)
     assert "  f · q.pipe · engine q · 1 rows\n" in out and "no captured test run" not in out, out

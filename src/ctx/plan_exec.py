@@ -907,18 +907,22 @@ def _build_graph(plan: Any, candidates: list[dict], generation: str | None):
 def _census_read_a_run(plan: Any, results: dict[str, dict], node_meta: dict[str, dict]) -> bool:
     """Did a census source (a failing_in_changed join, see
     :func:`_build_candidates`) run after a ``test.run`` node of this plan
-    captured a run? Then an empty census is that run's answer, not a missing
-    run. An execute-class node runs in a wave of its own, in plan order, so a
-    step listed after it ran after it."""
+    captured a test run? Then an empty census is that run's answer, not a
+    missing run. A test run is one a test runner's profile digested (its
+    failing tests are facts the join reads); a node whose command ran no test
+    runner (``exit 3``, ``true``, a typo) captured none. An execute-class
+    node runs in a wave of its own, in plan order, so a step listed after it
+    ran after it."""
+    from ctx.digest import is_test_runner_profile
+
     captured = False
     for step in plan.steps:
         if (node_meta.get(step.id) or {}).get("status") != "ok":
             continue
+        meta = (results.get(step.id) or {}).get("meta") or {}
         if step.op == "test.run":
-            captured = True
-        elif captured and ((results.get(step.id) or {}).get("meta") or {}).get(
-            "join"
-        ) == "failing_in_changed":
+            captured = captured or is_test_runner_profile(meta.get("profile"))
+        elif captured and meta.get("join") == "failing_in_changed":
             return True
     return False
 

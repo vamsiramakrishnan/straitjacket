@@ -238,9 +238,12 @@ Notes binding the table:
   instead of `none — no failing test locates in a changed symbol this
   generation`, which would read as "no failing tests" with no run to read.
   The census is the `failing_in_changed` join, so when such a join ran after
-  a `test.run` node of the plan captured a run (`[f, t, j]`), an empty census
-  is that run's answer and the line stays `none — no failing test locates …`;
-  the node's own coverage row keeps its note.
+  a `test.run` node of the plan captured a test run (`[f, t, j]`), an empty
+  census is that run's answer and the line stays `none — no failing test
+  locates …`; the node's own coverage row keeps its note. A test run is one a
+  test runner's digest profile read (pytest, unittest, go test, cargo test,
+  jest): a `test.run` command that ran none (`exit 3`, `true`, a mistyped
+  command) captured no test run, and the line keeps the node's note.
 
 ## The ast-grep tier
 
