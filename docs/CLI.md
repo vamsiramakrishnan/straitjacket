@@ -700,16 +700,16 @@ number higher than `ctx get` shows, by one for each bare `\r` above it. The
 textual floor (`ast (textual)`) already matches every spelling of the name and
 is unchanged. When the engine already returned every access, nothing is added
 and the output is the same, byte for byte, as before. Cost: one parse per Python file that spells
-the name, per call, with no cache across calls. Measured on 2026-12-19 on the
-tree of the commit that added this sentence (whose parent is 7be3f50: 843
-Python files as the pass walks them; 4 cores, CPython 3.13), best of 3 calls of
-the scan alone: 0.10 s for `refs resolve_refs` (42 accesses on 42 lines in 4
-files), 0.45 s for `refs put_blob` (126 accesses on 124 lines in 61 files) and
-2.1 s for a common name, `get` (7,329 accesses on 6,405 lines in 481 files);
-the common names `get`, `append`, `name`, `path` and `run` took 1.7 to 2.1 s.
-End to end, warm (runs 2 to 6 of 6, with pyright-langserver 1.1.414 on `PATH`),
-`ctx q 'refs append'` took 3.6 to 4.2 s, against 1.6 to 2.1 s for the code
-before the pass (57ff133's `src`) on the same files. For `refs put_blob`
+the name, per call, with no cache across calls. Measured on 2026-12-19 on a
+clean clone of this repository, 843 Python files as the pass walks them (4
+cores, CPython 3.13), best of 3 calls of the scan alone: 0.11 s for
+`refs resolve_refs` (50 accesses on 50 lines in 4 files), 0.46 s for
+`refs put_blob` (126 accesses on 124 lines in 61 files) and 2.2 s for a common
+name, `get` (7,330 accesses on 6,406 lines in 481 files); the common names
+`get`, `append`, `name`, `path` and `run` took 1.7 to 2.2 s. End to end, warm
+(runs 2 to 6 of 6, pyright-langserver 1.1.414 on `PATH` answering each run),
+`ctx q 'refs append'` took 3.1 to 3.8 s, against 1.2 to 2.2 s for the code
+before the pass (57ff133's `src`, on main) on the same files. For `refs put_blob`
 pyright, resolving this repository's own `ctx` package, returned 87 sites; the
 pass adds the 39 accesses (on 38 lines in 25 files) it did not return, such as
 `store.put_blob(text.encode())` in `compress_stored(store, …)`, whose `store`
