@@ -84,10 +84,10 @@ import os
 import stat
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Iterator
+from typing import Any
 
 from ctx import pathglob
 from ctx.sessiondir import LEDGER_DIR_NAME

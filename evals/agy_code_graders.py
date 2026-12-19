@@ -30,9 +30,8 @@ def _normalize_path(raw: str, files: list[str]) -> str | None:
     raw = raw.strip().lstrip("./")
     best = None
     for f in files:
-        if raw == f or raw.endswith("/" + f):
-            if best is None or len(f) > len(best):
-                best = f
+        if (raw == f or raw.endswith("/" + f)) and (best is None or len(f) > len(best)):
+            best = f
     return best
 
 
@@ -73,11 +72,12 @@ def grade_t1(text: str, truth: dict) -> dict:
     recall = tp / len(sites) if sites else 0.0
     f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
     counts: dict[str, int] = {}
-    for m in re.finditer(r"PACKAGE\s+[`*_]*([a-z_]+)[`*_]*\s*[:=(]\s*(\d+)", block, re.I):
+    for m in re.finditer(r"PACKAGE\s+[`*_]*([a-z_]+)[`*_]*\s*[:=(]\s*(\d+)", block, re.IGNORECASE):
         counts[m.group(1).lower()] = int(m.group(2))
     if not counts:
-        for m in re.finditer(r"^[\s#*>-]*[`*_]*(%s)[`*_/]*\s*(?:\(|:|=|-|—)\s*(\d+)" % "|".join(PACKAGES),
-                             block, re.I | re.M):
+        alternatives = "|".join(PACKAGES)
+        for m in re.finditer(rf"^[\s#*>-]*[`*_]*({alternatives})[`*_/]*\s*(?:\(|:|=|-|—)\s*(\d+)",
+                             block, re.IGNORECASE | re.MULTILINE):
             counts.setdefault(m.group(1).lower(), int(m.group(2)))
     truth_counts = truth["t1"]["counts"]
     counts_exact = all(counts.get(p, 0) == truth_counts.get(p, 0) for p in PACKAGES) and \
@@ -184,4 +184,5 @@ def _selftest(truth: dict) -> None:
 
 
 if __name__ == "__main__":
-    _selftest(json.load(open(sys.argv[1])))
+    with open(sys.argv[1]) as fh:
+        _selftest(json.load(fh))

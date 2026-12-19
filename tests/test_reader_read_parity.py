@@ -502,7 +502,8 @@ def _ask_kind(host: str, world, command: str) -> tuple[str, str]:
         payload = _payload(flavor, world, command=command)
     out = _emit(flavor, payload)
     if flavor == "dsh":
-        return {"ask": "ask", "block": "deny"}.get(out.get("action"), "pass"), json.dumps(out)
+        decisions: dict[object, str] = {"ask": "ask", "block": "deny"}
+        return decisions.get(out.get("action"), "pass"), json.dumps(out)
     return _kind(flavor, out), json.dumps(out)
 
 

@@ -162,7 +162,7 @@ def test_replayed_count_grep_runs_as_typed_and_prints_the_whole_answer(env, comm
     out = _replay("pre-tool-use", _flood(env, command), env)
     runs = out.get("overwrite", {}).get("CommandLine", command)
     ran = subprocess.run(["/bin/sh", "-c", runs], cwd=env["ws"], capture_output=True,
-                         text=True, timeout=60)
+                         text=True, timeout=60, check=False)
     assert (ran.returncode, ran.stdout) == (0, prints), (runs, ran.stderr)
     assert out == {"decision": "allow"}, out  # as typed: no cap, no capture
 

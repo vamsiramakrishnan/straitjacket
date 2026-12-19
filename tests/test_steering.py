@@ -281,7 +281,7 @@ def test_count_grep_from_the_setup_report_prints_the_whole_count(tmp_path):
     d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
     runs = (d.get("rewrite") or {}).get("updatedInput", {}).get("CommandLine", command)
     ran = subprocess.run(["/bin/sh", "-c", runs], cwd=tmp_path, capture_output=True,
-                         text=True, timeout=60)
+                         text=True, timeout=60, check=False)
     assert (ran.returncode, ran.stdout) == (0, "20000\n"), runs
     out = _invoke_hook(_payload({"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path))
     assert out == {"decision": "allow"}, out
@@ -358,7 +358,7 @@ def _captured(command: str) -> str:
 
 def _sh(command: str, cwd: Path, **env: str) -> tuple[int, str]:
     ran = subprocess.run(["/bin/sh", "-c", command], cwd=cwd, capture_output=True, text=True,
-                         timeout=60, env={**os.environ, **env})
+                         timeout=60, env={**os.environ, **env}, check=False)
     return ran.returncode, ran.stdout
 
 
@@ -434,7 +434,7 @@ def test_grep_cap_never_quotes_a_word_the_shell_would_expand_or_drop(
         (tmp_path / name).write_text(f"TODO in {name}\n", encoding="utf-8")
     if typed_lines is not None:
         ran = subprocess.run(["/bin/sh", "-c", command], cwd=tmp_path, capture_output=True,
-                             text=True, timeout=60, stdin=subprocess.DEVNULL)
+                             text=True, timeout=60, stdin=subprocess.DEVNULL, check=False)
         assert ran.stdout.count("\n") == typed_lines
     d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
     assert _runs(d, command) == _captured(command), d

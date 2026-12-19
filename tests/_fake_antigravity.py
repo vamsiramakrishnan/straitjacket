@@ -184,15 +184,15 @@ def install(monkeypatch, captured: dict, builtins=BuiltinTools) -> None:
         async def chat(self, prompt):
             return _Resp()
 
-    google = types.ModuleType("google")
-    antigravity = types.ModuleType("google.antigravity")
+    google: Any = types.ModuleType("google")
+    antigravity: Any = types.ModuleType("google.antigravity")
     antigravity.Agent = Agent
     antigravity.CapabilitiesConfig = CapabilitiesConfig
     antigravity.LocalAgentConfig = LocalAgentConfig
-    sdk_types = types.ModuleType("google.antigravity.types")
+    sdk_types: Any = types.ModuleType("google.antigravity.types")
     sdk_types.BuiltinTools = builtins
-    hooks = types.ModuleType("google.antigravity.hooks")
-    policy = types.ModuleType("google.antigravity.hooks.policy")
+    hooks: Any = types.ModuleType("google.antigravity.hooks")
+    policy: Any = types.ModuleType("google.antigravity.hooks.policy")
     for fn in (allow, deny, allow_all):
         setattr(policy, fn.__name__, fn)
     policy.Policy = Policy

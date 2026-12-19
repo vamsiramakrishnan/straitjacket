@@ -512,7 +512,7 @@ class UnresolvedSite(tuple):
 
     __slots__ = ()
 
-    def __new__(cls, rel: str, line: int, text: str) -> "UnresolvedSite":
+    def __new__(cls, rel: str, line: int, text: str) -> Self:
         return super().__new__(cls, (rel, line, text))
 
 
@@ -622,8 +622,8 @@ class _MemberScan:
     """What one pass over the workspace's Python files found for a name."""
 
     __slots__ = (
-        "accesses", "counts", "defined", "unparsed", "binary", "binary_at",
-        "considered", "read",
+        "accesses", "binary", "binary_at", "considered", "counts", "defined",
+        "read", "unparsed",
     )
 
     def __init__(self) -> None:
@@ -772,7 +772,7 @@ def _python_member_scan(
             continue
         # A UTF-8 byte-order mark decodes to U+FEFF, which `ast.parse` of a
         # str rejects; Python skips it when it reads the file. No line moves.
-        src = t.text[1:] if t.text.startswith("\ufeff") else t.text
+        src = t.text.removeprefix("\ufeff")
         try:
             # The parser warns (to stderr) about an invalid escape in any
             # string it reads; that is the file's business, not this answer's.

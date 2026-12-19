@@ -765,7 +765,7 @@ def test_refs_census_discloses_rows_the_engine_did_not_resolve(mixed_refs):
     assert lines[3] == "repo:mod/helper.py:L1: def fold(xs):"
     assert lines[4] == "repo:tests/test_02.py:L5: assert acc.fold([1, 2, 3]) == 6 · via ast"
     # The stored result set says the same: `via` only on the added rows.
-    ws, store = mixed_refs
+    _ws, store = mixed_refs
     blob = re.search(r"blob:([0-9a-f]{12})", lines[0]).group(1)
     doc = json.loads(store.get_blob(store.resolve_id(blob, kinds=("blob",))))
     assert [r.get("via") for r in doc["rows"]] == [None, "ast", "ast"]
@@ -778,18 +778,18 @@ def test_refs_census_discloses_rows_the_engine_did_not_resolve(mixed_refs):
         ("refs fold | where via!=ast", "rows (census): 1 · shown: 1",
          "repo:mod/helper.py:L1: def fold(xs):"),
         ("refs fold | where via=ast | top 1",
-         "rows (census): 1 · shown: 1 · capped: 1 rows omitted upstream (declared; "
-         "narrow with where/top) · 1 of them via ast: candidates the engine did not "
-         "resolve (where via!=ast drops them)",
+         ("rows (census): 1 · shown: 1 · capped: 1 rows omitted upstream (declared; "
+          "narrow with where/top) · 1 of them via ast: candidates the engine did not "
+          "resolve (where via!=ast drops them)"),
          "repo:tests/test_02.py:L5: assert acc.fold([1, 2, 3]) == 6 · via ast"),
         ("refs fold | group file | top 1",
-         "rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream (declared; "
-         "narrow with where/top)", "repo:mod/helper.py:L1: def fold(xs):"),
+         ("rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream (declared; "
+          "narrow with where/top)"), "repo:mod/helper.py:L1: def fold(xs):"),
         ("refs fold | count", "rows (census): 1 · shown: 1", "n=3"),
         ("refs fold | files", "rows (census): 3 · shown: 3", "mod/helper.py · 1 sites"),
         ("refs fold | get --context 0",
-         "rows (census): 3 · shown: 3 · 2 of them via ast: candidates the engine did "
-         "not resolve (where via!=ast drops them)", None),
+         ("rows (census): 3 · shown: 3 · 2 of them via ast: candidates the engine did "
+          "not resolve (where via!=ast drops them)"), None),
     ],
 )
 def test_refs_disclosure_survives_every_later_stage(mixed_refs, pipeline, census, body):
@@ -835,7 +835,7 @@ def test_a_records_field_named_via_is_not_a_refs_disclosure(mixed_refs):
     out, _ = run_q(mixed_refs, "refs fold")
     assert out.splitlines()[1].endswith(" · 2 of them via ast: candidates the engine did "
                                          "not resolve (where via!=ast drops them)")
-    ws, store = mixed_refs
+    _ws, store = mixed_refs
     blob = store.put_blob(
         b'{"via": "proxy", "k": "a"}\n{"via": "proxy", "k": "a"}\n{"k": "b"}\n'
     )
@@ -903,8 +903,8 @@ _DEFAULT_CUT = "declared; narrow with where/top"
          f"rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream ({_DEFAULT_CUT})"),
         # Rows that are still the engine's are counted, after `get` too.
         ("refs fold | get --context 0 | top 0",
-         "rows (census): 0 · shown: 0 · capped: 3 rows omitted upstream (1 engine row and "
-         "2 via ast candidates past top 0; raise N to keep them)"),
+         ("rows (census): 0 · shown: 0 · capped: 3 rows omitted upstream (1 engine row and "
+          "2 via ast candidates past top 0; raise N to keep them)")),
     ],
 )
 def test_top_counts_only_rows_that_are_still_the_engines(mixed_refs, pipeline, census):
@@ -969,6 +969,7 @@ def test_each_stage_declares_only_the_rows_it_dropped(state_home, tmp_path):
     dropped rows of its own and the census called them all unscoped, with a
     remedy (`--unscoped`) that does not bring back a row `top` cut."""
     from conftest import make_store, make_ws
+
     from ctx.query import run_query
 
     (tmp_path / "ctx.toml").write_text("version = 1\n", encoding="utf-8")

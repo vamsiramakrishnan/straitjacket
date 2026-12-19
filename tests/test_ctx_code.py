@@ -14,15 +14,15 @@ import inspect
 import io
 import json
 import os
-from pathlib import Path
 import re
 import sys
 import tempfile
-
-import pytest
+from pathlib import Path
 
 import _fake_antigravity as sdk
+import pytest
 from conftest import make_store, make_ws
+
 from ctx.sdk import ToolSession
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -336,7 +336,7 @@ def test_eval_traceback_shows_only_the_scripts_frames(state_home, workspace_dir)
 
 def test_eval_child_does_not_import_ctx(state_home, workspace_dir):
     from ctx import codeeval
-    assert not re.search(r"^\s*(?:import|from)\s+ctx\b", codeeval.WS_BOOTSTRAP, re.M)
+    assert not re.search(r"^\s*(?:import|from)\s+ctx\b", codeeval.WS_BOOTSTRAP, re.MULTILINE)
     out = run(ToolSession(workspace_dir).eval(
         "import sys\nprint(sorted(m for m in sys.modules if m == 'ctx' or m.startswith('ctx.')))"))
     assert out.stdout == "[]\n"
@@ -391,8 +391,9 @@ def test_orchestrator_sdk_node_starts_unapproved_and_its_model_sees_the_refusal(
         shim, fake_sdk, state_home, workspace_dir, monkeypatch):
     """Claude and Codex nodes get no blanket approval and neither does an SDK
     node. Before the policy fix this launch could not start at all."""
-    from ctx.orchestrator import _launch_host
     from test_orchestrator import _hosts
+
+    from ctx.orchestrator import _launch_host
 
     host = next(h for h in _hosts("ctx-agy") if h.name == "antigravity-sdk")
     launched = {}
@@ -744,11 +745,11 @@ def test_ws_accepts_the_workspace_root_as_an_absolute_path(state_home, workspace
         result = run(ToolSession(root).eval(script))
         assert result.stdout.splitlines() == [
             "2 2 1 needle",
-            "ws.read('<ws>'): not a visible workspace file (missing, ignored, a credential file or "
-            "ctx state); ws.files() lists the readable files",
+            ("ws.read('<ws>'): not a visible workspace file (missing, ignored, a credential file or "
+             "ctx state); ws.files() lists the readable files"),
             "ws.search('<ws>/../elsewhere'): outside the workspace",
-            "ws.read('<ws>/missing.py'): not a visible workspace file (missing, ignored, a "
-            "credential file or ctx state); ws.files() lists the readable files"], root
+            ("ws.read('<ws>/missing.py'): not a visible workspace file (missing, ignored, a "
+             "credential file or ctx state); ws.files() lists the readable files")], root
         for host in (str(workspace_dir), str(workspace_dir.resolve()), str(link)):
             assert host not in result.stdout + result.stderr
 
@@ -950,6 +951,7 @@ def test_ws_quotes_a_short_root_only_where_the_path_reaches_it(tmp_path):
     The session root is the spec's (a short path that need not exist); the
     refusals quoted here read no file."""
     import subprocess
+
     from ctx import codeeval, pathglob
     from ctx.textutil import index_lines
     name = next((n for n in ("srv", "app", "src", "work") if os.path.realpath("/" + n) == "/" + n), None)
@@ -992,7 +994,8 @@ def test_ws_quotes_a_short_root_only_where_the_path_reaches_it(tmp_path):
               "    except PermissionError as exc:\n"
               "        print(exc)\n")
     proc = subprocess.run([sys.executable, "-I", "-c", codeeval.WS_BOOTSTRAP, str(spec)],
-                          input=script.encode(), capture_output=True, cwd=tmp_path, timeout=60)
+                          input=script.encode(), capture_output=True, cwd=tmp_path, timeout=60,
+                          check=False)
     assert proc.returncode == 0, proc.stderr
     lines = proc.stdout.decode().splitlines()
     assert len(lines) == len(cases), lines

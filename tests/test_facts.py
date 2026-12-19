@@ -844,8 +844,7 @@ def test_fails_last_on_an_observe_only_context_teaches_and_runs_nothing(
     plan nodes, a duck-typed context) gets the teaching note with the
     detected path and a reason, and the suite never runs."""
     query = pytest.importorskip("ctx.query")
-    import ctx.facts as facts
-    import ctx.execution as execution
+    from ctx import execution, facts
 
     def _forbidden(*a, **k):  # pragma: no cover — must never run
         raise AssertionError("an observe-only query must not run the suite")

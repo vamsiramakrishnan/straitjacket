@@ -565,12 +565,12 @@ def truth_t2(root: pathlib.Path) -> dict:
                     if a.name == "getenv":
                         getenv_names.add(a.asname or "getenv")
 
-        def is_environ(n):
+        def is_environ(n, environ_names=environ_names, os_names=os_names):
             return (isinstance(n, ast.Name) and n.id in environ_names) or (
                 isinstance(n, ast.Attribute) and n.attr == "environ"
                 and isinstance(n.value, ast.Name) and n.value.id in os_names)
 
-        def add(name_node, default_node, has_default, node):
+        def add(name_node, default_node, has_default, node, rel=rel):
             if not (isinstance(name_node, ast.Constant) and isinstance(name_node.value, str)):
                 return
             default = ast.literal_eval(default_node) if has_default else None

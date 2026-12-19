@@ -281,7 +281,9 @@ async def run(prompt: str, root: pathlib.Path, model: str, timeout: float,
     if policies is not None and approve_commands:
         raise ValueError("pass policies= or approve_commands=True, not both")
     from google.antigravity import Agent, CapabilitiesConfig, LocalAgentConfig
-    from google.antigravity.hooks import policy as sdk_policy
+    # The optional SDK is not installed where mypy runs; the two imports around
+    # this one get the same import-not-found there. 0.1.24 ships hooks/policy.py.
+    from google.antigravity.hooks import policy as sdk_policy  # type: ignore[import-not-found]
     from google.antigravity.types import BuiltinTools
     from ctx.sdk import ToolSession
     from ctx.tooltelemetry import usage_record

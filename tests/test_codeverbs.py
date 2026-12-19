@@ -706,7 +706,6 @@ def test_refs_member_pass_sees_decorators_and_f_strings(
 
 
 def test_refs_disclosure_reaches_mcp_and_plan_surfaces(state_home, workspace_dir, monkeypatch):
-    from ctx import codeverbs
     from ctx.mcp import _dispatch
     from ctx.plan_ops import OPS, PlanContext
 
@@ -1117,6 +1116,7 @@ def test_refs_member_pass_names_searches_that_work_for_what_it_leaves_out(
     import shlex
 
     from _cli_harness import run_ctx_inproc
+
     from ctx import codeverbs
 
     ws = make_ws(workspace_dir)
@@ -1161,23 +1161,23 @@ _SOURCE_CAP_REASON = (
         # `top` cut one of pyright's own rows; the source's "all via ast
         # candidates" described all 54 omitted rows.
         ("refs Store.get | where via!=ast | top 2",
-         f"rows (census): 2 · shown: 2 · capped: 54 rows omitted upstream (53 at refs: "
-         f"{_SOURCE_CAP_REASON} + 1 at top: 1 engine row past top 2; raise N to keep them)"),
+         (f"rows (census): 2 · shown: 2 · capped: 54 rows omitted upstream (53 at refs: "
+          f"{_SOURCE_CAP_REASON} + 1 at top: 1 engine row past top 2; raise N to keep them)")),
         ("refs Store.get | top 2",
-         f"rows (census): 2 · shown: 2 · capped: 251 rows omitted upstream (53 at refs: "
-         f"{_SOURCE_CAP_REASON} + 198 at top: 1 engine row and 197 via ast candidates "
-         "past top 2; raise N to keep them)"),
+         (f"rows (census): 2 · shown: 2 · capped: 251 rows omitted upstream (53 at refs: "
+          f"{_SOURCE_CAP_REASON} + 198 at top: 1 engine row and 197 via ast candidates "
+          "past top 2; raise N to keep them)")),
         # A cut of candidates alone keeps the default remedy for its share.
         ("refs Store.get | group file | top 2",
-         f"rows (census): 3 · shown: 3 · capped: 250 rows omitted upstream (53 at refs: "
-         f"{_SOURCE_CAP_REASON} + 197 at top: declared; narrow with where/top)"),
+         (f"rows (census): 3 · shown: 3 · capped: 250 rows omitted upstream (53 at refs: "
+          f"{_SOURCE_CAP_REASON} + 197 at top: declared; narrow with where/top)")),
         # A stage that drops nothing keeps the source's reason as it reads.
         ("refs Store.get | where via!=ast",
          f"rows (census): 3 · shown: 3 · capped: 53 rows omitted upstream ({_SOURCE_CAP_REASON})"),
         # File rows are not engine rows (review round 3: "2 engine rows").
         ("refs Store.get | files | top 1",
-         f"rows (census): 1 · shown: 1 · capped: 55 rows omitted upstream (53 at refs: "
-         f"{_SOURCE_CAP_REASON} + 2 at top: declared; narrow with where/top)"),
+         (f"rows (census): 1 · shown: 1 · capped: 55 rows omitted upstream (53 at refs: "
+          f"{_SOURCE_CAP_REASON} + 2 at top: declared; narrow with where/top)")),
     ],
 )
 def test_q_refs_declares_each_drop_with_its_own_count(
@@ -1399,6 +1399,7 @@ def test_refs_member_pass_counts_a_file_too_complex_for_the_parser(
     import ast
 
     from _cli_harness import run_ctx_inproc
+
     from ctx import codeverbs
     from ctx.mcp import _dispatch
     from ctx.query import run_query
@@ -1440,6 +1441,7 @@ def test_refs_unparsed_note_names_the_files_and_a_search_that_reads_them(
     import shlex
 
     from _cli_harness import run_ctx_inproc
+
     from ctx import codeverbs
 
     broken = {
@@ -2472,6 +2474,7 @@ def _follow_every_line(first: str, cwd, **via) -> dict[int, str]:
         return page
 
     command: str | None = first
+    m: re.Match[str] | None
     while command:
         page = page_of(command)
         for m in re.finditer(r"^L(\d+): (.*)$", page, re.MULTILINE):
@@ -2568,6 +2571,7 @@ def _chain_pages(first: str, cwd, spans: list | None = None, **via) -> int:
     """Pages read following ``next:`` from ``first`` the way a reader would:
     a `--bytes P:Q (all of L<n>)[, then <read>]` is read up to Q, then
     <read>. ``spans`` collects the byte ranges the `--bytes` pages showed."""
+    command: str | None
     pages, command, seen = 0, first, set()
 
     def read(cmd: str) -> str:
@@ -3616,6 +3620,7 @@ def test_refs_path_scans_the_subtree_past_the_member_pass_cap(
     import shlex
 
     from _cli_harness import run_ctx_inproc
+
     from ctx import codeverbs
 
     monkeypatch.setattr(codeverbs, "_MEMBER_SCAN_MAX_FILES", 4)
