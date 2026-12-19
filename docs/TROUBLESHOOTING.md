@@ -345,13 +345,22 @@ DIR` in every spelling env takes (`-CDIR`, `-iC DIR`, `--chdir DIR`, `--chdir=DI
 which runs it from the target user's home (root's, or that of `-u USER`; `/` when the
 account database does not name it), and `ctx run --cwd DIR`, which is resolved from the
 workspace root ctx finds where it starts rather than from the shell's directory (after
-`cd ..`, `ctx run --cwd .` runs in the directory above the workspace; ctx's own
-`--workspace W` names that root, and a line that assigns a `GIT_*` variable, or may set
-variables ctx cannot see, loses it). Each of these directories is a change of directory the kernel makes, so it is
-resolved through its links like a path (`env -C link/.. head -n 3 outside.txt`, with
-`link` pointing outside, runs beside where `link` points; in 1.9.0 the spellings `env
---chdir=link/..` and `ctx run --cwd link/..` dropped `link/..` as text and ran as typed,
-and `env -C link/..` was asked about). The program's relative operands are resolved there,
+`cd ..`, `ctx run --cwd .` runs in the directory above the workspace). The hook finds
+that root as ctx does: the nearest directory, from there up to `/`, that holds a
+`ctx.toml` file, a `.git` directory, or a `.git` file whose text starts with `gitdir: `
+(a `.git` file that is empty, not UTF-8 or says anything else is passed over, at any
+depth). ctx's own `--workspace W` names the root instead. Where no such directory
+exists, ctx asks git, whose answer a git directory's `core.worktree` setting can move,
+so the directory is lost; it is lost too on a line that names `ctx.toml`, `.git` or
+`gitdir`, which may make or change a marker before ctx runs. A `ctx run` inside another,
+or behind `find -exec`, runs from where the outer one runs (`ctx run --cwd sub -- ctx
+run --cwd . -- cat ../outside.txt` reads beside the workspace). Each of these
+directories is a change of directory the kernel makes, so it is resolved through its
+links like a path (`env -C link/.. head -n 3 outside.txt`, with `link` pointing outside,
+runs beside where `link` points; in 1.9.0 the spellings `env --chdir=link/..` and `ctx
+run --cwd link/..` dropped `link/..` as text and ran as typed, and `env -C link/..` was
+asked about on Antigravity and dsh only, for an unknown output bound, and got no
+decision on Claude Code or Codex). The program's relative operands are resolved there,
 so `env -C .. head -n 3 outside.txt` reads `../outside.txt` and is asked about like `cat
 ../outside.txt`, and
 `sudo -i head -n 3 .bash_history` reads root's history and is asked about as outside;
@@ -389,7 +398,8 @@ Antigravity's MCP schema files.
 does not follow ("One rule for every read" above says which), or a wrapper runs the
 reader in a directory ctx cannot name (`env -C "$X"`, `env -C ~-`), or `find -exec`
 hands a reader the files under a start point ctx cannot expand (`find "$X" -exec cat {}
-+`, `` find `pwd`/.. -exec head -n 1 {} \; ``), so ctx does not
++`, `` find `pwd`/.. -exec head -n 1 {} \; ``, or a list read with `-files0-from`), or
+`ctx run --cwd` is resolved from a root ctx cannot name (see `ctx run --cwd` above), so ctx does not
 know which directory a relative path, `$PWD` or `~+` is read from. The file may well be
 inside the workspace; ctx cannot tell, so it asks (refused on Codex, which has no ask).
 The same reason is given for a path named through `$OLDPWD` or `~-`, an expansion of

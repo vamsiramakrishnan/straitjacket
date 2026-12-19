@@ -4186,6 +4186,8 @@ def _shell_context_start(stripped: str, cwd: str | None, outer: dict[str, Any] |
         # Something on the line may change PWD itself: `$PWD` and `~+` stand
         # for no directory the hook can name (_pwd_may_change).
         "pwd_moves": bool(o.get("pwd_moves")) or _pwd_may_change(stripped, spans),
+        # The line names a file ctx's root walk reads (_ctx_run_dir).
+        "marks": bool(o.get("marks")) or _mentions_root_marker(stripped),
         # A cd in this `&&` list may not have run: the list's end loses the directory.
         "pending": False,
         "subst": bool(o.get("subst")) or "$(" in stripped or "`" in stripped,
@@ -4823,22 +4825,58 @@ def _shell_script(argv: list[str]) -> str | None:
     return None
 
 
-def _find_exec_roots(argv: list[str]) -> tuple[list[str], list[str], list[str]] | None:
+#: find's options before its start points (GNU find): ``-H``, ``-L``,
+#: ``-P`` alone or together, ``-D DEBUGOPTS`` and ``-Olevel``; ``--`` ends them.
+_FIND_LEAD_FLAG_RE = re.compile(r"-[HLP]+|-O\d*")
+
+
+def _find_exec_roots(argv: list[str]) -> tuple[list[str], list[str], list[str] | None] | None:
     """``(roots, operands, moved)`` for ``find ... -exec <reader> ...``: the
     starting points, the places it reads; the reader's own literal
     operands; and the directories a wrapper in front of the reader moves it
-    to (:func:`_unwrap_for_read`), relative to where find runs. None when no
-    reader is executed."""
+    to (:func:`_unwrap_for_read`), relative to where find runs, or None when
+    that cannot be followed (a ``ctx run --cwd``/``--workspace`` in front).
+    A start point find takes from a file (``-files0-from``) is returned as
+    a word no expansion names, so the reads are judged where the hook
+    cannot say. None when no reader is executed (behind ``ctx run`` too)."""
     roots: list[str] = []
     i = 1
-    while i < len(argv) and argv[i] in ("-H", "-L", "-P"):
-        i += 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            i += 1
+            break
+        if _FIND_LEAD_FLAG_RE.fullmatch(a):
+            i += 1
+        elif a == "-D":
+            i += 2
+        elif a.startswith("-D"):
+            i += 1
+        else:
+            break
     while i < len(argv) and not argv[i].startswith("-") and argv[i] not in ("(", "!", ","):
         roots.append(argv[i])
         i += 1
+    if any(a == "-files0-from" or a.startswith("-files0-from=") for a in argv):
+        roots.append("$(-files0-from)")  # names arriving from a file
     for j, a in enumerate(argv):
         if a in _FIND_EXEC and j + 1 < len(argv):
-            inner, _el, moved = _unwrap_for_read(argv[j + 1:])
+            inner, _el, moved_to = _unwrap_for_read(argv[j + 1:])
+            moved: list[str] | None = moved_to
+            # Each `ctx run` taken off shortens the words, so this ends.
+            for _nest in range(len(" ".join(inner)) + 1):
+                run = _ctx_run_split(inner) if inner else None
+                if run is None:
+                    break
+                # `-exec ctx run -- cat {} +`: ctx runs the reader where it
+                # starts, unless --cwd or --workspace moves it there.
+                if run[1] is not None or any(
+                        _long_option(w, _CTX_RUN_VALUED)[0] == "cwd"
+                        for w in run[0][2:_ctx_run_command_at(run[0]) or 2]):
+                    moved = None
+                inner, _el, more = _unwrap_for_read(_ctx_run_inner(run[0]))
+                if moved is not None:
+                    moved = moved + more
             if inner and os.path.basename(inner[0]) in _FILE_READERS:
                 # The reader's own literal operands are read too
                 # (`find . -exec cat /etc/x {} +`), up to the terminator,
@@ -4923,23 +4961,71 @@ def _ctx_run_split(argv: list[str]) -> tuple[list[str], str | None] | None:
     return [argv[0], *argv[i:]], workspace
 
 
+#: The largest ``.git`` file ctx's root walk is followed through; a larger
+#: one loses the directory rather than being read.
+_GIT_FILE_MAX = 1 << 20
+#: A name on the line that may make a root marker before ``ctx run`` starts
+#: (quotes and backslashes taken out first): ``touch sub/ctx.toml``,
+#: ``mkdir .git``, ``echo gitdir: x > .git``.
+_ROOT_MARKER_RE = re.compile(r"ctx\.toml|\.git|gitdir")
+
+
+def _mentions_root_marker(text: str) -> bool:
+    """Whether ``text`` names a file ctx's root walk reads (``ctx.toml``,
+    ``.git``), as written or with quotes and backslashes taken out."""
+    return bool(_ROOT_MARKER_RE.search(text)
+                or _ROOT_MARKER_RE.search(re.sub(r"[\'\"\\]", "", text)))
+
+
+def _ctx_found_root(start: str) -> str | None:
+    """The workspace root ``ctx run`` finds when it starts in ``start`` with
+    no ``--workspace`` (``workspace.resolve_workspace``): the nearest
+    directory from ``start`` up to ``/`` that holds a ``ctx.toml`` file or a
+    ``.git`` marker ctx reads as one (``workspace._git_dir``: a directory,
+    or a file whose UTF-8 text, stripped, starts with ``gitdir: ``; a file
+    that does not decode, or says anything else, is not one). None where
+    there is neither: ctx then asks ``git rev-parse``, whose answer a git
+    directory's ``core.worktree`` can move anywhere, so the hook does not
+    name it; None too for a ``.git`` file over _GIT_FILE_MAX bytes."""
+    cur = start
+    while True:
+        if os.path.isfile(os.path.join(cur, "ctx.toml")):
+            return cur
+        marker = os.path.join(cur, ".git")
+        if os.path.isdir(marker):
+            return cur
+        if os.path.isfile(marker):
+            try:
+                if os.path.getsize(marker) > _GIT_FILE_MAX:
+                    return None
+                with open(marker, encoding="utf-8") as fh:
+                    text = fh.read()
+            except (OSError, UnicodeDecodeError, ValueError):
+                text = ""
+            if text.strip().startswith("gitdir: "):
+                return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
 def _ctx_run_dir(argv: list[str], workspace: str | None, start: str,
-                 git_env: bool, ctx: dict[str, Any]) -> str | None:
+                 marks: bool, ctx: dict[str, Any]) -> str | None:
     """Where ``ctx run [flags] -- CMD`` (``argv``, as :func:`_ctx_run_split`
     gives it) runs CMD, from the shell's ``start`` directory: ``--cwd DIR``
     is resolved from the workspace root (ctx.commands.execute,
     ``Workspace.confine``), not from the shell's directory, so ``ctx run
     --cwd . -- head ../x`` reads the file beside the workspace whatever
     directory it is typed in. That root is the one ctx itself finds where
-    it starts (cli.py ``resolve_workspace``: from ``start``, by the markers
-    :func:`_ancestor_workspace` reads), not the session's: after ``cd ..``,
+    it starts (:func:`_ctx_found_root`), not the session's: after ``cd ..``,
     ``ctx run --cwd .`` runs in the directory above the workspace. ctx's
     own ``--workspace W`` (resolved from ``start``) names that root instead,
     and without ``--cwd`` the command then runs at ``start`` when that is
     inside W, else at W. Without either, ``start``. None when a value cannot
-    be resolved, or when the line may point git somewhere else (``git_env``:
-    a ``GIT_*`` variable assigned on the line, or a line that may set any
-    variable), which moves the root ctx finds through ``git rev-parse``."""
+    be resolved, when ctx's root depends on git (no marker on the way up),
+    or when the line names a root marker (``marks``: ``touch ctx.toml``
+    before ``ctx run`` moves the root the hook reads on disk now)."""
     values: dict[str, str] = {}
     sep = _ctx_run_command_at(argv)
     if sep is None:
@@ -4958,10 +5044,10 @@ def _ctx_run_dir(argv: list[str], workspace: str | None, start: str,
         return start
     if workspace is not None:
         root = _follow_dirs(start, [workspace], ctx)
-    elif git_env:
+    elif marks:
         return None
     else:
-        root = _ancestor_workspace(start)
+        root = _ctx_found_root(start)
     if root is None:
         return None
     root = _physical_path(None, root)  # ctx run compares real paths (_caller_cwd)
@@ -5007,7 +5093,7 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
     trusted = policy.get("_trusted")
     ctx = shctx if shctx is not None else {
         "vars": {}, "fors": {}, "cwd": cwd, "cwd_log": cwd, "subst": False,
-        "pwd_moves": _pwd_may_change(command, None)}
+        "pwd_moves": _pwd_may_change(command, None), "marks": _mentions_root_marker(command)}
     # Physical, like every directory the hook follows (_physical_path); a
     # directory it cannot place is lost.
     placed = _physical_path(None, ctx.get("cwd") or cwd or root or "")
@@ -5021,17 +5107,22 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
     # and so are a script's (`bash -c`).
     shell_lost = bool(ctx.get("cwd_lost")) or placed is None
     where = _follow_dirs(base, moved, ctx)
-    run = _ctx_run_split(argv)
-    if run is not None:
+    marks = bool(ctx.get("marks")) or _mentions_root_marker(command)
+    # Each `ctx run` taken off shortens the words, so this ends at a break.
+    for _nest in range(len(" ".join(argv)) + 1):
+        # `ctx run -- ctx run --cwd . -- cat f`: each one starts where the
+        # one around it runs the command.
+        run = _ctx_run_split(argv)
+        if run is None:
+            break
         if where is not None:
-            git_env = bool(ctx.get("pwd_moves")) or any(
-                name.startswith("GIT_") for name in ctx.get("vars") or {}) or any(
-                _ENV_ASSIGN_RE.match(w) and w.startswith("GIT_") for w in typed)
-            where = _ctx_run_dir(run[0], run[1], where, git_env, ctx)
+            where = _ctx_run_dir(run[0], run[1], where, marks, ctx)
         argv, again, more = _unwrap_for_read(_ctx_run_inner(run[0]))  # what `ctx run --` runs
         elevated = elevated or again
         if where is not None:
             where = _follow_dirs(where, more, ctx)
+    else:
+        where = None  # not reached: a guard should the words ever not shrink
     lost = shell_lost or where is None
     moved_at = where is not None and where != base
     at = where if where is not None else base
@@ -5064,7 +5155,7 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
         if found is not None:
             own += found[0]
             execs += found[1]
-            exec_where = _follow_dirs(at, found[2], ctx)
+            exec_where = _follow_dirs(at, found[2], ctx) if found[2] is not None else None
             exec_at, exec_lost = exec_where or at, lost or exec_where is None
             # A start point ctx cannot expand (`find "$X" -exec cat {} +`,
             # `find $(pwd)/.. ...`): the files the reader is handed lie

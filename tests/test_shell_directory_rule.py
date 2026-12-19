@@ -1269,18 +1269,46 @@ def test_chdir_as_the_word_a_part_runs_still_loses_the_directory(tmp_path, monke
 #: finds where it starts (cli.py resolve_workspace): after `cd ..`, the
 #: directory above the workspace.
 CTX_RUN_AFTER_CD_LINES = [
-    ("cd .. && ctx run --cwd . -- head -n 3 outside.txt", OUTSIDE),
-    ("cd .. && ctx run --cwd . -- cat outside.txt", OUTSIDE),
-    ("cd .. && ctx run --cwd=. -- grep -c outside outside.txt", OUTSIDE),
-    ("cd .. && ctx run --cwd ws -- head -n 3 ../outside.txt", OUTSIDE),
-    ("cd link && ctx run --cwd . -- head -n 3 f.js", OUTSIDE),
-    ("cd /etc && ctx run --cwd . -- head -n 3 hostname", OUTSIDE),
-    # A GIT_* variable moves the root git rev-parse names, and a line that
-    # may set variables ctx cannot see may set one.
-    ("GIT_WORK_TREE=/ ctx run --cwd etc -- head -n 3 hostname", LOST),
-    ("export GIT_DIR=/x; ctx run --cwd . -- head -n 3 a.txt", LOST),
-    ('N=GIT_DIR; export "$N"=/x; ctx run --cwd . -- head -n 3 a.txt', LOST),
+    # No ctx.toml or .git from there up: ctx asks git (whose answer a git
+    # directory's core.worktree moves), so the hook cannot name the root.
+    ("cd .. && ctx run --cwd . -- head -n 3 outside.txt", LOST),
+    ("cd .. && ctx run --cwd . -- cat outside.txt", LOST),
+    ("cd .. && ctx run --cwd=. -- grep -c outside outside.txt", LOST),
+    ("cd .. && ctx run --cwd ws -- head -n 3 ../outside.txt", LOST),
+    ("cd link && ctx run --cwd . -- head -n 3 f.js", LOST),
+    ("cd /etc && ctx run --cwd . -- head -n 3 hostname", LOST),
+    # A .git file ctx does not read as a marker (not `gitdir: `, empty, not
+    # UTF-8) and a directory 66 levels down: ctx walks on up to the
+    # workspace's ctx.toml and runs there.
+    ("cd brk && ctx run --cwd . -- cat ../outside.txt", OUTSIDE),
+    ("cd emp && ctx run --cwd . -- cat ../outside.txt", OUTSIDE),
+    ("cd bad8 && ctx run --cwd . -- cat ../outside.txt", OUTSIDE),
+    ("cd nogap && ctx run --cwd ./ -- head -n 3 ../outside.txt", OUTSIDE),
+    ("cd " + "/".join(["d"] * 66) + " && ctx run --cwd . -- cat ../outside.txt", OUTSIDE),
+    # A line that names a marker may make one before ctx starts.
+    ("touch sub/ctx.toml && cd sub && ctx run --cwd . -- head -n 3 a.txt", LOST),
+    ("ls .git; ctx run --cwd sub -- head -n 3 a.txt", LOST),
+    # ctx run inside ctx run starts where the outer one runs it.
+    ("ctx run -- ctx run -- cat ../outside.txt", OUTSIDE),
+    # However deep: the hook follows every one.
+    ("ctx run -- " * 12 + "cat ../outside.txt", OUTSIDE),
+    ("ctx run --cwd sub -- ctx run --cwd . -- cat ../outside.txt", OUTSIDE),
+    ("cd .. && ctx run --cwd . -- ctx run --cwd . -- cat outside.txt", LOST),
 ]
+
+
+def _marker_world(tmp_path: Path) -> Path:
+    """:func:`_link_world` with .git files ctx does not read as markers
+    (brk: other text, emp: empty, bad8: not UTF-8, nogap: `gitdir:/x`),
+    a valid `gitdir: ` file in gd/, and a directory 66 levels deep."""
+    ws = _link_world(tmp_path)
+    for name, data in (("brk", b"not-a-gitdir\n"), ("emp", b""), ("bad8", b"\xff\xfe gitdir: x"),
+                       ("nogap", b"gitdir:/x\n"), ("gd", b"gitdir: ../.nowhere\n")):
+        (ws / name).mkdir()
+        (ws / name / ".git").write_bytes(data)
+    (ws / "gd" / "a.txt").write_text("a\n", encoding="utf-8")
+    (ws / Path(*["d"] * 66)).mkdir(parents=True)
+    return ws
 
 
 @pytest.mark.parametrize("command,prefix", CTX_RUN_AFTER_CD_LINES)
@@ -1291,19 +1319,22 @@ def test_ctx_run_cwd_is_resolved_from_the_root_ctx_finds_where_it_starts(
     Codex; 7be3f50 asked about them. Now `--cwd` is resolved from the root
     ctx finds from the shell's directory, so the read is judged where ctx
     runs it: asked about on every host (refused on Codex)."""
-    ws = _link_world(tmp_path)
+    ws = _marker_world(tmp_path)
     _assert_asked(_decide(command, ws, monkeypatch), command, prefix)
 
 
 @pytest.mark.parametrize("command", [
     "ctx run --cwd sub -- head -n 3 a.txt", "cd sub && ctx run --cwd . -- head -n 3 a.txt",
     "cd sub && ctx run --cwd sub -- head -n 3 a.txt", "cd sub && ctx run -- head -n 3 a.txt",
+    # gd/.git is a `gitdir: ` file: ctx's root is gd itself.
+    "cd gd && ctx run --cwd . -- head -n 3 a.txt",
+    "ctx run -- ctx run --cwd sub -- head -n 3 a.txt",
 ])
 def test_ctx_run_cwd_inside_the_workspace_keeps_its_decision(tmp_path, monkeypatch, command):
     """Guard for N-A: from a directory inside the workspace ctx finds the
     workspace's own root (its ctx.toml), so `--cwd` reads stay inside and
     are not asked about."""
-    ws = _link_world(tmp_path)
+    ws = _marker_world(tmp_path)
     got = _decide(command, ws, monkeypatch)
     for host, (kind, reason, _runs) in got.items():
         assert "resolves outside" not in reason, (host, command, got)
@@ -1313,11 +1344,13 @@ def test_ctx_run_cwd_runs_where_the_hook_now_judges_it(tmp_path):
     """N-A end to end: the real ctx, started in the directory above the
     workspace, runs `--cwd .` there and prints the file beside the
     workspace, and the hook's model of where ctx finds its root
-    (_ancestor_workspace) agrees with ctx's own resolve_workspace."""
-    from ctx.hook import _ancestor_workspace
+    (_ctx_found_root) agrees with ctx's own resolve_workspace wherever the
+    model names one: through .git files ctx does not read as markers, a
+    `gitdir: ` file it does, and 66 levels down."""
+    from ctx.hook import _ctx_found_root
     from ctx.workspace import resolve_workspace
 
-    ws = _link_world(tmp_path)
+    ws = _marker_world(tmp_path)
     (ws / "ctx.toml").write_text("version = 1\n", encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "CTX_"))}
     env.update(PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
@@ -1326,8 +1359,15 @@ def test_ctx_run_cwd_runs_where_the_hook_now_judges_it(tmp_path):
                           "3", "outside.txt"], cwd=tmp_path, capture_output=True, timeout=120,
                          env=env, check=False).stdout
     assert b"outside" in out, out
-    for start in (tmp_path, ws, ws / "sub", tmp_path / "else"):
-        assert _ancestor_workspace(str(start)) == str(resolve_workspace(cwd=start).root), start
+    starts = [ws, ws / "sub", ws / "brk", ws / "emp", ws / "bad8", ws / "nogap", ws / "gd",
+              ws / Path(*["d"] * 66)]
+    for start in starts:
+        assert _ctx_found_root(str(start)) == str(resolve_workspace(cwd=start).root), start
+    for start in (tmp_path, tmp_path / "else"):
+        # No marker on the way up here: ctx asks git, which the hook does
+        # not model, so it names no root (the directory is lost).
+        found = _ctx_found_root(str(start))
+        assert found is None or found == str(resolve_workspace(cwd=start).root), start
 
 
 #: (line, the shells that read a file outside the workspace, variables).
@@ -1345,7 +1385,35 @@ FIND_UNNAMED_ROOT_LINES = [
      ("bash", "sh"), {}),
     ('sudo -n -D "$(pwd)" find `pwd`/.. -maxdepth 1 -name \'*.txt\' -exec head -n 1 {} \\;',
      (), {}),
+    # Start points behind find's own leading options, or read from a file.
+    ('find -- "$X" -maxdepth 1 -name \'*.txt\' -exec cat {} +', ("bash", "sh"), {"X": ".."}),
+    ('find -D tree "$X" -maxdepth 1 -name \'*.txt\' -exec cat {} +', ("bash", "sh"), {"X": ".."}),
+    ('find -O3 "$X" -maxdepth 1 -name \'*.txt\' -exec cat {} +', ("bash", "sh"), {"X": ".."}),
+    ('find -P -- "$X" -maxdepth 1 -name \'*.txt\' -exec cat {} +', ("bash", "sh"), {"X": ".."}),
+    ("printf '..\\0' > list0; find -files0-from list0 -maxdepth 1 -name outside.txt -exec cat {} +",
+     ("bash", "sh"), {}),
+    # ctx run in front of the reader.
+    ('find "$X" -maxdepth 1 -name outside.txt -exec ctx run -- cat {} +', (), {"X": ".."}),
+    ("find . -maxdepth 0 -exec ctx run --cwd .. -- cat outside.txt \\;", (), {}),
 ]
+
+
+#: Literal start points behind find's leading options are judged as written.
+@pytest.mark.parametrize("command,shells", [
+    ("find -- .. -maxdepth 1 -name '*.txt' -exec cat {} +", ("bash", "sh")),
+    ("find -D tree .. -maxdepth 1 -name '*.txt' -exec cat {} +", ("bash", "sh")),
+    ("find -O3 .. -maxdepth 1 -name '*.txt' -exec cat {} +", ("bash", "sh")),
+    ("find -L -H .. -maxdepth 1 -name '*.txt' -exec cat {} +", ("bash", "sh")),
+    ("find .. -maxdepth 1 -name outside.txt -exec ctx run -- cat {} +", ()),
+])
+def test_find_start_points_behind_its_options_are_judged(tmp_path, monkeypatch, command, shells):
+    """Each reads tmp/outside.txt (under the shells named, GNU find). The
+    start point was not seen behind `--`, `-D` or `-O`, and a reader behind
+    `ctx run` was not seen at all, so the line ran as typed."""
+    ws = _link_world(tmp_path)
+    for shell in shells:
+        assert _read_outside(_run(shell, command, ws)), (shell, command)
+    _assert_asked(_decide(command, ws, monkeypatch), command, OUTSIDE)
 
 
 @pytest.mark.parametrize("command,shells,env", FIND_UNNAMED_ROOT_LINES)
