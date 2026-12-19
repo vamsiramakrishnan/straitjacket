@@ -506,6 +506,12 @@ def _stage_refs(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
     out.note = f"engine: {engine}"
     if added or codeverbs.member_pass_noted(engine):
         out.disclosure = f"refs engine: {engine}"
+        # Under a disclosure each of the engine's rows says so (a private
+        # field: never rendered, never stored), so a later stage can count
+        # them. Lacking `via` does not make a row the engine's: the file,
+        # count and distinct rows later stages derive lack it too.
+        for r in rows:
+            r[ENGINE_ROW] = True
     if not added:
         return out
     # The engine's own rows first, the candidates after: the source cap is
@@ -999,6 +1005,8 @@ def _stage_get(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
         row = {"file": rel, "line": line, "text": text}
         if r.get("via"):
             row["via"] = r["via"]  # the census still counts what is unresolved
+        if r.get(ENGINE_ROW):
+            row[ENGINE_ROW] = True  # and `top` what the engine returned
         rows.append(row)
     return Stream("text", rows, omitted=omitted)
 
@@ -1019,11 +1027,29 @@ def _stage_group(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
     data: without a disclosure the order is size, as it always was.
     """
     fld = _need_arg(args, "group", "a <field>")
-    marked = stream.disclosure is not None and any(r.get("via") for r in stream.rows)
+    for r in stream.rows:
+        r["_group"] = str(r.get(fld, ""))
+    rows, order = _rank_groups(stream, stream.rows)
+    out = Stream(stream.kind, rows, omitted=stream.omitted, omitted_reason=stream.omitted_reason)  # was dropping the specific omission remedy
+    out.groups = order
+    return out
+
+
+def _rank_groups(stream: Stream, rows: list[dict]) -> tuple[list[dict], list[tuple[str, int]]]:
+    """``rows`` (each carrying its ``_group`` key) in group order, and the
+    group census: by size, or, under ``stream``'s disclosure with ``via``
+    rows among ``rows``, the engine's groups first (see :func:`_stage_group`).
+
+    The rule is applied to the rows given, so `where` re-ranks with it: a
+    rank fixed while engine rows existed outlived them, and after `where
+    via=ast` removed every one, `top 1` kept a former engine group holding
+    one candidate over the group holding five, under a census still saying
+    "engine rows first"."""
+    marked = stream.disclosure is not None and any(r.get("via") for r in rows)
     sizes: dict[str, int] = {}
     engine: dict[str, int] = {}
-    for r in stream.rows:
-        k = str(r.get(fld, ""))
+    for r in rows:
+        k = str(r.get("_group", ""))
         sizes[k] = sizes.get(k, 0) + 1
         if not r.get("via"):
             engine[k] = engine.get(k, 0) + 1
@@ -1037,20 +1063,15 @@ def _stage_group(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
 
     order = sorted(sizes.items(), key=group_key)
     rank = {k: i for i, (k, _) in enumerate(order)}
-    rows = sorted(
-        enumerate(stream.rows),
+    ranked = sorted(
+        enumerate(rows),
         key=lambda ir: (
             1 if marked and ir[1].get("via") else 0,
-            rank[str(ir[1].get(fld, ""))],
+            rank[str(ir[1].get("_group", ""))],
             ir[0],
         ),
     )
-    out = Stream(stream.kind, [r for _, r in rows], omitted=stream.omitted, omitted_reason=stream.omitted_reason)  # was dropping the specific omission remedy
-    out.groups = order
-    out_rows = out.rows
-    for r in out_rows:
-        r["_group"] = str(r.get(fld, ""))
-    return out
+    return [r for _, r in ranked], order
 
 
 def _stage_top(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
@@ -1085,19 +1106,23 @@ def _stage_top(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
 def _top_drop_reason(stream: Stream, dropped: list[dict], n: int, *, grouped: bool) -> str | None:
     """What `top` cut, when it cut rows a source's engine returned.
 
-    Under a source's disclosure, a row without ``via`` is the engine's own
-    answer; when `top` drops any, the declaration counts them, so a result
+    Under a source's disclosure, the engine's own rows are marked
+    (:data:`ENGINE_ROW`, carried by `where`, `group`, `top`, `history` and
+    `get`); when `top` drops any, the declaration counts them, so a result
     showing only candidates cannot read as an engine that returned nothing.
     Otherwise None: the default ("narrow with where/top") is right for a cut
     of candidates or of any other stream, and keeps those outputs as they
-    were."""
+    were. A row a later stage derived (a `files`, `count`, `distinct`,
+    `histogram` or `outline` row) is neither: it was counted as an engine
+    row for lacking ``via``, and `refs charge | files | top 3` declared 11
+    "engine rows" where the engine had returned 1."""
     if stream.disclosure is None:
         return None
-    n_engine = sum(1 for r in dropped if not r.get("via"))
+    n_engine = sum(1 for r in dropped if r.get(ENGINE_ROW))
     if not n_engine:
         return None
     what = f"{fmt_int(n_engine)} engine row{'s' if n_engine != 1 else ''}"
-    n_cand = len(dropped) - n_engine
+    n_cand = sum(1 for r in dropped if r.get("via"))
     if n_cand:
         vias = "/".join(sorted({str(r["via"]) for r in dropped if r.get("via")}))
         what += f" and {fmt_int(n_cand)} via {vias} candidate{'s' if n_cand != 1 else ''}"
@@ -1145,8 +1170,13 @@ def _stage_where(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
         keep = lambda r: val in str(r.get(fld, ""))  # noqa: E731
     rows = [r for r in stream.rows if keep(r)]
     out = Stream(stream.kind, rows, omitted=stream.omitted)
-    # Derived state must not outlive its source (see _regroup).
-    out.groups = _regroup(stream.groups, rows)
+    # Derived state must not outlive its source (see _regroup). Under a
+    # source's disclosure the rank itself depends on which rows are left (the
+    # engine's groups lead only while engine rows remain), so it is redone.
+    if stream.groups is not None and stream.disclosure is not None:
+        out.rows, out.groups = _rank_groups(stream, rows)
+    else:
+        out.groups = _regroup(stream.groups, rows)
     return out
 
 
@@ -1504,8 +1534,10 @@ def _render(
         head = out.groups[:10]
         # `group` ranks the engine's groups first under a disclosure with
         # candidates; say so, or a 2-row group above a 197-row one reads
-        # as a mis-sort.
-        ranked = ", engine rows first" if vias else ""
+        # as a mis-sort. Only while engine rows are left to lead: with none
+        # (`where via=ast`) the rank is by size and the census says nothing.
+        engine_led = vias and any(r.get(ENGINE_ROW) for r in out.rows)
+        ranked = ", engine rows first" if engine_led else ""
         gline = f"groups (census{ranked}): " + " · ".join(f"{k or '∅'}:{n}" for k, n in head)
         if len(out.groups) > len(head):
             gline += f" · … +{fmt_int(len(out.groups) - len(head))} more groups"
@@ -1527,6 +1559,11 @@ def _render(
         lines.extend(f"  {t}" for t in trace)
     return "\n".join(lines)
 
+
+#: The private row field that marks a row as the source engine's own answer
+#: when the source carries a disclosure (refs with candidates added). Private
+#: fields are never rendered or stored (``_render``, the plan ops).
+ENGINE_ROW = "_engine"
 
 #: The declaration of a drop that names no reason: right for a row cap, whose
 #: rows a narrower stream brings back.

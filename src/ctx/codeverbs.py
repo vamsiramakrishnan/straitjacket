@@ -526,15 +526,22 @@ def member_search_command(name: str, *, bare: bool = False) -> str:
 class _MemberScan:
     """What one pass over the workspace's Python files found for a name."""
 
-    __slots__ = ("accesses", "defined", "unparsed", "considered", "read")
+    __slots__ = ("accesses", "counts", "defined", "unparsed", "considered", "read")
 
     def __init__(self) -> None:
+        # One entry per (file, line) holding an access: a row cites a line.
         self.accesses: dict[tuple[str, int], str] = {}
+        # How many ``Attribute`` nodes each of those lines holds
+        # (``gw.charge(1) + alt.charge(2)`` is two accesses on one line).
+        self.counts: dict[tuple[str, int], int] = {}
         # A Python def/class of this name, or a member assignment to it (a
         # class attribute, ``self.name = …``): evidence the name is a Python
         # member when the engine's own answer cites no file to tell.
         self.defined = False
-        self.unparsed = 0  # files naming it that ast could not parse
+        # Files naming it that Python cannot parse, sorted: a syntax error,
+        # syntax newer than this interpreter, source too deeply nested for
+        # the parser (``MemoryError``), or a NUL byte.
+        self.unparsed: list[str] = []
         self.considered = 0  # Python files in the workspace
         self.read = 0  # Python files actually read (<= the cap)
 
@@ -582,12 +589,18 @@ def _python_member_scan(store: Store, ws: Workspace, name: str) -> _MemberScan:
     docstring holding one, and all of a file saved with CR-only line ends,
     with nothing counted. A leading byte-order mark is not source either:
     Python skips it, and parsing it made a valid file "did not parse".
+
+    A file Python cannot parse is recorded in ``unparsed`` when it spells
+    the name, whatever the reason: a ``SyntaxError``, the parser's own
+    ``MemoryError`` for source nested too deeply, or a NUL byte (which the
+    walk sets aside as binary before any parse is tried).
     """
     from ctx.refs import parse_ref
     from ctx.secretpaths import is_credential_file
     from ctx.skeleton import language_for
 
     scan = _MemberScan()
+    binary: list[str] = []
     targets, considered, _ = _resolve_repo_targets(
         store,
         ws,
@@ -596,10 +609,24 @@ def _python_member_scan(store: Store, ws: Workspace, name: str) -> _MemberScan:
         scope=None,
         max_files=_MEMBER_SCAN_MAX_FILES,
         keep=lambda rel: language_for(rel) == "python" and not is_credential_file(rel),
+        binary=binary,
     )
     scan.considered = considered
     scan.read = min(considered, _MEMBER_SCAN_MAX_FILES)
     rx = re.compile(rf"\b{re.escape(name)}\b")
+    unparsed: set[str] = set()
+    # The walk skips a file with a NUL byte in its first 8 KiB as binary.
+    # Python refuses NUL anywhere in source ("source code string cannot
+    # contain null bytes"), so such a .py file is one that does not parse;
+    # dropped with the binaries it was neither read nor counted.
+    for rel in binary:
+        try:
+            data = (ws.root / rel).read_bytes()
+        except OSError:
+            continue
+        text = data.decode("utf-8", "replace")
+        if name in text and rx.search(text):
+            unparsed.add(rel)
     for t in targets:
         # Substring first (C speed over every file), the word boundary only
         # on what survives: the regex over the whole corpus was half the cost.
@@ -615,8 +642,14 @@ def _python_member_scan(store: Store, ws: Workspace, name: str) -> _MemberScan:
                 warnings.simplefilter("ignore", SyntaxWarning)
                 warnings.simplefilter("ignore", DeprecationWarning)
                 tree = ast.parse(src)
-        except (SyntaxError, ValueError, RecursionError):
-            scan.unparsed += 1
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            # MemoryError is the parser's own limit, not exhaustion: CPython
+            # raises "Parser stack overflowed - Python source too complex to
+            # parse" for a file Python itself cannot load (about 6,000
+            # chained `elif`s, nested conditionals or unary `not`s, as
+            # generated dispatch tables have). It escaped this handler and
+            # took the engine's whole answer down with it.
+            unparsed.add(t.label)
             continue
         # The parser's line geometry, in which node positions, the pruning
         # below and the engine's own rows all count (see the docstring).
@@ -632,6 +665,7 @@ def _python_member_scan(store: Store, ws: Workspace, name: str) -> _MemberScan:
                 ln = int(node.end_lineno or node.lineno)
                 text = lines[ln - 1].rstrip() if 0 < ln <= len(lines) else ""
                 scan.accesses.setdefault((t.label, ln), text)
+                scan.counts[(t.label, ln)] = scan.counts.get((t.label, ln), 0) + 1
                 if isinstance(node.ctx, ast.Store):
                     scan.defined = True
             elif (
@@ -645,6 +679,7 @@ def _python_member_scan(store: Store, ws: Workspace, name: str) -> _MemberScan:
                 and _assigns_name(node.body, name)
             ):
                 scan.defined = True
+    scan.unparsed = sorted(unparsed)
     return scan
 
 
@@ -687,6 +722,7 @@ def _add_unresolved_members(
     sites: list[tuple[str, int, str]],
     label: str,
     exact: list[tuple[str, int, str]] | None = None,
+    path: str | None = None,
 ) -> tuple[list[tuple[str, int, str]], str]:
     """Add the Python member accesses a semantic rung did not return.
 
@@ -726,11 +762,25 @@ def _add_unresolved_members(
     name in a comment must not turn gopls's answer into a Python one.
 
     Nothing is ever skipped silently: a Python file that names the symbol
-    and does not parse (syntax newer than this interpreter's ``ast``, or
-    broken), a scan capped at ``_MEMBER_SCAN_MAX_FILES``, and a scan that
-    failed are each declared in the label with the command that finds the
-    rest, whether or not anything was added. Nothing to add and nothing
-    skipped leaves sites and label byte-identical.
+    and does not parse (syntax newer than this interpreter's ``ast``,
+    broken, too deeply nested for the parser, or holding a NUL byte) is
+    counted and named (the first :data:`_UNPARSED_NAMED`, then how many
+    more), a scan capped at ``_MEMBER_SCAN_MAX_FILES`` and a scan that
+    failed are declared, each with the search that finds the rest as text,
+    whether or not anything was added. Nothing to add and nothing skipped
+    leaves sites and label byte-identical.
+
+    The count is exact on both axes a reader sees: a row cites a line, and a
+    line can hold several accesses (``gw.charge(1) + alt.charge(2)``), so the
+    label counts the accesses and, when the two differ, the lines they are
+    on, which is what a census of rows counts.
+
+    ``path`` is the subtree the caller narrows the answer to (`ctx refs
+    --path`): the added sites and every count in the label are then the
+    ones inside it, so the header agrees with the coverage line under it.
+    Whether the pass runs at all is still decided by the whole answer and
+    the whole tree; the engine's own sites are returned whole, for the
+    caller to filter as it always has.
     """
     from ctx.skeleton import language_for
 
@@ -742,7 +792,7 @@ def _add_unresolved_members(
         return sites, label
     try:
         scan = _python_member_scan(store, ws, name)
-    except (RetrievalError, OSError) as exc:
+    except (RetrievalError, OSError, MemoryError, RecursionError) as exc:
         return sites, (
             f"{label} · member-access pass unavailable ({type(exc).__name__}; "
             f"{member_search_command(name)} finds the accesses)"
@@ -754,21 +804,31 @@ def _add_unresolved_members(
     added = [
         UnresolvedSite(rel, ln, text)
         for (rel, ln), text in sorted(scan.accesses.items())
-        if (rel, ln) not in have
+        if (rel, ln) not in have and _under(rel, path)
     ]
+    unparsed = [rel for rel in scan.unparsed if _under(rel, path)]
     notes: list[str] = []
     if added:
         n = len(added)
+        k = sum(scan.counts.get((s[0], s[1]), 1) for s in added)
+        on = f" on {fmt_int(n)} line{'s' if n != 1 else ''}" if k != n else ""
         notes.append(
-            f"{fmt_int(n)} .{name} member access{'es' if n != 1 else ''} not returned "
+            f"{fmt_int(k)} .{name} member access{'es' if k != 1 else ''}{on} not returned "
             f"by the engine added via {MEMBER_VIA} (receiver type unchecked; "
             f"bare-name uses not searched: {member_search_command(name, bare=True)})"
         )
-    if scan.unparsed:
-        k = scan.unparsed
+    if unparsed:
+        k = len(unparsed)
+        named = ", ".join(unparsed[:_UNPARSED_NAMED])
+        if k > _UNPARSED_NAMED:
+            named += f" and {fmt_int(k - _UNPARSED_NAMED)} more"
+        # The search reads every one of them as text, the named and the
+        # rest; `ctx diag`, named here before, checks `.py` files only, the
+        # first 200 of them, so a stub or a file past the 200th was "none".
         notes.append(
             f"member-access pass skipped {fmt_int(k)} python file{'s' if k != 1 else ''} "
-            f"naming {name} that did not parse (ctx diag lists syntax errors)"
+            f"naming {name} that did not parse ({named}; "
+            f"{member_search_command(name)} finds the accesses as text)"
         )
     if capped:
         notes.append(
@@ -781,6 +841,16 @@ def _add_unresolved_members(
     return [*sites, *added], label + "".join(f" · {n}" for n in notes)
 
 
+#: How many unparsed files the member pass's note names before "and N more".
+_UNPARSED_NAMED = 3
+
+
+def _under(rel: str, path: str | None) -> bool:
+    """True when ``rel`` is ``path`` or inside it (``None``: everything) --
+    the test `ctx refs --path` filters its sites with."""
+    return path is None or rel == path or rel.startswith(path + "/")
+
+
 def member_pass_noted(label: str) -> bool:
     """True when :func:`resolve_refs` appended member-access notes to an
     engine label (rows added, files skipped, the scan capped or unavailable).
@@ -790,7 +860,7 @@ def member_pass_noted(label: str) -> bool:
 
 
 def resolve_refs(
-    store: Store, ws: Workspace, symbol: str
+    store: Store, ws: Workspace, symbol: str, *, path: str | None = None
 ) -> tuple[list[tuple[str, int, str]], str]:
     """The reference-resolution engine ladder, one place: SCIP (precise,
     compiler-backed — when an ``index.scip`` and the protobuf runtime are
@@ -803,10 +873,15 @@ def resolve_refs(
     accesses it did not return follow its own sites as
     :class:`UnresolvedSite` rows and the label counts them
     (:func:`_add_unresolved_members`). The textual floor already matches
-    every occurrence of the name, so it is left as it was."""
+    every occurrence of the name, so it is left as it was.
+
+    ``path``: the subtree a caller will narrow the answer to. The member
+    pass then adds and counts only what lies inside it, so the label
+    describes the narrowed answer; the engine's own sites are returned
+    whole either way."""
     sites, label, exact = _refs_ladder(store, ws, symbol)
     if exact is not None:
-        return _add_unresolved_members(store, ws, symbol, sites, label, exact)
+        return _add_unresolved_members(store, ws, symbol, sites, label, exact, path)
     return sites, label
 
 
@@ -942,12 +1017,19 @@ def cmd_refs(
     budget = ws.config.budgets
     cap = budget.max_matches
 
-    sites, label = resolve_refs(store, ws, symbol)
+    # The label is computed for the same subtree the sites are narrowed to:
+    # computed repo-wide, a `--path` answer's header counted 31 candidates
+    # over a coverage line counting 1.
+    # Unscoped, the call keeps its three-argument shape, which stand-ins for
+    # the ladder (tests, embedders) are written against.
+    pfx = scope_path.strip("/") if scope_path else None
+    sites, label = (
+        resolve_refs(store, ws, symbol) if pfx is None else resolve_refs(store, ws, symbol, path=pfx)
+    )
     sites = [s for s in sites if _allowed_ref_path(ws, s[0])]
 
-    if scope_path:
-        pfx = scope_path.strip("/")
-        sites = [s for s in sites if s[0] == pfx or s[0].startswith(pfx + "/")]
+    if pfx is not None:
+        sites = [s for s in sites if _under(s[0], pfx)]
 
     uniq: dict[tuple[str, int], str] = {}
     added: dict[tuple[str, int], str] = {}

@@ -126,10 +126,14 @@ def _resolve_repo_targets(
     scope: str | None,
     max_files: int = 5000,
     keep=None,
+    binary: list[str] | None = None,
 ) -> tuple[list[SearchTarget], int, int]:
     """Returns (targets, files_considered, files_skipped_binary). ``keep``
     is an optional per-path predicate (the query language's path and
-    language filters) applied after the glob."""
+    language filters) applied after the glob. ``binary``, when given, also
+    receives the path of each file skipped as binary, for a caller that
+    must say which files it could not read (refs' member pass: a ``.py``
+    file holding a NUL byte is one Python refuses to parse)."""
     roots: list[str | None]
     if scope:
         scoped = ws.config.scopes.get(scope)
@@ -175,6 +179,8 @@ def _resolve_repo_targets(
             continue
         if b"\x00" in data[:8192]:
             skipped_binary += 1
+            if binary is not None:
+                binary.append(rel)
             continue
         targets.append(SearchTarget(label=rel, text=data.decode("utf-8", "replace")))
     return targets, total_before_cap, skipped_binary

@@ -568,10 +568,16 @@ def test_cmd_refs_marks_added_rows_and_counts_them(state_home, workspace_dir, mo
     assert "repo:billing/gateway.py:L15:         return self.charge(amount) · via ast" in lines
     assert "repo:billing/settle.py:L7:     return gateway.charge(amount), note · via ast" in lines
     assert "  sites: 5 · shown: 5 · via ast (receiver unchecked): 4" in lines
-    # Narrowed with --path, the coverage counts what is left; the header
-    # still states what the pass added repo-wide.
+    # Narrowed with --path, the coverage counts what is left, and so does
+    # the header (it counted the pass's repo-wide 4 before; review round 3).
     scoped = cmd_refs(store, ws, "charge", "billing/gateway.py")
     assert "  sites: 2 · shown: 2 · via ast (receiver unchecked): 1" in scoped.splitlines()
+    assert scoped.splitlines()[0] == (
+        "[ctx refs charge · path billing/gateway.py · engine lsp (fake-ls) · 1 .charge "
+        "member access not returned by the engine added via ast (receiver type "
+        "unchecked; bare-name uses not searched: ctx search repo: '\\bcharge\\b' "
+        "lang:python)]"
+    )
 
 
 def test_refs_member_pass_counts_python_files_it_could_not_parse(
@@ -593,7 +599,8 @@ def test_refs_member_pass_counts_python_files_it_could_not_parse(
     sites, label = codeverbs.resolve_refs(store, ws, "charge")
     assert label == (
         ADDED_LABEL + " · member-access pass skipped 1 python file naming charge "
-        "that did not parse (ctx diag lists syntax errors)"
+        "that did not parse (legacy/old.py; ctx search repo: '\\.charge\\b' "
+        "lang:python finds the accesses as text)"
     )
     assert not any(f.startswith("legacy/") for f, _, _ in sites)
 
@@ -717,6 +724,8 @@ def test_refs_disclosure_reaches_mcp_and_plan_surfaces(state_home, workspace_dir
     node = OPS["code.refs"].fn(pc, {"symbol": "charge"}, None)
     assert node["meta"]["engine"] == ADDED_LABEL
     assert [r.get("via") for r in node["rows"]] == [None, "ast", "ast", "ast", "ast"]
+    # The stage's private engine-row mark stays inside the executor.
+    assert not [k for r in node["rows"] for k in r if k.startswith("_")]
     piped = OPS["q.pipe"].fn(pc, {"query": "refs charge | count"}, None)
     assert piped["meta"]["engine"] == f"q · refs engine: {ADDED_LABEL}"
     assert piped["rows"] == [{"n": 5}]
@@ -968,7 +977,8 @@ def test_refs_member_pass_runs_when_the_defining_file_does_not_parse(
         f"{base} · 2 .charge member accesses not returned by the engine added via ast "
         "(receiver type unchecked; bare-name uses not searched: ctx search repo: "
         "'\\bcharge\\b' lang:python) · member-access pass skipped 1 python file naming "
-        "charge that did not parse (ctx diag lists syntax errors)"
+        "charge that did not parse (billing/gateway.py; ctx search repo: "
+        "'\\.charge\\b' lang:python finds the accesses as text)"
     )
 
 
@@ -1158,6 +1168,10 @@ _SOURCE_CAP_REASON = (
         # A stage that drops nothing keeps the source's reason as it reads.
         ("refs Store.get | where via!=ast",
          f"rows (census): 3 · shown: 3 · capped: 53 rows omitted upstream ({_SOURCE_CAP_REASON})"),
+        # File rows are not engine rows (review round 3: "2 engine rows").
+        ("refs Store.get | files | top 1",
+         f"rows (census): 1 · shown: 1 · capped: 55 rows omitted upstream (53 at refs: "
+         f"{_SOURCE_CAP_REASON} + 2 at top: declared; narrow with where/top)"),
     ],
 )
 def test_q_refs_declares_each_drop_with_its_own_count(
@@ -1331,3 +1345,225 @@ def test_refs_member_pass_reads_a_file_saved_with_a_byte_order_mark(
     out = codeverbs.cmd_diag(store, ws, None)
     assert "U+FEFF" not in out
     assert re.search(r"repo:bom\.py:L[23]: ", out), out
+
+
+# ----------------------------- refs: the member pass after review (round 3)
+# Each test below failed on the previous head (bab3f3f).
+_CHARGE_DEF = ("billing/gateway.py", 2, "    def charge(self, amount):")
+_CHARGE_USE = ("billing/use.py", 2, "    return gw.charge(1)")
+_MEMBER_SEARCH = "ctx search repo: '\\.charge\\b' lang:python"
+
+
+def _seed_charge(root, extra=None):
+    """A method, one untyped call of it, and ``extra`` files (str or bytes)."""
+    files = {
+        "billing/gateway.py": "class Gateway:\n    def charge(self, amount):\n        return amount\n",
+        "billing/use.py": "def settle(gw):\n    return gw.charge(1)\n",
+        **(extra or {}),
+    }
+    for rel, data in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(data, bytes):
+            path.write_bytes(data)
+        else:
+            path.write_text(data, encoding="utf-8")
+
+
+#: Source Python itself cannot load: the parser's stack overflows and CPython
+#: raises MemoryError (3.11 to 3.13), as generated dispatch tables can.
+_TOO_COMPLEX = {
+    "elif chain": "def pick(a):\n    if a == -1:\n        return 0\n"
+    + "".join(f"    elif a == {i}:\n        return {i}\n" for i in range(6000)),
+    "nested conditional": "X = " + "1 if a else " * 6000 + "0\n",
+    "unary not": "X = " + "not " * 7000 + "1\n",
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_TOO_COMPLEX))
+def test_refs_member_pass_counts_a_file_too_complex_for_the_parser(
+    state_home, workspace_dir, monkeypatch, shape
+):
+    """CPython raises ``MemoryError("Parser stack overflowed - Python source
+    too complex to parse")`` for such a file. The pass caught only
+    SyntaxError, ValueError and RecursionError, so `ctx refs`, `ctx q 'refs
+    …'` and the MCP op failed (`ctx refs: MemoryError: …`, rc 1) for every
+    symbol the file names, where the code before the pass answered with the
+    engine's sites. The file is now one that did not parse, counted."""
+    import ast
+
+    from _cli_harness import run_ctx_inproc
+    from ctx import codeverbs
+    from ctx.mcp import _dispatch
+    from ctx.query import run_query
+
+    table = "# generated: charge table\n" + _TOO_COMPLEX[shape]
+    with pytest.raises(MemoryError):  # the parser's own limit, not this test's
+        ast.parse(table)
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    _seed_charge(workspace_dir, {"gen/table.py": table})
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+
+    sites, label = codeverbs.resolve_refs(store, ws, "charge")
+    assert sites == [_CHARGE_DEF, _CHARGE_USE]
+    assert label.endswith(
+        " · member-access pass skipped 1 python file naming charge that did not "
+        f"parse (gen/table.py; {_MEMBER_SEARCH} finds the accesses as text)"
+    )
+    header = f"[ctx refs charge · engine {label}]"
+    assert codeverbs.cmd_refs(store, ws, "charge", None).splitlines()[0] == header
+    out, code = run_query(ws, store, "refs charge")
+    assert code == 0 and out.splitlines()[2] == f"refs engine: {label}"
+    mcp = _dispatch({"op": "refs", "workspace": str(workspace_dir), "options": {"symbol": "charge"}})
+    assert mcp.splitlines()[0] == header
+    done = run_ctx_inproc(["refs", "charge"], cwd=workspace_dir)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines()[0] == header
+
+
+def test_refs_unparsed_note_names_the_files_and_a_search_that_reads_them(
+    state_home, workspace_dir, monkeypatch
+):
+    """The note said "ctx diag lists syntax errors" and named no file, but
+    `ctx diag` checks only the first 200 `.py` files and never a `.pyi`
+    stub: on a repository of more than 200 Python files a broken file past
+    the 200th, or any stub, was "diagnostics (exact): none". The note names
+    the files now, the first three and then how many more, and the search
+    it names reads every one of them, the unnamed one included."""
+    import shlex
+
+    from _cli_harness import run_ctx_inproc
+    from ctx import codeverbs
+
+    broken = {
+        "legacy/a.py": ("def a(gw):\n    return gw.charge(1)\n\nif (\n", "L2:     return gw.charge(1)"),
+        "legacy/b.py": ("def b(gw):\n    return gw.charge(2)\n\nprint 'x'\n", "L2:     return gw.charge(2)"),
+        "stubs/api.pyi": ("class G:\n    def charge(self) -> int: ...\n\ny = G().charge\nx: int = (\n",
+                          "L4: y = G().charge"),
+        "zz/broken.py": ("def z(gw):\n    return gw.charge(3)\n\nif (\n", "L2:     return gw.charge(3)"),
+    }
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    _seed_charge(workspace_dir, {rel: src for rel, (src, _) in broken.items()})
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+
+    sites, label = codeverbs.resolve_refs(store, ws, "charge")
+    assert sites == [_CHARGE_DEF, _CHARGE_USE]
+    assert label.endswith(
+        " · member-access pass skipped 4 python files naming charge that did not parse "
+        f"(legacy/a.py, legacy/b.py, stubs/api.pyi and 1 more; {_MEMBER_SEARCH} finds "
+        "the accesses as text)"
+    )
+    assert "ctx diag" not in label
+    done = run_ctx_inproc(shlex.split(_MEMBER_SEARCH)[1:], cwd=workspace_dir)
+    assert done.returncode == 0, done.stderr
+    found = done.stdout.splitlines()
+    for rel, (_, line) in broken.items():
+        at = found.index(f"{rel}:")
+        assert found[at + 1] == f"  {line}", (rel, found)
+
+
+def test_refs_member_pass_counts_accesses_and_the_lines_they_are_on(
+    state_home, workspace_dir, monkeypatch
+):
+    """A row cites a line, and the label counted lines as "member
+    accesses": three accesses on one line read "1 .charge member access".
+    It counts the accesses now, and the lines too when the two differ."""
+    from ctx import codeverbs
+    from ctx.query import run_query
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    multi = ("billing/multi.py", 2, "    return gw.charge(1) + alt.charge(2) + gw.charge(3)")
+    _seed_charge(workspace_dir, {"billing/multi.py": f"def settle(gw, alt):\n{multi[2]}\n"})
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+
+    sites, label = codeverbs.resolve_refs(store, ws, "charge")
+    assert sites == [_CHARGE_DEF, multi, _CHARGE_USE]
+    assert label.startswith(
+        "lsp (fake-ls) · 4 .charge member accesses on 2 lines not returned by the engine "
+        "added via ast (receiver type unchecked;"
+    )
+    out, _ = run_query(ws, store, "refs charge")
+    assert out.splitlines()[1].startswith("rows (census): 3 · shown: 3 · 2 of them via ast:")
+    # A line the engine returned is not counted, whatever it holds; one
+    # access per line keeps the short form.
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF, multi])
+    sites, label = codeverbs.resolve_refs(store, ws, "charge")
+    assert sites == [_CHARGE_DEF, multi, _CHARGE_USE]
+    assert label.startswith(
+        "lsp (fake-ls) · 1 .charge member access not returned by the engine added via ast ("
+    )
+
+
+def test_refs_member_pass_counts_a_python_file_holding_a_nul_byte(
+    state_home, workspace_dir, monkeypatch
+):
+    """The walk sets a file with a NUL byte in its first 8 KiB aside as
+    binary, and the pass dropped those: a .py file Python refuses ("source
+    code string cannot contain null bytes") that names the symbol got no
+    count and no note, while the same file with the NUL past 8 KiB was
+    counted as "did not parse". Both are counted and named now."""
+    from ctx import codeverbs
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    body = b"def settle2(gw):\n    return gw.charge(1)\nX = '\x00'\n"
+    _seed_charge(workspace_dir, {
+        "billing/nul.py": body,
+        # A NUL file that does not name the symbol is not this answer's concern.
+        "other/blob.py": b"X = '\x00'\n",
+    })
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+    skipped = (
+        " · member-access pass skipped 1 python file naming charge that did not parse "
+        f"(billing/nul.py; {_MEMBER_SEARCH} finds the accesses as text)"
+    )
+
+    sites, label = codeverbs.resolve_refs(store, ws, "charge")
+    assert sites == [_CHARGE_DEF, _CHARGE_USE]
+    assert label.endswith(skipped)
+    # The same file with the NUL past the walk's 8 KiB sniff: the same answer.
+    (workspace_dir / "billing" / "nul.py").write_bytes(b"#" * 9000 + b"\n" + body)
+    assert codeverbs.resolve_refs(store, ws, "charge") == (sites, label)
+
+
+def test_cmd_refs_path_counts_the_header_inside_the_path(state_home, workspace_dir, monkeypatch):
+    """The label was computed before `--path` narrowed the sites: the header
+    said 31 `.charge` accesses were added over a coverage line counting 1,
+    and the `next:` remedy (`--path <subtree>`) could never shrink it. Every
+    count in the header is now the subtree's, the skipped files too."""
+    from ctx import codeverbs
+    from ctx.mcp import _dispatch
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    extra = {f"other/m{i}.py": "def f(gw):\n    return gw.charge(1)\n" for i in range(30)}
+    extra["other/broken.py"] = "def g(gw):\n    return gw.charge(1)\nif (\n"
+    extra["billing/bad.py"] = "def h(gw):\n    return gw.charge(2)\nif (\n"
+    _seed_charge(workspace_dir, extra)
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+    bare = "ctx search repo: '\\bcharge\\b' lang:python"
+
+    scoped = codeverbs.cmd_refs(store, ws, "charge", "billing").splitlines()
+    assert scoped[0] == (
+        "[ctx refs charge · path billing · engine lsp (fake-ls) · 1 .charge member access "
+        "not returned by the engine added via ast (receiver type unchecked; bare-name uses "
+        f"not searched: {bare}) · member-access pass skipped 1 python file naming charge "
+        f"that did not parse (billing/bad.py; {_MEMBER_SEARCH} finds the accesses as text)]"
+    )
+    assert "  sites: 2 · shown: 2 · via ast (receiver unchecked): 1" in scoped
+    mcp = _dispatch({"op": "refs", "workspace": str(workspace_dir),
+                     "options": {"symbol": "charge", "path": "billing"}})
+    assert mcp.splitlines()[0] == scoped[0]
+    # A subtree holding no candidate keeps the engine's plain label.
+    (workspace_dir / "billing" / "bad.py").unlink()
+    (workspace_dir / "billing" / "use.py").unlink()
+    assert codeverbs.cmd_refs(store, ws, "charge", "billing/gateway.py").splitlines()[0] == (
+        "[ctx refs charge · path billing/gateway.py · engine lsp (fake-ls)]"
+    )
+    # Unscoped, the header counts the whole tree, as before.
+    whole = codeverbs.cmd_refs(store, ws, "charge", None).splitlines()[0]
+    assert " · 30 .charge member accesses not returned" in whole
+    assert "skipped 1 python file naming charge that did not parse (other/broken.py;" in whole

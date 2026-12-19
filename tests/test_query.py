@@ -788,6 +788,87 @@ def test_group_puts_every_engine_row_before_any_candidate(ws_store, monkeypatch)
     )
 
 
+_DEFAULT_CUT = "declared; narrow with where/top"
+
+
+@pytest.mark.parametrize(
+    "pipeline, census",
+    [
+        ("refs fold | files | top 1",
+         f"rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream ({_DEFAULT_CUT})"),
+        ("refs fold | where via=ast | files | top 1",
+         f"rows (census): 1 · shown: 1 · capped: 1 rows omitted upstream ({_DEFAULT_CUT})"),
+        ("refs fold | group file | count | top 1",
+         f"rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream ({_DEFAULT_CUT})"),
+        ("refs fold | distinct file | top 1",
+         f"rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream ({_DEFAULT_CUT})"),
+        ("refs fold | histogram file | top 1",
+         f"rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream ({_DEFAULT_CUT})"),
+        ("refs fold | files | outline | top 1",
+         f"rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream ({_DEFAULT_CUT})"),
+        # Rows that are still the engine's are counted, after `get` too.
+        ("refs fold | get --context 0 | top 0",
+         "rows (census): 0 · shown: 0 · capped: 3 rows omitted upstream (1 engine row and "
+         "2 via ast candidates past top 0; raise N to keep them)"),
+    ],
+)
+def test_top_counts_only_rows_that_are_still_the_engines(mixed_refs, pipeline, census):
+    """`top` counted every dropped row without `via` as an engine row under
+    a refs disclosure, and `files`, `count`, `distinct`, `histogram` and
+    `outline` rows never carry `via`: `refs fold | files | top 1` cut two
+    candidate-only files and declared "2 engine rows past top 1", the
+    engine's single answer twice over. Only the engine's own rows, which
+    say so, are counted as its rows."""
+    out, code = run_q(mixed_refs, pipeline)
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[1] == census
+    assert lines[2] == f"refs engine: {_MIXED_LABEL}"
+
+
+def test_where_after_group_reranks_by_the_rows_left(ws_store, monkeypatch):
+    """`group` ranks the engine's groups first while engine rows exist; the
+    rank survived a `where` that removed them, so `refs get | group file |
+    where via=ast | top 1` kept a.py (3 candidates) over c.py (5), under a
+    census still saying "engine rows first"."""
+    from ctx import codeverbs
+
+    U = _candidate
+    sites = [
+        ("a.py", 1, "def get(self):"),
+        ("b.py", 3, "s.get()"),
+        U("a.py", 5, "d.get(1)"), U("a.py", 6, "d.get(2)"), U("a.py", 7, "d.get(3)"),
+        *(U("c.py", i, f"m.get({i})") for i in range(1, 6)),
+    ]
+    monkeypatch.setattr(codeverbs, "resolve_refs", lambda _s, _w, _sym: (list(sites), "lsp (fake) · …"))
+
+    def body(pipeline):
+        out, code = run_q(ws_store, pipeline)
+        assert code == 0
+        lines = out.splitlines()
+        groups = next(ln for ln in lines if ln.startswith("groups (census"))
+        return groups, [ln.split(": ", 1)[0] for ln in lines[lines.index(groups) + 1:]]
+
+    assert body("refs get | group file | where via=ast") == (
+        "groups (census): c.py:5 · a.py:3",
+        ["repo:c.py:L1", "repo:c.py:L2", "repo:c.py:L3", "repo:c.py:L4", "repo:c.py:L5",
+         "repo:a.py:L5", "repo:a.py:L6", "repo:a.py:L7"],
+    )
+    assert body("refs get | group file | where via=ast | top 1") == (
+        "groups (census): c.py:5",
+        ["repo:c.py:L1", "repo:c.py:L2", "repo:c.py:L3", "repo:c.py:L4", "repo:c.py:L5"],
+    )
+    # a.py lost its engine row: b.py leads, the candidate groups follow by size.
+    assert body("refs get | group file | where line!=1") == (
+        "groups (census, engine rows first): b.py:1 · c.py:4 · a.py:3",
+        ["repo:b.py:L3", "repo:c.py:L2", "repo:c.py:L3", "repo:c.py:L4", "repo:c.py:L5",
+         "repo:a.py:L5", "repo:a.py:L6", "repo:a.py:L7"],
+    )
+    assert body("refs get | group file | where via!=ast") == (
+        "groups (census): a.py:1 · b.py:1", ["repo:a.py:L1", "repo:b.py:L3"],
+    )
+
+
 def test_each_stage_declares_only_the_rows_it_dropped(state_home, tmp_path):
     """`callers` declares the unscoped edges it hides; a `top` after it
     dropped rows of its own and the census called them all unscoped, with a

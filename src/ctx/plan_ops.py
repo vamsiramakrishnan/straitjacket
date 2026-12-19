@@ -267,7 +267,10 @@ def _op_code_refs(pc: PlanContext, args: dict, _inp) -> dict[str, Any]:
     # The refs stage records the actual ladder tier (scip/jedi/ast) in its
     # note — disclose it verbatim rather than re-guessing the engine.
     engine = (out.note or "").removeprefix("engine: ") or "ast"
-    return payload("sites", out.rows, omitted=out.omitted, meta={"engine": engine})
+    # Private row fields (the stage's engine-row mark) are the executor's,
+    # not the answer's: every other op that hands q rows on drops them too.
+    public = [{k: v for k, v in r.items() if not k.startswith("_")} for r in out.rows]
+    return payload("sites", public, omitted=out.omitted, meta={"engine": engine})
 
 
 def _mk_callgraph_op(stage: str):
