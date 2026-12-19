@@ -41,19 +41,21 @@ environment the child gets.
   before it, with each prefix resolved, so a symlink to the root counts):
   its leading run, or any spelling of the root after parts that lead to
   ``/`` (``..`` parts that climb there, or a symlink to ``/``), and the rest
-  as given. Three limits bound the work one path can cost. The kernel's: a
-  path longer than 4095 bytes (PATH_MAX, 4096, counts the terminating NUL)
-  is refused, and so is an absolute path whose reading follows more than 40
-  symbolic links (the ELOOP count; a link that a later ``..`` cancels still
-  counts). And ws's own: each name is looked up by its whole resolved path,
-  one lookup per part, and an absolute path whose reading would take more
-  than 262,144 lookups (a symlink into a very deep directory, followed again
-  and again) is refused too. A refusal that crosses any limit, also in its
-  quote, quotes the path by its length only (``<a path of 5000 bytes>``),
-  never its text. Within them a path is read and quoted in one pass over its
-  parts. A path no file can have (a NUL byte, or a surrogate that escapes no
-  byte, such as ``\\ud800``, in a part that a later ``..`` does not cancel)
-  is refused like any other outside the set, while a surrogate escape that
+  as given. Three limits, all ws's own and the same on every platform,
+  bound the work one path can cost. Two take their numbers from Linux: a
+  path longer than 4095 bytes (Linux's PATH_MAX, 4096, counts the
+  terminating NUL) is refused, and so is an absolute path whose reading
+  follows more than 40 symbolic links (Linux's ELOOP count; a link that a
+  later ``..`` cancels still counts). The third: each name is looked up by
+  its whole resolved path, one lookup per part, and an absolute path whose
+  reading would take more than 262,144 lookups (a symlink into a very deep
+  directory, followed again and again) is refused too. A refusal that
+  crosses any limit, also in its quote, quotes the path by its length only
+  (``<a path of 5000 bytes>``), never its text. Within them a path is read
+  and quoted in one pass over its parts. A path no file can have (a NUL
+  byte, or a surrogate that escapes no byte, such as ``\\ud800``, in a part
+  that a later ``..`` does not cancel) is refused like any other outside
+  the set, while a surrogate escape that
   names a non-UTF-8 file (``caf\\udce9.py``) reads it, and on
   POSIX a backslash is a name character, so every listed name reads. The
   bootstrap writes that line and the traceback to the stderr it
@@ -140,13 +142,15 @@ def _ctx_boot(spec_path):
     # names it has read with.
     root_names = frozenset(tuple(p for p in r.split("/") if p) for r in roots)
     root_lens = frozenset(len(n) for n in root_names)
-    # The kernel's own limits: the longest path it takes (4095 bytes; PATH_MAX,
-    # 4096, counts the terminating NUL) and the symbolic links one lookup may
-    # follow before ELOOP. And ws's own: a Walk looks each name up by its whole
-    # resolved path, one lookup per part of it, so a symlink into a deep
-    # directory, followed again and again, costs depth times names; past
-    # MAX_LOOKUPS in one Walk it stops. A path past any of them is refused,
-    # and quoted by its length only.
+    # ws's limits, the same on every platform. Two copy Linux's numbers: the
+    # longest path (4095 bytes; Linux's PATH_MAX, 4096, counts the terminating
+    # NUL) and the symbolic links one reading may follow (Linux's ELOOP
+    # count). The third: a Walk looks each name up by its whole resolved
+    # path, one lookup per part of it, so a symlink into a deep directory,
+    # followed again and again, costs depth times names; past MAX_LOOKUPS in
+    # one Walk it stops. norm() checks MAX_BYTES before anything reads or
+    # quotes a path. A path past any of them is refused, and quoted by its
+    # length only.
     MAX_BYTES, MAX_LINKS, MAX_LOOKUPS = 4095, 40, 1 << 18
 
     class Unbounded(Exception):
@@ -239,7 +243,8 @@ def _ctx_boot(spec_path):
                 return base, False
             self.links += 1
             if self.links > MAX_LINKS:
-                raise Unbounded("follows more than " + str(MAX_LINKS) + " symbolic links, the OS limit")
+                raise Unbounded("follows more than " + str(MAX_LINKS)
+                                + " symbolic links, ws's limit (Linux's ELOOP count)")
             at, missing = ("/" if target.startswith("/") else base), 0
             for part in target.split("/"):
                 if part in ("", "."):
@@ -336,21 +341,19 @@ def _ctx_boot(spec_path):
         path that names the root, however spelled (root_run()), and the
         root's spelling, in any of those ways, after parts that lead to '/'
         (scrub()). A repeated 'repo:' tag is quoted as given and the path
-        after it like any other. The rest is as given. A path longer than
-        MAX_BYTES, or whose reading crosses a Walk's bounds (more than
-        MAX_LINKS symlinks, or MAX_LOOKUPS lookups), is quoted by its length
-        only (measured()), never its text."""
+        after it like any other. The rest is as given. A path whose reading
+        crosses a Walk's bounds (more than MAX_LINKS symlinks, or MAX_LOOKUPS
+        lookups) is quoted by its length only (measured()), never its text."""
         if not isinstance(path, str):
             return repr(path)
-        if size(path) > MAX_BYTES:
-            return measured(path)
         try:
             return scrubbed(path)
         except Unbounded:
             return measured(path)
 
     def scrubbed(path):
-        """shown() for a path within the bounds."""
+        """shown() for a path norm() has bounded by length; Unbounded past a
+        Walk's bounds."""
         tag, rest = unrepo(path)
         extra = re.match("(?:repo:)*", rest).group()
         tag, rest = tag + extra, rest[len(extra):]
@@ -369,7 +372,7 @@ def _ctx_boot(spec_path):
             raise TypeError(who + ": path must be a str")
         if size(path) > MAX_BYTES:
             raise PermissionError(who + "(" + measured(path) + "): longer than "
-                                  + str(MAX_BYTES) + " bytes, the OS limit")
+                                  + str(MAX_BYTES) + " bytes, ws's limit (Linux's PATH_MAX)")
         _tag, rel = unrepo(path)
         if rel.startswith("/"):
             # posixpath keeps exactly two leading slashes ('//x' is not '/x'

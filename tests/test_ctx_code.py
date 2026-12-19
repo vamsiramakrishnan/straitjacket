@@ -1093,7 +1093,12 @@ def test_ws_refusal_of_a_long_path_stays_linear(tmp_path):
     Review round 10: the longest path Linux takes is 4095 bytes (PATH_MAX,
     4096, counts the terminating NUL); ws took a 4096-byte path and called
     4096 the limit. A 4096-byte path is now refused by its length, and the
-    message says "longer than 4095 bytes" (this test said 4096)."""
+    message says "longer than 4095 bytes" (this test said 4096).
+
+    Review round 11: those numbers are Linux's, not every OS's, and ws
+    applies them on every platform, so the two messages no longer call them
+    "the OS limit": they say "ws's limit (Linux's PATH_MAX)" and "ws's limit
+    (Linux's ELOOP count)". The same paths are refused, by their length."""
     real = tmp_path.resolve() / "ws"
     (real / "src").mkdir(parents=True)
     (real / "src" / "a.py").write_text("needle\n")
@@ -1108,7 +1113,7 @@ def test_ws_refusal_of_a_long_path_stays_linear(tmp_path):
     for k in range(40):  # y0 -> ... -> y39 -> elsewhere: 40 links, not to the root
         (tmp_path / f"y{k}").symlink_to(tmp_path / ("elsewhere" if k == 39 else f"y{k + 1}"))
     z0, z1, y0 = (str(tmp_path.resolve() / name) for name in ("z0", "z1", "y0"))
-    if sys.platform.startswith("linux"):  # the kernel's own count
+    if sys.platform.startswith("linux"):  # Linux's own numbers, which ws's limits copy
         assert os.path.isfile(z1 + "/src/a.py")
         for over in (z0 + "/src/a.py", y0 + "/../z1/src/a.py", z1 + "/../z1/src/a.py"):  # 41; 40 + 40
             with pytest.raises(OSError) as loop:
@@ -1122,7 +1127,8 @@ def test_ws_refusal_of_a_long_path_stays_linear(tmp_path):
     climb = "../" * str(real).count("/")
     repeats = (4095 - len(str(link) + "/" + chain + "/x")) // 2  # within 4095 bytes
     assert repeats > 40
-    long_text, too_many = "longer than 4095 bytes, the OS limit", "follows more than 40 symbolic links, the OS limit"
+    long_text = "longer than 4095 bytes, ws's limit (Linux's PATH_MAX)"
+    too_many = "follows more than 40 symbolic links, ws's limit (Linux's ELOOP count)"
     nv = "not a visible workspace file"
     cases = [  # (verb, path, the reason, quoted by its length)
         ("read", "a/" * n + "x", long_text, True),
@@ -1177,13 +1183,13 @@ def test_ws_refusal_of_a_long_path_stays_linear(tmp_path):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="symlinks are POSIX only")
 def test_ws_refusal_through_links_into_a_deep_directory_is_bounded(tmp_path):
-    """Review round 10: within both kernel limits, a Walk looked each name up
+    """Review round 10: within the byte and link limits, a Walk looked each name up
     by its whole resolved path, so a symlink into a directory chain about
     1,960 levels deep (4,000 bytes) cost some two million part lookups each
     time it was followed: '<d>/L/..' * 39 + '/L/x' (40 links, under 300
     bytes) took 10 s to refuse, and 69 s on a loaded machine. A Walk now
     stops past 262,144 lookups, and the path is refused and quoted by its
-    length only, as past the kernel's limits. Each refusal here takes well
+    length only, as past the other two limits. Each refusal here takes well
     under a second; a read through a link to the root still reads."""
     real = tmp_path.resolve() / "ws"
     (real / "src").mkdir(parents=True)
@@ -1234,6 +1240,98 @@ def test_ws_refusal_through_links_into_a_deep_directory_is_bounded(tmp_path):
         quote = f"<a path of {len(path.encode())} bytes>" if by_length else repr("<ws>/missing.py")
         assert out.startswith(f"ws.{verb}({quote}): {why}"), (verb, len(path), line[:200])
         assert d.lstrip("/") not in out, line[:200]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks are POSIX only")
+def test_ws_byte_and_link_limits_are_called_ws_limits_not_the_os(tmp_path):
+    """Review round 11: the byte and link limits are Linux's numbers (4095
+    bytes, PATH_MAX counting the terminating NUL; 40 links, the ELOOP count),
+    and ws applies them on every platform, but both refusals said "the OS
+    limit" and the docs called them the kernel's. Another OS may take other
+    numbers, so a refusal there could name a limit the OS does not have. The
+    refusals now call them ws's limits, taken from Linux's PATH_MAX and ELOOP
+    count; the docs say the same, and the TOOL-SDK example is the message ws
+    prints."""
+    from ctx import codeeval
+    real = tmp_path.resolve() / "ws"
+    (real / "src").mkdir(parents=True)
+    (real / "src" / "a.py").write_text("needle\n")
+    for k in range(41):  # z0 -> z1 -> ... -> z40 -> the root: 41 links from z0
+        (tmp_path / f"z{k}").symlink_to(real if k == 40 else tmp_path / f"z{k + 1}")
+    z0 = str(tmp_path.resolve() / "z0")
+    long_path, chained = "/" + "x" * 4999, z0 + "/src/a.py"
+    calls = [[verb, path] for path in (long_path, chained) for verb in ("read", "search")]
+    script = ("import json\n"
+              f"for verb, path in json.loads({json.dumps(json.dumps(calls))}):\n"
+              "    try:\n"
+              "        print(repr(ws.read(path) if verb == 'read' else ws.search('needle', path)))\n"
+              "    except PermissionError as exc:\n"
+              "        print(exc)\n")
+    proc = _ws_child(tmp_path, real, ["src/a.py"], script)
+    assert proc.returncode == 0, proc.stderr
+    long_why = "longer than 4095 bytes, ws's limit (Linux's PATH_MAX)"
+    links_why = "follows more than 40 symbolic links, ws's limit (Linux's ELOOP count)"
+    chained_quote = f"<a path of {len(chained.encode())} bytes>"
+    assert proc.stdout.decode().splitlines() == [
+        f"ws.read(<a path of 5000 bytes>): {long_why}",
+        f"ws.search(<a path of 5000 bytes>): {long_why}",
+        f"ws.read({chained_quote}): {links_why}",
+        f"ws.search({chained_quote}): {links_why}",
+    ]
+    tool_sdk = _flat((ROOT / "docs/TOOL-SDK.md").read_text())
+    readme = _flat((ROOT / "contrib/ctx-agy/README.md").read_text())
+    assert f"`ws.read(<a path of 5000 bytes>): {long_why}`" in tool_sdk
+    for name, text in (("TOOL-SDK.md", tool_sdk), ("README.md", readme),
+                       ("codeeval", _flat(codeeval.__doc__ or "")), ("WS_BOOTSTRAP", codeeval.WS_BOOTSTRAP)):
+        assert "the OS limit" not in text and "the kernel's" not in text, name
+        assert "Linux's PATH_MAX" in text and "ELOOP count" in text, name
+
+
+def test_ws_checks_a_path_length_once_before_any_quote(tmp_path):
+    """Review round 11: shown() began with its own check of a path's length,
+    which no caller could reach: norm() refuses an over-long path before any
+    refusal quotes it, and refused() runs only after norm() returned. The
+    dead check is gone and norm() is the one place that reads MAX_BYTES.
+    Each way a refusal quotes a path (outside, absolute or by a climb; inside
+    but not listed) still refuses an over-long path by its length."""
+    import ast
+
+    from ctx import codeeval
+
+    readers = set()  # the functions that read MAX_BYTES
+
+    def visit(node, owner):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, child.name)
+                continue
+            if (isinstance(child, ast.Name) and child.id == "MAX_BYTES"
+                    and isinstance(child.ctx, ast.Load)):
+                readers.add(owner)
+            visit(child, owner)
+
+    visit(ast.parse(codeeval.WS_BOOTSTRAP), "<module>")
+    assert readers == {"norm"}
+    real = tmp_path.resolve() / "ws"
+    (real / "src").mkdir(parents=True)
+    (real / "src" / "a.py").write_text("needle\n")
+    paths = ["/" + "x/" * 2048, "../" * 1366, "src/" + "a" * 4100, str(real) + "/" + "b" * 4100]
+    script = ("import json\n"
+              f"for path in json.loads({json.dumps(json.dumps(paths))}):\n"
+              "    for call in (ws.read, lambda p: ws.search('needle', p)):\n"
+              "        try:\n"
+              "            print(repr(call(path)))\n"
+              "        except PermissionError as exc:\n"
+              "            print(exc)\n")
+    proc = _ws_child(tmp_path, real, ["src/a.py"], script)
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.decode().splitlines()
+    assert len(lines) == 2 * len(paths), lines
+    for k, line in enumerate(lines):
+        path, verb = paths[k // 2], ("read", "search")[k % 2]
+        assert len(path.encode()) > 4095
+        quote = f"<a path of {len(path.encode())} bytes>"
+        assert line.startswith(f"ws.{verb}({quote}): longer than 4095 bytes"), line[:200]
 
 
 @pytest.mark.parametrize("query", ["fails last", "fails last | top 3"])

@@ -206,12 +206,13 @@ and is quoted as given: with the root at `/srv`, `srv/x.py`, `lib/srvutil.py`,
 `<ws>/srv/x.py`; so is a path that only the OS would resolve to the root
 (`/a/S/../srv/x.py`, with `/a/S` a symlink to `/opt`, a sibling of the root,
 is outside the workspace to `ws`, which reads it as `/a/srv/x.py`). Three
-limits bound what one path can cost. Two are the kernel's: a path longer than
-4095 bytes (PATH_MAX, 4096, counts the terminating NUL) is refused, and so is
-an absolute path whose reading follows more than 40 symbolic links (the ELOOP
+limits, all `ws`'s own and the same on every platform, bound what one path
+can cost. Two take their numbers from Linux: a path longer than 4095 bytes
+(Linux's PATH_MAX, 4096, counts the terminating NUL) is refused, and so is an
+absolute path whose reading follows more than 40 symbolic links (Linux's ELOOP
 count; a link that a later `..` cancels still counts), as in
-`ws.read(<a path of 5000 bytes>): longer than 4095 bytes, the OS limit`. The
-third is `ws`'s own: it looks each name up by its whole resolved path, one
+`ws.read(<a path of 5000 bytes>): longer than 4095 bytes, ws's limit (Linux's PATH_MAX)`.
+The third: `ws` looks each name up by its whole resolved path, one
 lookup per part, so a symbolic link into a very deep directory, followed again
 and again, costs that depth for every name below it; an absolute path whose
 reading would take more than 262,144 lookups is refused when it gets there
