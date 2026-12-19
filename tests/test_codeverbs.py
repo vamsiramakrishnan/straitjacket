@@ -1917,6 +1917,81 @@ def test_refs_nul_byte_note_cites_the_line_and_a_span_around_it(
     shows("gen/odd.py", f"{c}:{d}", "    return gw.charge(78)")
 
 
+def test_get_lines_names_the_next_window_until_the_last_line(state_home, workspace_dir):
+    """`ctx get run:<id>#stdout` of a 300-line output showed `--lines 1:240
+    of 300` and named no next page; a page cut by the budget named one, but
+    the page after it (`--lines 109:216`) fit whole and named none, so the
+    NUL note's "ctx get run:<id>#stdout holds every line" was a chain that
+    stopped short of the end. A page that ends before the last line names
+    the next one now, as wide as itself (the rest of its window when the
+    budget cut it), for a stored stream, a worktree file (anchored) and a
+    capped capture, whose next page after its head is its tail; following
+    `next:` from the first page reaches the last line."""
+    import shlex
+
+    from _cli_harness import run_ctx_inproc
+
+    from ctx.execution import run_capture
+    from ctx.textutil import short_id
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+
+    def get(command):
+        done = run_ctx_inproc(shlex.split(command)[1:], cwd=workspace_dir)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.splitlines()
+
+    def nxt(page):
+        found = [ln.removeprefix("next: ") for ln in page if ln.startswith("next: ctx get ")]
+        assert len(found) <= 1, page
+        return found[0] if found else None
+
+    def follow(command):
+        shown: list[str] = []
+        while command:
+            page = get(command)
+            shown += [ln.split(": ", 1)[1] for ln in page if re.match(r"L\d+: ", ln)]
+            command = nxt(page)
+        return shown
+
+    script = "print('\\n'.join(str(i) for i in range(1, 301)))"
+    m = run_capture(ws, [sys.executable, "-c", script], store=store).manifest
+    handle = f"ctx get run:{short_id(m['id'])}#stdout"
+    page = get(handle)
+    assert page[1] == "selector: --lines 1:240 of 300"
+    assert nxt(page) == f"{handle} --lines 241:300"
+    page = get(f"{handle} --lines 109:216")
+    assert nxt(page) == f"{handle} --lines 217:300"
+    assert nxt(get(f"{handle} --lines 241:300")) is None
+    assert follow(handle) == [str(i) for i in range(1, 301)]
+
+    # A worktree file: the next window carries its anchor.
+    (workspace_dir / "f.txt").write_text("".join(f"row {i}\n" for i in range(1, 301)))
+    page = get("ctx get repo:f.txt --lines 50:100")
+    after = nxt(page)
+    assert after and re.fullmatch(r"ctx get repo:f\.txt --lines 101:151@[0-9a-f]{8}", after)
+    assert "L151: row 151" in get(after)
+    assert follow("ctx get repo:f.txt --lines 1:120") == [f"row {i}" for i in range(1, 301)]
+
+    # A capped capture: its head, then its tail, then nothing.
+    (workspace_dir / "ctx.toml").write_text(
+        "version = 1\n[store]\nmax_capture_bytes = 4096\n", encoding="utf-8")
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    script = "print('\\n'.join(f'line {i:05d} value' for i in range(1, 2001)))"
+    m = run_capture(ws, [sys.executable, "-c", script], store=store).manifest
+    block = m["streams"]["stdout"]["capture"]
+    head, tail_first = block["headLines"], block["tailFirstLine"]
+    assert block["capped"] and head < tail_first - 1
+    handle = f"ctx get run:{short_id(m['id'])}#stdout"
+    page = get(f"{handle} --lines 1:{head}")
+    assert nxt(page) == f"{handle} --lines {tail_first}:{min(2000, tail_first + head - 1)}"
+    shown = follow(handle)
+    assert shown == [f"line {i:05d} value" for i in (*range(1, head + 1),
+                                                     *range(tail_first, 2001))]
+
+
 def test_refs_capped_scan_qualifies_the_bare_name_search(state_home, workspace_dir, monkeypatch):
     """Under a capped scan the label still named `ctx search repo:
     '\\bcharge\\b' lang:python` for the bare-name uses, without saying that

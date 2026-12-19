@@ -290,6 +290,21 @@ def _fit_window(
     return new_b, f"ctx get {ref_text} {flag} {value}"
 
 
+def _next_lines(ref_text, start: int, width: int, total: int, addr=None) -> str | None:
+    """The ``ctx get`` of the ``width`` lines from line ``start`` (clamped to
+    ``total``), or None when ``start`` is past the end: the window after a
+    page that was not cut. Such a page named no next one, so following a
+    chain of continuations stopped at the first page that fit whole
+    (``--lines 109:216 of 300``), and the default page of a 300-line output
+    (``--lines 1:240``) named none at all; ``--bytes`` has always named the
+    window after an uncut one."""
+    if start > total:
+        return None
+    end = min(total, start + width - 1)
+    value = addr(start, end) if addr else f"{start}:{end}"
+    return f"ctx get {ref_text} --lines {value}"
+
+
 def _edge_masked_lines(data: bytes, all_lines: list[str], a: int, b: int, policy) -> list[str]:
     """Lines ``a..b`` of in-memory ``data`` for display, with a secret that
     crosses the window's edges blanked at the same width (``all_lines``
@@ -714,6 +729,8 @@ def _get_routed(
                 if fit_next:
                     continuation = fit_next
                     rendered = rendered[: b - a + 1]
+                elif continuation is None:
+                    continuation = _next_lines(ref_text, b + 1, b - a + 1, total)
                 header.append(f"selector: --lines {a}:{b} of {fmt_int(total)}")
                 body = "\n".join(rendered)
         else:
@@ -772,6 +789,10 @@ def _get_routed(
                 if fit_next:
                     continuation = fit_next
                     rendered = rendered[: b - a + 1]
+                elif continuation is None:
+                    continuation = _next_lines(
+                        ref_text, b + 1, b - a + 1, len(all_lines), addr=_addr
+                    )
                 header.append(
                     f"selector: --lines {_addr(a, b)} of {fmt_int(len(all_lines))}"
                 )
@@ -916,6 +937,10 @@ def _capped_lines(store, ws, ref_text, blob_hash, cm: CapMap, selector, budget, 
     if fit_next:
         continuation = fit_next
         rendered = rendered[: b - a + 1]
+    elif continuation is None and b < cm.last_line:
+        # The next stored line: past the head's end, the tail's first.
+        nxt = b + 1 if cm.blob_line(b + 1) is not None else cm.tail_first
+        continuation = _next_lines(ref_text, nxt, b - a + 1, total)
     header.insert(1, f"selector: --lines {a}:{b} of {fmt_int(total)}")
     for note in _cut_line_notes(cm, a, b, in_head, ref_text):
         header.append(note)

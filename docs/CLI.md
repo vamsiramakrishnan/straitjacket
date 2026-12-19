@@ -337,7 +337,13 @@ ctx get 0f44195122
 Small requests select exact stored coordinates. Model-visible bytes remain
 subject to the current redaction policy; an exact-byte request declares when
 redaction changed it. A region too large for the retrieval budget returns a
-bounded zoom digest with further spans. A span id printed in a digest is honoured
+bounded zoom digest with further spans. A `--lines` or `--bytes` page that
+ends before the last line or byte names the next window, as wide as itself,
+with `next:`, whether the budget cut it or it fit whole, so following
+`next:` from the first page reaches the end (`ctx get run:<id>#stdout
+--lines 109:216` of a 300-line output names `--lines 217:300`; past the
+stored head of a capped capture, the next page is its tail).
+A span id printed in a digest is honoured
 only on the artifact the reference names: `ctx get run:A#stdout --span <id from run B>`
 is refused with "span … does not belong to …; use the reference the digest printed with
 it". Retrieval cannot recursively re-flood the transcript.
