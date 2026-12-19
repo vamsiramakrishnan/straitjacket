@@ -597,7 +597,11 @@ Candidates never displace the engine's answer. `ctx refs` prints the engine's
 sites first and gives the candidates only the lines and output budget left
 after them and the coverage block; when that is not all of them the coverage
 line says how many were shown (`via ast (receiver unchecked): 250, 65 shown`)
-and the `next:` line says the omitted sites are candidates. In `ctx q` the
+and the `next:` line says the omitted sites are candidates. The engine's own
+sites are held to the budget the same way, under the site cap (`[budgets]
+max_matches`, 80): the coverage line says `shown: 62 · truncated` and `next:`
+counts the sites left out, where the budget used to cut them and the coverage
+block with them. In `ctx q` the
 added rows carry `via: ast` and follow the engine's rows, the census line counts
 them, and the engine label is printed under the census whatever stages follow,
 including `count` and `files`, which drop the rows themselves. `group` keeps
@@ -718,11 +722,16 @@ least 512 bytes: past that it shows its head and then
 which reads the rest over the CLI or the MCP `get` op. A label that cut would
 not shorten stays whole. A secret the cut falls inside (a file named like a
 token) shows as `*` up to the cut, at the same width, so `<k>` still counts
-the label's own bytes, and the read of the rest masks its side. The added
-rows take what the label leaves. `ctx q` cuts the disclosure line under its
-census to what its other lines leave: every row it shows (candidates
-included), the more-rows line and the `--trace` lines, measured as printed,
-redaction included.
+the label's own bytes, and the read of the rest masks its side. When the
+engine's sites alone fill the budget, the label is cut to its 512 bytes and
+the sites take what it leaves, at least one: the coverage block says how many
+were shown and `next: ctx refs charge --path <subtree>` counts the rest. The
+added rows take what is left after all of the engine's. When even one site
+does not fit (a budget under the label's floor, `maxTokens` 150), the cut
+answer ends at `next: ctx get blob:<id> --bytes 1:<n>`, which pages the whole
+answer. `ctx q` cuts the disclosure line under its census to what its other
+lines leave: every row it shows (candidates included), the more-rows line and
+the `--trace` lines, measured as printed, redaction included.
 
 Limits: the pass is Python-only, and it looks for member accesses only. A name
 used bare is not searched: `charge(subscription.amount)` through a parameter

@@ -1119,10 +1119,9 @@ def clip_label(store: Store, label: str, room: int, policy=None) -> str:
     A renderer gives it the room its answer leaves after the engine's sites
     and coverage, so a long label (many member-pass notes, long paths, a
     small result budget) is what is cut, not the exact answer under it. The
-    head keeps at least :data:`_LABEL_FLOOR_BYTES` (the answer's own lines
-    are then cut as they always were, when the budget is smaller than they
-    are). A label that fits, or whose cut and handle would take as many
-    bytes as it does, is returned unchanged.
+    head keeps at least :data:`_LABEL_FLOOR_BYTES` (``cmd_refs`` then holds
+    the engine's sites to what it leaves). A label that fits, or whose cut
+    and handle would take as many bytes as it does, is returned unchanged.
 
     The head is cut with :func:`clip_redacting` under ``policy`` (the
     workspace's ``[redaction]`` section): a secret that straddles the cut
@@ -1340,7 +1339,10 @@ def cmd_refs(
     no number of candidates can push the exact answer out of the cap. The
     candidates also get only the room the budget has left after the engine's
     lines and the coverage block, so the coverage line that counts them is
-    never what the budget cuts."""
+    never what the budget cuts. The engine's sites get the room the label
+    (:func:`fit_label`) leaves, at least one, so the coverage block and the
+    ``next:`` count describe the sites printed; when even one does not fit,
+    the cut answer ends at a ``ctx get blob:<id> --bytes`` read of all of it."""
     _check_refs_symbol(symbol)
     budget = ws.config.budgets
     cap = budget.max_matches
@@ -1389,12 +1391,12 @@ def cmd_refs(
     n_sites = len(ordered) + len(ordered_added)
     scope_note = f" · path {scope_path}" if scope_path else ""
 
-    def render(n_added: int, head: str) -> tuple[str, str | None]:
-        shown = [*shown_engine, *shown_added[:n_added]]
+    def render(n_engine: int, n_added: int, head: str) -> tuple[str, str | None]:
+        shown = [*shown_engine[:n_engine], *shown_added[:n_added]]
         truncated = n_sites > len(shown)
         out = [f"[ctx refs {symbol}{scope_note} · engine {head}]"]
         for i, ((rel, line), text) in enumerate(shown):
-            mark = f" · via {MEMBER_VIA}" if i >= len(shown_engine) else ""
+            mark = f" · via {MEMBER_VIA}" if i >= n_engine else ""
             out.append(
                 f"repo:{rel}:L{line}: "
                 f"{clip_redacting(text, EVIDENCE_LINE_CHARS, ws.config.redaction)}{mark}"
@@ -1439,33 +1441,51 @@ def cmd_refs(
             text += "\nredaction: applied [" + ", ".join(redactions) + "]"
         return len(encode_exact(text))
 
-    # The label takes what the budget leaves after the engine's lines, the
-    # coverage block and the snapshots: past it, its head and a handle to
-    # the rest (`clip_label`). A label of member-pass notes naming 20 files
-    # at 200-character paths filled the budget alone, and the engine's own
-    # site, the line it is the label of, was what the budget cut.
-    head = fit_label(
-        store, label, limit, lambda h: size(render(0, h)[0]), ws.config.redaction
-    )
-    # The candidates take what the budget leaves: the most that keep the
-    # whole answer (engine lines, coverage, snapshots) inside it. With no
-    # candidates this is the one render the command always made.
-    n_added = len(shown_added)
-    if n_added:
-
-        def fits(k: int) -> bool:
-            return size(render(k, head)[0]) <= limit
-
-        lo, hi = 0, n_added  # largest k in [lo, hi] that fits (0 if none does)
+    def largest(lo: int, hi: int, fits) -> int:
+        """The largest k in [lo, hi] for which ``fits(k)``; ``lo`` if none."""
         while lo < hi:
             mid = (lo + hi + 1) // 2
             if fits(mid):
                 lo = mid
             else:
                 hi = mid - 1
-        n_added = lo
-    text, continuation = render(n_added, head)
-    result = _emit(ws, text, budget.result_tokens, continuation)
+        return lo
+
+    # The label takes what the budget leaves after the engine's lines, the
+    # coverage block and the snapshots: past it, its head and a handle to
+    # the rest (`clip_label`). A label of member-pass notes naming 20 files
+    # at 200-character paths filled the budget alone, and the engine's own
+    # site, the line it is the label of, was what the budget cut.
+    n_engine = len(shown_engine)
+    head = fit_label(
+        store, label, limit, lambda h: size(render(n_engine, 0, h)[0]), ws.config.redaction
+    )
+    # The engine's sites take what the label leaves, at least one: past it,
+    # the coverage block says how many were shown and `next:` how many were
+    # not. The budget used to cut them, and the coverage block under them,
+    # while `next:` counted only what the site cap left out.
+    n_engine = largest(
+        min(1, n_engine), n_engine, lambda k: size(render(k, 0, head)[0]) <= limit
+    )
+    # The candidates take what the budget leaves: the most that keep the
+    # whole answer (engine lines, coverage, snapshots) inside it. With no
+    # candidates this is the one render the command always made.
+    n_added = 0
+    if n_engine == len(shown_engine) and shown_added:
+        n_added = largest(
+            0, len(shown_added), lambda k: size(render(n_engine, k, head)[0]) <= limit
+        )
+    text, continuation = render(n_engine, n_added, head)
+    handle = None
+    if size(text) > limit:
+        # Even one site leaves the budget short (a budget under the label's
+        # floor): the cut answer ends at a read of the whole of it, which
+        # `--bytes` pages with `next:` under any budget, whatever line the
+        # cut fell in. It used to end at the truncation marker alone.
+        whole = encode_exact(text + (f"\nnext: {continuation}" if continuation else ""))
+        short = short_id(store.put_blob(whole))
+        handle, continuation = f"blob:{short} --bytes 1:{len(whole)}", None
+    result = _emit(ws, text, budget.result_tokens, continuation, handle=handle)
     # Input-bytes proxy for telemetry: the resolved sites' text (the engine
     # ladder abstracts away per-engine scan volume).
     scanned = sum(len(t) for _, _, t in sites)

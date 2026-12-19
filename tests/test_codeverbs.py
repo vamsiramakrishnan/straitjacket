@@ -2153,6 +2153,78 @@ def test_refs_and_q_label_cut_never_shows_a_token_prefix(state_home, workspace_d
     assert seen == {"refs": {"before", "inside", "after"}, "q": {"before", "inside", "after"}}
 
 
+def test_refs_sizes_the_engine_sites_to_the_budget_and_counts_the_rest(
+    state_home, workspace_dir, monkeypatch
+):
+    """121 engine sites fill more than the result budget: the answer printed
+    80 (the cap), the budget cut it after about 60 with the coverage block
+    under them, and `next:` said 41 sites were omitted, the cap's count. The
+    engine's sites take what the budget leaves now: the coverage block says
+    how many were shown and `next:` counts the rest."""
+    from _cli_harness import run_ctx_inproc
+
+    from ctx.bounds import budget_bytes
+
+    ws = make_ws(workspace_dir)
+    many = [("billing/many.py", i + 2, f"    x{i}.charge({i})  # call site number {i}")
+            for i in range(120)]
+    _seed_charge(workspace_dir, {
+        "billing/many.py": "def f():\n" + "".join(t + "\n" for _, _, t in many)})
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF, *many])
+    done = run_ctx_inproc(["refs", "charge"], cwd=workspace_dir)
+    assert done.returncode == 0, done.stderr
+    out = done.stdout.splitlines()
+    assert "[ctx:truncated" not in done.stdout, out[-4:]
+    shown = sum(1 for ln in out if ln.startswith("repo:"))
+    assert 40 < shown < 80 and out[1] == _DEF_LINE, out[:3]
+    cov = out.index("coverage:")
+    assert out[cov + 1] == (f"  sites: 122 · shown: {shown} · truncated · "
+                            "via ast (receiver unchecked): 1, 0 shown"), out[cov:]
+    assert out[-1] == (f"next: ctx refs charge --path <subtree> (narrow scope; {122 - shown} "
+                       "sites omitted, 1 of them via ast candidates)"), out[-1]
+    body = done.stdout[: done.stdout.rindex("\nnext: ")]
+    assert len(body.encode()) <= budget_bytes(ws.config.budgets.result_tokens)
+
+
+def test_refs_cut_under_the_label_floor_ends_at_a_read_of_the_whole_answer(
+    state_home, workspace_dir, monkeypatch
+):
+    """Under MCP maxTokens 150 (600 bytes) the label's 512-byte floor and
+    its handle leave no room for the engine's site: the answer ended at
+    `[ctx:truncated …]` with no address, the label's own handle cut with
+    it. It ends at `next: ctx get blob:<id> --bytes 1:<n>` now, which pages
+    the whole answer, its site and coverage block included."""
+    import shlex
+
+    from _cli_harness import run_ctx_inproc
+
+    from ctx.mcp import _dispatch
+
+    ws = make_ws(workspace_dir)
+    make_store(ws)
+    _seed_charge(workspace_dir, _deep_nul_files(20, 300))
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+    out = _dispatch({"op": "refs", "workspace": str(workspace_dir),
+                     "options": {"symbol": "charge"}, "maxTokens": 150}).splitlines()
+    assert out[-2].startswith("[ctx:truncated "), out
+    m = re.fullmatch(r"next: (ctx get (blob:[0-9a-f]{12}) --bytes 1:(\d+))", out[-1])
+    assert m, out[-1]
+    pages, sel = [], f"1:{m.group(3)}"
+    while sel:
+        page = _dispatch({"op": "get", "workspace": str(workspace_dir), "ref": m.group(2),
+                          "selector": {"bytes": sel}, "maxTokens": 150})
+        body, _, nxt = page.split("\n", 2)[2].partition(f"\nnext: ctx get {m.group(2)} --bytes ")
+        pages.append(body)
+        sel = nxt
+    whole = "".join(pages)
+    assert f"\n{_DEF_LINE}\ncoverage:\n  sites: 2 · shown: 1 · truncated" in whole, whole[-400:]
+    assert whole.endswith("(narrow scope; 1 sites omitted, all of them via ast candidates)")
+    # The CLI reads the same bytes in one call.
+    done = run_ctx_inproc(shlex.split(m.group(1))[1:], cwd=workspace_dir)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split("\n", 2)[2].rstrip("\n") == whole
+
+
 @pytest.mark.skipif(shutil.which("grep") is None, reason="the remedy runs grep")
 def test_refs_nul_note_does_not_promise_a_binary_digest_past_8_kib(
     state_home, workspace_dir, monkeypatch
