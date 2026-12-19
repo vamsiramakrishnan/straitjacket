@@ -176,7 +176,10 @@
       "tests/test_shell_directory_rule.py::test_a_read_where_the_directory_is_lost_says_ctx_cannot_tell",
       "tests/test_read_rule_round2.py::test_a_cd_in_a_subshell_pipeline_or_background_loses_the_directory",
       "tests/test_steering.py::test_pushd_popd_and_cd_back_lose_the_directory",
-      "tests/test_steering.py::test_an_inherited_cdpath_leaves_the_directory_unproven"
+      "tests/test_steering.py::test_an_inherited_cdpath_leaves_the_directory_unproven",
+      "tests/test_shell_directory_rule.py::test_a_redirection_in_front_does_not_hide_a_change_of_directory",
+      "tests/test_shell_directory_rule.py::test_a_process_substitution_or_enable_behind_a_redirection_still_loses_the_directory",
+      "tests/test_shell_directory_rule.py::test_a_redirection_on_an_ordinary_line_adds_no_question"
     ],
     "A-HOOK-11": [
       "tests/test_shell_directory_rule.py::test_a_dotdot_after_a_link_is_judged_where_the_kernel_opens_it",
@@ -280,7 +283,8 @@
     ],
     "A-HOOK-5": [
       "tests/test_hook.py::test_force_ask_outside_workspace_read",
-      "tests/test_hook.py::test_force_ask_secret_path"
+      "tests/test_hook.py::test_force_ask_secret_path",
+      "tests/test_shell_directory_rule.py::test_a_redirection_in_front_does_not_hide_the_reader"
     ],
     "A-HOOK-6": [
       "tests/test_no_cwd_shadowing.py::test_installed_claude_hook_never_runs_planted_code",

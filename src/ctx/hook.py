@@ -2909,6 +2909,34 @@ def _compound_verdict(
     return out
 
 
+def _here_string_read_ask(stripped: str, policy: dict[str, Any], _depth: int,
+                          cwd: str | None, shctx: dict[str, Any] | None
+                          ) -> dict[str, Any] | None:
+    """The Read rule's ask for a line ctx cannot split only because it holds
+    a here-string, judged on the line with the here-strings taken out (each
+    is data on a command's input): ``<<< x . ./s.sh; head -n 3 outside.txt``
+    still sources s.sh before the read, and ``<<< x cat ../f`` still reads
+    ../f. None when that line says nothing the Read rule asks about, or
+    does not split either (a here-string a shell reads stays unsplit)."""
+    from ctx.shsplit import drop_here_strings, split_spans
+
+    if "<<<" not in stripped:
+        return None
+    rest = drop_here_strings(stripped)
+    if rest is None or not rest.strip(_SH_BLANKS) or split_spans(rest) is None:
+        return None
+    got: dict[str, Any] = dict(classify_command(rest, policy, _depth + 1, cwd=cwd,
+                                                shctx=shctx))
+    reason = str(got.get("reason") or "")
+    if not reason.startswith((*_OUTSIDE_READ_REASONS, _NOT_FILE_READ_REASON,
+                              "CTX_CONTEXT_GUARD: secret-bearing path")):
+        return None
+    if "_base" in got:
+        # What a host allow rule may restore is the ask for the whole line.
+        got["_base"] = _unsplit_force_ask(shlex.quote(stripped))
+    return got
+
+
 def _unsplit_force_ask(whole: str) -> dict[str, Any]:
     """The ask for a shell expression ctx cannot split into its commands
     (``whole`` is the quoted expression): put to the user as written."""
@@ -2936,7 +2964,8 @@ def _compound_verdict_parts(
                                          policy, cwd, shctx)
             if verdict:
                 return _reader_force_ask(verdict)
-        return _unsplit_force_ask(whole)
+        return _here_string_read_ask(stripped, policy, _depth, cwd, shctx) or \
+            _unsplit_force_ask(whole)
     if not spans:
         return dict(DECISION_ALLOW)
     if len(spans) == 1:
@@ -4123,23 +4152,74 @@ def _unwrap_for_read(argv: list[str]) -> tuple[list[str], bool, list[str]]:
     return argv[i:], elevated, moved
 
 
-_REDIR_TOKEN_RE = _LazyRe(r"^(\d*|&)(>>|>\||>&|>|<<<|<<-?|<>|<&|<)(.*)$", re.S)
+#: A redirection as a word: its descriptor (digits, or bash's ``{name}``),
+#: the operator, and the target when it is written on (``2>&1``, ``<f``).
+_REDIR_TOKEN_RE = _LazyRe(
+    r"^(\d*|&|\{[A-Za-z_][A-Za-z0-9_]*\})(>>|>\||>&|>|<<<|<<-?|<>|<&|<)(.*)$", re.S)
+
+
+class _Redirect(str):
+    """A redirection operator the shell reads (:func:`_shell_words`)."""
+
+    __slots__ = ()
+
+
+class _ShellWords(list):
+    """Words from :func:`_shell_words`: only a :class:`_Redirect` in it is a
+    redirection; a quoted word that looks like one (``'>'``) is a word."""
+
+    __slots__ = ()
+
+
+def _shell_words(text: str) -> list[str] | None:
+    """The words of a simple command as the shell splits them, quotes
+    taken out: each redirection operator a word of its own (with its
+    descriptor, ``2>``, ``{fd}<``) and its target the next word, wherever
+    the operator stands (``<& 0 . s.sh``, ``source<f s.sh``, ``cat<f x``),
+    and a quoted word that only looks like one left a word (``head '>'
+    f``). None when the text does not split."""
+    from ctx.shsplit import space_redirections
+
+    text = _shell_text(text)
+    # A character the text does not hold marks the operators.
+    mark = next((c for c in "\0\ue000\ue001" if c not in text), None)
+    spaced = space_redirections(text, mark, quote_units=True) if mark else None
+    if spaced is None or mark is None:
+        return None
+    try:
+        words = shlex.split(spaced)
+    except ValueError:
+        return None
+    out = _ShellWords()
+    for w in words:
+        out.append(_Redirect(w.removeprefix(mark)) if w.startswith(mark) else w)
+    return out
+
+
+def _redirect_at(words: list[str], i: int):
+    """The match of :data:`_REDIR_TOKEN_RE` for ``words[i]`` when it is a
+    redirection, else None. In a :func:`_shell_words` list only an operator
+    the shell reads is one."""
+    if isinstance(words, _ShellWords) and not isinstance(words[i], _Redirect):
+        return None
+    return _REDIR_TOKEN_RE.match(words[i])
 
 
 def _split_redirects(argv: list[str]) -> tuple[list[str], list[str]]:
     """``argv`` without its redirections, and the files redirected INTO the
-    command (``< f``, ``<> f``). An output target is never a read."""
+    command (``< f``, ``<> f``). An output target is never a read, nor is
+    the descriptor ``<&`` copies (``<& 0``; a name there is an error)."""
     out: list[str] = []
     inputs: list[str] = []
     i = 0
     while i < len(argv):
-        m = _REDIR_TOKEN_RE.match(argv[i])
+        m = _redirect_at(argv, i)
         if not m:
             out.append(argv[i])
             i += 1
             continue
         op, rest = m.group(2), m.group(3)
-        if not rest and op not in ("<&",) and i + 1 < len(argv):
+        if not rest and i + 1 < len(argv):
             target = argv[i + 1]
             i += 2
         else:
@@ -4363,20 +4443,20 @@ def _mentions_dir(text: str, chdir: bool = True) -> bool:
 
 def _command_word(text: str) -> str | None:
     """The word a part runs, past ``NAME=VALUE`` words, redirections (and
-    the word each one takes: ``>/dev/null eval ...``, ``2> f cd ..``),
-    ``!``, and ``command``, ``builtin`` or ``time`` with their options; None
-    when it is made at run time (``$X``, a substitution) or the part does
-    not split."""
-    try:
-        words = shlex.split(_shell_text(text))
-    except ValueError:
+    the word each one takes, as the shell reads them: ``>/dev/null eval
+    ...``, ``2> f cd ..``, ``<& 0 source s.sh``, ``{fd}<f . s.sh``,
+    ``source<f s.sh``), ``!``, and ``command``, ``builtin`` or ``time``
+    with their options; None when it is made at run time (``$X``, a
+    substitution) or the part does not split."""
+    words = _shell_words(text)
+    if words is None:
         return None
     i = 0
     while i < len(words):
-        redir = _REDIR_TOKEN_RE.match(words[i])
+        redir = _redirect_at(words, i)
         if redir:
-            # The target is the next word unless it is attached (`>f`, `2>&1`).
-            i += 1 if redir.group(3) or redir.group(2) == "<&" else 2
+            # The target is the next word (_shell_words puts it there).
+            i += 1 if redir.group(3) else 2
         elif _ENV_ASSIGN_RE.match(words[i]) or words[i] == "!":
             i += 1
         elif words[i] in ("command", "builtin", "time"):
@@ -4493,12 +4573,12 @@ def _redirect_may_fail(words: list[str]) -> bool:
     open (``cd sub >&5`` fails and stays where it was)."""
     i = 0
     while i < len(words):
-        m = _REDIR_TOKEN_RE.match(words[i])
+        m = _redirect_at(words, i)
         if not m:
             i += 1
             continue
         op, rest = m.group(2), m.group(3)
-        if not rest and op != "<&" and i + 1 < len(words):
+        if not rest and i + 1 < len(words):
             target = words[i + 1]
             i += 2
         else:
@@ -4571,7 +4651,8 @@ def _shell_context_step(ctx: dict[str, Any], seg: str, index: int | None = None,
     if index is not None and index < len(parts):
         text = stripped[parts[index][1]:parts[index][2]]
         if _mentions_dir(text, chdir=False) or _command_word(text) == "chdir":
-            _dir_step(new, words, parts[index])
+            # Split as the shell reads it: `cd ..<f` goes to `..`.
+            _dir_step(new, _shell_words(text), parts[index])
     new["key"] = _ctx_key(new)
     return new
 
@@ -5115,11 +5196,15 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
     opens it (:func:`_physical_path`)."""
     if _depth > 3:
         return None
-    try:
-        argv = shlex.split(command)
-    except ValueError:
+    words = _shell_words(command)
+    if words is None:
         return None
-    typed = argv
+    typed = words
+    # The shell makes every redirection before the program runs, wherever
+    # it stands: the program is the word behind them (`<& 0 cat f`,
+    # `2>/dev/null bash -c ...`, `cat<f x`), and a file redirected in is
+    # read from the shell's directory.
+    argv, inputs = _split_redirects(words)
     argv, elevated, moved = _unwrap_for_read(argv)
     root = policy.get("_ws_root")
     trusted = policy.get("_trusted")
@@ -5176,7 +5261,6 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
                      or any(_DIR_NAME_RE.match(w) for w in typed if w != script),
                      "pwd_outer": _pwd_value(ctx)}
             return _script_read_verdict(script, policy, cwd, start, _depth + 1)
-    argv, inputs = _split_redirects(argv)
     prog = os.path.basename(argv[0]) if argv else ""
     operands = list(extra)
     own: list[str] = []  # read by the program, from where it runs

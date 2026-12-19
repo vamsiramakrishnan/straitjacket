@@ -1285,6 +1285,13 @@ CTX_RUN_AFTER_CD_LINES = [
     ("cd bad8 && ctx run --cwd . -- cat ../outside.txt", OUTSIDE),
     ("cd nogap && ctx run --cwd ./ -- head -n 3 ../outside.txt", OUTSIDE),
     ("cd " + "/".join(["d"] * 66) + " && ctx run --cwd . -- cat ../outside.txt", OUTSIDE),
+    # HOOK12-GITFILE-ANCESTOR: such a .git file in an ancestor below the
+    # workspace root, not in the starting directory, from one level and 70
+    # levels below it.
+    ("cd brk/sub && ctx run --cwd . -- cat ../outside.txt", OUTSIDE),
+    ("cd brk/sub && ctx run --cwd . -- head -n 3 ../outside.txt", OUTSIDE),
+    ("cd emp/sub && ctx run --cwd . -- cat ../outside.txt", OUTSIDE),
+    ("cd brk/" + "/".join(["d"] * 70) + " && ctx run --cwd . -- cat ../outside.txt", OUTSIDE),
     # A line that names a marker may make one before ctx starts.
     ("touch sub/ctx.toml && cd sub && ctx run --cwd . -- head -n 3 a.txt", LOST),
     ("ls .git; ctx run --cwd sub -- head -n 3 a.txt", LOST),
@@ -1316,8 +1323,9 @@ CTX_RUN_AFTER_CD_LINES = [
 def _marker_world(tmp_path: Path) -> Path:
     """:func:`_link_world` with .git files ctx does not read as markers
     (brk: other text, emp: empty, bad8: not UTF-8, nogap: `gitdir:/x`),
-    a valid `gitdir: ` file in gd/, a nested ctx.toml in nest/, and a
-    directory 66 levels deep."""
+    a valid `gitdir: ` file in gd/, a nested ctx.toml in nest/, a
+    directory 66 levels deep, and brk/sub, emp/sub and a directory 70
+    levels below brk."""
     ws = _link_world(tmp_path)
     for name, data in (("brk", b"not-a-gitdir\n"), ("emp", b""), ("bad8", b"\xff\xfe gitdir: x"),
                        ("nogap", b"gitdir:/x\n"), ("gd", b"gitdir: ../.nowhere\n")):
@@ -1325,6 +1333,9 @@ def _marker_world(tmp_path: Path) -> Path:
         (ws / name / ".git").write_bytes(data)
     (ws / "gd" / "a.txt").write_text("a\n", encoding="utf-8")
     (ws / Path(*["d"] * 66)).mkdir(parents=True)
+    (ws / "brk" / "sub").mkdir()
+    (ws / "emp" / "sub").mkdir()
+    (ws / "brk" / Path(*["d"] * 70)).mkdir(parents=True)
     (ws / "nest").mkdir()
     (ws / "nest" / "ctx.toml").write_text("version = 1\n", encoding="utf-8")
     return ws
@@ -1348,6 +1359,9 @@ def test_ctx_run_cwd_is_resolved_from_the_root_ctx_finds_where_it_starts(
     # gd/.git is a `gitdir: ` file: ctx's root is gd itself.
     "cd gd && ctx run --cwd . -- head -n 3 a.txt",
     "ctx run -- ctx run --cwd sub -- head -n 3 a.txt",
+    # Past a .git file ctx does not read, in an ancestor: the workspace root.
+    "cd brk/sub && ctx run --cwd . -- head -n 3 a.txt",
+    "cd brk/sub && ctx run --cwd sub -- head -n 3 a.txt",
 ])
 def test_ctx_run_cwd_inside_the_workspace_keeps_its_decision(tmp_path, monkeypatch, command):
     """Guard for N-A: from a directory inside the workspace ctx finds the
@@ -1364,7 +1378,8 @@ def test_ctx_run_cwd_runs_where_the_hook_now_judges_it(tmp_path):
     workspace, runs `--cwd .` there and prints the file beside the
     workspace, and the hook's model of where ctx finds its root
     (_ctx_found_root) agrees with ctx's own resolve_workspace wherever the
-    model names one: through .git files ctx does not read as markers, a
+    model names one: through .git files ctx does not read as markers, in
+    the starting directory or an ancestor (1 and 70 levels above it), a
     `gitdir: ` file it does, and 66 levels down."""
     from ctx.hook import _ctx_found_root
     from ctx.workspace import resolve_workspace
@@ -1378,8 +1393,16 @@ def test_ctx_run_cwd_runs_where_the_hook_now_judges_it(tmp_path):
                           "3", "outside.txt"], cwd=tmp_path, capture_output=True, timeout=120,
                          env=env, check=False).stdout
     assert b"outside" in out, out
+    # From below a .git file ctx does not read (HOOK12-GITFILE-ANCESTOR),
+    # ctx runs `--cwd .` at the workspace root and `..` is beside it.
+    for start in (ws / "brk" / "sub", ws / "brk" / Path(*["d"] * 70)):
+        out = subprocess.run([sys.executable, "-m", "ctx", "run", "--cwd", ".", "--", "cat",
+                              "../outside.txt"], cwd=start, capture_output=True, timeout=120,
+                             env=env, check=False).stdout
+        assert b"outside" in out, (start, out)
     starts = [ws, ws / "sub", ws / "brk", ws / "emp", ws / "bad8", ws / "nogap", ws / "gd",
-              ws / Path(*["d"] * 66)]
+              ws / Path(*["d"] * 66), ws / "brk" / "sub", ws / "emp" / "sub",
+              ws / "brk" / Path(*["d"] * 70)]
     for start in starts:
         assert _ctx_found_root(str(start)) == str(resolve_workspace(cwd=start).root), start
     for start in (tmp_path, tmp_path / "else"):
@@ -1463,3 +1486,197 @@ def test_find_exec_under_a_named_start_point_keeps_its_decision(tmp_path, monkey
     got = _decide(command, ws, monkeypatch)
     for host, (kind, reason, _runs) in got.items():
         assert "resolves outside" not in reason, (host, command, got)
+
+
+# ------------------------------------------------------------------ round 10
+#: (line, the shells that read a file outside the workspace). s.sh runs
+#: `cd ..`, s.txt holds `; cd ..`. HOOK10-GAP-NARROW: each hides a change
+#: of directory behind a redirection in front of the word the part runs,
+#: written so that the hook took another word for it (`0` behind `<& 0`,
+#: `{fd}<a.txt` whole, `source<a.txt` whole, a word inside `<(…)`), or in
+#: a line the splitter cannot split (a here-string). At ce3db80 each was
+#: captured on Antigravity and got no decision on Claude Code and Codex.
+REDIRECT_DIR_LINES = [
+    ("<& 0 source s.sh; head -n 3 outside.txt", ("bash",)),
+    ("<& - source s.sh; head -n 3 outside.txt", ("bash",)),
+    ("<& - . ./s.sh; head -n 3 outside.txt", ("bash", "sh")),
+    ("<&  0 source s.sh; head -n 3 outside.txt", ("bash",)),
+    ("0<& 0 source s.sh; head -n 3 outside.txt", ("bash",)),
+    ("0<& 0 . ./s.sh; head -n 3 outside.txt", ("bash", "sh")),
+    ('X=c; Y=d; <& 0 eval "$X$Y .."; head -n 3 outside.txt', ("bash", "sh")),
+    ("<& 0 chdir ..; head -n 3 outside.txt", ("sh",)),
+    ("3< a.txt 4<& 3 . ./s.sh; head -n 3 outside.txt", ("bash", "sh")),
+    ("< a.txt<& 0 . ./s.sh; head -n 3 outside.txt", ("bash", "sh")),
+    ("command <& 0 . ./s.sh; head -n 3 outside.txt", ("bash", "sh")),
+    ("builtin <& 0 source s.sh; head -n 3 outside.txt", ("bash",)),
+    ("time <& 0 source s.sh; head -n 3 outside.txt", ("bash",)),
+    ("! <& 0 . ./s.sh; head -n 3 outside.txt", ("bash", "sh")),
+    # bash's {name} descriptors (dash runs `{fd}` as a command).
+    ("{fd}<a.txt source s.sh; head -n 3 outside.txt", ("bash",)),
+    ("{fd}< a.txt . ./s.sh; head -n 3 outside.txt", ("bash",)),
+    ("{fd}>& 2 source s.sh; head -n 3 outside.txt", ("bash",)),
+    ('X=c; Y=d; {fd}<& 0 eval "$X$Y .."; head -n 3 outside.txt', ("bash",)),
+    # A redirection written onto the word.
+    ("source<a.txt s.sh; head -n 3 outside.txt", ("bash",)),
+    (".>/dev/null ./s.sh; head -n 3 outside.txt", ("bash", "sh")),
+    ('X=c; Y=d; eval<a.txt "$X$Y .."; head -n 3 outside.txt', ("bash", "sh")),
+    ("chdir<a.txt ..; head -n 3 outside.txt", ("sh",)),
+    # A process substitution with a blank in it as the target.
+    ("< <(echo x) source s.sh; head -n 3 outside.txt", ("bash",)),
+    # The other words that lose the directory, behind `<& 0`.
+    ("<& 0 set -r; cd sub; head -n 3 ../outside.txt", ("bash",)),
+    ("<& 0 mapfile -C eval -c 1 a < s.txt; head -n 3 outside.txt", ("bash",)),
+    ('X=c; Y=d; <& 0 trap "$X$Y .." DEBUG; head -n 3 outside.txt', ("bash",)),
+    ("<& 0 alias x='. ./s.sh'\nx; head -n 3 outside.txt", ("sh",)),
+    # A here-string: the line is judged with it taken out.
+    ("<<< x . ./s.sh; head -n 3 outside.txt", ("bash",)),
+    ("0<<< x source s.sh; head -n 3 outside.txt", ("bash",)),
+    ('X=c; Y=d; <<< x eval "$X$Y .."; head -n 3 outside.txt', ("bash",)),
+]
+
+
+def _redirect_world(tmp_path: Path) -> Path:
+    ws = _link_world(tmp_path)
+    (ws / "s.sh").write_text("cd ..\n", encoding="utf-8")
+    (ws / "s.txt").write_text("; cd ..\n", encoding="utf-8")
+    return ws
+
+
+@pytest.mark.parametrize("command,shells", REDIRECT_DIR_LINES)
+def test_a_redirection_in_front_does_not_hide_a_change_of_directory(tmp_path, monkeypatch,
+                                                                   command, shells):
+    """HOOK10-GAP-NARROW. The word a part runs is found behind every
+    redirection in front of it, as bash and dash read them (the target of
+    `<&` is the next word too), so `source`, `.`, `eval`, `chdir` and the
+    rest lose the directory, and a line ctx cannot split only for a
+    here-string is judged with the here-string taken out: asked about on
+    every host (refused on Codex)."""
+    ws = _redirect_world(tmp_path)
+    for shell in shells:
+        assert _read_outside(_run(shell, command, ws)), (shell, command)
+    _assert_asked(_decide(command, ws, monkeypatch), command, LOST)
+
+
+#: (line, the shells that read tmp/outside.txt). The reader, or the shell
+#: whose script reads, stood behind a redirection the hook took for the
+#: program (`<& 0`, `{fd}<a.txt`, `2>/dev/null bash`, `cat<a.txt`), behind a
+#: quoted word it took for one (`'>'`), or in a line ctx cannot split for a
+#: here-string or whose here-document it read as data. At ce3db80 each was
+#: captured on Antigravity and got no decision on Claude Code and Codex.
+REDIRECT_READ_LINES = [
+    ("<& 0 head -n 3 ../outside.txt", ("bash", "sh")),
+    ("<& - cat ../outside.txt", ("bash", "sh")),
+    ("0<& 0 cat ../outside.txt", ("bash", "sh")),
+    ("<&  0 grep -c outside ../outside.txt", ("bash", "sh")),
+    ("3< a.txt 4<& 3 cat ../outside.txt", ("bash", "sh")),
+    ("< a.txt<& 0 cat ../outside.txt", ("bash", "sh")),
+    ("env <& 0 cat ../outside.txt", ("bash", "sh")),
+    ("command <& 0 cat ../outside.txt", ("bash", "sh")),
+    ("nice <& 0 cat ../outside.txt", ("bash", "sh")),
+    ("{fd}<a.txt cat ../outside.txt", ("bash",)),
+    ("{fd}< a.txt cat ../outside.txt", ("bash",)),
+    ("{fd}>& 2 head -n 3 ../outside.txt", ("bash",)),
+    ("cat<a.txt ../outside.txt", ("bash", "sh")),
+    ("head<a.txt -n 3 ../outside.txt", ("bash", "sh")),
+    ("head -n 3 '>' ../outside.txt", ("bash", "sh")),
+    ("cat \\> ../outside.txt", ("bash", "sh")),
+    ("2>/dev/null bash -c 'cat ../outside.txt'", ("bash", "sh")),
+    ("< a.txt bash -c 'cat ../outside.txt'", ("bash", "sh")),
+    ("<& 0 sh -c 'cd .. && cat outside.txt'", ("bash", "sh")),
+    ("<<EOF bash\ncat ../outside.txt\nEOF", ("bash", "sh")),
+    ("2>/dev/null sh <<EOF\nhead -n 3 ../outside.txt\nEOF", ("bash", "sh")),
+    ("<& 0 bash <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh")),
+    ("0<<'EOF' sh\nhead -n 3 ../outside.txt\nEOF", ("bash", "sh")),
+    ("{fd}<a.txt bash <<EOF\ncat ../outside.txt\nEOF", ("bash",)),
+    ("<<< x cat ../outside.txt", ("bash",)),
+    ("cat ../outside.txt <<< x", ("bash",)),
+    ("<<< x cd ..; head -n 3 outside.txt", ("bash",)),
+]
+
+
+@pytest.mark.parametrize("command,shells", REDIRECT_READ_LINES)
+def test_a_redirection_in_front_does_not_hide_the_reader(tmp_path, monkeypatch, command,
+                                                         shells):
+    """HOOK10-GAP-NARROW, the same family on the Read rule's side: the
+    redirections are taken off where the shell takes them before the
+    program is looked for, a quoted `'>'` stays a word, a here-document
+    is split when a shell behind redirections reads it, and a here-string
+    is taken out of a line ctx cannot otherwise split. Each reads beside
+    the workspace and is asked about as outside on every host (refused on
+    Codex)."""
+    ws = _redirect_world(tmp_path)
+    for shell in shells:
+        assert _read_outside(_run(shell, command, ws)), (shell, command)
+    _assert_asked(_decide(command, ws, monkeypatch), command, OUTSIDE)
+
+
+@pytest.mark.parametrize("command", [
+    "grep foo < a.txt", "sort < a.txt > b.txt", "< a.txt grep foo", "2>/dev/null grep foo a.txt",
+    "head -n 3 a.txt 2>&1 | sort", "cd sub && sort < a.txt > b.txt && cat a.txt",
+    "cd sub <& 0 && head -n 3 a.txt", "cd sub 2>/dev/null && head -n 3 a.txt",
+    "grep -n '>' a.txt", "tr a-z A-Z < a.txt > up.txt", "cat a.txt <& 0",
+    "cat <<EOF > notes.md\nhello\nEOF", "python3 - <<'EOF'\nprint(1)\nEOF",
+])
+def test_a_redirection_on_an_ordinary_line_adds_no_question(tmp_path, monkeypatch, command):
+    """Guard for HOOK10-GAP-NARROW: redirections on lines that read only
+    inside the workspace keep the decision they had at ce3db80; none is
+    asked about by the Read rule."""
+    ws = _redirect_world(tmp_path)
+    got = _decide(command, ws, monkeypatch)
+    for host, (_kind, reason, _runs) in got.items():
+        assert "resolves outside" not in reason and "cannot tell" not in reason, (host, got)
+    assert got["agy"][0] == "allow", got
+
+
+@pytest.mark.parametrize("command,shells", [
+    ("2> >(cat >&2) . ./s.sh; head -n 3 outside.txt", ("bash",)),
+    ("> >(cat) . ./s.sh; head -n 3 outside.txt", ("bash",)),
+    ("<& 0 enable -n cd; cd sub; head -n 3 ../outside.txt", ("bash",)),
+])
+def test_a_process_substitution_or_enable_behind_a_redirection_still_loses_the_directory(
+        tmp_path, monkeypatch, command, shells):
+    """Guard: these were asked about at ce3db80 and still are (a process
+    substitution stays one word, so `>&2)` inside it is not taken for the
+    word the part runs)."""
+    ws = _redirect_world(tmp_path)
+    for shell in shells:
+        assert _read_outside(_run(shell, command, ws)), (shell, command)
+    _assert_asked(_decide(command, ws, monkeypatch), command, LOST)
+
+
+@pytest.mark.parametrize("text,spaced", [
+    ("<& 0 source s.sh", " <&  0 source s.sh"),
+    ("0<& 0 . s.sh", "0<&  0 . s.sh"),
+    ("{fd}<a.txt cat x", "{fd}< a.txt cat x"),
+    ("source<a.txt s.sh", "source < a.txt s.sh"),
+    ("cat 2>&1", "cat 2>& 1"),
+    ("a&>b c", "a &> b c"),
+    ("head '>' x \\> y", "head '>' x \\> y"),
+    ('echo "a>b" $(c >d) <(e) ${f:-<}', 'echo "a>b" $(c >d) <(e) ${f:-<}'),
+])
+def test_space_redirections_splits_operators_as_the_shell_reads_them(text, spaced):
+    """The splitter's helper: an operator outside quotes and substitutions
+    gets a blank on each side, keeping its descriptor (digits, `{name}`)."""
+    from ctx.shsplit import space_redirections
+
+    assert space_redirections(text) == spaced
+
+
+@pytest.mark.parametrize("command,inner", [
+    ("<<EOF bash\ncat x\nEOF", "cat x"), ("2>/dev/null sh <<EOF\ncat x\nEOF", "cat x"),
+    ("0<<'EOF' sh\ncat x\nEOF", "cat x"), ("bash<a.txt <<EOF\ncat x\nEOF", "cat x"),
+    ("<<EOF bash; echo y\ncat x\nEOF", "cat x"),
+])
+def test_a_here_document_a_shell_reads_behind_redirections_is_split(command, inner):
+    """A here-document is a shell's script when the program its command
+    runs, past redirections, is a shell, wherever the `<<` stands."""
+    from ctx.shsplit import split_segments
+
+    assert inner in (split_segments(command) or []), split_segments(command)
+
+
+@pytest.mark.parametrize("command", ["<<EOF cat\ncat x\nEOF", "grep sh <<EOF\ncat x\nEOF"])
+def test_a_here_document_no_shell_reads_stays_data(command):
+    from ctx.shsplit import split_segments
+
+    assert "cat x" not in (split_segments(command) or []), split_segments(command)

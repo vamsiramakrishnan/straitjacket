@@ -155,9 +155,130 @@ def _end_dquote(s: str, i: int) -> int:
     raise _Unsplittable("dquote")
 
 
-def _first_program(words: list[str]) -> str:
-    for w in words:
+#: A redirection operator as a word of its own, with its descriptor: digits
+#: or bash's ``{name}`` written right before it (``2>``, ``{fd}<&``).
+REDIRECTION_WORD = re.compile(
+    r"(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:" + REDIRECTION.pattern + ")")
+_DESCRIPTOR = re.compile(r"\d+|\{[A-Za-z_][A-Za-z0-9_]*\}")
+
+
+def _unit_end(text: str, i: int) -> int:
+    """One past the escape, quoted string or substitution that starts at
+    ``text[i]`` (``i + 1`` for any other character)."""
+    c = text[i]
+    if c == "\\":
+        return i + 2
+    if c == "'":
+        return text.index("'", i + 1) + 1
+    if c == '"':
+        return _end_dquote(text, i) + 1
+    if text.startswith(("$(", "<(", ">("), i):
+        return _match_close(text, i + 1) + 1
+    if text.startswith("${", i):
+        return _match_brace(text, i + 1) + 1
+    if c == "`":
+        return text.index("`", i + 1) + 1
+    return i + 1
+
+
+def space_redirections(text: str, mark: str = "", quote_units: bool = False) -> str | None:
+    """``text``, one simple command, with a blank on each side of every
+    redirection operator the shell reads in it (outside quotes, escapes and
+    substitutions), so that a split on blanks gives each operator as a word
+    of its own and its target as the next word, as the shell reads them:
+    in ``<& 0 source s.sh``, ``0<& 0 . ./s.sh`` and ``source<f s.sh`` the
+    word run is ``source`` or ``.``. An operator keeps its descriptor
+    (digits or bash's ``{name}`` written right before it: ``2>& 1``,
+    ``{fd}< f``), and ``mark`` goes in front of both, so a caller that
+    takes quotes out after can still tell an operator from a quoted word
+    (``'>'``). With ``quote_units`` each command or process substitution
+    and backtick string outside double quotes is put in single quotes, so
+    that such a split keeps it one word (``< <(echo a b) source s.sh``).
+    None when the text does not scan (an unterminated quote or
+    substitution)."""
+    out: list[str] = []
+    word = 0  # where the word being read starts in out
+    i, n = 0, len(text)
+    try:
+        while i < n:
+            c = text[i]
+            if c in " \t\n":
+                out.append(c)
+                i += 1
+                word = len(out)
+                continue
+            op = REDIRECTION.match(text, i) if c in "<>&" else None
+            if op is None or text.startswith(("<(", ">("), i):
+                end = _unit_end(text, i)
+                unit = text[i:end]
+                if quote_units and end > i + 1 and (c == "`" or text.startswith(
+                        ("$(", "<(", ">("), i)):
+                    unit = "'" + unit.replace("'", "'\"'\"'") + "'"
+                out.append(unit)
+                i = end
+                continue
+            lead = "".join(out[word:])
+            if lead and _DESCRIPTOR.fullmatch(lead):
+                out.insert(word, mark)
+                out.append(op.group() + " ")
+            else:
+                out.append(" " + mark + op.group() + " ")
+            i = op.end()
+            word = len(out)
+    except (_Unsplittable, ValueError, IndexError):
+        return None
+    return "".join(out)
+
+
+def drop_here_strings(text: str) -> str | None:
+    """``text`` with every here-string (``<<<``, its descriptor and the word
+    after it) blanked out, or None when it does not scan. The word is data
+    on the command's standard input; only a shell reading it runs it."""
+    out: list[str] = []
+    word = 0
+    i, n = 0, len(text)
+    try:
+        while i < n:
+            c = text[i]
+            if c in " \t\n":
+                out.append(c)
+                i += 1
+                word = len(out)
+                continue
+            if not text.startswith("<<<", i):
+                end = _unit_end(text, i)
+                out.append(text[i:end])
+                i = end
+                continue
+            if _DESCRIPTOR.fullmatch("".join(out[word:])):
+                out[word:] = [" " * len("".join(out[word:]))]
+            j = i + 3
+            while j < n and text[j] in " \t":
+                j += 1
+            while j < n and text[j] not in " \t\n;&|<>()":
+                j = _unit_end(text, j)
+            out.append(" " * (j - i))
+            i = j
+            word = len(out)
+    except (_Unsplittable, ValueError, IndexError):
+        return None
+    return "".join(out)
+
+
+def _first_program(text: str) -> str:
+    """The program a simple command (its source text) runs, past
+    assignments, leading keywords and redirections with their targets
+    (``<<EOF bash``, ``0<<EOF sh``, ``2>/dev/null sh``, ``bash<f``)."""
+    spaced = space_redirections(text)
+    words = (text if spaced is None else spaced).split()
+    k = 0
+    while k < len(words):
+        w = words[k]
+        if REDIRECTION_WORD.fullmatch(w):
+            k += 2
+            continue
         if _ASSIGN.match(w) or w in _LEAD:
+            k += 1
             continue
         return w.rsplit("/", 1)[-1]
     return ""
@@ -179,7 +300,10 @@ class _Splitter:
             raise _Unsplittable("depth")
         cur: list[str] = []
         at: list[tuple[int, int]] = []  # where each fragment of cur stands in cmd
-        heredocs: list[tuple[str, bool, bool]] = []
+        # (delimiter, strip tabs, fed to a shell): the last is settled when
+        # the command the here-document belongs to ends (`<<EOF bash`).
+        heredocs: list[tuple[str, bool, list[bool]]] = []
+        unsettled: list[list[bool]] = []
         word_start = True
         i, n = 0, len(cmd)
 
@@ -188,6 +312,14 @@ class _Splitter:
             at.append((start, end))
 
         def flush() -> None:
+            if unsettled:
+                # Read from the source: the splitter's copy holds a blank
+                # where the operator stood (`0<<EOF bash`).
+                source = cmd[at[0][0]:at[-1][1]] if at else ""
+                feeds = _first_program(source.replace("\\\n", "")) in _SHELLS
+                for flag in unsettled:
+                    flag.append(feeds)
+                unsettled.clear()
             # Escaped blanks are stored as a whole fragment (backslash + blank).
             while cur and cur[-1] in (" ", "\t"):
                 cur.pop()
@@ -275,7 +407,7 @@ class _Splitter:
                 flush()
                 i += 1
                 word_start = True
-                for delim, strip_tabs, feeds_shell in heredocs:
+                for delim, strip_tabs, fed in heredocs:
                     body: list[str] = []
                     body_at = i
                     while True:
@@ -287,7 +419,7 @@ class _Splitter:
                         if (line.lstrip("\t") if strip_tabs else line) == delim:
                             break
                         body.append(line)
-                    if feeds_shell:
+                    if any(fed):
                         sub("\n".join(body), body_at)
                 heredocs = []
                 continue
@@ -379,8 +511,9 @@ class _Splitter:
                 m = re.match(r"""(['"]?)([^\s'";&|<>()]+)\1""", cmd[j:])
                 if not m:
                     raise _Unsplittable("heredoc")
-                words = "".join(cur).split()
-                heredocs.append((m.group(2), strip_tabs, _first_program(words) in _SHELLS))
+                shell_reads: list[bool] = []
+                heredocs.append((m.group(2), strip_tabs, shell_reads))
+                unsettled.append(shell_reads)
                 add(" ", i, j + m.end())  # the body is stdin: data, unless a shell reads it
                 i = j + m.end()
                 word_start = False

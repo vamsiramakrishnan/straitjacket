@@ -290,8 +290,11 @@ other than a plain `${NAME}`, a here-document, a background `&`, a comment, `if`
 `while`, `for` or `case`, `exec`, `set -r`, or whitespace the shell does not split on,
 such as a carriage return), or runs `eval`, `source`, `.`, `alias`, `trap`, `enable`,
 `mapfile` or `readarray` (whose `-C` callback runs text ctx does not see) or a word made
-at run time, also behind a redirection (`>/dev/null eval "$X"`), loses it for the whole
-line, and so does a `bash -c` or `sh -c` script that starts behind a wrapper option or
+at run time, also behind redirections in any spelling the shell takes, in front of the
+word or written onto it (`>/dev/null eval "$X"`, `<& 0 source s.sh`, `{fd}<f . ./s.sh`,
+`source<f s.sh`, `< <(echo x) source s.sh`; before, the hook took `0`, `{fd}<f` or
+`source<f` for the word, and such a line was captured on Antigravity), loses it for the
+whole line, and so does a `bash -c` or `sh -c` script that starts behind a wrapper option or
 `BASH_ENV` (the script bash runs first), in a restricted shell (`bash -r`) or in a lost
 directory. Where the
 directory is lost, every relative path, and one named through `$PWD`, is asked about
@@ -329,7 +332,13 @@ script already did, and leaves it to Claude Code and Codex. Not yet inside `( )`
 the shell behind options keeps its earlier decision. Before, Antigravity
 captured such a line when ctx could not split the script (a `case` statement, behind
 any of these options), which ran the script unread; one whose script splits was
-already asked about there. The target of an output redirect
+already asked about there. Redirections are taken off before the program is looked
+for, wherever they stand and however they are spelled (`<& 0 cat ../outside.txt`,
+`{fd}<f cat ../outside.txt`, `cat<f ../outside.txt`, `2>/dev/null bash -c 'cat
+../outside.txt'`, and a here-document behind them, `<<EOF bash`, is read as that shell's
+script); a quoted `'>'` or `\>` is a word, not a redirect (`head -n 3 '>' ../outside.txt`
+reads `../outside.txt`). Before, each of these was captured on Antigravity and got no
+decision on Claude Code and Codex. The target of an output redirect
 (`> f`, `2> f`, `&> f`, `>& f`) is never a read. `sudo`, `doas`, `run0`, `exec`,
 `builtin`, `!`, `nice`, `ionice`, `env`, `time`, `timeout`, `stdbuf` and `ctx run` (with
 or without `--` before the command: ctx run hands the command every word from the first
@@ -390,7 +399,15 @@ parameters and `set --` (`cat $1`, `cat "$@"`), shell functions (their arguments
 `cd` before the call), `xargs <reader>` (its file names arrive on standard input; `find
 -files0-from LIST -exec <reader>` is asked about, see below), `env -S`/`--split-string` (env splits one string into
 the program and its arguments), files opened by interpreters and scripts (`python`,
-`node`, a shell script file), and the entries of a glob past the first 5,000. A read
+`node`, a shell script file), the entries of a glob past the first 5,000, a
+here-document fed to a shell ctx does not find as the program (behind a wrapper, `env
+bash <<EOF`, `command bash`, `exec bash`, `nice bash`; under a quoted name, `"bash"
+<<EOF`; after an assignment whose value holds a blank, `X='a b' bash <<EOF`), whose body
+is read as data (captured on Antigravity, refused with a capture on dsh, no decision on
+Claude Code and Codex), and a here-string fed to a shell (`bash <<< 'cat
+../outside.txt'`), which ctx cannot split (asked about on Antigravity and dsh, no
+decision on Claude Code and Codex). A here-string fed to anything else is taken out and
+the rest of the line judged (`<<< x cat ../outside.txt` is asked about). A read
 path produced at run time is not asked about. On Antigravity and dsh a bounded reader
 of a command substitution (`head -n 3 $(echo ../outside.txt)`, quoted or in backticks)
 runs as typed, and `cat $X`, `head -n 3 "$X"` and `cat "$1"` are captured, as in 1.9.0;
