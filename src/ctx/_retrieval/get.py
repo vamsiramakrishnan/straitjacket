@@ -1171,18 +1171,18 @@ def _capped_bytes(store, ws, ref_text, blob_hash, cm: CapMap, a, b, budget, eff_
     """``--bytes`` on a capped run stream, in the original stream's byte
     offsets; the same one-segment rule as :func:`_capped_lines`.
 
-    ``next:`` is always the window after the last byte the page covers, as
-    wide as the page, where the byte after the head's last is the tail's
-    first (``next_byte``). A page that ends at the head's last byte covers
-    the bytes its note declares not stored too, so a request that ran into
-    the dropped middle or on into the tail names the tail as far as the
-    request asked or as wide as that, whichever is farther (``2048:2118``
-    shows one byte, and the tail is not read a byte a page: ``1:8144``
-    named ``8144:8144`` when only the request's end counted). The page that ended at the head's last byte used to
-    name the tail only when its own request ran past it, so once a small
-    budget had narrowed the first page (MCP ``maxTokens`` 64: ``--bytes
-    1:52``, then ``53:104`` ...), the chain stopped at the head's end and
-    never reached the tail."""
+    ``next:`` is always the window after the last byte the page shows, as
+    wide as the page was asked, where the byte after the head's last is the
+    tail's first (``next_byte``); a window named inside the head stops at
+    its last stored byte. After a page that ends at the head's last byte,
+    the tail's window reaches as far as the request asked and is
+    ``[budgets] max_inline_bytes`` wide at least: ``1:8144`` named
+    ``8144:8144`` when only the request's end counted, and the tail was read
+    a byte a page. The page that ended at the head's last byte used to name
+    the tail only when its own request ran past it, so once a small budget
+    had narrowed the first page (MCP ``maxTokens`` 64: ``--bytes 1:52``,
+    then ``53:104`` ...), the chain stopped at the head's end and never
+    reached the tail."""
     total = cm.total_bytes
     a, b = _window("bytes", a, b, total, "bytes")
     header.append(_capped_note(cm))
@@ -1210,14 +1210,21 @@ def _capped_bytes(store, ws, ref_text, blob_hash, cm: CapMap, a, b, budget, eff_
                           "were not stored")
         b = seg_end
     a, b, _ = _byte_window(ref_text, a, b, total, budget, result_tokens=eff_rtok)
+    # The width this page was asked at, which the window after a page the
+    # budget narrows keeps (the first page of a read across the dropped
+    # middle carries its note, and every page after it was that narrow).
+    asked = b - a + 1
     continuation = None
-    covered = max(b, min(asked_b, cm.tail_start - 1)) if b == seg_end and to_tail else b
-    nxt = next_byte(covered)
+    width = asked
+    if b == seg_end and to_tail:
+        # The tail's window after the head reaches as far as the request
+        # asked, and is a whole inline page at least: the head's last page is
+        # often a remainder a few bytes wide, and the tail went that many
+        # bytes a page.
+        width = max(width, bounds.count(getattr(budget, "max_inline_bytes", 0)))
+    nxt = next_byte(b)
     if nxt is not None:
-        # As far as the request asked or as wide as the bytes covered,
-        # whichever is farther: a request that ran into a short dropped
-        # middle covered two bytes, and the tail went two bytes a page.
-        end = max(asked_b, nxt + (covered - a))
+        end = max(asked_b, nxt + width - 1)
         continuation = f"ctx get {ref_text} --bytes {nxt}:{min(total, end)}"
     off = cm.orig_byte_to_blob(a) - a
     stored = int(store.blob_path(store.resolve_id(blob_hash, kinds=("blob",))).stat().st_size)
@@ -1230,7 +1237,9 @@ def _capped_bytes(store, ws, ref_text, blob_hash, cm: CapMap, a, b, budget, eff_
 
     sel, _, body = render(b)
     header.insert(1, sel)
-    return a, b, body, continuation, _Window("--bytes", a, b, total, 1, render, next_byte)
+    return a, b, body, continuation, _Window(
+        "--bytes", a, b, total, 1, render, next_byte, width=asked,
+        end_of=lambda x: cm.head_bytes if x <= cm.head_bytes else total)
 
 
 def _python_symbol_span(source: str, dotted: str) -> tuple[int, int] | None:

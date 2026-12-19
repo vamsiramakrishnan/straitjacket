@@ -2726,10 +2726,13 @@ def test_get_bytes_follows_a_capped_capture_from_its_head_to_its_tail(
     page that ended at the head's last byte named nothing, and the stored
     tail was never offered. Following `next:` from `--bytes 1:<total>` now
     reads every stored byte once, in order: the head, then the tail, with
-    only the dropped middle skipped. A page whose request ran into the
-    dropped middle keeps that width in the tail rather than the width of
-    the bytes it could show (one byte here), so the tail is not read a byte
-    a page."""
+    only the dropped middle skipped. A page that ends at the head's last
+    byte names the tail as far as its request asked and a whole inline page
+    (`[budgets] max_inline_bytes`) at least, rather than as wide as the
+    bytes it could show (one byte here), so the tail is not read a byte a
+    page; this test asserted the request's width (`--bytes
+    <tail>:<tail + 70>`) until the head's last page could be a remainder a
+    few bytes wide that set the tail's width."""
     from ctx.execution import run_capture
     from ctx.textutil import short_id
 
@@ -2768,12 +2771,12 @@ def test_get_bytes_follows_a_capped_capture_from_its_head_to_its_tail(
         assert [(y, x) for y, x in zip(ends, starts[1:]) if x != y + 1] == [(head, tail_start)], (
             via, spans)
     # A request that runs into the dropped middle: one byte shown, the rest
-    # declared not stored, and the tail named as wide as the request.
+    # declared not stored, and the tail named a whole inline page wide.
     page = _get_page(f"ctx get {ref}#stdout --bytes {head}:{head + 70}", workspace_dir)
     assert f"selector: --bytes {head}:{head} of " in page
     assert f"note: bytes {head + 1}:{head + 70} were not stored" in page
     assert page.rstrip().endswith(
-        f"next: ctx get {ref}#stdout --bytes {tail_start}:{tail_start + 70}")
+        f"next: ctx get {ref}#stdout --bytes {tail_start}:{min(total, tail_start + 16383)}")
 
 
 def _capped_one_line(workspace_dir, head_tok: str, tail_tok: str):
@@ -2921,9 +2924,11 @@ def test_get_bytes_into_a_capped_tail_names_the_tail_as_wide_as_the_page(
     the head and named `--bytes <tail start>:<tail start>`, and every page
     after it was one byte (2,040 pages for the tail); `2035:8149` read the
     tail six bytes a page. The tail window reaches as far as the request
-    asked or is as wide as the bytes the page covered, the dropped middle
-    included, whichever is farther: with a one-byte dropped middle, the
-    second alone named a two-byte window (`2048:2080` named `2050:2051`)."""
+    asked and is a whole inline page (`[budgets] max_inline_bytes`) at
+    least: with a one-byte dropped middle, the width of the bytes the page
+    covered named a two-byte window (`2048:2080` named `2050:2051`), and the
+    request's end alone named `2050:2088`, which this test asserted before
+    the inline floor."""
     from ctx.execution import run_capture
     from ctx.textutil import short_id
 
@@ -2944,7 +2949,8 @@ def test_get_bytes_into_a_capped_tail_names_the_tail_as_wide_as_the_page(
             assert max(y for _, y in spans) == total, (sel, via, spans[-3:])
             assert pages <= 12, (sel, via, pages, spans[:4])
     # One line just over the cap: one byte is dropped, between the head and
-    # the tail. A request from the head's last byte 40 bytes on keeps its end.
+    # the tail. A request from the head's last byte 40 bytes on names the
+    # whole stored tail, which the page after it shows.
     script = "print('y' * 4096)"
     m = run_capture(ws, [sys.executable, "-c", script], store=store).manifest
     block = m["streams"]["stdout"]["capture"]
@@ -2953,9 +2959,51 @@ def test_get_bytes_into_a_capped_tail_names_the_tail_as_wide_as_the_page(
     ref = f"ctx get run:{short_id(m['id'])}#stdout"
     spans = []
     pages = _chain_pages(f"{ref} --bytes {head}:{head + 40}", workspace_dir, spans)
-    assert spans[:2] == [(head, head), (tail_start, head + 40)], spans[:3]
+    assert spans[:2] == [(head, head), (tail_start, total)], spans[:3]
     assert max(y for _, y in spans) == total and pages <= 60, (pages, spans[-3:])
 
+
+
+def test_get_bytes_across_a_capped_capture_keeps_the_page_width_after_its_note(
+        state_home, workspace_dir):
+    """A `--bytes` read across a capped capture's dropped middle carries the
+    note that declares it on its first page, so a small budget narrowed
+    that page, and every page after it was named as narrow, though none of
+    them carried the note: `--bytes 1:<total>` at MCP maxTokens 64 took 114
+    pages for 4,096 stored bytes, and the `--bytes` read of all of a line
+    the capture cut took 134. The window after a narrowed page is as wide as
+    the page was asked, a window named inside the head stops at its last
+    stored byte, and the tail's window after the head is a whole inline
+    page at least, so the chain goes as many bytes a page as the budget
+    holds."""
+    from ctx.execution import run_capture
+    from ctx.textutil import short_id
+
+    (workspace_dir / "ctx.toml").write_text(
+        "version = 1\n[store]\nmax_capture_bytes = 4096\n", encoding="utf-8")
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    scripts = {
+        "lines": "print('\\n'.join(f'line {i:05d} value' for i in range(1, 600)))",
+        "one line": "print('x' * 20479)",
+    }
+    for shape, script in scripts.items():
+        m = run_capture(ws, [sys.executable, "-c", script], store=store).manifest
+        block = m["streams"]["stdout"]["capture"]
+        head, tail_start, total = block["headBytes"], block["tailStartByte"], block["totalBytes"]
+        assert block["capped"] and head + 100 < tail_start, block
+        ref = f"ctx get run:{short_id(m['id'])}#stdout"
+        stored = head + total - tail_start + 1
+        spans: list[tuple[int, int]] = []
+        pages = _chain_pages(f"{ref} --bytes 1:{total}", workspace_dir, spans,
+                             mcp=True, tokens=64)
+        assert spans[0][0] == 1 and spans[-1][1] == total, (shape, spans[-3:])
+        ends, starts = [y for _, y in spans], [x for x, _ in spans]
+        assert [(y, x) for y, x in zip(ends, starts[1:]) if x != y + 1] == [
+            (head, tail_start)], (shape, spans)
+        # The first page carries the note; the pages after it do not, and
+        # each shows about as much as the budget holds (64 bytes here).
+        assert pages <= stored // 50, (shape, pages, spans[:4])
 
 def test_bounded_cuts_at_a_character_boundary():
     """`bounded` cut at the budget's byte, inside a multibyte character when
