@@ -245,7 +245,8 @@ It is never captured. A compound command gets the strictest answer over all its 
 The paths judged: each operand of the reader (its pattern or program operand and option
 values skipped); a `-f`/`--file` script or pattern file and grep's `--exclude-from` list
 (grep's options read as grep reads them: abbreviations such as `--exclude-f=F`, clusters
-such as `-cfF`); an input redirect (`< f`) and
+such as `-cfF`); diff's `--exclude-from`/`-X` list and its `--from-file`/`--to-file`, in
+every spelling diff takes (`--exclude-f=F`, `-XF`, `--fr F`, `--to F`); an input redirect (`< f`) and
 `$(< f)` anywhere, also in quotes and here-strings; the reader's own literal operands in
 `find … -exec <reader> <operands> {} +`; each brace alternative; a glob's matches (a
 glob whose literal directory is outside the workspace is outside, whatever it matches;
@@ -259,11 +260,18 @@ expansion, nested ones too (`${a:-${b:-/etc/x}}`), `$HOME`/`${HOME}`/`~` (the ac
 inside `( … )`, `$( … )`, a pipeline or a background job `cd x &` ends there). The target of an output redirect
 (`> f`, `2> f`, `&> f`, `>& f`) is never a read. `sudo`, `doas`, `exec`, `builtin`, `!`,
 `nice`, `ionice`, `env`, `timeout` and their options never change the decision; under
-`sudo`/`doas` a path the caller cannot even inspect counts as outside.
+`sudo`/`doas` a path the caller cannot even inspect counts as outside. A wrapper that
+runs the program in another directory moves it as a literal `cd` does: env's `-C DIR`
+in every spelling env takes (`-CDIR`, `-iC DIR`, `--chdir DIR`, `--chdir=DIR`, `--ch
+DIR`), `sudo -D DIR` and `run0 -D DIR` (or `--chdir`). The program's relative operands
+are resolved there, so `env -C .. head -n 3 outside.txt` reads `../outside.txt` and is
+asked about like `cat ../outside.txt`; an input redirect is still the shell's, from its
+own directory. Before, the operands were resolved against the shell's directory, and a
+bounded reader of a file outside the workspace was allowed with no question.
 
 Not judged, so the decision is the one ctx gave before this rule: a path produced at run
 time (`$(…)`, backticks, a variable set from a command or by `read`, any other
-environment variable such as `$TMPDIR`, a `cd` to one of those), positional
+environment variable such as `$TMPDIR`, a `cd`, `env -C` or `sudo -D` to one of those), positional
 parameters and `set --` (`cat $1`, `cat "$@"`), shell functions (their arguments, and a
 `cd` before the call), `xargs <reader>` and `find -files0-from` (their file names arrive
 on standard input or from a file), `env -S`/`--split-string` (env splits one string into

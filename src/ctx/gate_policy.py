@@ -115,7 +115,18 @@ def _env_options_end(argv: list[str], i: int) -> int | None:
     ``--split-string`` is among them: env then splits that string into the
     program and its first arguments, so no word of the line names the
     program by itself."""
+    return env_options(argv, i)[0]
+
+
+def env_options(argv: list[str], i: int) -> tuple[int | None, str | None]:
+    """``(end, chdir)`` for the ``env`` whose first argument is ``argv[i]``:
+    :func:`_env_options_end`, and the directory env runs the program in
+    when ``-C``/``--chdir`` names one (in any spelling: ``-C DIR``,
+    ``-CDIR``, a cluster such as ``-iC DIR``, ``--chdir[=]DIR`` and its
+    abbreviations; the last one given, as env takes it), else None. A
+    relative directory is relative to where env starts."""
     options = True
+    chdir: str | None = None
     while i < len(argv):
         word = argv[i]
         if _ENV_ASSIGN_RE.match(word):
@@ -125,29 +136,36 @@ def _env_options_end(argv: list[str], i: int) -> int | None:
             if word == "-" and options:
                 i += 1  # `env -`: the same as -i
                 continue
-            return i
+            return i, chdir
         i += 1
         if word == "--":
             options = False
             continue
         if word.startswith("--"):
-            name, eq, _value = word[2:].partition("=")
+            name, eq, value = word[2:].partition("=")
             matches = [full for full in _ENV_LONG if full.startswith(name)] if name else []
             full = name if name in _ENV_LONG else (matches[0] if len(matches) == 1 else None)
             if full == "split-string":
-                return None
+                return None, chdir
             if full is not None and _ENV_LONG[full] and not eq:
+                value = argv[i] if i < len(argv) else ""
                 i += 1
+            if full == "chdir":
+                chdir = value
             continue
         for j in range(1, len(word)):
             letter = word[j]
             if letter == "S":
-                return None
+                return None, chdir
             if letter in _ENV_SHORT_VALUED:
-                if j == len(word) - 1:
+                value = word[j + 1:]
+                if not value:
+                    value = argv[i] if i < len(argv) else ""
                     i += 1  # the value is the next word
+                if letter == "C":
+                    chdir = value
                 break
-    return i
+    return i, chdir
 
 
 class GateDecision:

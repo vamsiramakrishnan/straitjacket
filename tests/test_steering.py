@@ -806,6 +806,15 @@ def _legacy_agy(command: str, ws: Path) -> dict:
     return _invoke_hook(_payload({"CommandLine": command, "Cwd": str(ws)}, ws))
 
 
+def _agy_new(command: str, ws: Path) -> dict:
+    """The agy 1.5.5 payload shape, which takes an overwrite."""
+    return _invoke_hook(json.dumps({
+        "conversationId": "00000000-0000-4000-8000-000000000000", "cwd": str(ws),
+        "hookEventName": "PreToolUse", "workspacePaths": [str(ws)],
+        "toolCall": {"name": "run_command", "args": {"CommandLine": command, "Cwd": str(ws)},
+                     "id": "c1"}}))
+
+
 def _dsh(command: str, ws: Path) -> dict:
     return _invoke_hook(json.dumps({"tool_name": "bash", "tool_input": {"command": command},
                                     "cwd": str(ws), "session_id": "s1"}),
@@ -836,11 +845,18 @@ def test_the_capped_line_a_refusal_names_runs_when_it_is_retried(tmp_path):
 
 @pytest.mark.parametrize("command,runs_as_typed", [
     ("grep -m 25 -n TODO n40.txt", True), ("grep -m25 TODO n40.txt", True),
-    ("grep --max-count=10 TODO n40.txt", True), ("grep --max 3 -o TODO n40.txt", True),
+    ("grep --max-count=10 TODO n40.txt", True),
+    # -o prints every match of a line on its own line: -m bounds nothing
+    # (N1; this case was True, pinning the defect)
+    ("grep --max 3 -o TODO n40.txt", False),
     ("grep -m 25 -B1 TODO n40.txt", True), ("grep -m 25 -f pats n40.txt", True),
     ("grep -m 30 -m 5 TODO n40.txt", True),
     ("grep -m 26 TODO n40.txt", False), ("grep -m -1 TODO n40.txt", False),
     ("grep -m 5 -m 30 TODO n40.txt", False),
+    # where -m does not bound what grep prints (N1)
+    ("grep -m 5 -z TODO n40.txt", False), ("grep -m 5 -a TODO n40.txt", False),
+    ("grep -m 5 --binary-files=text TODO n40.txt", False),
+    ("grep -m 25 -B15 TODO n40.txt", True), ("grep -m 25 -B16 TODO n40.txt", False),
     ("grep -m 25 -A1 TODO n40.txt", False), ("grep -m 25 -C2 TODO n40.txt", False),
     ("grep -m 25 -2 TODO n40.txt", False),
     ("grep -m 25 TODO n40.txt n40.txt", False), ("grep -m 25 -r TODO .", False),
@@ -861,6 +877,91 @@ def test_a_grep_with_its_own_small_cap_runs_as_typed(tmp_path, command, runs_as_
         _steering(tmp_path, "deny")
         d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
         assert d["decision"] == "deny", (command, d)
+
+
+#: One line holding 200,000 matches of "o".
+ONE_LONG_LINE = "worker " * 200000 + "\n"
+
+
+@pytest.mark.parametrize("command", [
+    # -z: a record ends at a NUL, so the whole NUL-free file is one record
+    "grep -m 5 -z worker big.log", "grep -m 25 -z worker big.log", "grep -m5 -nz worker big.log",
+    "grep -m 5 --null-data worker big.log", "grep -m 5 --null-d worker big.log",
+    # -o: every match of the one selected line is a line of its own
+    "grep -m 1 -o o long.txt", "grep -m 25 -o o long.txt", "grep -m1 -on o long.txt",
+    "grep -m 1 --only-matching o long.txt", "grep -om1 o long.txt",
+    # -B N: N lines before each selected one
+    "grep -m 1 -B 100000 019999 big.log", "grep -m 25 -B100000 019999 big.log",
+    "grep -m 1 --before-context=100000 019999 big.log", "grep -m 1 -B 2 -B 100000 019999 big.log",
+    # -a: a binary file's bytes, whose lines have no expected length
+    "grep -m 1 -a worker bin.dat", "grep -m 1 --binary-files=text worker bin.dat",
+    "grep -m 1 --text worker bin.dat", "grep -m1 -na worker bin.dat",
+])
+def test_a_self_capped_grep_whose_output_m_does_not_bound_is_captured(tmp_path, command):
+    """N1. The self-cap allow (test_a_grep_with_its_own_small_cap_runs_as_typed)
+    let a grep with its own -m run as typed on Antigravity, which cannot
+    bound a tool result, when -m bounds nothing it prints: `grep -m 5 -z
+    worker big.log` printed all 440,001 bytes, `grep -m 1 -o o long.txt`
+    200,000 lines, `grep -m 1 -B 100000 019999 big.log` 20,000 lines. Such
+    a line is captured whole, as at 7be3f50, on the agy payloads before and
+    after 1.5.4 and on dsh; under steering = "deny" it is denied."""
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    (tmp_path / "long.txt").write_text(ONE_LONG_LINE, encoding="utf-8")
+    (tmp_path / "bin.dat").write_bytes(b"\0" + b"worker " * 50000 + b"\n")
+    printed = _sh(command, tmp_path)[1]
+    assert printed.count("\n") > 400 or len(printed) > 300_000, (command, len(printed))
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert _runs(d, command) == _captured(command), (command, d)
+    assert _legacy_agy(command, tmp_path)["decision"] == "deny", command
+    new = _agy_new(command, tmp_path)
+    assert new.get("overwrite") == {"CommandLine": _captured(command)}, (command, new)
+    assert _dsh(command, tmp_path)["action"] == "block", command
+    _steering(tmp_path, "deny")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert d["decision"] == "deny", (command, d)
+
+
+@pytest.mark.parametrize("command", [
+    "grep -z worker big.log", "grep -o o long.txt", "grep -B100000 019999 big.log",
+    "grep -n -B16 019999 big.log", "grep -a worker bin.dat", "grep --binary-files=text worker bin.dat",
+])
+def test_the_cap_is_not_offered_where_m_does_not_bound_the_output(tmp_path, command):
+    """N1. On an agy payload from before 1.5.4 the cap goes out as a deny
+    ending "Re-run it as: grep -m 25 -z worker big.log". Following that
+    advice printed 440 KB once the self-capped line ran as typed. Where -m
+    does not bound the output, no cap is offered: the refusal names the
+    capture, on agy and dsh, and Claude Code under steering = "rewrite" runs
+    the capture rather than a `-m 25` line. The line the refusal names runs
+    and prints a bounded preview."""
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    (tmp_path / "long.txt").write_text(ONE_LONG_LINE, encoding="utf-8")
+    (tmp_path / "bin.dat").write_bytes(b"\0" + b"worker " * 50000 + b"\n")
+    legacy = _legacy_agy(command, tmp_path)
+    assert legacy["decision"] == "deny", legacy
+    retry = legacy["reason"].rsplit("Re-run it as: ", 1)[1]
+    assert retry == _captured(command), legacy
+    assert "-m 25" not in json.dumps(legacy), legacy
+    assert _legacy_agy(retry, tmp_path) == {"decision": "allow"}
+    blocked = _dsh(command, tmp_path)
+    assert json.loads(blocked["reason"].rsplit("Retry with: ", 1)[1])["command"] == retry
+    _steering(tmp_path, "rewrite")
+    cc = _invoke_hook(_payload({"command": command, "Cwd": str(tmp_path)}, tmp_path,
+                               tool_name="Bash"), flavor="claude-code", settings={})
+    assert cc["hookSpecificOutput"]["updatedInput"]["command"] == retry, cc
+    assert "-m 25" not in json.dumps(cc), cc
+
+
+@pytest.mark.parametrize("command", ["grep -n -B15 TODO n40.txt", "grep -n -B 2 -m 5 TODO n40.txt"])
+def test_a_short_leading_context_keeps_the_cap(tmp_path, command):
+    """N1 guard: 25 selected lines with at most 15 lines of context each stay
+    within the head/tail cap of 400 lines, so a short -B keeps the cap (or
+    its own -m), as docs/HOST-CAPABILITIES.md says."""
+    (tmp_path / "n40.txt").write_text(TODO_40, encoding="utf-8")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    if "-m 5" in command:
+        assert d == {"decision": "allow"}, d
+    else:
+        assert _runs(d, command) == command.replace("grep ", "grep -m 25 ", 1), d
 
 
 @pytest.mark.parametrize("command", [
@@ -888,6 +989,30 @@ def test_env_options_with_a_value_keep_it(tmp_path, command):
     assert f"Run it as: ctx run -- {command}\n" in d["reason"], d
     if "sub grep -n" in command:  # what the line reads, as typed: sub/big.log
         assert _sh(command, tmp_path) == (0, "1:worker in sub\n")
+
+
+@pytest.mark.parametrize("command", [
+    "FOO=1 env -C sub cat big.log", "FOO=1 BAR='a b' env -C sub grep -n worker big.log",
+    "LC_ALL=C env -u X -C sub cat big.log",
+])
+def test_a_deny_line_that_keeps_env_puts_an_assignment_behind_env(tmp_path, command):
+    """N4. `ctx run --` runs its words with no shell, so the remediation
+    `ctx run -- FOO=1 env -C sub cat big.log` failed with "command not
+    found: FOO=1" (rc 127). The assignments go behind an env that makes
+    them, and the named line runs and reads sub/big.log."""
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    (tmp_path / "sub" / "big.log").write_text("worker in sub\n", encoding="utf-8")
+    _steering(tmp_path, "deny")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert d["decision"] == "deny", d
+    named = f"ctx run -- env {shlex.join(shlex.split(command))}"
+    assert f"Run it as: {named}\n" in d["reason"], d
+    ran = subprocess.run([sys.executable, "-m", "ctx", *shlex.split(named)[1:]], cwd=tmp_path,
+                         capture_output=True, text=True, timeout=60, check=False,
+                         env={**os.environ, "PYTHONPATH": str(SRC),
+                              "CTX_STATE_HOME": str(tmp_path / "state")})
+    assert ran.returncode == 0 and "worker in sub" in ran.stdout, (ran.stdout, ran.stderr)
 
 
 @pytest.mark.parametrize("command", [

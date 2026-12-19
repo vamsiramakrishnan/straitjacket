@@ -327,6 +327,120 @@ def test_the_read_tool_asks_about_a_fifo_in_the_workspace(world):
         assert _kind(flavor, out) == ASKS[flavor]
 
 
+#: Lines whose program a wrapper runs in another directory, where the file
+#: it names is outside the workspace (``outside.log`` beside it, /etc/hosts).
+MOVED_OUTSIDE = (
+    "env -C .. head -n 3 outside.log", "env -C.. head -n 3 outside.log",
+    "env --chdir=.. head -n 3 outside.log", "env --chdir .. head -n 3 outside.log",
+    "env --ch .. tail -n 3 outside.log", "env -iC .. head -n 3 outside.log",
+    "env -u X -C .. head -n 3 outside.log", "env -C .. FOO=1 cat outside.log",
+    "env -C / head -n 3 etc/hosts", "env -C / cat etc/hosts", "env -C .. grep -c x outside.log",
+    "env -C sub env -C ../.. head -n 3 outside.log", "timeout 5 env -C .. head -n 3 outside.log",
+    "FOO=1 env -C .. cat outside.log", "env -C ~ cat ../outside.log",
+    "ctx run -- env -C .. cat outside.log", "env -C .. sh -c 'cat outside.log'",
+    "env -C .. cat outside.log | wc -l", "find . -exec env -C / cat etc/hosts {} +",
+    "sudo -D / cat etc/hosts", "sudo -D/ cat etc/hosts", "sudo -nD / cat etc/hosts",
+    "sudo --chdir=/ cat etc/hosts", "sudo --chdir / cat etc/hosts",
+)
+
+
+@pytest.mark.parametrize("command", MOVED_OUTSIDE)
+def test_a_program_a_wrapper_moves_is_judged_where_it_runs(world, command):
+    """N2. The Read rule resolved the program's operands against the shell's
+    directory, whatever env's -C (or sudo's -D) said: `env -C .. head -n 3
+    outside.log` read the file beside the workspace and was allowed with no
+    question on Claude Code and Codex (on Antigravity it was asked about only
+    because the program was taken to be `..`). Its operands are resolved
+    where the wrapper runs it, as after a literal `cd`, so it gets the
+    outside-path decision `cat ../outside.log` gets, on every host."""
+    for flavor in HOSTS:
+        out = _emit(flavor, _payload(flavor, world, command=command))
+        assert _kind(flavor, out) == ASKS[flavor], (flavor, command, out)
+        assert "path resolves outside" in json.dumps(out), (flavor, command, out)
+
+
+def test_the_moved_line_reads_the_file_outside():
+    """What the hook now judges is what runs: GNU env reads the file from
+    the directory -C names."""
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = os.path.join(tmp, "ws")
+        os.mkdir(ws)
+        with open(os.path.join(tmp, "outside.log"), "w", encoding="utf-8") as fh:
+            fh.write("OUTSIDE\n")
+        ran = subprocess.run(["/bin/sh", "-c", "env -C .. head -n 3 outside.log"], cwd=ws,
+                             capture_output=True, text=True, timeout=30, check=False)
+        assert ran.stdout == "OUTSIDE\n", ran
+
+
+@pytest.mark.parametrize("command", [
+    "env -C sub cat ../a.txt", "env -C .. cat ws/a.txt", "env --chdir=sub head -n 1 ../a.txt",
+    # an input redirect is opened by the shell, from its own directory
+    "env -C .. cat < a.txt", "env -C sub sort < a.txt",
+])
+def test_a_moved_program_reading_a_workspace_file_keeps_base(world, command):
+    """N2 guard: resolved where the program runs, a workspace file is still a
+    workspace file, and the shell's own redirect is resolved where the shell
+    is."""
+    for flavor in ("claude-code", "codex"):
+        assert _run(world, flavor, command) == "pass", (flavor, command)
+    out = _emit("antigravity", _payload("antigravity", world, command=command))
+    assert not _read_rule_fired(out), (command, out)
+
+
+def test_a_redirect_from_outside_is_asked_about_wherever_env_moves_the_program(world):
+    """N2 guard: `< ../outside.log` is opened by the shell in the workspace,
+    before env moves to sub, so it is the file beside the workspace."""
+    command = "env -C sub cat < ../outside.log"
+    for flavor in HOSTS:
+        out = _emit(flavor, _payload(flavor, world, command=command))
+        assert _kind(flavor, out) == ASKS[flavor], (flavor, out)
+
+
+#: diff's options whose value is a file diff reads, in each spelling GNU
+#: diff 3.10 takes, with the operands that go with them.
+DIFF_FILE_OPTIONS = (
+    "diff --exclude-from {} a.txt a.txt", "diff --exclude-from={} a.txt a.txt",
+    "diff --exclude-f={} a.txt a.txt", "diff --exclude-fr {} a.txt a.txt",
+    "diff -X {} a.txt a.txt", "diff -X{} a.txt a.txt", "diff -rX {} a.txt a.txt",
+    "diff --from-file={} a.txt", "diff --fr {} a.txt", "diff --to-file={} a.txt",
+    "diff --to {} a.txt",
+)
+
+
+@pytest.mark.parametrize("template", DIFF_FILE_OPTIONS)
+@pytest.mark.parametrize("cls,why", [
+    ("fifo", "not a regular file"), ("device", "not a regular file"),
+    ("parent of workspace", "path resolves outside"), ("secret", "secret-bearing path"),
+])
+def test_a_file_diff_reads_by_option_gets_the_read_rule(world, template, cls, why):
+    """N3. `--exclude-from` was added to the long options every reader takes
+    a value for (grep-docs:F1), but its value was judged only for grep, so
+    `diff --exclude-from pipe a.txt b.txt` lost the question it got as an
+    operand: GNU diff 3.10 reads the list while it parses its options, and
+    on a FIFO never ends. The attached spellings (`=pipe`, `-X pipe`) and
+    --from-file/--to-file were never judged. Each is asked about now, on
+    every host, as the Read tool asks about the same file."""
+    command = template.format(world["classes"][cls])
+    for flavor in HOSTS:
+        out = _emit(flavor, _payload(flavor, world, command=command))
+        assert _kind(flavor, out) == ASKS[flavor], (flavor, command, out)
+        assert why in json.dumps(out), (flavor, command, out)
+
+
+@pytest.mark.parametrize("command", [
+    "diff --exclude-from a.txt a.txt a.txt", "diff -X a.txt a.txt a.txt",
+    "diff --from-file=a.txt a.txt", "diff --exclude=../x a.txt a.txt",
+])
+def test_a_workspace_file_diff_reads_by_option_keeps_base(world, command):
+    """N3 guard: a workspace list keeps base's decision, and --exclude takes
+    a pattern, not a file."""
+    for flavor in ("claude-code", "codex"):
+        assert _run(world, flavor, command) == "pass", (flavor, command)
+
+
 def test_in_place_edit_protection_runs_first(world):
     (world["ws"] / "t").mkdir()
     (world["ws"] / "t" / "x.py").write_text("a\n", encoding="utf-8")

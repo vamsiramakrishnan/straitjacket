@@ -1539,7 +1539,10 @@ def _deny_cmd(
 def _remediation_words(argv: list[str], original: str | None) -> list[str]:
     """The words a deny's ``ctx run --`` line names for ``argv``: ``argv``,
     or the whole of ``original`` when the words in front of ``argv`` there
-    can run it on other files (see :func:`_deny_cmd`)."""
+    can run it on other files (see :func:`_deny_cmd`). ``ctx run --`` runs
+    its words with no shell, so leading assignments (``FOO=1 env -C sub
+    cat big.log``) go behind an ``env`` that makes them: as typed, the line
+    would run a program named ``FOO=1``."""
     if not original:
         return argv
     try:
@@ -1548,7 +1551,7 @@ def _remediation_words(argv: list[str], original: str | None) -> list[str]:
         return argv
     cut = len(words) - len(argv)
     if cut > 0 and words[cut:] == argv and _grep_prefix_opaque(words[:cut]):
-        return words
+        return ["env", *words] if _ENV_ASSIGN_RE.match(words[0]) else words
     return argv
 
 
@@ -1895,6 +1898,15 @@ _GREP_TRAILING_CONTEXT = frozenset("AC0123456789")
 _GREP_READS_FILE = frozenset({"f", "exclude-from"})
 #: Options after which grep reads no file at all and prints fixed text.
 _GREP_FIXED_TEXT = frozenset({"help", "V"})
+#: Options after which ``-m`` no longer bounds what grep prints: ``-o``
+#: prints every match of a selected line on a line of its own (one line
+#: holding 200,000 matches is 200,000 lines), ``-z`` ends a record at a NUL
+#: rather than a newline (a text file is one record, printed whole), and
+#: ``-a`` (``--binary-files=text``, checked by value) prints a binary
+#: file's bytes, whose "lines" have no expected length, where grep would
+#: print one "binary file matches" line. ``-B`` is bounded by its value
+#: (:func:`_grep_m_bounds_output`).
+_GREP_UNBOUNDED_BY_M = frozenset("oza")
 
 
 def _grep_parse(argv: list[str], posix: bool = False
@@ -2105,7 +2117,9 @@ def _grep_single_file_rewrite(command: str, raw: list[str], argv: list[str],
 
     Never for a grep that prints at most one line per file (count, list,
     quiet): the cap would change its answer and bounds nothing. Never with
-    trailing context (:data:`_GREP_TRAILING_CONTEXT`). The cap reaches only
+    trailing context (:data:`_GREP_TRAILING_CONTEXT`), and the caller makes
+    none where ``-m`` does not bound the output (``-o``, ``-z``, ``-a``, a
+    long ``-B``: :func:`_grep_m_bounds_output`). The cap reaches only
     the shapes the word test below accepts, and only when grep's own parse
     agrees on the file: ``-ec PAT F`` is the pattern "c" over two files,
     not a count of PAT in F. The words in front of grep (``LC_ALL=C``,
@@ -2128,6 +2142,30 @@ def _grep_single_file_rewrite(command: str, raw: list[str], argv: list[str],
     return f"{head} -m {_GREP_MATCH_CAP}{tail}", f"{head} -c{tail}"
 
 
+def _grep_m_bounds_output(argv: list[str], line_max: int) -> bool:
+    """Whether a match cap of at most :data:`_GREP_MATCH_CAP` selected lines
+    bounds what this grep prints, as grep parses ``argv``: not with an
+    option in :data:`_GREP_UNBOUNDED_BY_M` or ``--binary-files=text``, and
+    with leading context (``-B N``, ``--before-context=N``, the last one
+    given) only while 25 selected lines and their N lines of context each
+    stay within ``line_max`` lines (the head/tail cap, 400: N at most 15).
+    ``grep -m 1 -B 100000 019999 big.log`` prints the 20,000 lines before
+    its one match. Trailing context and the one-line forms are the
+    caller's to judge."""
+    parsed = _grep_parse(argv)
+    if parsed is None:
+        return False
+    opts, values = parsed[0], parsed[1]
+    if opts & _GREP_UNBOUNDED_BY_M or values.get("binary-files") == "text":
+        return False
+    if "B" in opts:
+        before = values.get("B", "")
+        if not (before.isascii() and before.isdigit()):
+            return False
+        return _GREP_MATCH_CAP * (int(before) + 1) <= line_max
+    return True
+
+
 def _grep_self_capped(argv: list[str]) -> bool:
     """Whether grep's own ``-m``/``--max-count`` (the last one given, as grep
     takes it) stops it at :data:`_GREP_MATCH_CAP` selected lines or fewer: a
@@ -2141,8 +2179,10 @@ def _grep_cap_note(command: str, count: str, inverted: bool = False) -> str:
     """What the cap leaves out, and how to get it: one line, so it is never
     shortened as a lesson already taught (:func:`_decay_taught_reason`). How
     many it leaves out is not known until grep runs; ``count`` prints it.
-    Worded by selected line, not output line: with ``-B`` or ``-o`` grep
-    prints more than 25 lines for 25 selected ones. Grep selects the
+    Worded by selected line, not output line: with ``-B`` grep prints more
+    than 25 lines for 25 selected ones (a short ``-B`` only: with a long
+    one, ``-o``, ``-z`` or ``-a`` the line is not capped,
+    :func:`_grep_m_bounds_output`). Grep selects the
     matching lines, or with ``-v`` (``inverted``) the ones that do not
     match, and ``-m`` and ``-c`` count those: the note names them so."""
     if inverted:
@@ -3043,12 +3083,17 @@ def _classify_command_inner(
         if (one is not None and one[0] & _GREP_ONE_LINE_PER_FILE
                 and not one[0] & _GREP_READS_FILE):
             return dict(DECISION_ALLOW)
+        # Whether a match cap bounds what this grep prints: not with -o, -z,
+        # -a or a long -B (_grep_m_bounds_output). Such a line is neither
+        # vouched for with its own -m nor capped: it is captured whole.
+        bounded = one is not None and _grep_m_bounds_output(
+            argv, int(policy.get("_head_tail_max", _HEAD_TAIL_MAX)))
         # A grep that prints lines but already stops itself at 25 selected
         # lines or fewer (its own -m N, no trailing context, which -m does
         # not stop): the line the cap below would make. It runs as typed, so
         # where the capped line goes out as a refusal (agy before 1.5.4,
         # dsh) re-running it as the refusal says is not refused again.
-        if (one is not None and _steering_allows(policy)
+        if (one is not None and bounded and _steering_allows(policy)
                 and not one[0] & (_GREP_ONE_LINE_PER_FILE | _GREP_TRAILING_CONTEXT)
                 and _grep_self_capped(argv)):
             return dict(DECISION_ALLOW)
@@ -3061,7 +3106,7 @@ def _classify_command_inner(
         # model (_rewrite_note_reaches_model: opencode, hermes, omp, and
         # Antigravity 1.5.4+) gets no cap: the line is captured whole.
         capped = (_grep_single_file_rewrite(stripped, raw_argv, argv, one)
-                  if _steering_allows(policy)
+                  if bounded and _steering_allows(policy)
                   and _rewrite_note_reaches_model(policy) else None)
         if capped and one is not None:
             run, count = capped
@@ -3510,6 +3555,11 @@ _READER_LONG_VALUES = frozenset({
     "--from-file", "--language", "--theme", "--line-range", "--highlight-line",
     "--exclude-from",
 })
+#: diff's long options whose value is a file diff reads, each with the
+#: shortest abbreviation GNU diff 3.10 takes for it (``--exclude`` is
+#: another option, ``--f`` and ``--t`` are ambiguous); ``-X FILE`` is the
+#: short form of the first.
+_DIFF_FILE_OPTS = {"exclude-from": "exclude-", "from-file": "fr", "to-file": "to"}
 #: jq options that take two values; the second of --slurpfile/--rawfile is a
 #: file it reads.
 _JQ_TWO_VALUES = {"--arg": False, "--argjson": False, "--slurpfile": True,
@@ -3518,10 +3568,12 @@ _JQ_TWO_VALUES = {"--arg": False, "--argjson": False, "--slurpfile": True,
 
 def _reader_operands(prog: str, argv: list[str]) -> list[str]:
     """The files a reader invocation opens: its file operands, plus the
-    script file of ``-f``/``--file`` for the pattern-first tools and grep's
-    ``--exclude-from`` list. For grep the line is also read as grep itself
-    parses it (:func:`_grep_reads`: ``--exclude-f=F``, ``-cfF``), and every
-    file either parse names is judged."""
+    script file of ``-f``/``--file`` for the pattern-first tools, grep's
+    ``--exclude-from`` list, and diff's ``--exclude-from``/``-X`` list and
+    ``--from-file``/``--to-file`` (:data:`_DIFF_FILE_OPTS`, abbreviations
+    included). For grep the line is also read as grep itself parses it
+    (:func:`_grep_reads`: ``--exclude-f=F``, ``-cfF``), and every file
+    either parse names is judged."""
     values = _READER_VALUE_OPTS.get(prog, "")
     pattern_first = prog in _PATTERN_FIRST
     files: list[str] = []
@@ -3544,9 +3596,15 @@ def _reader_operands(prog: str, argv: list[str]) -> list[str]:
                 continue
             if name in ("--regexp", "--expression", "--file", "--from-file"):
                 script_given = True
-            if not eq and name in _READER_LONG_VALUES and i + 1 < len(argv):
+            diff_file = prog == "diff" and any(
+                name[2:].startswith(least) and full.startswith(name[2:])
+                for full, least in _DIFF_FILE_OPTS.items())
+            if (not eq and (name in _READER_LONG_VALUES or diff_file)
+                    and i + 1 < len(argv)):
                 i += 1
                 val = argv[i]
+            if diff_file and val:
+                files.append(val)
             if name in ("--file", "--from-file", "--exclude-from") and pattern_first and val:
                 files.append(val)
         else:
@@ -3560,6 +3618,8 @@ def _reader_operands(prog: str, argv: list[str]) -> list[str]:
                         script_given = True
                         if ch == "f" and val:
                             files.append(val)
+                    if prog == "diff" and ch == "X" and val:
+                        files.append(val)
                     break
                 if prog == "jq" and ch == "f":
                     script_given = True  # jq -f FILE: the filter is a file operand
@@ -3594,13 +3654,21 @@ _READ_WRAPPERS = {
     "setsid": "", "chrt": "", "taskset": "", "xvfb-run": "nsefpa", "unbuffer": "",
 }
 _ELEVATING = frozenset({"sudo", "doas", "run0", "pkexec"})
+#: The wrappers that run the program in another directory, and their short
+#: option for it (``sudo -D DIR``, ``run0 -D DIR``; both also spell it
+#: ``--chdir``). env's is read by its own parse (``gate_policy.env_options``).
+_READ_WRAPPER_CHDIR = {"sudo": "D", "run0": "D"}
 
 
-def _unwrap_for_read(argv: list[str]) -> tuple[list[str], bool]:
+def _unwrap_for_read(argv: list[str]) -> tuple[list[str], bool, list[str]]:
     """``argv`` with wrapper programs, their options and environment
-    assignments removed, and whether any of them elevates. ``command -v``
-    names a program without running it: nothing is read."""
+    assignments removed; whether any of them elevates; and the directories
+    they move the program to, in order, each relative to the one before
+    (``env -C DIR``, ``env --chdir=DIR`` and every other spelling env takes,
+    ``sudo -D DIR``, ``run0 --chdir DIR``). ``command -v`` names a program
+    without running it: nothing is read."""
     elevated = False
+    moved: list[str] = []
     i = 0
     while i < len(argv):
         tok = argv[i]
@@ -3613,6 +3681,13 @@ def _unwrap_for_read(argv: list[str]) -> tuple[list[str], bool]:
         elevated = elevated or prog in _ELEVATING
         values = _READ_WRAPPERS[prog]
         i += 1
+        if prog == "env":
+            end, chdir = gate_policy.env_options(argv, i)
+            if end is not None:  # with -S the words below are skipped as before
+                if chdir is not None:
+                    moved.append(chdir)
+                i = end
+                continue
         while i < len(argv):
             a = argv[i]
             if a == "--":
@@ -3624,17 +3699,29 @@ def _unwrap_for_read(argv: list[str]) -> tuple[list[str], bool]:
             if not a.startswith("-") or a == "-":
                 break
             if prog == "command" and a in ("-v", "-V"):
-                return [], elevated
+                return [], elevated, moved
             if a.startswith("--"):
+                name, eq, value = a[2:].partition("=")
                 i += 1
+                if prog in _READ_WRAPPER_CHDIR and len(name) >= 3 and "chdir".startswith(name):
+                    if not eq:
+                        value = argv[i] if i < len(argv) else ""
+                        i += 1
+                    moved.append(value)
                 continue
-            if a[1:2] in values and len(a) == 2:
-                i += 2
-            else:
-                i += 1
+            i += 1
+            for j in range(1, len(a)):  # a cluster ends at a letter with a value
+                if a[j] in values:
+                    value = a[j + 1:]
+                    if not value:
+                        value = argv[i] if i < len(argv) else ""
+                        i += 1
+                    if a[j] == _READ_WRAPPER_CHDIR.get(prog):
+                        moved.append(value)
+                    break
         if prog in ("timeout", "chrt", "taskset") and i < len(argv):
             i += 1  # the duration, priority or mask
-    return argv[i:], elevated
+    return argv[i:], elevated, moved
 
 
 _REDIR_TOKEN_RE = _LazyRe(r"^(\d*|&)(>>|>\||>&|>|<<<|<<-?|<>|<&|<)(.*)$", re.S)
@@ -4011,16 +4098,20 @@ def _find_exec_roots(argv: list[str]) -> list[str] | None:
         i += 1
     for j, a in enumerate(argv):
         if a in _FIND_EXEC and j + 1 < len(argv):
-            inner, _el = _unwrap_for_read(argv[j + 1:])
+            inner, _el, moved = _unwrap_for_read(argv[j + 1:])
             if inner and os.path.basename(inner[0]) in _FILE_READERS:
                 # The reader's own literal operands are read too
-                # (`find . -exec cat /etc/x {} +`), up to the terminator.
+                # (`find . -exec cat /etc/x {} +`), up to the terminator,
+                # from the directory a wrapper moves it to
+                # (`-exec env -C / cat etc/passwd`).
                 body: list[str] = []
                 for w in inner:
                     if w in (";", "+"):
                         break
                     body.append(w)
-                own = [o for o in _reader_operands(os.path.basename(inner[0]), body)
+                own = [os.path.join(*moved, o) if moved and not o.startswith(("/", "~", "$"))
+                       else o
+                       for o in _reader_operands(os.path.basename(inner[0]), body)
                        if "{}" not in o]
                 return (roots or ["."]) + own
     return None
@@ -4033,41 +4124,57 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
     run time (a substitution, a variable set from a command or ``read``, an
     environment variable other than ``$HOME``/``$PWD``), ``xargs`` (its names
     arrive on stdin), files interpreters and scripts open, a glob over more
-    than _GLOB_ENTRIES_MAX entries, a path relative to a ``cd`` that cannot
-    be followed."""
+    than _GLOB_ENTRIES_MAX entries, a path relative to a ``cd`` (or a
+    wrapper's ``env -C``/``sudo -D``) that cannot be followed."""
     if _depth > 3:
         return None
     try:
         argv = shlex.split(command)
     except ValueError:
         return None
-    argv, elevated = _unwrap_for_read(argv)
+    argv, elevated, moved = _unwrap_for_read(argv)
     if argv and os.path.basename(argv[0]) == "ctx" and len(argv) > 2 and argv[1] == "run":
-        argv, again = _unwrap_for_read(_ctx_run_inner(argv))  # what `ctx run --` runs
+        argv, again, more = _unwrap_for_read(_ctx_run_inner(argv))  # what `ctx run --` runs
         elevated = elevated or again
-    extra = _SUBST_INPUT_RE.findall(command)  # `$(< f)` reads f, wherever it stands
-    if argv and os.path.basename(argv[0]) in _SHELLS:
-        script = _shell_script(argv)
-        if script is not None:
-            return _script_read_verdict(script, policy, cwd, shctx, _depth + 1)
-    argv, inputs = _split_redirects(argv)
-    prog = os.path.basename(argv[0]) if argv else ""
-    operands = list(extra)
-    if not argv:
-        operands += inputs  # a part that is only `< f`: the inside of `$(< f)`
-    elif prog == "find":
-        roots = _find_exec_roots(argv)
-        operands += roots or []
-    elif prog in _FILE_READERS and not (prog == "gzip" and not _gzip_prints(argv)):
-        operands += inputs + _reader_operands(prog, argv)
-    if not operands:
-        return None
+        moved += more
     root = policy.get("_ws_root")
     trusted = policy.get("_trusted")
     ctx = shctx if shctx is not None else {"vars": {}, "fors": {}, "cwd": cwd,
                                            "cwd_dynamic": False, "subst": False}
     base = ctx.get("cwd") or cwd or root or os.getcwd()
     rel_dynamic = bool(ctx.get("cwd_dynamic"))
+    # Where the program runs: a wrapper's directory (`env -C ..`) moves its
+    # relative operands, as a literal `cd` does; one that cannot be followed
+    # leaves them unjudged. The shell's own reads (`< f`, `$(< f)`) stay put.
+    at, at_dynamic = base, rel_dynamic
+    for d in moved:
+        alts = _expand_word(d, ctx) if d else None
+        dest = _home_expand(alts[0]) if alts and len(alts) == 1 else None
+        if dest is None or (at_dynamic and not os.path.isabs(dest)):
+            at_dynamic = True
+        else:
+            at, at_dynamic = os.path.normpath(os.path.join(at, dest)), False
+    extra = _SUBST_INPUT_RE.findall(command)  # `$(< f)` reads f, wherever it stands
+    if argv and os.path.basename(argv[0]) in _SHELLS:
+        script = _shell_script(argv)
+        if script is not None:
+            if moved:
+                shctx = {**ctx, "cwd": at, "cwd_dynamic": at_dynamic}
+                shctx["key"] = _ctx_key(shctx)
+            return _script_read_verdict(script, policy, cwd, shctx, _depth + 1)
+    argv, inputs = _split_redirects(argv)
+    prog = os.path.basename(argv[0]) if argv else ""
+    operands = list(extra)
+    own: list[str] = []  # read by the program, from where it runs
+    if not argv:
+        operands += inputs  # a part that is only `< f`: the inside of `$(< f)`
+    elif prog == "find":
+        own += _find_exec_roots(argv) or []
+    elif prog in _FILE_READERS and not (prog == "gzip" and not _gzip_prints(argv)):
+        operands += inputs
+        own += _reader_operands(prog, argv)
+    if not operands and not own:
+        return None
     worst: str | None = None
 
     def note(cls: str | None) -> None:
@@ -4075,7 +4182,8 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
         if cls and _READ_CLASS_RANK[cls] > _READ_CLASS_RANK.get(worst or "", 0):
             worst = cls
 
-    for op in operands:
+    for op, here, here_dynamic in ([(o, base, rel_dynamic) for o in operands]
+                                   + [(o, at, at_dynamic) for o in own]):
         words = _expand_word(op, ctx)
         if words is None and "${" in op:
             # Not resolved exactly (nested `${a:-${b:-/etc/x}}`, an alternate
@@ -4088,9 +4196,9 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
             for alt in (_brace_alternatives(w) if "{" in w else [w]) or ():
                 p = _home_expand(alt)
                 if not os.path.isabs(p):
-                    if rel_dynamic:
+                    if here_dynamic:
                         continue
-                    p = os.path.join(base, p)
+                    p = os.path.join(here, p)
                 p = os.path.normpath(p)
                 if _GLOB_CHARS_SET & set(p):
                     cls = _glob_class(p, root, trusted)

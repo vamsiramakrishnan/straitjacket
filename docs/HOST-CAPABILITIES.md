@@ -315,7 +315,12 @@ opencode, hermes and omp the plugins apply a rewrite's arguments and show the mo
 nothing with them, so there is no cap there either: such a grep is captured whole. Plain means exactly two words that do not start with `-`: the pattern, or the value of
 `-e` or `-f`, and the file. So a value given as its own word (`-B 2`) is captured whole,
 and so are trailing context (`-A`, `-C`, `-NUM`: with `-m`, grep prints matching lines
-after the 25th as context, `-` where `:` belongs; `-B` keeps the cap), an `env` with an
+after the 25th as context, `-` where `:` belongs; `-B N` keeps the cap while 25 matches
+and their N lines of context each stay within the head/tail line cap: N at most 15 with
+the default cap of 400 lines, fewer when the hook tightens it as the context fills), the
+options after which `-m` bounds nothing grep prints (`-o` prints every match of a line on
+a line of its own, `-z` ends a record at a NUL so a text file is one record, `-a` or
+`--binary-files=text` prints a binary file's bytes, and a `-B` over 15), an `env` with an
 option or `bwrap` in front (they can make grep read another file than the one the hook
 checks), an operand `-` or `-` as the value of `-f` or `--exclude-from` (standard
 input, never a file named `-`), `--help`
@@ -324,7 +329,9 @@ or `-V` (grep then prints its help or version and reads no file), and an unquote
 `-u NAME` and `-a ARG` (attached, as its own word, or as `--chdir`, `--unset`,
 `--argv0` and their abbreviations) goes with the option, so the program is the word
 after it: the whole line, env included, is captured, and under steering = "deny" the
-`ctx run --` line the refusal names keeps env and its options. With `env -S STRING`
+`ctx run --` line the refusal names keeps env and its options (an assignment in front,
+`FOO=1 env -C sub ...`, goes behind an `env` there: `ctx run --` runs no shell, and the
+line as typed would run a program named `FOO=1`). With `env -S STRING`
 (`--split-string`) env takes the program from the string, so the line is judged as the
 program `env`, an unknown command (asked about under the default `unknown_command`),
 with a `ctx run --` line that runs it as typed; before, `env -S'cat big.log'` was
@@ -338,10 +345,14 @@ with a pattern file (`-f FILE`, `--file`) or an `--exclude-from` list (any spell
 `--exclude-f=FILE` included) it is captured whole too, and that file gets the Read
 tool's decision like the one grep searches (a secret, an outside path, a FIFO or device
 is asked about; before, an `--exclude-from` FIFO was allowed as typed and never
-ended). A grep over one file that already carries its own `-m N` with N at most 25 and
-no trailing context runs as typed under steering = "auto" and "rewrite": it is the line
-the cap makes, so re-running the capped line a refusal names (agy before 1.5.4, dsh) is
-not refused a second time in favour of `ctx run`. Options are read as grep reads them: `-ec` is the pattern
+ended). A grep over one file that already carries its own `-m N` with N at most 25, no
+trailing context and none of the options after which `-m` bounds nothing (`-o`, `-z`,
+`-a`, a `-B` over 15) runs as typed under steering = "auto" and "rewrite", on every host:
+its own `-m` bounds what it prints. Where the cap goes out as a refusal (agy before
+1.5.4, dsh) that is the line the refusal names, so re-running it is not refused a second
+time in favour of `ctx run`; a line the cap would not bound gets no cap, and its refusal
+names the `ctx run` line instead (before, `grep -z worker big.log` was refused with
+"Re-run it as: grep -m 25 -z ...", which printed the whole file once it ran). Options are read as grep reads them: `-ec` is the pattern
 `c`, and `-C3` is context. An option after the file is captured whole either way: under
 `POSIXLY_CORRECT` grep reads it as a second file (`grep worker big.log -c` then prints
 every match), and the hook cannot see whether that is set (an outer `sh -c` prefix, an
