@@ -385,13 +385,18 @@ being read as that program at all (see the next section).
 
 Not judged, so the decision is the one ctx gave before this rule: a path produced at run
 time (`$(…)`, backticks, a variable set from a command or by `read`, any other
-environment variable such as `$TMPDIR`, a `cd` to one of those), positional
+environment variable such as `$TMPDIR`), positional
 parameters and `set --` (`cat $1`, `cat "$@"`), shell functions (their arguments, and a
 `cd` before the call), `xargs <reader>` (its file names arrive on standard input; `find
 -files0-from LIST -exec <reader>` is asked about, see below), `env -S`/`--split-string` (env splits one string into
 the program and its arguments), files opened by interpreters and scripts (`python`,
-`node`, a shell script file), and the entries of a glob past the first 5,000. On
-Antigravity a reader whose path is produced at run time is captured, as before.
+`node`, a shell script file), and the entries of a glob past the first 5,000. A read
+path produced at run time is not asked about. On Antigravity and dsh a bounded reader
+of a command substitution (`head -n 3 $(echo ../outside.txt)`, quoted or in backticks)
+runs as typed, and `cat $X`, `head -n 3 "$X"` and `cat "$1"` are captured, as in 1.9.0;
+Claude Code and Codex give none of them a decision. A `cd` to such a path is different:
+it loses the directory, so a relative read after it is asked about ("ctx cannot tell
+whether this path resolves outside the active workspace" below).
 
 The Read tool asks about a FIFO or device inside the workspace (it used to read it, and
 a FIFO may never end). The one other exception is the Read tool's own carve-out for

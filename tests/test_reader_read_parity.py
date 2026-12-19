@@ -341,6 +341,8 @@ MOVED_OUTSIDE = (
     "env -C .. cat outside.log | wc -l", "find . -exec env -C / cat etc/hosts {} +",
     "sudo -D / cat etc/hosts", "sudo -D/ cat etc/hosts", "sudo -nD / cat etc/hosts",
     "sudo --chdir=/ cat etc/hosts", "sudo --chdir / cat etc/hosts",
+    "run0 -D .. head -n 3 outside.log", "run0 -D / cat etc/hosts",
+    "run0 --chdir=/ cat etc/hosts",
 )
 
 
