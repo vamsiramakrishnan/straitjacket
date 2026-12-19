@@ -547,8 +547,11 @@ def test_grep_cap_says_what_it_left_out_where_it_is_applied(tmp_path):
     """Claude Code shows the model no reason on a rewrite, so the cap came
     back as a bare `updatedInput`: 25 lines of a 40-match file and no sign
     of the rest. The note says the bound, how to count what it left out and
-    how to get every match; Antigravity gets it as the reason. Where the cap
-    is not applied (Claude Code's default steering, Codex) no note claims it."""
+    how to get every match; an Antigravity payload from before 1.5.4 gets it
+    as the deny's reason. agy 1.5.4+ applies the rewrite as an allow whose
+    reason the model is not shown, so there the line is captured whole.
+    Where the cap is not applied (Claude Code's default steering, Codex) no
+    note claims it."""
     (tmp_path / "n40.txt").write_text(TODO_40, encoding="utf-8")
     command = "grep -n TODO n40.txt"
     first = {"command": command, "Cwd": str(tmp_path)}
@@ -569,8 +572,8 @@ def test_grep_cap_says_what_it_left_out_where_it_is_applied(tmp_path):
         "conversationId": "00000000-0000-4000-8000-000000000000", "cwd": str(tmp_path),
         "hookEventName": "PreToolUse", "workspacePaths": [str(tmp_path)],
         "toolCall": {"name": "run_command", "args": {"CommandLine": command}, "id": "c1"}}))
-    assert agy["overwrite"] == {"CommandLine": "grep -m 25 -n TODO n40.txt"}
-    assert agy["reason"].startswith(note), agy
+    assert agy["overwrite"] == {"CommandLine": _captured(command)}, agy  # whole, not capped
+    assert "-m 25" not in json.dumps(agy), agy
     legacy = _invoke_hook(_payload({"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path))
     assert legacy["decision"] == "deny"  # no overwrite on this shape: the note, then the line
     assert legacy["reason"].startswith(note) and legacy["reason"].endswith(
@@ -591,9 +594,11 @@ def test_grep_under_sh_c_is_captured_with_the_capture_reason(tmp_path):
 
 def _model_reads(flavor: str, out: dict) -> str:
     """The text of one PreToolUse answer that reaches the model: Claude Code
-    and Codex show `additionalContext`, and a deny's reason; Antigravity its
-    reason; the native plugins (data/native-hooks) a block's or ask's reason,
-    and nothing at all with a rewrite, whose `input` is all they apply."""
+    and Codex show `additionalContext`, and a deny's reason; Antigravity the
+    reason of a deny or a question, and with an allow+overwrite only its own
+    fixed notice (evals/agy-rewrite-live-2026-11-11.md); the native plugins
+    (data/native-hooks) a block's or ask's reason, and nothing at all with a
+    rewrite, whose `input` is all they apply."""
     if flavor in ("claude-code", "codex"):
         hso = out.get("hookSpecificOutput", {})
         text = hso.get("additionalContext", "")
@@ -602,7 +607,7 @@ def _model_reads(flavor: str, out: dict) -> str:
         return text
     if flavor in ("opencode", "hermes", "omp", "dsh"):
         return out.get("reason", "") if out.get("action") in ("block", "ask") else ""
-    return out.get("reason", "")
+    return out.get("reason", "") if out.get("decision") != "allow" else ""
 
 
 @pytest.mark.parametrize("flavor,tool,steering", [
@@ -610,7 +615,9 @@ def _model_reads(flavor: str, out: dict) -> str:
     ("hermes", "terminal", None), ("hermes", "terminal", "rewrite"),
     ("omp", "bash", None), ("omp", "bash", "rewrite"),
     ("dsh", "bash", None), ("dsh", "bash", "rewrite"),
-    ("antigravity", "run_command", None), ("claude-code", "Bash", "rewrite"),
+    ("antigravity", "run_command", None), ("antigravity", "run_command", "rewrite"),
+    ("antigravity-1.5.5", "run_command", None), ("antigravity-1.5.5", "run_command", "rewrite"),
+    ("claude-code", "Bash", "rewrite"),
 ])
 def test_a_grep_cap_never_reaches_a_host_without_its_note(tmp_path, flavor, tool, steering):
     """Wherever the hook hands back `-m 25`, the note that says what it cuts
@@ -618,6 +625,8 @@ def test_a_grep_cap_never_reaches_a_host_without_its_note(tmp_path, flavor, tool
     input and nothing else, so under the default steering they ran `grep -m
     25 -n TODO n40.txt` and showed 25 of 40 matching lines with no sign of
     the rest. There the line is captured whole, as a grep over two files is.
+    agy 1.5.4+ (the payload with `hookEventName`) applies the rewrite as an
+    allow whose reason the model is not shown, and is captured whole too.
     (Where the rewrite is withheld, Claude Code's default steering and Codex,
     nothing is capped: test_grep_cap_says_what_it_left_out_where_it_is_applied.)"""
     (tmp_path / "n40.txt").write_text(TODO_40, encoding="utf-8")
@@ -626,6 +635,12 @@ def test_a_grep_cap_never_reaches_a_host_without_its_note(tmp_path, flavor, tool
     command = "grep -n TODO n40.txt"
     if flavor == "antigravity":
         payload = _payload({"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    elif flavor == "antigravity-1.5.5":
+        flavor = "antigravity"
+        payload = json.dumps({
+            "conversationId": "00000000-0000-4000-8000-000000000000", "cwd": str(tmp_path),
+            "hookEventName": "PreToolUse", "workspacePaths": [str(tmp_path)],
+            "toolCall": {"name": tool, "args": {"CommandLine": command}, "id": "c1"}})
     else:
         payload = json.dumps({"tool_name": tool, "tool_input": {"command": command},
                               "cwd": str(tmp_path), "session_id": "s1"})

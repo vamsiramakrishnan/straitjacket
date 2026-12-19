@@ -300,6 +300,29 @@ DIALECT_CAPS: dict[str, dict[str, bool]] = {
 _REWRITE_CARRIES_NO_NOTE = frozenset({"hermes", "omp", "opencode"})
 
 
+def _rewrite_note_reaches_model(policy: dict[str, Any]) -> bool:
+    """Will the note sent with a rewrite reach the model on this host?
+
+    Not on the dialects in :data:`_REWRITE_CARRIES_NO_NOTE`. Not on
+    Antigravity 1.5.4 and later either: there a rewrite goes out as an
+    ``allow`` with an ``overwrite``, and the live agy 1.5.5 record
+    (evals/agy-rewrite-live-2026-11-11.md) shows the model the host's fixed
+    notice ("A pre-tool hook changed the arguments of this tool call before
+    it ran.") and the output, and no recorded run shows it an allow's
+    reason. An older Antigravity payload (:func:`_agy_legacy`) gets the
+    rewrite as a deny, whose reason the model reads. A call classified with
+    no host named keeps the note.
+    """
+    flavor = policy.get("_flavor")
+    if flavor in _REWRITE_CARRIES_NO_NOTE:
+        return False
+    if flavor == "antigravity":
+        trusted = policy.get("_trusted")
+        payload = trusted.get("_payload") if isinstance(trusted, dict) else None
+        return _agy_legacy(payload if isinstance(payload, dict) else None)
+    return True
+
+
 def can_substitute_output(flavor: str) -> bool:
     """True when this dialect's PostToolUse can replace a tool result."""
     return DIALECT_CAPS.get(flavor, {}).get("output_substitution", False)
@@ -2951,11 +2974,12 @@ def _classify_command_inner(
         # note says what that leaves out and how to get it; it rides as
         # context too, because Claude Code shows the model no reason on a
         # rewrite, and is dropped wherever the rewrite is withheld
-        # (_untouched). A host whose rewrite carries no note at all
-        # (_REWRITE_CARRIES_NO_NOTE) gets no cap: the line is captured whole.
+        # (_untouched). A host whose rewrite does not bring the note to the
+        # model (_rewrite_note_reaches_model: opencode, hermes, omp, and
+        # Antigravity 1.5.4+) gets no cap: the line is captured whole.
         capped = (_grep_single_file_rewrite(stripped, raw_argv, argv, one)
                   if _steering_allows(policy)
-                  and policy.get("_flavor") not in _REWRITE_CARRIES_NO_NOTE else None)
+                  and _rewrite_note_reaches_model(policy) else None)
         if capped and one is not None:
             run, count = capped
             note = _grep_cap_note(stripped, count, inverted="v" in one[0])

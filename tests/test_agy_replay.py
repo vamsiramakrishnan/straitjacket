@@ -167,22 +167,21 @@ def test_replayed_count_grep_runs_as_typed_and_prints_the_whole_answer(env, comm
     assert out == {"decision": "allow"}, out  # as typed: no cap, no capture
 
 
-def test_replayed_capped_grep_keeps_its_prefix_and_says_what_it_left_out(env):
-    """The cap goes in after the word grep and the rest runs as typed: the
-    overwrite used to drop `LC_ALL=C` (and any wrapper), so grep ran in
-    another locale. The reason gives the bound, the line that counts the
-    rest and the capture that returns it all."""
+def test_replayed_plain_grep_is_captured_whole_not_capped(env):
+    """agy 1.5.4+ applies a rewrite as an allow with an overwrite, and the
+    model sees the host's fixed notice and the output, not the allow's
+    reason (evals/agy-rewrite-live-2026-11-11.md). With `-m 25` put in, the
+    model got 25 of 20,000 matching lines and nothing saying the rest
+    existed. The line is captured whole instead, as typed (the `LC_ALL=C`
+    prefix included), so the digest counts every line and gives an
+    address for them."""
     command = "LC_ALL=C grep -n worker big.log"
     out = _replay("pre-tool-use", _flood(env, command), env)
     assert out["decision"] == "allow", out
-    assert out["overwrite"] == {"CommandLine": "LC_ALL=C grep -m 25 -n worker big.log"}, out
-    assert out["reason"].startswith(
-        "CTX_CONTEXT_GUARD: with -m 25 grep stops after 25 matching lines, and any "
-        "later ones are not shown. Count every matching line: "
-        "`LC_ALL=C grep -c -n worker big.log`."), out
-    counted = subprocess.run(["/bin/sh", "-c", "LC_ALL=C grep -c -n worker big.log"],
-                             cwd=env["ws"], capture_output=True, text=True, timeout=60)
-    assert counted.stdout == "20000\n"
+    assert "-m 25" not in json.dumps(out), out
+    ran = out["overwrite"]["CommandLine"]
+    assert ran.startswith("ctx run --passthrough --shell -- "), out
+    assert shlex.split(ran)[-1] == command, out
 
 
 def test_replayed_posixly_correct_grep_with_a_trailing_c_is_captured(env):

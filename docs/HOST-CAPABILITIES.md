@@ -297,15 +297,20 @@ workspace or a device (links resolved); `seq` without options is sized by
 its arguments (native up to the head/tail cap, captured up to a million lines). As
 parts of a pipeline these programs keep their earlier verdicts, except that a plain
 `base64` is now vouched like the other text tools (asks: 13 to 2). A plain
-`grep PATTERN FILE` over one existing file is not captured: `-m 25` goes in after the
+`grep PATTERN FILE` over one existing file is captured whole on this host, as a grep
+over two files is. Elsewhere the hook caps it at 25 matching lines with a note that
+says so, but agy 1.5.5 applies an overwrite under an `allow` and shows the model only
+its fixed notice and the output, not the reason (the [live record](../evals/agy-rewrite-live-2026-11-11.md)),
+so a capped line would show the model 25 matching lines with nothing saying more
+existed. Where the cap is made (Claude Code under steering = "rewrite", dsh, and an
+agy older than 1.5.4, where the capped line goes out as a deny), `-m 25` goes in after the
 word `grep`, everything else runs as typed (`LC_ALL=C` or `timeout 5` in front, the
 quoting), and the reason says grep stops after 25 matching lines and names
 the `grep -c` line that counts them all and the `ctx run` line that returns them (on
 Claude Code under steering = "rewrite" the same text reaches the model as context).
 With `-v` it says "lines that do not match": those are what `-m` and `-c` count. On
 opencode, hermes and omp the plugins apply a rewrite's arguments and show the model
-nothing with them, so there is no cap: such a grep is captured whole, as a grep over
-two files is. Plain means exactly two words that do not start with `-`: the pattern, or the value of
+nothing with them, so there is no cap there either: such a grep is captured whole. Plain means exactly two words that do not start with `-`: the pattern, or the value of
 `-e` or `-f`, and the file. So a value given as its own word (`-B 2`) is captured whole,
 and so are trailing context (`-A`, `-C`, `-NUM`: with `-m`, grep prints matching lines
 after the 25th as context, `-` where `:` belongs; `-B` keeps the cap), an `env` with an
