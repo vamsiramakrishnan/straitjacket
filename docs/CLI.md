@@ -167,10 +167,11 @@ tail (a line longer than the cap), the page that shows its head part names
 a read of all of it, from its start in the head to its end in the tail
 (`next: ctx get run:<id>#stdout --bytes 1:20480 (all of L1)` for a one-line
 output of 20,480 bytes); that read's pages skip the dropped middle and say so. A `--bytes` page whose request ran into
-the dropped middle or on into the tail names the tail as wide as the bytes
-it covered, the dropped ones included (`--bytes 2048:2118` shows byte 2,048,
-says bytes 2,049-2,118 were not stored, and names `--bytes 3044:3114` when
-the tail starts at byte 3,044).
+the dropped middle or on into the tail names the tail as far as the request
+asked or as wide as the bytes the page covered, the dropped ones included,
+whichever is farther (`--bytes 2048:2118` shows byte 2,048, says bytes
+2,049-2,118 were not stored, and names `--bytes 3044:3114` when the tail
+starts at byte 3,044; `--bytes 1:3044` names `--bytes 3044:6086`).
 The bytes beside a cut are blanked, one `*` per byte, in every reader: the run of
 token characters that ends at the head's last stored byte or starts the tail inside a
 line, and a private key's body when its BEGIN line was not stored. The part of a

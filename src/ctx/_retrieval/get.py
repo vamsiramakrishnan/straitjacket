@@ -1158,10 +1158,10 @@ def _capped_bytes(store, ws, ref_text, blob_hash, cm: CapMap, a, b, budget, eff_
     wide as the page, where the byte after the head's last is the tail's
     first (``next_byte``). A page that ends at the head's last byte covers
     the bytes its note declares not stored too, so a request that ran into
-    the dropped middle or on into the tail keeps that width in the tail
-    (``2048:2118`` shows one byte, and the tail is not read a byte a page:
-    ``1:8144`` named ``8144:8144`` while a request that ran on into the tail
-    kept its own end). The page that ended at the head's last byte used to
+    the dropped middle or on into the tail names the tail as far as the
+    request asked or as wide as that, whichever is farther (``2048:2118``
+    shows one byte, and the tail is not read a byte a page: ``1:8144``
+    named ``8144:8144`` when only the request's end counted). The page that ended at the head's last byte used to
     name the tail only when its own request ran past it, so once a small
     budget had narrowed the first page (MCP ``maxTokens`` 64: ``--bytes
     1:52``, then ``53:104`` ...), the chain stopped at the head's end and
@@ -1197,7 +1197,11 @@ def _capped_bytes(store, ws, ref_text, blob_hash, cm: CapMap, a, b, budget, eff_
     covered = max(b, min(asked_b, cm.tail_start - 1)) if b == seg_end and to_tail else b
     nxt = next_byte(covered)
     if nxt is not None:
-        continuation = f"ctx get {ref_text} --bytes {nxt}:{min(total, nxt + (covered - a))}"
+        # As far as the request asked or as wide as the bytes covered,
+        # whichever is farther: a request that ran into a short dropped
+        # middle covered two bytes, and the tail went two bytes a page.
+        end = max(asked_b, nxt + (covered - a))
+        continuation = f"ctx get {ref_text} --bytes {nxt}:{min(total, end)}"
     off = cm.orig_byte_to_blob(a) - a
     stored = int(store.blob_path(store.resolve_id(blob_hash, kinds=("blob",))).stat().st_size)
     read = cut_masked_read(cm, blob_reader(store, blob_hash), ws.config.redaction)

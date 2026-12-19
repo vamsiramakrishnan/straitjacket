@@ -2874,8 +2874,10 @@ def test_get_bytes_into_a_capped_tail_names_the_tail_as_wide_as_the_page(
     kept its own end as the tail's window: `--bytes 1:<tail start>` showed
     the head and named `--bytes <tail start>:<tail start>`, and every page
     after it was one byte (2,040 pages for the tail); `2035:8149` read the
-    tail six bytes a page. The tail window is as wide as the bytes the page
-    covered now, the dropped middle included."""
+    tail six bytes a page. The tail window reaches as far as the request
+    asked or is as wide as the bytes the page covered, the dropped middle
+    included, whichever is farther: with a one-byte dropped middle, the
+    second alone named a two-byte window (`2048:2080` named `2050:2051`)."""
     from ctx.execution import run_capture
     from ctx.textutil import short_id
 
@@ -2895,6 +2897,18 @@ def test_get_bytes_into_a_capped_tail_names_the_tail_as_wide_as_the_page(
             pages = _chain_pages(f"{ref} --bytes {sel}", workspace_dir, spans, **via)
             assert max(y for _, y in spans) == total, (sel, via, spans[-3:])
             assert pages <= 12, (sel, via, pages, spans[:4])
+    # One line just over the cap: one byte is dropped, between the head and
+    # the tail. A request from the head's last byte 40 bytes on keeps its end.
+    script = "print('y' * 4096)"
+    m = run_capture(ws, [sys.executable, "-c", script], store=store).manifest
+    block = m["streams"]["stdout"]["capture"]
+    head, tail_start, total = block["headBytes"], block["tailStartByte"], block["totalBytes"]
+    assert block["capped"] and tail_start == head + 2, block
+    ref = f"ctx get run:{short_id(m['id'])}#stdout"
+    spans = []
+    pages = _chain_pages(f"{ref} --bytes {head}:{head + 40}", workspace_dir, spans)
+    assert spans[:2] == [(head, head), (tail_start, head + 40)], spans[:3]
+    assert max(y for _, y in spans) == total and pages <= 60, (pages, spans[-3:])
 
 
 def test_bounded_cuts_at_a_character_boundary():
