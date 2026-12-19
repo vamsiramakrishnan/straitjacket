@@ -488,6 +488,9 @@ def _op_test_run(pc: PlanContext, args: dict, _inp) -> dict[str, Any]:
         "exit": result.get("exitCode"),
         "profile": (manifest.get("digest") or {}).get("profile"),
         "derived_fails": derived.get("fail", 0),
+        # What the fact tier read in the output: pass, fail or error from a
+        # test runner's result lines, else unknown (exit 3, true, a typo).
+        "derived_outcome": derived.get("outcome", "unknown"),
     }
     return payload("records", rows, meta=meta, artifacts={"run": f"run:{short}"})
 

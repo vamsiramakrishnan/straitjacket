@@ -492,6 +492,9 @@ def derive_run(
             result["fail"] = conn.execute(
                 "SELECT COUNT(*) FROM fail WHERE run_id=?", (run_id,)
             ).fetchone()[0]
+            # The outcome the extraction found, kept beside the fingerprint:
+            # a re-derived passing run is still a run the fact tier read.
+            result["outcome"] = _meta_get(conn, f"outcome:{run_id}") or "unknown"
             result["ok"] = True
             return result
 
@@ -562,6 +565,7 @@ def derive_run(
                 rows,
             )
             _meta_put(conn, key, cache_fingerprint)
+            _meta_put(conn, f"outcome:{run_id}", str(graph.outcome))
             _meta_put(conn, "latest_run", run_id)
         result.update(ok=True, fail=len(rows))
         return result

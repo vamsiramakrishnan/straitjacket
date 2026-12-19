@@ -240,10 +240,14 @@ Notes binding the table:
   The census is the `failing_in_changed` join, so when such a join ran after
   a `test.run` node of the plan captured a test run (`[f, t, j]`), an empty
   census is that run's answer and the line stays `none — no failing test
-  locates …`; the node's own coverage row keeps its note. A test run is one a
-  test runner's digest profile read (pytest, unittest, go test, cargo test,
-  jest): a `test.run` command that ran none (`exit 3`, `true`, a mistyped
-  command) captured no test run, and the line keeps the node's note.
+  locates …`; the node's own coverage row keeps its note. A test run is one
+  the fact tier read a result from: failing tests (the node's rows), or a
+  pass, fail or error in its output (a pytest summary line, a unittest, go
+  test, cargo test or jest result), whichever digest profile rendered it, so
+  a suite run through a wrapper script or a run capped at
+  `max_capture_bytes` counts. A `test.run` command whose output holds no
+  test result (`exit 3`, `true`, a mistyped command) captured no test run,
+  and the line keeps the node's note.
 
 ## The ast-grep tier
 

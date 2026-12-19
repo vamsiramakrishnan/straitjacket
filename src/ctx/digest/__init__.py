@@ -231,23 +231,6 @@ def extractor_epoch() -> str:
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:12]
 
 
-def is_test_runner_profile(version: object) -> bool:
-    """Was a run digested under ``version`` a test runner's run, one whose
-    failing tests the fact tier extracts (``facts.derive_run``)? True for
-    each registry profile with an extractor (pytest, go test, cargo test,
-    unittest, jest), in any of its versions (``pytest/v2`` is pytest's
-    failure digest); False for any other profile (``text/v1``: ``exit 3``,
-    ``true``, a mistyped command) and for None. Derived from the registry,
-    like :func:`extractor_epoch`."""
-    if not isinstance(version, str) or "/" not in version:
-        return False
-    if _PROFILES is _DEFAULT_PROFILES:
-        names = {v.split("/")[0] for _mod, _cls, v, has_extract in _PROFILE_SPECS if has_extract}
-    else:
-        names = {p.version.split("/")[0] for p in _PROFILES if type(p).extract is not Profile.extract}
-    return version.split("/")[0] in names
-
-
 # Lines a profile emits that are pure bookkeeping: provenance, byte counts, and
 # accounting about what it chose to omit. Anything NOT matching is evidence the
 # profile derived — a failure census, a span, a schema, a heavy-hitter table —

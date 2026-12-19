@@ -908,20 +908,24 @@ def _census_read_a_run(plan: Any, results: dict[str, dict], node_meta: dict[str,
     """Did a census source (a failing_in_changed join, see
     :func:`_build_candidates`) run after a ``test.run`` node of this plan
     captured a test run? Then an empty census is that run's answer, not a
-    missing run. A test run is one a test runner's profile digested (its
-    failing tests are facts the join reads); a node whose command ran no test
-    runner (``exit 3``, ``true``, a typo) captured none. An execute-class
-    node runs in a wave of its own, in plan order, so a step listed after it
-    ran after it."""
-    from ctx.digest import is_test_runner_profile
-
+    missing run. A test run is one the fact tier read a result from
+    (``facts.derive_run``): failing tests (the node's rows, its derived
+    fails), or an outcome that is not unknown (a pytest summary line, a
+    unittest, go test, cargo test or jest result), whichever profile
+    digested the output, so a wrapper script or a capped run counts. A node
+    whose output holds no test result (``exit 3``, ``true``, a typo)
+    captured none. An execute-class node runs in a wave of its own, in plan
+    order, so a step listed after it ran after it."""
     captured = False
     for step in plan.steps:
         if (node_meta.get(step.id) or {}).get("status") != "ok":
             continue
-        meta = (results.get(step.id) or {}).get("meta") or {}
+        res = results.get(step.id) or {}
+        meta = res.get("meta") or {}
         if step.op == "test.run":
-            captured = captured or is_test_runner_profile(meta.get("profile"))
+            captured = captured or bool(
+                res.get("rows") or meta.get("derived_fails")
+                or meta.get("derived_outcome", "unknown") != "unknown")
         elif captured and meta.get("join") == "failing_in_changed":
             return True
     return False

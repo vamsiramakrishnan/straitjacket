@@ -1209,17 +1209,6 @@ CLI_PLAN_NO_RUN = ("no captured test run (a q.pipe node does not run tests) — 
                    "python -m pytest tests -q, then re-run this plan")
 
 
-def test_is_test_runner_profile_names_the_profiles_that_extract_test_facts():
-    """Review round 8: the plan conclusion asks whether a test.run node's run
-    was a test run; the answer is the registry's, any version of a profile
-    with an extractor."""
-    from ctx.digest import is_test_runner_profile
-    for version in ("pytest/v1", "pytest/v2", "unittest/v1", "gotest/v2", "cargotest/v1", "jest/v1"):
-        assert is_test_runner_profile(version), version
-    for version in ("text/v1", "build/v1", "lint/v1", "pytest", "", None, 3):
-        assert not is_test_runner_profile(version), version
-
-
 def test_cli_plan_q_pipe_names_a_test_run_node_not_a_read_only_surface(state_home, workspace_dir,
                                                                        tmp_path, monkeypatch):
     """Under `ctx plan run` the q.pipe note said "this read-only surface does
@@ -1293,6 +1282,29 @@ def test_cli_plan_q_pipe_names_a_test_run_node_not_a_read_only_surface(state_hom
     assert ("  f · q.pipe · engine q · 0 rows after stage 1 (fails): no failing tests in the "
             "latest captured pytest run\n") in out, out
     assert "  none — no failing test locates in a changed symbol this generation\n" in out
+    # Review round 9: whether t captured a test run is what the fact tier read
+    # from its output, not the name of the profile that digested it. A
+    # passing suite run through a wrapper script digests as text/v1, and a
+    # failing one capped at max_capture_bytes as capped/v1; round 8 printed
+    # f's note for both. Each captured a test run, so the plain line stays.
+    plain = ("conclusion candidates (census): 0\n"
+             "  none — no failing test locates in a changed symbol this generation\n")
+    (workspace_dir / "rt.sh").write_text("#!/bin/sh\nexec " + " ".join(pytest_argv) + "\n")
+    (workspace_dir / "rt.sh").chmod(0o755)
+    for argv in (["add", "-A"], ["commit", "-qm", "wrapper"]):
+        subprocess.run(["git", *argv], cwd=workspace_dir, env=git_env, check=True)
+    wrapper = {"id": "t", "op": "test.run", "args": {"command": "./rt.sh"}}
+    out = plan_run("wrapper", q_node, wrapper, j_node)
+    assert re.search(r"\n  t · test\.run · engine run-capture · 0 rows · run:\w+ · outcome pass", out), out
+    assert plain in out and "  none — f:" not in out, out
+    (workspace_dir / "ctx.toml").write_text("version = 1\n[store]\nmax_capture_bytes = 4096\n")
+    (workspace_dir / "tests" / "test_a.py").write_text(
+        "def test_a():\n    print('z' * 20000)\n    assert False\n")
+    for argv in (["add", "-A"], ["commit", "-qm", "capped"]):
+        subprocess.run(["git", *argv], cwd=workspace_dir, env=git_env, check=True)
+    out = plan_run("capped", q_node, t_node, j_node)
+    assert re.search(r"\n  t · test\.run · engine run-capture · 1 rows · run:\w+ · outcome fail", out), out
+    assert plain in out and "  none — f:" not in out, out
 
 
 def test_plan_validation_knows_the_fact_stages_in_a_fresh_process(state_home):

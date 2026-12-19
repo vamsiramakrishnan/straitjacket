@@ -515,6 +515,18 @@ def test_rederivation_is_idempotent(derived):
     assert facts.fact_counts(store) == before
 
 
+def test_a_rederived_run_reports_the_outcome_its_extraction_found(derived):
+    """A plan reads derive_run()'s outcome to tell a captured test run from a
+    command that ran none (plan_exec._census_read_a_run). Re-deriving a run
+    from the cache returned outcome 'unknown' for every run, so a passing
+    suite captured twice would read as no test run at all."""
+    from ctx import facts
+
+    ws, store = derived["ws"], derived["store"]
+    r = facts.derive_run(store, ws, derived["cap"].manifest)
+    assert r["ok"] and r["skipped"] and r["outcome"] == "fail", r
+
+
 # ------------------------------------------------- one bounded digest + cost
 def test_answer_is_one_bounded_census_within_token_budget(derived, capsys):
     import ctx.facts as facts
