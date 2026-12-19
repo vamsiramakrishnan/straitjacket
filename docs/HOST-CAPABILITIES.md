@@ -361,12 +361,17 @@ bundle.min.js` prints the whole of a 2 MB bundle whose one line holds `foo`. So 
 and a grep's own `-m` are trusted only when the most grep can print fits
 `max_inline_bytes` (16,384 by default, less as the context fills): the lines it can
 print (N, or 25 for the cap, each with its `-B` context) at the file's longest line,
-plus what grep puts in front of each line (`-H`, `-n`, `-b`, `-T`) and the separator
-lines. A file small enough to fit whole, with those, passes by its size; otherwise the hook reads
-it, up to 4 MiB, to check that no line is longer than its share (655 bytes for 25
-plain lines). A larger file, a longer line, or `--color` other than `never` (escape
-sequences around every match) is not proven: the line is captured whole on every host,
-and the refusal on agy before 1.5.4 and dsh names the `ctx run` line. So `grep foo
+plus what grep puts in front of each line (`-H` the file's name, counted in bytes, `-n`,
+`-b`, `-T`) and the separator lines. A file small enough to fit whole, with those,
+passes by its size; otherwise the hook reads it, up to 4 MiB, to check that no line is
+longer than its share (655 bytes for 25 plain lines). A larger file, a longer line, or `--color`
+other than `never` (escape sequences around every match) is not proven: the line is
+captured whole on every host, and the refusal on agy before 1.5.4 and dsh names the
+`ctx run` line. The file measured is the one grep opens: after a literal `cd` earlier in
+the same command, in that directory (`cd packages/web && grep -m 3 foo index.js` is
+`packages/web/index.js`, not an `index.js` beside the shell); after a `cd` the hook
+cannot follow (`cd "$X"`), a relative name is not measured, and the line is captured
+whole. So `grep foo
 big.log` over a 50 MB log is captured whole, where Claude Code under steering =
 "rewrite" used to cap it. Options are read as grep reads them: `-ec` is the pattern
 `c`, and `-C3` is context. An option after the file is captured whole either way: under

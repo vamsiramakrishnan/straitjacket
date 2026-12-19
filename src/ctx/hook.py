@@ -2295,7 +2295,7 @@ def _grep_bytes_bounded(argv: list[str], name: str, cwd: str | None, matches: in
     # The selected lines and their context; _grep_print_lines checked -B.
     selected = matches * (int(values["B"]) + 1 if "B" in opts else 1)
     digits = max(4, len(str(size + 1)))  # -T pads a number to 4 columns
-    prefix = ((len(name) + 1 if "H" in opts else 0)
+    prefix = ((len(os.fsencode(name)) + 1 if "H" in opts else 0)
               + (digits + 1) * (("n" in opts) + ("b" in opts)) + ("T" in opts))
     separators = (lines - selected) * (len(values.get("group-separator", "--")) + 1)
     fixed = selected * prefix + separators
@@ -2569,20 +2569,48 @@ def _decay_taught_reason(decision: dict[str, Any], workspace_root: str | None) -
 
 
 def _ctx_run_inner(argv: list[str]) -> list[str]:
-    """The command ``ctx run [flags] -- <argv>`` will execute, or ``[]``.
-    ``--shell -- '<string>'`` is split like the shell would; a string the
-    shell would reject yields ``[]`` (the guard then has nothing to judge,
-    and ``ctx run`` itself reports the error)."""
-    if len(argv) < 3 or argv[1] != "run" or "--" not in argv[2:]:
+    """The command ``ctx run [flags] [--] <argv>`` will execute, or ``[]``:
+    the words from the first one that is not one of ctx run's own options
+    or their values (argparse hands it and every word after it to the
+    command, ``--cwd`` included), or after a ``--`` that ends them.
+    ``--shell '<string>'`` is split like the shell would; a string the shell
+    would reject, or an option ctx run does not have, yields ``[]`` (the
+    guard then has nothing to judge, and ``ctx run`` itself reports the
+    error)."""
+    at = _ctx_run_command_at(argv) if len(argv) >= 3 and argv[1] == "run" else None
+    if at is None:
         return []
-    sep = argv.index("--", 2)
-    inner = argv[sep + 1:]
-    if "--shell" in argv[2:sep] and len(inner) == 1:
+    inner = argv[at:]
+    shell = any(_long_option(w, _CTX_RUN_FLAGS)[0] == "shell" for w in argv[2:at])
+    if shell and len(inner) == 1:
         try:
             inner = shlex.split(inner[0])
         except ValueError:
             return []
     return inner
+
+
+def _ctx_run_command_at(argv: list[str]) -> int | None:
+    """Index in ``argv`` (``ctx run ...``) of the first word of the command
+    ctx run runs: past its own options (:data:`_CTX_RUN_VALUED` with their
+    values, :data:`_CTX_RUN_FLAGS`, in every spelling argparse takes) and a
+    ``--`` that ends them. None when a word there is no option of ctx run
+    (it refuses the line)."""
+    i = 2
+    while i < len(argv):
+        word = argv[i]
+        if word == "--":
+            return i + 1
+        if not word.startswith("-") or word == "-":
+            return i
+        full, eq, _value = _long_option(word, _CTX_RUN_VALUED)
+        if full is not None:
+            i += 1 if eq else 2
+            continue
+        if word != "-h" and _long_option(word, _CTX_RUN_FLAGS)[0] is None:
+            return None
+        i += 1
+    return len(argv)
 
 
 def _names_secret_path(argv: list[str], cwd: str | None) -> bool:
@@ -3210,7 +3238,15 @@ def _classify_command_inner(
         # cap would change the answer (`-m 25 -c` counts to 25), and a
         # capture would add a receipt to one line. Not when it also reads a
         # pattern or --exclude-from file: that line reads two files.
-        one = _grep_single_file(stripped, raw_argv, argv, cwd)
+        # The file is where grep runs: after a literal `cd` earlier in the
+        # same command, in that directory (`cd packages/web && grep -m 3
+        # foo index.js` reads packages/web/index.js); after a `cd` the hook
+        # cannot follow, nowhere it can measure, so a relative name is not
+        # vouched for, capped or let run under its own -m.
+        grep_cwd = cwd
+        if shctx is not None:
+            grep_cwd = None if shctx.get("cwd_dynamic") else (shctx.get("cwd") or cwd)
+        one = _grep_single_file(stripped, raw_argv, argv, grep_cwd)
         if (one is not None and one[0] & _GREP_ONE_LINE_PER_FILE
                 and not one[0] & _GREP_READS_FILE):
             return dict(DECISION_ALLOW)
@@ -3231,7 +3267,7 @@ def _classify_command_inner(
         own_cap = _grep_own_cap(argv) if bounded else None
         if (one is not None and own_cap is not None and _steering_allows(policy)
                 and not one[0] & (_GREP_ONE_LINE_PER_FILE | _GREP_TRAILING_CONTEXT)
-                and _grep_bytes_bounded(argv, one[1], cwd, own_cap, byte_max)):
+                and _grep_bytes_bounded(argv, one[1], grep_cwd, own_cap, byte_max)):
             return dict(DECISION_ALLOW)
         # Any other single-file grep gets a match cap injected instead of a
         # reroute: the command as typed, with -m 25 after the word grep. The
@@ -3245,7 +3281,7 @@ def _classify_command_inner(
                   if bounded and _steering_allows(policy)
                   and _rewrite_note_reaches_model(policy) else None)
         if capped and one is not None and _grep_bytes_bounded(
-                argv, one[1], cwd, _GREP_MATCH_CAP, byte_max):
+                argv, one[1], grep_cwd, _GREP_MATCH_CAP, byte_max):
             run, count = capped
             note = _grep_cap_note(stripped, count, inverted="v" in one[0])
             decision = _deny(_remediation(argv))
@@ -3800,7 +3836,36 @@ _READ_WRAPPERS = {
     "command": "", "nohup": "", "time": "fo", "stdbuf": "ioe", "timeout": "ks",
     "setsid": "", "chrt": "", "taskset": "", "xvfb-run": "nsefpa", "unbuffer": "",
 }
+#: Long options of the other wrappers here (GNU nice, timeout and stdbuf,
+#: util-linux ionice, systemd's run0) with whether each takes the next word
+#: as its value when none is attached with ``=``: ``timeout --signal KILL
+#: 5 head ../x`` runs head, not the program KILL. An abbreviation
+#: getopt_long takes is resolved against each table (``--sig KILL``).
+_READ_WRAPPER_LONG: dict[str, dict[str, bool]] = {
+    "nice": {"adjustment": True, "help": False, "version": False},
+    "timeout": {"foreground": False, "kill-after": True, "preserve-status": False,
+                "signal": True, "verbose": False, "help": False, "version": False},
+    "ionice": {"class": True, "classdata": True, "pid": True, "pgid": True, "uid": True,
+               "ignore": False, "help": False, "version": False},
+    "stdbuf": {"input": True, "output": True, "error": True, "help": False, "version": False},
+    "run0": {"no-ask-password": False, "machine": True, "unit": True, "property": True,
+             "description": True, "slice": True, "slice-inherit": False, "user": True,
+             "group": True, "nice": True, "chdir": True, "setenv": True, "background": True,
+             "shell-prompt-prefix": True, "help": False, "version": False},
+}
 _ELEVATING = frozenset({"sudo", "doas", "run0", "pkexec"})
+
+
+def _read_wrapper_long(prog: str, name: str) -> tuple[str | None, bool]:
+    """``(full name, takes the next word)`` for wrapper ``prog``'s option
+    ``--NAME``: :data:`_READ_WRAPPER_LONG`, or ``gate_policy``'s table for
+    sudo, doas and time; ``(None, False)`` for an option neither knows."""
+    longs = _READ_WRAPPER_LONG.get(prog)
+    if longs is None:
+        return gate_policy.wrapper_long_option(prog, name)
+    matches = [full for full in longs if full.startswith(name)] if name else []
+    full = name if name in longs else (matches[0] if len(matches) == 1 else None)
+    return full, bool(full is not None and longs[full])
 #: The wrappers that run the program in another directory, and their short
 #: option for it (``sudo -D DIR``, ``run0 -D DIR``; both also spell it
 #: ``--chdir``). env's is read by its own parse (``gate_policy.env_options``).
@@ -3812,7 +3877,9 @@ def _unwrap_for_read(argv: list[str]) -> tuple[list[str], bool, list[str]]:
     assignments removed; whether any of them elevates; and the directories
     they move the program to, in order, each relative to the one before
     (``env -C DIR``, ``env --chdir=DIR`` and every other spelling env takes,
-    ``sudo -D DIR``, ``run0 --chdir DIR``). ``command -v`` names a program
+    ``sudo -D DIR``, ``run0 --chdir DIR``, and the target user's home for
+    ``sudo -i``/``--login``: root's, or that of ``-u USER``, ``/`` when the
+    account database does not name it). ``command -v`` names a program
     without running it: nothing is read."""
     elevated = False
     moved: list[str] = []
@@ -3827,9 +3894,10 @@ def _unwrap_for_read(argv: list[str]) -> tuple[list[str], bool, list[str]]:
             break
         elevated = elevated or prog in _ELEVATING
         values = gate_policy.wrapper_short_valued(prog) or _READ_WRAPPERS[prog]
+        login, user = False, "root"
         i += 1
         if prog == "env":
-            end, chdir = gate_policy.env_options(argv, i)
+            end, chdir, _altpath = gate_policy.env_options(argv, i)
             if end is not None:  # with -S the words below are skipped as before
                 if chdir is not None:
                     moved.append(chdir)
@@ -3850,15 +3918,20 @@ def _unwrap_for_read(argv: list[str]) -> tuple[list[str], bool, list[str]]:
             if a.startswith("--"):
                 name, eq, value = a[2:].partition("=")
                 i += 1
-                moves = prog in _READ_WRAPPER_CHDIR and len(name) >= 3 and "chdir".startswith(name)
-                if not eq and (moves or gate_policy.wrapper_long_option(prog, name)[1]):
+                full, valued = _read_wrapper_long(prog, name)
+                moves = prog in _READ_WRAPPER_CHDIR and full == "chdir"
+                if not eq and valued:
                     value = argv[i] if i < len(argv) else ""
                     i += 1  # `sudo --user root`: root is the value, not the program
                 if moves:
                     moved.append(value)
+                if prog == "sudo":
+                    login = login or full == "login"
+                    user = value if full == "user" else user
                 continue
             i += 1
             for j in range(1, len(a)):  # a cluster ends at a letter with a value
+                login = login or (prog == "sudo" and a[j] == "i")
                 if a[j] in values:
                     value = a[j + 1:]
                     if not value:
@@ -3866,7 +3939,14 @@ def _unwrap_for_read(argv: list[str]) -> tuple[list[str], bool, list[str]]:
                         i += 1
                     if a[j] == _READ_WRAPPER_CHDIR.get(prog):
                         moved.append(value)
+                    if prog == "sudo" and a[j] == "u":
+                        user = value
                     break
+        if login:
+            # sudo -i runs the program from the target user's home
+            # (`sudo -i head .bash_history` reads /root/.bash_history).
+            home = os.path.expanduser("~" + user) if user else ""
+            moved.append(home if os.path.isabs(home) else os.sep)
         if prog in ("timeout", "chrt", "taskset") and i < len(argv):
             i += 1  # the duration, priority or mask
     return argv[i:], elevated, moved
@@ -4293,6 +4373,9 @@ def _follow_dirs(start: str, dynamic: bool, dirs: list[str],
 #: shortest prefix argparse takes for each (``--c`` is ``--compact`` or
 #: ``--cwd``, ``--bg`` is a flag of its own).
 _CTX_RUN_VALUED = {"cwd": "cw", "focus": "f", "timeout": "t", "bg-after": "bg-", "wire": "w"}
+#: Its flags, the same way (``--s`` is ``--shell``, ``--bg`` the flag).
+_CTX_RUN_FLAGS = {"shell": "s", "json": "j", "passthrough": "p", "bg": "bg",
+                  "compact": "co", "help": "h"}
 #: ctx's own options before the command (cli.py), the same way.
 _CTX_GLOBAL_VALUED = {"workspace": "wo", "wire": "wi"}
 _CTX_GLOBAL_FLAGS = {"compact": "c"}
@@ -4346,7 +4429,9 @@ def _ctx_run_dir(argv: list[str], workspace: str | None, start: str, dynamic: bo
     None when a value cannot be resolved, or there is no workspace root to
     resolve ``--cwd`` from."""
     values: dict[str, str] = {}
-    sep = argv.index("--", 2) if "--" in argv[2:] else len(argv)
+    sep = _ctx_run_command_at(argv)
+    if sep is None:
+        return None
     i = 2
     while i < sep:
         full, eq, value = _long_option(argv[i], _CTX_RUN_VALUED)

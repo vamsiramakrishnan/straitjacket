@@ -370,15 +370,49 @@ def test_unwrap_takes_the_value_of_env_options_with_them(command, program):
     ("time --format %e cat f", ["cat", "f"]),
     ("time -o out.txt -a cat f", ["cat", "f"]),
     ("sudo -n env -C sub cat f", ["cat", "f"]),
-    ("env -P /usr/bin cat f", ["cat", "f"]),
-    ("env -P/usr/bin cat f", ["cat", "f"]),
+    ("sudo -N --no-up cat f", ["cat", "f"]),
     ("env -L root cat f", ["cat", "f"]),
 ])
 def test_unwrap_reads_sudo_doas_and_time_options(command, program):
     """V2-7, V2-3. sudo, doas and time options were read as the program
     (`sudo -n cat f` was the program `-n`, and the advice named `ctx run --
-    -n cat f`); BSD env's `-P ALTPATH` lost its value to the program. Each
-    is read as getopt reads it, value included."""
+    -n cat f`); BSD env's `-L USER` lost its value to the program. Each is
+    read as getopt reads it, value included. (BSD env's `-P ALTPATH` was
+    here too, read through to the program; it picks the program, so it now
+    keeps env in front: see the test below.)"""
     import shlex
 
     assert gate_policy.unwrap_argv(shlex.split(command)) == program
+
+
+@pytest.mark.parametrize("command", [
+    # a root shell, a login shell from the target user's home, an editor
+    "sudo -s", "sudo -i", "sudo -n -s", "sudo -u root -s", "sudo -u root -i", "doas -s",
+    "sudo -i head -n 3 .bash_history", "sudo --login head -n 3 notes.txt",
+    "sudo -iu root head -n 3 notes.txt", "sudo -ni cat f", "sudo --shell cat f", "sudo -e f",
+    # a program another option names: SUDO_ASKPASS, one inside a chroot, one in ALTPATH
+    "sudo -A -k head -n 3 a.txt", "sudo --askpass head -n 3 a.txt", "sudo -A ls",
+    "sudo -R ./jail ls", "sudo --chroot ./jail ls", "sudo -R./jail head -n 3 a.txt",
+    "env -P ./bin head -n 3 a.txt", "env -P./bin head -n 3 a.txt", "env -iP ./bin head a.txt",
+    "env -P /usr/bin cat f",
+    # list, validate, help, background, an unknown or ambiguous option
+    "sudo -l", "sudo -k head a.txt", "sudo -b cat f", "sudo -h", "sudo -x cat f",
+    "sudo --ch x cat f", "doas -C doas.conf", "doas -L", "time -V", "time --help cat f",
+    # options and no program
+    "sudo -n", "doas -n", "time -p", "sudo --", "sudo -n env", "time -p env", "sudo -E env",
+])
+def test_unwrap_keeps_a_wrapper_whose_options_pick_the_program(command):
+    """NEW-2, NEW-3. Reading every sudo, doas and time option through to the
+    program (V2-7) also read through the ones that choose what runs: `sudo
+    -s`, `sudo -i` and `doas -s` (a root shell) were left with no program,
+    and an empty program was allowed with no question on Antigravity and
+    dsh; `SUDO_ASKPASS=./x sudo -A head ...`, `sudo -R ./jail ls` and BSD
+    `env -P ./bin head ...` became the harmless head or ls. At 7be3f50 each
+    was the unknown program `-s`, `-A`, ... and asked about. Only the
+    options that change who runs the program or what it is given are looked
+    through now; any other keeps the wrapper as the program, and so do
+    options that leave no program."""
+    import shlex
+
+    argv = shlex.split(command)
+    assert gate_policy.unwrap_argv(argv) == argv

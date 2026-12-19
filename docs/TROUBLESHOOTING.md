@@ -260,23 +260,32 @@ shell's own rules when `v` is literal, and otherwise every literal path inside t
 expansion, nested ones too (`${a:-${b:-/etc/x}}`), `$HOME`/`${HOME}`/`~` (the account's home from the system, never a changed
 `$HOME`) and `$PWD`; relative paths after a literal `cd` in the same command (a `cd`
 inside `( … )`, `$( … )`, a pipeline or a background job `cd x &` ends there). The target of an output redirect
-(`> f`, `2> f`, `&> f`, `>& f`) is never a read. `sudo`, `doas`, `exec`, `builtin`, `!`,
-`nice`, `ionice`, `env`, `time`, `timeout` and their options are looked through to the
-program (an option's value, such as `sudo --user root` or BSD env's `-P ALTPATH`, is not
-taken for it); under `sudo`/`doas` a path the caller cannot even inspect counts as
-outside. Their options do not change the decision, except those that run the program in
-another directory, which move it as a literal `cd` does: env's `-C DIR` in every
-spelling env takes (`-CDIR`, `-iC DIR`, `--chdir DIR`, `--chdir=DIR`, `--ch DIR`),
-`sudo -D DIR` and `run0 -D DIR` (or `--chdir`), and `ctx run --cwd DIR`, which is
-resolved from the workspace root rather than the shell's directory (ctx's own
-`--workspace W` names that root). The program's relative operands are resolved there,
-so `env -C .. head -n 3 outside.txt` reads `../outside.txt` and is asked about like
-`cat ../outside.txt`; an input redirect is still the shell's, from its own directory.
-Before, the operands were resolved against the shell's directory, and a bounded reader
-of a file outside the workspace was allowed with no question. A directory ctx cannot
-follow (`env -C "$X"`, `env -C "$(pwd)"`, `sudo -D "$X"`) leaves the operands resolved
-against the shell's directory, as before, so `env -C "$(pwd)" head -n 3
-../outside.txt` is still asked about.
+(`> f`, `2> f`, `&> f`, `>& f`) is never a read. `sudo`, `doas`, `run0`, `exec`,
+`builtin`, `!`, `nice`, `ionice`, `env`, `time`, `timeout`, `stdbuf` and `ctx run` (with
+or without `--` before the command: ctx run hands the command every word from the first
+one that is not its own option) are looked through to the program, with their options
+and the values those take, short or long, attached or as the next word, and in the
+abbreviations getopt takes (`sudo --user root`, `timeout --signal KILL 5`, `nice
+--adjustment 5`, `ionice --class 2`, `stdbuf --output 0`, BSD env's `-P ALTPATH`: the
+value is not taken for the program). Under `sudo`/`doas` a path the caller cannot even
+inspect counts as outside. Their options do not change the decision, except those that
+run the program in another directory, which move it as a literal `cd` does: env's `-C
+DIR` in every spelling env takes (`-CDIR`, `-iC DIR`, `--chdir DIR`, `--chdir=DIR`,
+`--ch DIR`), `sudo -D DIR` and `run0 -D DIR` (or `--chdir`), `sudo -i` (`--login`),
+which runs it from the target user's home (root's, or that of `-u USER`; `/` when the
+account database does not name it), and `ctx run --cwd DIR`, which is resolved from the
+workspace root rather than the shell's directory (ctx's own `--workspace W` names that
+root). The program's relative operands are resolved there, so `env -C .. head -n 3
+outside.txt` reads `../outside.txt` and is asked about like `cat ../outside.txt`, and
+`sudo -i head -n 3 .bash_history` reads root's history and is asked about as outside;
+an input redirect is still the shell's, from its own directory. Before, the operands
+were resolved against the shell's directory, and a bounded reader of a file outside the
+workspace was allowed with no question. A directory ctx cannot follow (`env -C "$X"`,
+`env -C "$(pwd)"`, `sudo -D "$X"`) leaves the operands resolved against the shell's
+directory, as before, so `env -C "$(pwd)" head -n 3 ../outside.txt` is still asked
+about. `sudo -R DIR` (a chroot) is not followed: the operands are judged as if it were
+not there. Outside this rule, an option that picks the program keeps the line from
+being read as that program at all (see the next section).
 
 Not judged, so the decision is the one ctx gave before this rule: a path produced at run
 time (`$(…)`, backticks, a variable set from a command or by `read`, any other
@@ -302,7 +311,19 @@ safe unknown command, or use `ctx run -- …` when it can flood. The program is 
 after any `sudo`, `doas`, `env`, `time` or `timeout` in front and their options (`sudo
 -n cat f` names `cat`, not `-n`), and the `ctx run --` line the prompt names keeps `env`,
 `sudo` or `doas` in front when they carry an option, which can change what the program
-reads. You can change `[guard]
+reads. Only the options that change who runs the program, where, what it is given or
+how sudo asks for a password are looked through: sudo's `-n`, `-E`, `-H`, `-P`, `-S`, `-B`,
+`-N`, `-u`, `-g`, `-p`, `-C`, `-T`, `-D`, `-r`, `-t`, `-c` and their long forms, doas's
+`-n` and `-u`, and time's `-a`, `-f`, `-o`, `-p`, `-q`, `-v` and their long forms. Any
+other option keeps the wrapper as the program, and so the line is asked about as
+written: sudo's `-s`/`--shell` and `-i`/`--login` (a root shell; with a command, `-i`
+runs it from the target user's home), `-e` (an editor), `-A`/`--askpass` (sudo runs the
+program `SUDO_ASKPASS` names to read the password), `-R`/`--chroot DIR` (the program
+found inside DIR), `-b`, `-l`, `-v`, `-k`, `-K`, `-h`, `-V`, `-U`, `-a` and `--host`;
+doas's `-s`, `-a`, `-C` and `-L`; time's `-V` and `--help`; and BSD env's `-P ALTPATH`
+(env looks for the program in ALTPATH, so `env -P ./bin head` runs `./bin/head`), as
+`env -S` already was. So are options with no program after them (`sudo -n`, `sudo -n
+env`, `time -p`). You can change `[guard]
 unknown_command` (`allow` / `deny` / `ask` / `force_ask`), but a blanket `allow`
 removes the review boundary for both unclassified reads and unclassified mutations.
 Common read-only text tools (`nl`, `sort`, `cut`, `base64`, …) run on their own are

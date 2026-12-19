@@ -599,6 +599,79 @@ def test_wrapper_options_with_a_value_keep_it_in_the_read_rule(world, command):
         assert "path resolves outside" in json.dumps(out), (flavor, command, out)
 
 
+@pytest.mark.parametrize("command", [
+    "sudo -i head -n 3 a.txt", "sudo --login cat a.txt", "sudo -iu root head -n 3 a.txt",
+    "sudo -n -i head -n 3 a.txt", "sudo -u nobody -i cat a.txt", "sudo --login -n cat a.txt",
+])
+def test_sudo_login_reads_from_the_target_users_home(world, command):
+    """NEW-2. `sudo -i` runs the program from the target user's home (`sudo
+    -n -i pwd` prints /root), so `sudo -i head -n 3 .bash_history` reads
+    root's history. The Read rule judged the name in the workspace and kept
+    base's decision. It is judged from that home now (root's, or that of
+    `-u USER`), which is outside the workspace, on every host."""
+    for flavor in HOSTS:
+        out = _emit(flavor, _payload(flavor, world, command=command))
+        assert _kind(flavor, out) == ASKS[flavor], (flavor, command, out)
+        assert "path resolves outside" in json.dumps(out), (flavor, command, out)
+
+
+@pytest.mark.parametrize("command", [
+    "timeout --signal KILL 5 head -n 3 ../outside.log", "timeout --sig KILL 5 cat ../outside.log",
+    "timeout --kill-after 1 5 cat ../outside.log", "nice --adjustment 5 head -n 3 ../outside.log",
+    "nice --adj 5 cat ../outside.log", "ionice --class 2 head -n 3 ../outside.log",
+    "ionice --classdata 4 cat ../outside.log", "stdbuf --output 0 head -n 3 ../outside.log",
+    "stdbuf --input 0 --error 0 cat ../outside.log", "run0 --user root cat ../outside.log",
+])
+def test_long_wrapper_options_with_a_value_keep_it_in_the_read_rule(world, command):
+    """NEW-4. The value of a long option of nice, timeout, ionice, stdbuf or
+    run0 given as its own word was taken for the program: `timeout --signal
+    KILL 5 head -n 3 ../outside.log` and `nice --adjustment 5 head ...`
+    printed the file beside the workspace, allowed with no question on
+    Antigravity and Claude Code, while `-s KILL` and `-n 5` were asked
+    about. Each is read as getopt_long reads it, abbreviations included."""
+    for flavor in HOSTS:
+        out = _emit(flavor, _payload(flavor, world, command=command))
+        assert _kind(flavor, out) == ASKS[flavor], (flavor, command, out)
+        assert "path resolves outside" in json.dumps(out), (flavor, command, out)
+
+
+@pytest.mark.parametrize("command,where,why", [
+    ("ctx run --cwd . head -n 3 ../outside.log", "sub", "path resolves outside"),
+    ("ctx run head -n 3 ../../outside.log", "sub", "path resolves outside"),
+    ("ctx run --passthrough cat ../outside.log", "ws", "path resolves outside"),
+    ("ctx run --shell 'cat ../outside.log'", "ws", "path resolves outside"),
+    ("ctx run --timeout 5 head -- ../outside.log", "ws", "path resolves outside"),
+    ("ctx run cat .env", "ws", "secret-bearing path"),
+])
+def test_ctx_run_without_a_separator_is_judged_like_ctx_run_with_one(world, command, where, why):
+    """NEW-5. ctx run's parser hands the command every word from the first
+    one that is not its own option, so `ctx run head -n 3 ../outside.log`
+    runs head as `ctx run -- head ...` does. Without the `--` the Read rule
+    judged nothing: from ws/sub, `ctx run --cwd . head -n 3 ../outside.log`
+    printed the file beside the workspace with no question, where the line
+    with `--` was asked about. It is read as ctx run reads it now."""
+    cwd = world["ws"] / "sub" if where == "sub" else world["ws"]
+    for flavor in HOSTS:
+        out = _emit(flavor, _payload(flavor, world, command=command, cwd=cwd))
+        assert _kind(flavor, out) == ASKS[flavor], (flavor, command, out)
+        assert why in json.dumps(out), (flavor, command, out)
+
+
+def test_ctx_run_without_a_separator_runs_the_words_as_the_command(world):
+    """NEW-5: what the hook now judges is what runs. `ctx run --passthrough
+    cat ../outside.log` prints the file; a workspace file read the same way
+    keeps base's decision (guard)."""
+    import subprocess
+
+    ran = subprocess.run([sys.executable, "-m", "ctx", "run", "--passthrough", "cat",
+                          "../outside.log"], cwd=world["ws"], capture_output=True, text=True,
+                         timeout=60, check=False,
+                         env={**os.environ, "PYTHONPATH": os.path.dirname(hook.__file__) + "/.."})
+    assert ran.returncode == 0 and ran.stdout.startswith("outside\n"), (ran.stdout, ran.stderr)
+    for flavor in ("claude-code", "codex"):
+        assert _run(world, flavor, "ctx run --passthrough head -n 1 a.txt") == "pass", flavor
+
+
 def test_in_place_edit_protection_runs_first(world):
     (world["ws"] / "t").mkdir()
     (world["ws"] / "t" / "x.py").write_text("a\n", encoding="utf-8")

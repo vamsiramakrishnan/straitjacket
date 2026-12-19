@@ -1101,6 +1101,71 @@ def test_a_file_too_large_to_scan_is_not_capped(tmp_path):
         assert (_legacy_agy(f"grep -m 5 worker {name}", tmp_path) == {"decision": "allow"}) is bounded
 
 
+@pytest.mark.parametrize("command", [
+    "cd packages/web && grep -m 3 foo index.js", "cd packages/web && grep -m 3 -n foo index.js",
+    "cd packages/web; grep -m 1 foo index.js", "cd packages/web\ngrep -m 1 foo index.js",
+    "(cd packages/web && grep -m 1 foo index.js)", "cd packages && grep -m 1 foo web/index.js",
+    'cd "$X" && grep -m 1 foo index.js',
+])
+def test_a_grep_after_cd_is_measured_where_it_runs(tmp_path, command):
+    """NEW-1. The byte bound (V2-1) measured the file in the shell's
+    directory, not where a `cd` earlier in the same command moves grep. In
+    a monorepo with a 4-byte index.js at the root, `cd packages/web && grep
+    -m 3 foo index.js` ran as typed on Antigravity (both payload shapes)
+    and dsh and printed the 3 MB one-line bundle in packages/web. The file
+    is measured where grep runs now, and after a `cd` the hook cannot
+    follow it is not measured at all: the whole line is captured, as at
+    7be3f50."""
+    (tmp_path / "index.js").write_text("foo\n", encoding="utf-8")
+    web = tmp_path / "packages" / "web"
+    web.mkdir(parents=True)
+    (web / "index.js").write_text("x" * 3_000_000 + "foo\n", encoding="utf-8")
+    if "$X" not in command:
+        assert len(_sh(command, tmp_path)[1]) > 3_000_000
+    captured = _captured(command)
+    legacy = _legacy_agy(command, tmp_path)
+    assert legacy["decision"] == "deny", legacy
+    assert legacy["reason"].rsplit("Re-run it as: ", 1)[1] == captured, legacy
+    new = _agy_new(command, tmp_path)
+    assert new.get("overwrite") == {"CommandLine": captured}, new
+    blocked = _dsh(command, tmp_path)
+    assert json.loads(blocked["reason"].rsplit("Retry with: ", 1)[1])["command"] == captured
+
+
+def test_a_grep_after_cd_over_a_small_file_keeps_its_own_cap(tmp_path):
+    """NEW-1 guard: measured where it runs, a small file keeps the self-cap,
+    and a one-line count runs as typed."""
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "small.js").write_text("foo\n" * 10, encoding="utf-8")
+    for command in ("cd sub && grep -m 1 foo small.js", "cd sub && grep -c foo small.js"):
+        assert _legacy_agy(command, tmp_path) == {"decision": "allow"}, command
+        assert _dsh(command, tmp_path)["action"] == "allow", command
+
+
+def test_the_name_grep_prints_is_counted_in_bytes(tmp_path):
+    """NEW-6. With -H grep prints the file's name in front of every line,
+    and the bound counted it in characters: a name of 14 characters and 24
+    bytes let `grep -m 25 -H TODO <name>` over 640-byte lines run as typed,
+    and it printed 16,625 bytes against a budget of 16,384. It is counted
+    in bytes: the line is captured whole."""
+    name = "\u0436" * 10 + ".txt"
+    (tmp_path / name).write_text("".join(f"TODO {i:04d} " + "x" * 629 + "\n" for i in range(1000)),
+                                 encoding="utf-8")
+    command = f"grep -m 25 -H TODO {name}"
+    printed = subprocess.run(["grep", "-m", "25", "-H", "TODO", name], cwd=tmp_path,
+                             capture_output=True, timeout=60, check=False).stdout
+    assert len(printed) > 16384, len(printed)
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert d != {"decision": "allow"}, d
+    assert _runs(d, command) == _captured(command), d
+    ascii_name = "z" * 10 + ".txt"  # guard: the same length in bytes, one byte a letter
+    (tmp_path / ascii_name).write_text("".join(f"TODO {i:04d} " + "x" * 629 + "\n"
+                                               for i in range(1000)), encoding="utf-8")
+    d = _classify("run_command", {"CommandLine": f"grep -m 25 -H TODO {ascii_name}",
+                                  "Cwd": str(tmp_path)}, tmp_path)
+    assert d == {"decision": "allow"}, d
+
+
 @pytest.mark.parametrize("at", [0, 1, 2])
 def test_a_long_line_across_a_read_chunk_is_found(tmp_path, at):
     """V2-1. The scan reads 1 MiB at a time; a line that starts in one chunk
@@ -1205,6 +1270,42 @@ def test_wrapper_options_are_not_read_as_the_program(tmp_path, command, named):
                              check=False, env={**os.environ, "PYTHONPATH": str(SRC),
                                                "CTX_STATE_HOME": str(tmp_path / "state")})
         assert ran.returncode == 0, (ran.stdout, ran.stderr)
+
+
+#: Lines whose wrapper options choose what runs, or leave no program: a root
+#: shell, a login shell from the target user's home, a password helper,
+#: a program found inside a chroot or in BSD env's ALTPATH.
+PROGRAM_PICKED = (
+    "sudo -s", "sudo -i", "sudo -n -s", "sudo -u root -s", "sudo -u root -i", "doas -s",
+    "sudo -n", "doas -n", "time -p", "sudo -n env", "time -p env",
+    "sudo -i head -n 3 .bash_history", "sudo --login head -n 3 a.txt",
+    "sudo -iu root head -n 3 a.txt",
+    "SUDO_ASKPASS=./x sudo -A -k head -n 3 a.txt", "sudo --askpass head -n 3 a.txt",
+    "sudo -A ls", "sudo -R ./jail ls", "sudo --chroot ./jail ls",
+    "sudo -R ./jail head -n 3 a.txt", "env -P ./bin head -n 3 a.txt",
+    "env -P./bin head -n 3 a.txt",
+)
+
+
+@pytest.mark.parametrize("command", PROGRAM_PICKED)
+def test_a_wrapper_option_that_picks_the_program_is_asked_about(tmp_path, command):
+    """NEW-2, NEW-3. V2-7 read sudo, doas and time options through to the
+    program, including the ones that pick it: `sudo -s` and `doas -s` were
+    left with no program and allowed with no question on Antigravity (both
+    payload shapes) and dsh, and so were `sudo -i head -n 3 .bash_history`
+    (root's history, read from root's home), `SUDO_ASKPASS=./x sudo -A
+    ...` (sudo runs ./x for the password), `sudo -R ./jail ls` (the ls
+    inside ./jail, as root) and BSD `env -P ./bin head ...` (./bin/head). At
+    7be3f50 each was an unknown program and asked about; it is again, with
+    the advice to run the line as typed."""
+    (tmp_path / "a.txt").write_text("a\n", encoding="utf-8")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert d["decision"] == "force_ask", (command, d)
+    assert "rewrite" not in d, d
+    new = _agy_new(command, tmp_path)
+    assert new["decision"] == "force_ask" and "overwrite" not in new, (command, new)
+    blocked = _dsh(command, tmp_path)
+    assert blocked["action"] == "ask", (command, blocked)
 
 
 @pytest.mark.parametrize("command", [
