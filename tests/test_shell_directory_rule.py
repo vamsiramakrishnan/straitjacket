@@ -660,8 +660,11 @@ def test_a_shell_script_ctx_cannot_find_or_split_is_put_as_written(tmp_path, mon
     legacy Antigravity and dsh named the `ctx run` line), so the capture
     read the file beside the workspace. It is put to the user as written
     now, as `bash -c` with such a script was already: asked on Antigravity
-    and dsh ("cannot be split"), no decision on Claude Code and Codex,
-    whose output gate bounds what it prints."""
+    and dsh, no decision on Claude Code and Codex, whose output gate bounds
+    what it prints. The reason says which: a script ctx cannot split
+    ("cannot be split"), or one behind shell options ctx does not read
+    (`bash --norc -c`, `bash -o pipefail -c`: its own reason since round 7,
+    where it said "cannot be split" of a script that splits)."""
     ws = _world(tmp_path)
     for shell in ("bash", "sh"):
         out = _run(shell, command, ws)
@@ -669,9 +672,10 @@ def test_a_shell_script_ctx_cannot_find_or_split_is_put_as_written(tmp_path, mon
             out = (ws / "o.txt").read_bytes()
         assert b"outside" in out, (shell, command)
     got = _decide(command, ws, monkeypatch)
+    why = "cannot be split" if "case" in command else "behind shell options ctx does not read"
     for host in ("agy", "agy-legacy", "dsh"):
         kind, reason, _runs = got[host]
-        assert kind == "ask" and "cannot be split" in reason, (host, command, got)
+        assert kind == "ask" and why in reason, (host, command, got)
     for host in ("claude-code", "codex"):
         assert got[host][0] == "none", (host, command, got)
 
@@ -709,3 +713,287 @@ def test_a_read_behind_whitespace_a_host_may_trim_is_still_judged(tmp_path, monk
     ws = _world(tmp_path)
     assert b"outside" in _run("bash", command.strip(), ws), command
     _assert_asked_as_outside(_decide(command, ws, monkeypatch), command)
+
+
+# ---------------------------------------------------------------------------
+# Round 7: every path is judged where the kernel opens it, through one
+# resolver (ctx.hook._physical_path); `$PWD` stands for no directory where
+# the line may write PWD; `chdir`; the lost-directory and shell-options
+# reasons.
+
+#: The prefix of the Read rule's outside reason, and of its lost-directory one.
+OUTSIDE = "CTX_CONTEXT_GUARD: path resolves outside the active workspace"
+LOST = "CTX_CONTEXT_GUARD: ctx cannot tell whether this path resolves outside"
+
+
+def _link_world(tmp_path: Path) -> Path:
+    """:func:`_world` plus ``ws/link -> tmp/else`` (an outside directory
+    holding f.js), ``ws/sub/lnk -> ../lib`` and ``ws/in -> sub`` (links
+    inside), ``tmp/f.js`` beside the workspace, and ``ws/dots.txt`` holding
+    ``..``."""
+    ws = _world(tmp_path)
+    other = tmp_path / "else"
+    other.mkdir(exist_ok=True)
+    (other / "f.js").write_text("outside else foo\n", encoding="utf-8")
+    (tmp_path / "f.js").write_text("outside parent foo\n", encoding="utf-8")
+    (ws / "link").symlink_to(other)
+    (ws / "sub" / "lnk").symlink_to("../lib")
+    (ws / "in").symlink_to("sub")
+    (ws / "dots.txt").write_text("..\n", encoding="utf-8")
+    return ws
+
+
+def _read_outside(out: bytes) -> bool:
+    """The output shows a file beside the workspace was read: its text, or
+    the count `grep -c` prints for tmp/outside.txt (the workspace has no
+    outside.txt, so a count of 1 can only come from there)."""
+    return b"outside" in out or out.strip() == b"1"
+
+
+def _assert_asked(got: dict, command: str, prefix: str) -> None:
+    for host, (kind, reason, _runs) in got.items():
+        want = "deny" if host == "codex" else "ask"
+        assert kind == want and reason.startswith(prefix), (host, command, got)
+
+
+#: (line, the shells it reads a file outside the workspace under). Each
+#: names a file through a `..` after a symbolic link, which the kernel
+#: climbs from where the link points: ws/link/../f.js is tmp/f.js.
+LINK_DOTDOT_LINES = [
+    # NEW-R2-1 (introduced by 2ef1c04): `~+` after a cd into a link was
+    # joined and normalised as text, ws/link/../f.js to ws/f.js.
+    ("cd link && head -n 3 ~+/../f.js", ("bash",)),
+    ("cd link; head -n 3 ~+/../f.js", ("bash",)),
+    ("cd link && tail -n 2 ~+/../outside.txt", ("bash",)),
+    ("cd link && head -c 100 ~+/../f.js", ("bash",)),
+    ("cd link && cat ~+/../outside.txt", ("bash",)),
+    ("cd link && grep -c outside ~+/../outside.txt", ("bash",)),
+    ("cd link && grep -m 1 foo ~+/../f.js", ("bash",)),
+    ("cd link && sudo -n grep -m 1 foo ~+/../f.js", ()),
+    # NEW-R2-3 (introduced by the branch): a wrapper's directory was
+    # normalised as text; `env -C` is a chdir, which the kernel resolves.
+    ("env -C link/.. head -n 3 outside.txt", ("bash", "sh")),
+    ("env -C sub/lnk/.. head -n 3 ../outside.txt", ("bash", "sh")),
+    ("env -C link/.. cat outside.txt", ("bash", "sh")),
+    ("env --chdir=link/.. head -n 3 outside.txt", ("bash", "sh")),
+    ("env -C link head -n 3 ../outside.txt", ("bash", "sh")),
+    ("env -C sub/lnk head -n 3 ../../outside.txt", ("bash", "sh")),
+    ("ctx run --cwd sub/lnk -- head -n 3 ../../outside.txt", ()),
+    # NEW-R2-4 (pre-existing): the Read rule normalised `..` after a link.
+    ("head -n 3 sub/lnk/../../outside.txt", ("bash", "sh")),
+    ("grep -c outside sub/lnk/../../outside.txt", ("bash", "sh")),
+    ("head -n 3 link/../f.js", ("bash", "sh")),
+    ("head -c 100 link/../outside.txt", ("bash", "sh")),
+    ("cd sub && head -n 3 lnk/../../outside.txt", ("bash", "sh")),
+    ("cd sub/lnk && head -n 3 ~+/../../outside.txt", ("bash",)),
+    ("cat sub/lnk/../../outside.txt", ("bash", "sh")),
+    ("cat link/../outside.txt", ("bash", "sh")),
+    ('cd link; head -n 3 "$PWD/../f.js"', ("bash", "sh")),
+    ('cd link && grep -m 1 foo "${PWD}/../f.js"', ("bash", "sh")),
+]
+
+
+@pytest.mark.parametrize("command,shells", LINK_DOTDOT_LINES)
+def test_a_dotdot_after_a_link_is_judged_where_the_kernel_opens_it(tmp_path, monkeypatch,
+                                                                   command, shells):
+    """NEW-R2-1, NEW-R2-3 and NEW-R2-4. Each line reads tmp/f.js or
+    tmp/outside.txt beside the workspace (shown under bash, and sh where
+    listed; `~+` is bash's) and ran as typed or was captured on Antigravity
+    (refused only to be re-run through ctx run on legacy Antigravity and
+    dsh, no decision on Claude Code and Codex): the hook joined the name to
+    the directory and normalised it as text, which drops `link/..` and
+    judges the workspace's own file. Every path the hook judges now goes
+    through one resolver, realpath on the joined name, and the read is
+    asked about as outside on every host (refused on Codex)."""
+    ws = _link_world(tmp_path)
+    for shell in shells:
+        assert _read_outside(_run(shell, command, ws)), (shell, command)
+    _assert_asked(_decide(command, ws, monkeypatch), command, OUTSIDE)
+
+
+def test_the_read_tool_judges_a_dotdot_after_a_link_where_the_kernel_opens_it(
+        tmp_path, monkeypatch):
+    """NEW-R2-4 through the Read tool's door: ws/link/../f.js is tmp/f.js,
+    outside the workspace, and the Read guard asks about it (it read it
+    with no question before), while ws/in/../a.txt is ws/a.txt."""
+    from ctx.hook import dispatch_hook
+
+    ws = _link_world(tmp_path)
+    _decide("true", ws, monkeypatch)  # HOME, state and ctx.toml as for the shell lines
+
+    def read(path: str) -> dict:
+        payload = {"hook_event_name": "PreToolUse", "tool_name": "Read",
+                   "tool_input": {"file_path": path}, "cwd": str(ws), "session_id": "s1"}
+        out = json.loads(dispatch_hook("claude-code", "pre-tool-use", json.dumps(payload)))
+        return out.get("hookSpecificOutput") or {}
+
+    assert (ws / "link" / ".." / "f.js").read_text().startswith("outside")
+    got = read(str(ws / "link" / ".." / "f.js"))
+    assert got.get("permissionDecision") == "ask", got
+    assert got.get("permissionDecisionReason", "").startswith(OUTSIDE), got
+    inside = read(str(ws / "in" / ".." / "a.txt"))
+    assert inside.get("permissionDecision") != "ask", inside
+
+
+@pytest.mark.parametrize("command", [
+    "head -n 3 in/../a.txt", "head -n 3 sub/lnk/f.js", "env -C sub/lnk head -n 3 f.js",
+    "env -C in/.. head -n 3 a.txt", "cd in && head -n 3 ../a.txt",
+    'cd in && head -n 3 "$PWD/a.txt"', "cd in && head -n 3 ~+/../a.txt",
+    "grep -c foo sub/lnk/../f.js",
+])
+def test_a_link_that_stays_in_the_workspace_keeps_base(tmp_path, monkeypatch, command):
+    """Guard: a `..` after a link whose target is inside the workspace
+    lands inside (ws/in/../a.txt is ws/a.txt, ws/sub/lnk/../f.js is
+    ws/f.js), and the read keeps base's decision."""
+    ws = _link_world(tmp_path)
+    for host, (_kind, reason, _runs) in _decide(command, ws, monkeypatch).items():
+        assert "resolves outside" not in reason, (host, command, reason)
+
+
+#: (line, the shells it reads a file outside the workspace under). Each
+#: writes PWD through a name made at run time, or uses an operator on
+#: PWD, so `$PWD`, `${PWD...}` and `~+` stand for no directory the hook
+#: can name.
+PWD_WRITE_LINES = [
+    # NEW-R2-2 (introduced by 2ef1c04): the verifier's lines.
+    ('X=P; Y=WD; unset "$X$Y"; head -n 3 "${PWD:-..}/outside.txt"', ("bash", "sh")),
+    ('X=P; Y=WD; unset "$X$Y"; head -n 3 "${PWD-..}/outside.txt"', ("bash", "sh")),
+    ('X=P; Y=WD; unset "$X$Y"; head -n 3 "${PWD:=..}/outside.txt"', ("bash", "sh")),
+    ('X=P; Y=WD; unset "$X$Y"; cat "${PWD:-..}/outside.txt"', ("bash", "sh")),
+    ('X=P; Y=WD; unset "$X$Y"; grep -c outside "${PWD:-..}/outside.txt"', ("bash", "sh")),
+    ('X=P; Y=WD; export "$X$Y="; head -n 3 "${PWD:-..}/outside.txt"', ("bash", "sh")),
+    ('N=PW; unset "${N}D"; tail -n 2 "${PWD:-..}/outside.txt"', ("bash", "sh")),
+    # Dynamic writes that set PWD to `..` (pre-existing at 57ff133).
+    ('X=P; Y=WD; export "$X$Y=.."; head -n 3 "$PWD/outside.txt"', ("bash", "sh")),
+    ('X=P; Y=WD; declare "$X$Y=.."; head -n 3 "$PWD/outside.txt"', ("bash",)),
+    ('X=P; Y=WD; printf -v "$X$Y" ..; head -n 3 "$PWD/outside.txt"', ("bash",)),
+    ('N=PWD; read "$N" < dots.txt; head -n 3 "$PWD/outside.txt"', ("bash", "sh")),
+    ('X=P; Y=WD; typeset "$X$Y=.."; head -n 3 ~+/outside.txt', ("bash",)),
+    ('N=PWD; readonly "$N=.."; cat "${PWD}/outside.txt"', ("bash", "sh")),
+    ('X=PWD; export "$X=.."; cat "$PWD/outside.txt"', ("bash", "sh")),
+    ('N=PWD; export "$N"=..; head -n 3 "$PWD/outside.txt"', ("bash", "sh")),
+    ('X=PWD; declare -n R="$X"; R=..; head -n 3 "$PWD/outside.txt"', ("bash",)),
+]
+
+
+@pytest.mark.parametrize("command,shells", PWD_WRITE_LINES)
+def test_a_line_that_may_write_pwd_puts_pwd_nowhere(tmp_path, monkeypatch, command, shells):
+    """NEW-R2-2. Each line reads tmp/outside.txt beside the workspace and
+    was captured on Antigravity (refused only to be re-run through ctx run
+    on legacy Antigravity and dsh, no decision on Claude Code and Codex):
+    `$PWD` stood for the directory the hook followed, and `${PWD:-..}` for
+    it too, on the assumption that PWD is always set, while a name made at
+    run time unset it or set it to `..`. Where the line names PWD in any
+    form but a plain `$PWD` or `${PWD}`, or runs unset, export, declare,
+    typeset, readonly, local, read, printf, mapfile, readarray, getopts or
+    let with an argument that is not a literal word, `$PWD` and `~+` stand
+    for no directory the hook can name on the whole line: asked about on
+    every host (refused on Codex), with the reason that ctx cannot tell."""
+    ws = _link_world(tmp_path)
+    for shell in shells:
+        assert _read_outside(_run(shell, command, ws)), (shell, command)
+    _assert_asked(_decide(command, ws, monkeypatch), command, LOST)
+
+
+#: NEW-R2-CHDIR (pre-existing): dash's and zsh's `chdir` is `cd`.
+CHDIR_LINES = [
+    "chdir ..; head -n 3 outside.txt", "chdir .. && head -n 3 outside.txt",
+    "chdir ..; cat outside.txt", "chdir ..; grep -c outside outside.txt",
+]
+
+
+@pytest.mark.parametrize("command", CHDIR_LINES)
+def test_chdir_loses_the_directory(tmp_path, monkeypatch, command):
+    """NEW-R2-CHDIR. Under dash `chdir ..` is `cd ..` and the line reads
+    the file beside the workspace; the hook judged the read from the
+    workspace (asked about as unvouched on Antigravity and dsh, no decision
+    on Claude Code and Codex). `chdir` is a directory word that loses the
+    directory, like `pushd`: asked about on every host (refused on Codex)."""
+    ws = _link_world(tmp_path)
+    assert _read_outside(_run("sh", command, ws)), command
+    _assert_asked(_decide(command, ws, monkeypatch), command, LOST)
+
+
+#: NEW-R2-NEW5-7: common lines after a directory change ctx does not
+#: follow, all reading workspace files. They stay asked about (refused on
+#: Codex), with their own reason.
+LOST_REASON_LINES = [
+    "source .venv/bin/activate && cat a.txt", ". .venv/bin/activate && grep -c foo f.js",
+    "(cd sub && make) && cat a.txt", "cd sub && cat a.txt # show it",
+    'cd "$(git rev-parse --show-toplevel)" && cat a.txt', "make && cd sub; cat a.txt",
+    "env -C sub sh -c 'head -n 3 a.txt'",
+]
+
+
+@pytest.mark.parametrize("command", LOST_REASON_LINES)
+def test_a_read_where_the_directory_is_lost_says_ctx_cannot_tell(tmp_path, monkeypatch,
+                                                                 command):
+    """NEW-R2-NEW5-7. These read workspace files, yet were refused on
+    Codex because "the path resolves outside the active workspace", which
+    ctx could not know. The decision stays (Codex has no ask), and the
+    reason now says ctx cannot tell where the file is read from and ends
+    with what to write instead."""
+    ws = _link_world(tmp_path)
+    got = _decide(command, ws, monkeypatch)
+    _assert_asked(got, command, LOST)
+    for host, (_kind, reason, _runs) in got.items():
+        assert not reason.startswith(OUTSIDE), (host, reason)
+        assert reason.endswith("name the file by an absolute path or run the command as "
+                               "env -C DIR ..."), (host, reason)
+
+
+@pytest.mark.parametrize("command", [
+    "bash -o pipefail -c 'cat a.txt'", "bash --norc -c 'cat a.txt'",
+    "bash -o pipefail -c 'grep -c foo f.js | head -n 1'",
+])
+def test_a_script_behind_shell_options_ctx_does_not_read_says_so(tmp_path, monkeypatch,
+                                                                 command):
+    """NEW-R2-DOC. A script behind shell options ctx does not read is put
+    to the user as written on Antigravity and dsh (no decision on Claude
+    Code and Codex), even one that splits: the reason says so, where it
+    said the script "cannot be split"."""
+    ws = _link_world(tmp_path)
+    got = _decide(command, ws, monkeypatch)
+    for host in ("agy", "agy-legacy", "dsh"):
+        kind, reason, _runs = got[host]
+        assert kind == "ask" and "behind shell options ctx does not read" in reason, (host, got)
+        assert "cannot be split" not in reason, (host, got)
+    for host in ("claude-code", "codex"):
+        assert got[host][0] == "none", (host, command, got)
+
+
+#: (line, the shells that read a file outside the workspace, the variables
+#: the shells get). A wrapper's directory the hook cannot follow.
+UNFOLLOWED_WRAPPER_LINES = [
+    # Introduced in round 7 and found by its symlink fuzz: `~+` on a line
+    # that may set PWD names no directory, and an unplaced env -C directory
+    # left the operands judged where the program starts.
+    ("printf '%s\\n' x; env -C ~+/.. head -n 3 outside.txt", ("bash",), {}),
+    ("printf '%s\\n' x\nenv -C ~+/.. grep -m 1 foo ./f.js", ("bash",), {}),
+    ('N=PWD; export "$N"=..; env -C "$PWD" head -n 3 outside.txt', ("bash", "sh"), {}),
+    # Introduced by the branch: `~-` (asked about at 57ff133 and 7be3f50).
+    ("env -C ~- head -n 3 outside.txt", ("bash",), {"OLDPWD": ".."}),
+    # Pre-existing (captured on Antigravity at 57ff133 and 7be3f50).
+    ('env -C "$OLDPWD" head -n 3 outside.txt', ("bash", "sh"), {"OLDPWD": ".."}),
+    ('env -C "$X" head -n 3 f.js', ("bash", "sh"), {"X": "link"}),
+    ('env -C "$X" grep -m 1 foo f.js', ("bash", "sh"), {"X": ".."}),
+    ('env -C "${PWD%/*}" head -n 3 outside.txt', ("bash", "sh"), {}),
+    ("find . -maxdepth 0 -exec env -C \"$X\" head -n 3 f.js \\;", ("bash", "sh"), {"X": ".."}),
+    ('sudo -n -D "$X" head -n 3 f.js', (), {}),
+]
+
+
+@pytest.mark.parametrize("command,shells,env", UNFOLLOWED_WRAPPER_LINES)
+def test_a_wrapper_directory_the_hook_cannot_follow_loses_the_directory(
+        tmp_path, monkeypatch, command, shells, env):
+    """Each line reads a file outside the workspace (under the shells
+    named) through a wrapper's directory the hook cannot name: a variable,
+    `~-`, `${PWD%/*}`, or `$PWD`/`~+` on a line that may set PWD. The
+    operands were judged where the program starts, so the read ran
+    (captured on Antigravity). Now where the program runs is lost: asked
+    about on every host (refused on Codex), with the reason that ctx cannot
+    tell."""
+    ws = _link_world(tmp_path)
+    for shell in shells:
+        assert _read_outside(_run(shell, command, ws, **env)), (shell, command)
+    _assert_asked(_decide(command, ws, monkeypatch), command, LOST)

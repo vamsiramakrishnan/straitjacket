@@ -405,8 +405,8 @@ exists moves it (also behind `NAME=VALUE`, `command` or `--`), and a `cd` that f
 change of directory loses it from there, until a `cd` to an absolute directory: `cd -`,
 `cd` alone, `cd ~`, `builtin cd` (dash has no `builtin`), a `cd` with an option, a second
 operand, a name made at run time or a redirection that may fail (to a file, or onto a
-descriptor above 2: `cd sub >&5`), `pushd`, `popd`, a `cd` behind `!`, `time`, `||`, in a
-pipeline or behind an assignment to `CDPATH`, `OLDPWD`, `HOME` or `PWD` (an empty
+descriptor above 2: `cd sub >&5`), `chdir` (dash's and zsh's other name for `cd`),
+`pushd`, `popd`, a `cd` behind `!`, `time`, `||`, in a pipeline or behind an assignment to `CDPATH`, `OLDPWD`, `HOME` or `PWD` (an empty
 `CDPATH=` aside), a name a `CDPATH` set in the hook's own environment may redirect, a
 `..` through a symbolic link, and any other part that names one of those words. A line
 that names one of them and holds anything else (a backtick, `$(`, a parenthesis, a brace
@@ -417,17 +417,34 @@ that runs `eval`, `source`, `.`, `alias`, `trap`, `enable` or a word made at run
 loses it for the whole line. A `bash -c` or `sh -c` script starts where its shell is,
 and lost where that is lost, in a restricted shell (`bash -r`), or behind a wrapper
 option or such an assignment (`env -C sub sh -c '…'`). Where the directory is lost, a
-relative file and one named through `$PWD` or `~+` are asked about as outside the
-workspace (refused on Codex), even one that would be inside: `if false; then cd sub;
-fi; grep -c foo f.js` and `pushd sub; popd; grep -c foo f.js` are asked about. So is a
-file named through `$OLDPWD`, `~-` or an expansion of `PWD` the hook does not compute
-(`${PWD%/*}`) anywhere, and through `$PWD` in a `bash -c` script once the script or a
-wrapper in front of it has moved (inside double quotes the outer shell expands it).
+relative file and one named through `$PWD` or `~+` are asked about (refused on Codex)
+with the reason that ctx cannot tell whether the path resolves outside the workspace,
+even one that would be inside: `if false; then cd sub; fi; grep -c foo f.js` and
+`pushd sub; popd; grep -c foo f.js` are asked about. So is a file named through
+`$OLDPWD`, `~-` or any expansion of `PWD` other than a plain `$PWD` or `${PWD}`
+(`${PWD%/*}`, `${PWD:-..}`) anywhere, through `$PWD` or `~+` on a line that may set
+`PWD` itself (one that names `PWD` other than to expand it, uses `${!…}`, or runs
+`unset`, `export`, `declare`, `typeset`, `readonly`, `local`, `read`, `printf`,
+`mapfile`, `readarray`, `getopts` or `let` with a word that is not literal), and
+through `$PWD` in a `bash -c` script once the script or a wrapper in front of it has
+moved (inside double quotes the outer shell expands it). A path, the directory a
+wrapper names (`env -C`, `env --chdir`, `sudo -D`, `ctx run --cwd`) and the directory a
+`cd` reaches are judged where the kernel opens them: through symbolic links first, so
+`..` after a link climbs from the link's target (`env -C link/.. cat f.js` and `head -n
+3 link/../f.js` read beside the target, and are asked about when that is outside). A
+wrapper directory ctx cannot name (`env -C "$X"`, `env -C ~-`, `sudo -D "$X"`) loses
+the directory the program runs in, as a lost `cd` does: `env -C "$X" head -n 3 a.txt`
+is asked about (refused on Codex); before, its operands were judged where the program
+started, and `env -C "$X" cat f.js` with `X` outside was captured on Antigravity.
 Whitespace the shell does not split on at either end of the line is read both ways (a
 host may trim it first). A shell's script is read only where ctx finds it among the
-shell's options and can split it: behind other options (`bash -o pipefail -c`) or with
-a script it cannot split (`bash -ec 'case …'`), the line is asked about as written on
-Antigravity and dsh and left to Claude Code and Codex, where Antigravity captured it.
+shell's options and can split it. Behind other options (`bash -o pipefail -c`,
+`bash --norc -c`) the line is asked about as written on Antigravity and dsh, with the
+reason that the script is behind shell options ctx does not read, and left to Claude
+Code and Codex; a script ctx cannot split (`bash -ec 'case …'`) is asked about as one
+that cannot be split. Earlier versions captured a script ctx could not split behind
+options (`bash -ec 'case …'`) on Antigravity; one behind options that ctx could split
+was asked about there already.
 
 A result from a tool that
 is not rewritten (an MCP tool, `search_web`, a sub-agent) reaches the transcript

@@ -2868,8 +2868,9 @@ def _redaction_policy(policy: dict[str, Any]):
                             tuple(pats) if isinstance(pats, list) else tuple(REDACTION_PATTERNS))
 
 
-_READ_ASK_RANK = {"CTX_CONTEXT_GUARD: path is not a regular file": 2,
-                  "CTX_CONTEXT_GUARD: path resolves outside": 1}
+_READ_ASK_RANK = {"CTX_CONTEXT_GUARD: path is not a regular file": 3,
+                  "CTX_CONTEXT_GUARD: path resolves outside": 2,
+                  "CTX_CONTEXT_GUARD: ctx cannot tell whether this path": 1}
 
 
 def _compound_verdict(
@@ -2897,7 +2898,7 @@ def _compound_verdict(
         default=0))
     out = {k: v for k, v in strongest.items() if k != "_base"}
     out["_base"] = result
-    if str(out.get("reason") or "").startswith(_OUTSIDE_READ_REASON):
+    if str(out.get("reason") or "").startswith(_OUTSIDE_READ_REASONS):
         out["_read_rule"] = "1"
     return out
 
@@ -3173,7 +3174,7 @@ def _classify_command_inner(
         # sub bash -c ...`, `sudo -D sub`), and an OLDPWD, CDPATH or HOME
         # assigned in front changes where its cds go: there it starts lost.
         lead = raw_argv[: len(raw_argv) - len(argv)]
-        outer = shctx or {"cwd": cwd}
+        outer = shctx or {"cwd": cwd, "pwd_moves": _pwd_may_change(stripped, None)}
         inner_ctx = _shell_context_start("", cwd, {**outer, "pwd_outer": _pwd_value(outer)})
         inner_ctx["vars"], inner_ctx["fors"] = {}, {}
         if any((w.startswith("-") and w != "--") or _DIR_NAME_RE.match(w) for w in lead):
@@ -3206,7 +3207,14 @@ def _classify_command_inner(
         from ctx.shsplit import split_spans
 
         script = _shell_script(argv)
-        if script is None or split_spans(script.strip(_SH_BLANKS)) is None:
+        if script is None:
+            return _force_ask(
+                "CTX_CONTEXT_GUARD: this shell runs a script behind shell options ctx "
+                "does not read, so ctx has not judged the script and puts it to you as "
+                "written. To have it judged, put the options inside the script "
+                "(bash -c 'set -o pipefail; ...'). To run it with bounded output: "
+                f"ctx run --shell -- {shlex.quote(stripped)}")
+        if split_spans(script.strip(_SH_BLANKS)) is None:
             return _unsplit_force_ask(shlex.quote(stripped))
 
     if prog == "xargs":
@@ -3505,12 +3513,12 @@ def _operand_outside(argv: list[str], cwd: str | None, root: str | None) -> bool
             a = a.split("=", 1)[1]
         if not ("/" in a or a.startswith("~") or a == ".."):
             continue
-        p = os.path.expanduser(a)
-        if not os.path.isabs(p):
-            p = os.path.join(cwd or root or os.getcwd(), p)
-        p = os.path.abspath(p)
-        if p.startswith(_NOT_FILES) or p in ("/dev", "/proc", "/sys"):
-            return True
+        p = _physical_path(cwd or root, os.path.expanduser(a))
+        # The name as written counts too: `/dev/stdin` resolves to whatever
+        # the hook's own standard input is.
+        for q in (p, os.path.expanduser(a)):
+            if q.startswith(_NOT_FILES) or q in ("/dev", "/proc", "/sys"):
+                return True
         if root and _path_outside(p, root):
             return True
     return False
@@ -3558,16 +3566,14 @@ def _operands_resolve(argv: list[str], cwd: str | None, root: str | None) -> str
     is (``realpath``: a link inside the workspace may point anywhere).
     ``capture`` when all stay in the workspace, ``secret`` for a secret
     path, else ``unknown``. Only existing operands are resolved."""
-    base = cwd or root or os.getcwd()
     for a in argv[1:]:
         if a == "-" or (a.startswith("-") and "=" not in a):
             continue
         if a.startswith("-"):
             a = a.split("=", 1)[1]
-        p = a if os.path.isabs(a) else os.path.join(base, a)
-        if not os.path.exists(p):
+        real = _physical_path(cwd or root, a)
+        if not os.path.exists(real):
             continue
-        real = os.path.realpath(p)
         if real.startswith(_NOT_FILES) or real in ("/dev", "/proc", "/sys"):
             return "unknown"
         if _is_secret_path(real, root):
@@ -3668,14 +3674,28 @@ def _passthrough_filenames() -> frozenset[str]:
     return frozenset(tok.strip() for tok in raw.split(",") if tok.strip())
 
 
+def _physical_path(base: str | None, word: str) -> str:
+    """The one resolver for a path the hook judges as inside or outside the
+    workspace: ``word`` joined to the directory ``base`` and resolved as the
+    kernel opens it (``realpath``), so a ``..`` after a symbolic link
+    climbs from where the link points (``link/../f`` with ``link -> /x/y``
+    is ``/x/f``). A missing tail stays lexical, which the kernel fails on.
+    Never a ``normpath``: that drops ``link/..`` as text and judges the
+    workspace's own ``f``. ``base`` None is the hook's own directory."""
+    return os.path.realpath(os.path.join(base or os.getcwd(), word))
+
+
 def _read_path_class(path_abs: str, root: str | None,
                      trusted: dict[str, Any] | None = None) -> str | None:
     """``secret``, ``not_file``, ``outside`` or None for an ordinary read.
     The same answers as _is_secret_path and _path_outside, with each path
-    resolved once (a reader with fifty operands pays fifty, not 150)."""
+    resolved once (a reader with fifty operands pays fifty, not 150). Where
+    it is is judged by :func:`_physical_path` alone; the lexical form only
+    adds a secret name it spells (``x/../.env``)."""
     try:
-        literal = os.path.abspath(os.path.expanduser(path_abs))
-        real = os.path.realpath(literal)
+        expanded = os.path.expanduser(path_abs)
+        literal = os.path.abspath(expanded)
+        real = _physical_path(None, expanded)
     except (OSError, ValueError):
         return "outside" if root else None
     top = _real_root(root) if root else None
@@ -4084,10 +4104,15 @@ def _shell_context_start(stripped: str, cwd: str | None, outer: dict[str, Any] |
     ctx: dict[str, Any] = {
         "vars": dict(o.get("vars") or {}), "fors": dict(o.get("fors") or {}),
         "for_headers": [],
-        # The directory relative paths are judged from (physical), the one a
-        # `cd` resolves its operand from (logical), and whether the hook
-        # can no longer name it (_dir_layout).
-        "cwd": here, "cwd_log": o.get("cwd_log") or here, "cwd_lost": bool(o.get("cwd_lost")),
+        # The directory relative paths are judged from (physical,
+        # _physical_path), the one a `cd` resolves its operand from and
+        # `$PWD` holds (logical), and whether the hook can no longer name it
+        # (_dir_layout).
+        "cwd": _physical_path(None, here) if here else here,
+        "cwd_log": o.get("cwd_log") or here, "cwd_lost": bool(o.get("cwd_lost")),
+        # Something on the line may change PWD itself: `$PWD` and `~+` stand
+        # for no directory the hook can name (_pwd_may_change).
+        "pwd_moves": bool(o.get("pwd_moves")) or _pwd_may_change(stripped, spans),
         # A cd in this `&&` list may not have run: the list's end loses the directory.
         "pending": False,
         "subst": bool(o.get("subst")) or "$(" in stripped or "`" in stripped,
@@ -4115,7 +4140,8 @@ def _shell_context_start(stripped: str, cwd: str | None, outer: dict[str, Any] |
 def _ctx_key(ctx: dict[str, Any]) -> str:
     return repr((sorted(ctx["vars"].items()), sorted((k, tuple(v) if v else v)
                                                      for k, v in ctx["fors"].items()),
-                 ctx.get("cwd"), ctx.get("cwd_lost"), ctx.get("pwd_outer")))
+                 ctx.get("cwd"), ctx.get("cwd_log"), ctx.get("cwd_lost"),
+                 ctx.get("pwd_outer"), ctx.get("pwd_moves")))
 
 
 #: What ``$PWD`` and ``$OLDPWD`` stand for where the hook cannot name the
@@ -4126,15 +4152,64 @@ _UNPLACED = "\0unplaced"
 
 def _pwd_value(ctx: dict[str, Any]) -> str:
     """What ``$PWD`` holds where ``ctx`` stands: the directory the hook
-    followed (logical, as the shell keeps it), or :data:`_UNPLACED` where
-    the directory is lost or not known, and in a ``bash -c`` script whose
+    followed (logical, as the shell keeps it; a path made from it is
+    resolved by :func:`_physical_path`), or :data:`_UNPLACED` where the
+    directory is lost or not known, where something on the line may change
+    PWD itself (:func:`_pwd_may_change`), and in a ``bash -c`` script whose
     ``$PWD`` the shell that runs it may expand instead (inside double
     quotes) in another directory (``env -C sub bash -c "cat $PWD/x"``, or a
     cd earlier in the script)."""
     here = None if ctx.get("cwd_lost") else (ctx.get("cwd_log") or ctx.get("cwd"))
-    if not here or ("pwd_outer" in ctx and ctx["pwd_outer"] != here):
+    if not here or ctx.get("pwd_moves") or ("pwd_outer" in ctx and ctx["pwd_outer"] != here):
         return _UNPLACED
     return here
+
+
+#: Builtins that may set a variable named by an argument (``unset "$X$Y"``,
+#: ``export "$N=.."``, ``printf -v "$N"``, ``read "$N"``): with an argument
+#: that is not a literal word, the name may be PWD (_pwd_may_change).
+_VAR_WRITERS = frozenset({"unset", "export", "declare", "typeset", "readonly", "local",
+                          "read", "printf", "mapfile", "readarray", "getopts", "let"})
+#: ``PWD`` as a word, anywhere (``$OLDPWD`` is not one).
+_PWD_WORD_RE = _LazyRe(r"(?<!\w)PWD(?!\w)")
+#: What makes an argument other than a literal word: an expansion, a glob,
+#: a brace, a backslash.
+_NOT_LITERAL_CHARS = frozenset("$`*?[{\\")
+
+
+def _pwd_may_change(text: str, spans: list[tuple[str, int, int]] | None) -> bool:
+    """Whether anything on the line may change ``PWD`` other than a ``cd``
+    the hook follows; then ``$PWD`` and ``~+`` stand for no directory the
+    hook can name (:func:`_pwd_value`) on the whole line. True for ``PWD``
+    named anywhere but as a plain ``$PWD`` or ``${PWD}``, as written or with
+    quotes and backslashes taken out (``PWD=..``, ``export PWD``, ``unset
+    P''WD``, ``${PWD:-..}``, ``${#PWD}``, ``{PWD,X}``, even ``echo PWD``); for
+    any indirection (``${!X}``); and for a part that runs one of
+    :data:`_VAR_WRITERS` with an argument that is not a literal word
+    (``unset "$X$Y"``): the name it writes is made at run time. Over-broad
+    on purpose: such a line is asked about, not followed."""
+    text = _shell_text(text)
+    if "${!" in text:
+        return True
+    for t in (text, re.sub(r"[\"'\\]", "", text)):
+        for m in _PWD_WORD_RE.finditer(t):
+            a, b = m.start(), m.end()
+            if t[a - 1:a] == "$" or (t[a - 2:a] == "${" and t[b:b + 1] == "}"):
+                continue
+            return True
+    for seg, _start, _end in spans or [(text, 0, len(text))]:
+        try:
+            words = shlex.split(_shell_text(seg))
+        except ValueError:
+            return True
+        i = 0
+        while i < len(words) and (_ENV_ASSIGN_RE.match(words[i])
+                                  or words[i] in ("!", "command", "builtin", "time")):
+            i += 1
+        if i < len(words) and words[i] in _VAR_WRITERS and any(
+                _NOT_LITERAL_CHARS & set(w) for w in words[i + 1:]):
+            return True
+    return False
 
 
 #: What the flat model of the directory does not follow (A-HOOK-10): a
@@ -4156,7 +4231,10 @@ _PLAIN_BRACE_VAR_RE = _LazyRe(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
 #: A word that changes the shell's directory, or a name ``cd`` reads
 #: (a shell started with ``PWD`` naming its directory through a link takes
 #: it: ``PWD=/x/link bash -c 'cd ..'`` goes to /x). ``$PWD`` only reads it.
-_DIR_WORD_RE = _LazyRe(r"(?<![\w./-])(?:cd|pushd|popd)(?![\w./-])")
+#: ``chdir`` is dash's and zsh's other name for ``cd`` (bash has none): it
+#: loses the directory, as ``pushd`` does (:func:`_cd_target` follows only
+#: ``cd``).
+_DIR_WORD_RE = _LazyRe(r"(?<![\w./-])(?:cd|chdir|pushd|popd)(?![\w./-])")
 _DIR_NAME_RE = _LazyRe(r"(?<![\w$])(?:OLDPWD|CDPATH|HOME)(?!\w)|(?<![\w${])PWD(?!\w)")
 #: Programs that run text the hook does not see as parts (a script, a
 #: string, a trap), or change what a later word runs (an alias, ``enable -n
@@ -4178,9 +4256,9 @@ def _shell_text(text: str) -> str:
 
 
 def _mentions_dir(text: str) -> bool:
-    """Whether ``text`` names ``cd``, ``pushd``, ``popd``, ``OLDPWD``,
-    ``CDPATH`` or ``HOME`` as a word, as written or with its quotes and
-    backslashes taken out (``c''d`` is ``cd``)."""
+    """Whether ``text`` names ``cd``, ``chdir``, ``pushd``, ``popd``,
+    ``OLDPWD``, ``CDPATH`` or ``HOME`` as a word, as written or with its
+    quotes and backslashes taken out (``c''d`` is ``cd``)."""
     text = _shell_text(text)
     for t in (text, re.sub(r"[\"'\\]", "", text)):
         if _DIR_WORD_RE.search(t) or _DIR_NAME_RE.search(t):
@@ -4423,12 +4501,12 @@ def _dir_step(new: dict[str, Any], words: list[str] | None,
         if lands is not None and not (os.path.isdir(lands) and os.access(lands, os.X_OK)):
             lands = None
         if lands is not None and ".." in dest.split("/") and (
-                os.path.realpath(os.path.join(here or "/", dest)) != os.path.realpath(lands)):
+                _physical_path(here or "/", dest) != _physical_path(None, lands)):
             lands = None  # `..` through a symbolic link: bash and set -P part ways
     if lands is None:
         new["cwd_lost"], new["pending"] = True, False
         return
-    new["cwd_log"], new["cwd"], new["cwd_lost"] = lands, os.path.realpath(lands), False
+    new["cwd_log"], new["cwd"], new["cwd_lost"] = lands, _physical_path(None, lands), False
     new["pending"] = bool(new.get("pending")) or joiner == "&&"
 
 
@@ -4482,9 +4560,10 @@ def _expand_word(word: str, ctx: dict[str, Any] | None) -> list[str] | None:
             return None
         op, word_ = m.group(2), m.group(3)
         if name in ("PWD", "OLDPWD"):
-            # Set by every cd, so never from an assignment the hook saw. PWD
-            # is always set: an operator leaves it as it is.
-            choices = [_pwd_value(ctx) if name == "PWD" and op not in (":+", "+") else _UNPLACED]
+            # Set by every cd, so never from an assignment the hook saw. With
+            # an operator (`${PWD:-..}`), PWD may have been unset or emptied
+            # by a name made at run time: no directory the hook can name.
+            choices = [_pwd_value(ctx) if name == "PWD" and op is None else _UNPLACED]
         elif name in ctx["vars"]:
             value = ctx["vars"][name]
             if value is None:
@@ -4597,7 +4676,10 @@ def _glob_class(pattern: str, root: str | None, trusted: dict[str, Any] | None) 
     return worst
 
 
-_READ_CLASS_RANK = {"secret": 3, "not_file": 2, "outside": 2}
+#: ``lost``: read where the hook cannot name the directory (a relative path
+#: after a directory change it does not follow, ``$PWD`` there, ``$OLDPWD``):
+#: asked about like ``outside``, with its own reason (_LOST_DIR_READ_REASON).
+_READ_CLASS_RANK = {"secret": 3, "not_file": 2, "outside": 2, "lost": 1}
 
 
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "mksh", "ash"})
@@ -4673,18 +4755,19 @@ def _find_exec_roots(argv: list[str]) -> tuple[list[str], list[str], list[str]] 
 
 def _follow_dirs(start: str, dirs: list[str], ctx: dict[str, Any]) -> str | None:
     """Where a program runs after wrappers move it through ``dirs``
-    (``env -C``, ``sudo -D``: each relative to the one before), starting at
-    ``start``. None when a directory is not one the hook can resolve
-    (``env -C "$X"``, ``env -C "$(pwd)"``): the caller then judges the
-    operands where the program starts, as before the Read rule followed
-    wrappers, rather than not at all."""
+    (``env -C``, ``sudo -D``, ``ctx run --cwd``: each relative to the one
+    before), starting at ``start``: each is a ``chdir``, so it is resolved
+    as the kernel does (:func:`_physical_path`; ``env -C link/..`` goes to
+    the directory above where ``link`` points). None when a directory is
+    not one the hook can resolve (``env -C "$X"``, ``env -C "$(pwd)"``,
+    ``env -C ~-``): where the program runs is then lost."""
     at = start
     for d in dirs:
         alts = _expand_word(d, ctx) if d else None
         dest = _home_expand(_tilde_dir(alts[0], ctx)) if alts and len(alts) == 1 else None
         if dest is None or _UNPLACED in dest:
             return None
-        at = os.path.normpath(dest if os.path.isabs(dest) else os.path.join(at, dest))
+        at = _physical_path(at, dest)
     return at
 
 
@@ -4767,6 +4850,7 @@ def _ctx_run_dir(argv: list[str], workspace: str | None, start: str,
         root = _follow_dirs(start, [workspace], ctx)
     if root is None:
         return None
+    root = _physical_path(None, root)  # ctx run compares real paths (_caller_cwd)
     if "cwd" not in values:
         inside = start == root or start.startswith(root.rstrip(os.sep) + os.sep)
         return start if inside else root
@@ -4781,19 +4865,20 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
     environment variable other than ``$HOME``, ``$PWD`` and ``$OLDPWD``,
     which :func:`_expand_word` gives), ``xargs`` (its names
     arrive on stdin), files interpreters and scripts open, a glob over more
-    than _GLOB_ENTRIES_MAX entries. A wrapper's directory (``env -C``/``sudo
-    -D``, ``ctx run --cwd``) that cannot be followed leaves the paths judged
-    where the program starts, as before the rule followed them; but where
-    wrappers move the program more than once and one of the moves cannot
-    be followed (``env -C "$X" env -C .. head f``), where it runs is not
-    known, and each relative path it reads is asked about as outside. So is
-    each one read where the shell's directory is lost (``cwd_lost``,
+    than _GLOB_ENTRIES_MAX entries. Where a wrapper's directory (``env
+    -C``/``sudo -D``, ``ctx run --cwd``) cannot be followed (``env -C
+    "$X"``, ``env -C ~-``), where the program runs is not known, and each
+    relative path it reads is ``lost``: asked about with the reason that
+    ctx cannot tell where it is (_LOST_DIR_READ_REASON). So
+    is each one read where the shell's directory is lost (``cwd_lost``,
     :func:`_dir_layout`: ``cd "$X"``, ``cd -``, ``popd``, a cd in a
     subshell, a loop or a substitution, and the rest the flat list does not
     follow), each one a ``bash -c`` script reads when it starts there, and
     each path named through a directory the hook cannot name
-    (:data:`_UNPLACED`: ``$PWD`` or ``~+`` there, ``$OLDPWD``, ``~-``,
-    ``${PWD%/*}``)."""
+    (:data:`_UNPLACED`: ``$PWD`` or ``~+`` there or where the line may
+    change PWD, ``$OLDPWD``, ``~-``, ``${PWD%/*}``). Every other path is
+    joined to the directory it is read from and judged where the kernel
+    opens it (:func:`_physical_path`)."""
     if _depth > 3:
         return None
     try:
@@ -4804,34 +4889,29 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
     argv, elevated, moved = _unwrap_for_read(argv)
     root = policy.get("_ws_root")
     trusted = policy.get("_trusted")
-    ctx = shctx if shctx is not None else {"vars": {}, "fors": {}, "cwd": cwd, "subst": False}
-    base = ctx.get("cwd") or cwd or root or os.getcwd()
+    ctx = shctx if shctx is not None else {
+        "vars": {}, "fors": {}, "cwd": cwd, "cwd_log": cwd, "subst": False,
+        "pwd_moves": _pwd_may_change(command, None)}
+    # Physical, like every directory the hook follows (_physical_path).
+    base = _physical_path(None, ctx.get("cwd") or cwd or root or os.getcwd())
     # Where the program runs: a wrapper's directory (`env -C ..`) moves its
     # relative operands, as a literal `cd` does, and so does `ctx run
-    # --cwd DIR`, from the workspace root. A directory the hook cannot
-    # follow (`env -C "$X"`) leaves them judged where the program starts,
-    # as before. The shell's own reads (`< f`, `$(< f)`) stay put. When
-    # wrappers move it more than once and one move cannot be followed
-    # (`env -C "$X" env -C .. head f`: f is in $X/..), it is `lost`: its
-    # relative paths are asked about, and so are a script's (`bash -c`).
-    # Where the shell's own directory is lost (_dir_layout), so are they.
+    # --cwd DIR`, from the workspace root. The shell's own reads (`< f`,
+    # `$(< f)`) stay put. Where a move cannot be followed (`env -C "$X"`,
+    # `env -C ~-`), or the shell's own directory is lost (_dir_layout), the
+    # program's directory is `lost`: its relative paths are asked about,
+    # and so are a script's (`bash -c`).
     shell_lost = bool(ctx.get("cwd_lost"))
     where = _follow_dirs(base, moved, ctx)
-    steps, unresolved = len(moved), where is None
     run = _ctx_run_split(argv)
     if run is not None:
         if where is not None:
-            before = where
             where = _ctx_run_dir(run[0], run[1], where, root, ctx)
-            steps += where != before
-            unresolved = where is None
         argv, again, more = _unwrap_for_read(_ctx_run_inner(run[0]))  # what `ctx run --` runs
         elevated = elevated or again
-        steps += len(more)
         if where is not None:
             where = _follow_dirs(where, more, ctx)
-            unresolved = where is None
-    lost = shell_lost or (unresolved and steps > 1)
+    lost = shell_lost or where is None
     moved_at = where is not None and where != base
     at = where if where is not None else base
     extra = _SUBST_INPUT_RE.findall(command)  # `$(< f)` reads f, wherever it stands
@@ -4854,7 +4934,7 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
     operands = list(extra)
     own: list[str] = []  # read by the program, from where it runs
     execs: list[str] = []  # read by what find -exec runs, from where that runs
-    exec_at = at
+    exec_at, exec_lost = at, lost
     if not argv:
         operands += inputs  # a part that is only `< f`: the inside of `$(< f)`
     elif prog == "find":
@@ -4862,7 +4942,8 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
         if found is not None:
             own += found[0]
             execs += found[1]
-            exec_at = _follow_dirs(at, found[2], ctx) or at
+            exec_where = _follow_dirs(at, found[2], ctx)
+            exec_at, exec_lost = exec_where or at, lost or exec_where is None
     elif prog in _FILE_READERS and not (prog == "gzip" and not _gzip_prints(argv)):
         operands += inputs
         own += _reader_operands(prog, argv)
@@ -4877,10 +4958,10 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
 
     for op, here, here_lost in ([(o, base, shell_lost) for o in operands]
                                 + [(o, at, lost) for o in own]
-                                + [(o, exec_at, lost) for o in execs]):
+                                + [(o, exec_at, exec_lost) for o in execs]):
         words = _expand_word(op, ctx)
         if words is None and _PWD_REF_RE.search(op):
-            note("outside")  # `${PWD%/*}/x`: made from a directory, not judged exactly
+            note("lost")  # `${PWD%/*}/x`: made from a directory, not judged exactly
             continue
         if words is None and "${" in op:
             # Not resolved exactly (nested `${a:-${b:-/etc/x}}`, an alternate
@@ -4893,21 +4974,27 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
             for alt in (_brace_alternatives(w) if "{" in w else [w]) or ():
                 p = _home_expand(_tilde_dir(alt, ctx))
                 if _UNPLACED in p:
-                    note("outside")  # `$PWD` where the hook cannot name the directory
+                    note("lost")  # `$PWD` where the hook cannot name the directory
                     continue
                 if not os.path.isabs(p):
                     if here_lost:
-                        note("outside")  # read where the hook cannot say
+                        note("lost")  # read where the hook cannot say
                         continue
                     p = os.path.join(here, p)
-                p = os.path.normpath(p)
+                # Judged where the kernel opens it (_read_path_class and
+                # _glob_class resolve it physically), never as normalised
+                # text: `link/../f` is beside where link points.
                 if _GLOB_CHARS_SET & set(p):
                     cls = _glob_class(p, root, trusted)
                     if cls != "skip":
                         note(cls)
                     continue
-                if p == "/dev/null":
-                    continue  # empty to read; `< /dev/null` is an idiom
+                if os.path.join(_physical_path(None, os.path.dirname(p)),
+                                os.path.basename(p)) == "/dev/null":
+                    # Empty to read; `< /dev/null` is an idiom. Its directory
+                    # is resolved (`/dev/./null`), not the name: `/dev/stdin`
+                    # resolves to the hook's own standard input.
+                    continue
                 cls = _read_path_class(p, root, trusted)
                 if cls is None and elevated:
                     try:
@@ -4977,7 +5064,7 @@ def _apply_read_rule(decision: dict[str, Any], command: str, policy: dict[str, A
     if decision.get("_user_allow") and verdict != "secret":
         return decision
     out = _reader_force_ask(verdict)
-    if verdict == "outside":
+    if verdict in ("outside", "lost"):
         # A trusted host permission rule that allows this command may keep
         # base's decision for outside-root asks (never for secret paths or
         # non-regular devices/FIFOs): see _host_allow_keeps_base.
@@ -4999,7 +5086,7 @@ def _host_allow_keeps_base(decision: dict[str, Any], payload: dict[str, Any],
         return decision
     base = decision.pop("_base", None)
     decision.pop("_read_rule", None)
-    if not str(decision.get("reason") or "").startswith(_OUTSIDE_READ_REASON):
+    if not str(decision.get("reason") or "").startswith(_OUTSIDE_READ_REASONS):
         return decision
     command = (_tool_command(payload) or "").strip()
     keep = base if isinstance(base, dict) else dict(DECISION_ALLOW)
@@ -5064,6 +5151,19 @@ _OUTSIDE_READ_REASON = (
     "CTX_CONTEXT_GUARD: path resolves outside the active workspace. "
     "Confirm outside-root access explicitly or pass --workspace."
 )
+#: The ``lost`` class: ctx cannot say where the file is, so it does not
+#: say the file is outside. Asked about (refused on Codex) and kept on every
+#: host like the outside reason (_OUTSIDE_READ_REASONS).
+_LOST_DIR_READ_REASON = (
+    "CTX_CONTEXT_GUARD: ctx cannot tell whether this path resolves outside the active "
+    "workspace: an earlier part of the command changes directory (or runs a script) in "
+    "a way ctx does not follow, so it does not know which directory the file is read "
+    "from. Confirm it explicitly, or name the file by an absolute path or run the "
+    "command as env -C DIR ..."
+)
+#: The Read rule's asks a trusted host allow rule may withdraw
+#: (_host_allow_keeps_base): the file is, or may be, outside the workspace.
+_OUTSIDE_READ_REASONS = (_OUTSIDE_READ_REASON, _LOST_DIR_READ_REASON)
 _NOT_FILE_READ_REASON = (
     "CTX_CONTEXT_GUARD: path is not a regular file (a device, FIFO or socket); "
     "reading it may never end. Confirm it explicitly."
@@ -5075,7 +5175,8 @@ def _reader_force_ask(verdict: str) -> dict[str, Any]:
     reader's decision: the same reason, kept on every host (safety class)."""
     if verdict == "secret":
         return _secret_path_force_ask()
-    d = _force_ask(_OUTSIDE_READ_REASON if verdict == "outside" else _NOT_FILE_READ_REASON)
+    d = _force_ask({"outside": _OUTSIDE_READ_REASON,
+                    "lost": _LOST_DIR_READ_REASON}.get(verdict, _NOT_FILE_READ_REASON))
     d["_safety"] = "1"
     return d
 
@@ -7688,6 +7789,7 @@ def _is_safety_ask(decision: dict[str, Any]) -> bool:
         # The Read guard's own decisions for a shell reader (_reader_force_ask):
         # the same file gets the same answer through either door.
         "CTX_CONTEXT_GUARD: path resolves outside the active workspace",
+        "CTX_CONTEXT_GUARD: ctx cannot tell whether this path",
         "CTX_CONTEXT_GUARD: path is not a regular file",
         "CTX_CONTEXT_GUARD: one of your Claude Code"))
 

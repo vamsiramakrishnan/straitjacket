@@ -441,8 +441,8 @@ def test_a_workspace_file_diff_reads_by_option_keeps_base(world, command):
         assert _run(world, flavor, command) == "pass", (flavor, command)
 
 
-#: A wrapper directory the hook cannot follow: the operands are judged where
-#: the program starts, as before the Read rule followed wrappers.
+#: A wrapper directory the hook cannot follow: where the program runs is
+#: lost, so its relative operands are asked about (refused on Codex).
 DYNAMIC_DIR = (
     'env -C "$X" head -n 3 ../outside.log', 'env -C "$(pwd)" head -n 3 ../outside.log',
     'X=. env -C "$X" head -n 3 ../outside.log', 'sudo -D "$X" head -n 3 ../outside.log',
@@ -456,8 +456,10 @@ def test_a_wrapper_directory_the_hook_cannot_follow_keeps_the_question(world, co
     """V2-2. N2 resolved a program's operands where env -C (or sudo -D) runs
     it, and left them unjudged when that directory was not literal: `env -C
     "$(pwd)" head -n 3 ../outside.log` read the file beside the workspace
-    with no question, where 7be3f50 asked about it. Such operands are judged
-    where the program starts, as at 7be3f50, on every host."""
+    with no question, where 7be3f50 asked about it. Such operands are asked
+    about on every host: judged where the program starts until round 7, and
+    since then where the program runs is lost (the reason says ctx cannot
+    tell whether the path resolves outside)."""
     for flavor in HOSTS:
         out = _emit(flavor, _payload(flavor, world, command=command))
         assert _kind(flavor, out) == ASKS[flavor], (flavor, command, out)
@@ -465,11 +467,20 @@ def test_a_wrapper_directory_the_hook_cannot_follow_keeps_the_question(world, co
 
 
 @pytest.mark.parametrize("command", ['env -C "$X" head -n 3 a.txt', 'sudo -D "$X" cat a.txt'])
-def test_a_wrapper_directory_the_hook_cannot_follow_keeps_base_for_a_workspace_file(world, command):
-    """V2-2 guard: judged where the program starts, a workspace file keeps
-    base's decision."""
-    for flavor in ("claude-code", "codex"):
-        assert _run(world, flavor, command) == "pass", (flavor, command)
+def test_a_wrapper_directory_the_hook_cannot_follow_loses_where_the_program_reads(world, command):
+    """Was the V2-2 guard, which asserted that a workspace file named after
+    `env -C "$X"` keeps base's decision (judged where the program starts).
+    Changed on purpose in round 7: the program reads `a.txt` in `$X`, which
+    may be anywhere (`env -C "$X" cat f.js` with X outside read the outside
+    file, captured on Antigravity at 57ff133, 7be3f50 and 2ef1c04), and an
+    unplaced directory behind env -C (`env -C ~+/..` on a line that may set
+    PWD) let a read beside the workspace be captured. Where a wrapper's
+    directory cannot be followed, the program's directory is lost."""
+    for flavor in HOSTS:
+        out = _emit(flavor, _payload(flavor, world, command=command))
+        assert _kind(flavor, out) == ASKS[flavor], (flavor, command, out)
+        assert "ctx cannot tell whether this path resolves outside" in json.dumps(out), (
+            flavor, command, out)
 
 
 def _ask_kind(host: str, world, command: str) -> tuple[str, str]:
@@ -648,13 +659,15 @@ def test_nested_wrapper_directories_with_one_unknown_are_asked_about(world, comm
 
 
 @pytest.mark.parametrize("command", [
-    'env -C "$X" head -n 3 a.txt', "env -C sub env -C .. head -n 3 a.txt",
+    "env -C sub env -C .. head -n 3 a.txt",
     """env -C "$X" env -C .. bash -c 'cd / && cat /dev/null'""",
 ])
 def test_nested_wrapper_directories_the_hook_follows_keep_base(world, command):
-    """G guard: one unresolvable directory alone is judged where the program
-    starts (V2-2), nested literal ones are followed, and a script that cds
-    to an absolute directory first is judged there."""
+    """G guard: nested literal directories are followed, and a script that
+    cds to an absolute directory first is judged there. (`env -C "$X" head
+    -n 3 a.txt`, one unresolvable directory alone, was a guard here too; since
+    round 7 it is asked about: see
+    test_a_wrapper_directory_the_hook_cannot_follow_loses_where_the_program_reads.)"""
     for host in ("claude-code", "codex"):
         assert _ask_kind(host, world, command)[0] == "pass", (host, command)
 

@@ -209,10 +209,12 @@ other than `$PWD` asks because the guard cannot resolve it — spell the path.
 
 ### "path resolves outside the active workspace"
 
-**Cause:** the read resolves (after following symlinks and `..`) to somewhere
-outside the workspace root. **Fix:** confirm the prompt, pass `--workspace` to
-widen the root, or set `[workspace] allow_outside_root = true` if this is
-routine for your setup.
+**Cause:** the read resolves to somewhere outside the workspace root. Paths are
+resolved as the kernel opens them: the name is joined to the directory it is read from
+and every link in it is followed before a `..` climbs, so `link/../f.js`, with `link`
+pointing outside, is the `f.js` beside where `link` points, not the workspace's own
+`f.js`. **Fix:** confirm the prompt, pass `--workspace` to widen the root, or set
+`[workspace] allow_outside_root = true` if this is routine for your setup.
 
 **One rule for every read.** This is a guard for paths that can be seen in the command
 text, not a sandbox: it judges what a command visibly names, and a command can still
@@ -259,27 +261,39 @@ command (a `for` list may use such variables), `${v:-d}`, `${v:=d}`, `${v:+d}` w
 shell's own rules when `v` is literal, and otherwise every literal path inside the
 expansion, nested ones too (`${a:-${b:-/etc/x}}`), `$HOME`/`${HOME}`/`~` (the account's home from the system, never a changed
 `$HOME`) and `$PWD` (`~+`); relative paths from the directory the shell is in at that
-point. The hook follows that directory only through a flat list of simple commands
+point. Each is joined to the directory it is read from and resolved as the kernel opens
+it, links first: `head -n 3 link/../f.js` and `cd link && head -n 3 ~+/../f.js`, with
+`link` pointing outside the workspace, read the `f.js` beside where `link` points and are
+asked about as outside (before, `link/..` was dropped as text and the workspace's own
+`f.js` was judged). The hook follows that directory only through a flat list of simple commands
 joined by `;`, `&&`, `||`, `|` or a newline: there a `cd` to one literal directory that
 exists moves it, also behind `NAME=VALUE`, `command` or `--` (`command cd .. && head -n
 3 outside.txt` reads the parent's `outside.txt` and is asked about), and a part after
 `&&` runs only where that `cd` succeeded. Every other change of directory loses it from
 there until a `cd` to an absolute directory: `cd -`, `cd` alone, `cd ~`, `builtin cd`, a
 `cd` with an option, a name made at run time or a redirection that may fail (`cd sub
->&5`), `pushd`, `popd`, a `cd` behind `!`, `time`, `||` or in a pipeline, behind an
-assignment to `CDPATH`, `OLDPWD`, `HOME` or `PWD`, or to a name an inherited `CDPATH` may
-redirect; and after a `cd` that follows `&&`, the end of that `&&` list. A line that
-names `cd`, `pushd`, `popd`, `OLDPWD`, `CDPATH`, `HOME` or `PWD` and holds anything else
-(a subshell, a substitution, backticks, a group or a brace expansion other than a plain
+>&5`), `chdir` (dash's and zsh's other name for `cd`), `pushd`, `popd`, a `cd` behind
+`!`, `time`, `||` or in a pipeline, behind an assignment to `CDPATH`, `OLDPWD`, `HOME`
+or `PWD`, or to a name an inherited `CDPATH` may redirect; and after a `cd` that
+follows `&&`, the end of that `&&` list. A line that names `cd`, `chdir`, `pushd`,
+`popd`, `OLDPWD`, `CDPATH`, `HOME` or `PWD` and holds anything else (a subshell, a substitution, backticks, a group or a brace expansion other than a plain
 `${NAME}`, a here-document, a background `&`, a comment, `if`, `while`, `for` or `case`,
 `exec`, `set -r`, or whitespace the shell does not split on, such as a carriage return),
 or runs `eval`, `source`, `.`, `alias`, `trap`, `enable` or a word made at run time, loses
 it for the whole line, and so does a `bash -c` or `sh -c` script that starts behind a
 wrapper option, in a restricted shell (`bash -r`) or in a lost directory. Where the
-directory is lost, every relative path, and one named through `$PWD`, is asked about as
-outside (refused on Codex), even one that would be inside; so is a path named through
-`$OLDPWD`, `~-` or an expansion of `PWD` the hook does not compute (`${PWD%/*}`), and
-through `$PWD` in a `bash -c` script once it, or a wrapper in front of it, has moved.
+directory is lost, every relative path, and one named through `$PWD`, is asked about
+(refused on Codex) with the reason that ctx cannot tell whether it is outside the
+workspace, even one that would be inside (see the next section for what to write
+instead); so is a path named through `$OLDPWD`, `~-` or an expansion of `PWD` the hook
+does not compute (`${PWD%/*}`, and any operator: `${PWD:-..}`), and through `$PWD` in a
+`bash -c` script once it, or a wrapper in front of it, has moved. `$PWD` and `~+` are
+the directory the hook follows only where nothing on the line may change `PWD`: a line
+that names `PWD` other than as a plain `$PWD` or `${PWD}` (`PWD=..`, `export PWD`, even
+`echo PWD`), uses `${!…}`, or runs `unset`, `export`, `declare`, `typeset`, `readonly`,
+`local`, `read`, `printf`, `mapfile`, `readarray`, `getopts` or `let` with an argument
+that is not a literal word (`X=P; Y=WD; unset "$X$Y"`, `printf -v "$N" ..`) gets the same
+question for every `$PWD` and `~+` on it.
 `if false; then cd sub; fi; head -n 3 ../outside.txt`, ``echo `cd sub`; head -n 3
 ../outside.txt``, `cd sub >&5; head -n 3 ../outside.txt` (descriptor 5 is not open, so
 the `cd` fails) and `head -n 3 ~+/../outside.txt` read the file beside the workspace and
@@ -288,10 +302,14 @@ either end of the line is read both ways, because a host may trim it before its 
 runs the line: `\vcat ../outside.txt` is asked about although bash runs `\vcat` (not
 found). A shell's script is judged only where ctx finds it among the shell's options and
 can split it into its commands; one behind options it does not read (`bash -o pipefail
--c`, `bash --norc -c`) or one it cannot split (`bash -ec 'case x in x) cat
-../outside.txt;; esac'`) puts the whole line to you as written on Antigravity and dsh, as
-`bash -c` with such a script already did, and leaves it to Claude Code and Codex; before,
-Antigravity captured it, which ran the script unread. The target of an output redirect
+-c`, `bash --norc -c`; the reason says the script runs behind shell options ctx does
+not read: put the options inside the script, `bash -c 'set -o pipefail; …'`) or one it
+cannot split (`bash -ec 'case x in x) cat ../outside.txt;; esac'`; "cannot be split")
+puts the whole line to you as written on Antigravity and dsh, as `bash -c` with such a
+script already did, and leaves it to Claude Code and Codex. Before, Antigravity
+captured such a line when ctx could not split the script (a `case` statement, behind
+any of these options), which ran the script unread; one whose script splits was
+already asked about there. The target of an output redirect
 (`> f`, `2> f`, `&> f`, `>& f`) is never a read. `sudo`, `doas`, `run0`, `exec`,
 `builtin`, `!`, `nice`, `ionice`, `env`, `time`, `timeout`, `stdbuf` and `ctx run` (with
 or without `--` before the command: ctx run hands the command every word from the first
@@ -307,18 +325,24 @@ DIR` in every spelling env takes (`-CDIR`, `-iC DIR`, `--chdir DIR`, `--chdir=DI
 which runs it from the target user's home (root's, or that of `-u USER`; `/` when the
 account database does not name it), and `ctx run --cwd DIR`, which is resolved from the
 workspace root rather than the shell's directory (ctx's own `--workspace W` names that
-root). The program's relative operands are resolved there, so `env -C .. head -n 3
-outside.txt` reads `../outside.txt` and is asked about like `cat ../outside.txt`, and
+root). Each of these directories is a change of directory the kernel makes, so it is
+resolved through its links like a path (`env -C link/.. head -n 3 outside.txt`, with
+`link` pointing outside, runs beside where `link` points; before, `link/..` was dropped
+as text and the line ran as typed). The program's relative operands are resolved there,
+so `env -C .. head -n 3 outside.txt` reads `../outside.txt` and is asked about like `cat
+../outside.txt`, and
 `sudo -i head -n 3 .bash_history` reads root's history and is asked about as outside;
 an input redirect is still the shell's, from its own directory. Before, the operands
 were resolved against the shell's directory, and a bounded reader of a file outside the
 workspace was allowed with no question. A directory ctx cannot follow (`env -C "$X"`,
-`env -C "$(pwd)"`, `sudo -D "$X"`) leaves the operands resolved against the shell's
-directory, as before, so `env -C "$(pwd)" head -n 3 ../outside.txt` is still asked
-about. Wrappers that move it more than once, where one of those directories cannot be
-followed (`env -C "$X" env -C .. head -n 3 outside.txt`, `env -C .. env -C "$X" head
-...`), leave the directory unknown, and a relative path there is asked about as outside;
-before, these lines were allowed. `sudo -R DIR` (a chroot) is not followed: the operands are judged as if it were
+`env -C "$(pwd)"`, `env -C ~-`, `env -C "${PWD%/*}"`, `sudo -D "$X"`, and `env -C
+~+/..` on a line that may set `PWD`) leaves the directory the program runs in unknown,
+alone or behind another wrapper (`env -C "$X" env -C .. head -n 3 outside.txt`), and a
+relative path it reads is asked about as lost (ctx cannot tell whether it is outside;
+refused on Codex), `env -C "$X" head -n 3 a.txt` too. Before, a single such directory
+left the operands resolved against the shell's directory, so `env -C "$X" cat f.js`
+with `X` outside the workspace was captured on Antigravity and read the outside file;
+two moves were allowed. `sudo -R DIR` (a chroot) is not followed: the operands are judged as if it were
 not there. Outside this rule, an option that picks the program keeps the line from
 being read as that program at all (see the next section).
 
@@ -335,6 +359,29 @@ Antigravity a reader whose path is produced at run time is captured, as before.
 The Read tool asks about a FIFO or device inside the workspace (it used to read it, and
 a FIFO may never end). The one other exception is the Read tool's own carve-out for
 Antigravity's MCP schema files.
+
+### "ctx cannot tell whether this path resolves outside the active workspace"
+
+**Cause:** a part before the read changes the shell's directory, or may, in a way ctx
+does not follow ("One rule for every read" above says which), or a wrapper runs the
+reader in a directory ctx cannot name (`env -C "$X"`, `env -C ~-`), so ctx does not
+know which directory a relative path, `$PWD` or `~+` is read from. The file may well be
+inside the workspace; ctx cannot tell, so it asks (refused on Codex, which has no ask).
+The same reason is given for a path named through `$OLDPWD` or `~-`, an expansion of
+`PWD` ctx does not compute (`${PWD%/*}`, `${PWD:-..}`), and `$PWD` or `~+` on a line
+that may set `PWD` itself. **Fix:** name the file by an absolute path, or run the
+command in its directory with `env -C DIR` instead of a `cd` in front of it; or confirm
+the prompt. Common lines:
+
+| Line | What ctx does not follow | Write instead |
+|---|---|---|
+| `source .venv/bin/activate && cat a.txt` | `source` runs a script ctx does not read | `cat a.txt` as its own command |
+| `(cd sub && make) && cat a.txt` | a `cd` in a subshell | `env -C sub make && cat a.txt` |
+| `cd sub && cat a.txt # show it` | a comment on a line with a `cd` | `cd sub && cat a.txt` |
+| `cd "$(git rev-parse --show-toplevel)" && cat a.txt` | a directory made at run time | `cd /path/to/ws && cat a.txt`, or `cat /path/to/ws/a.txt` |
+| `make && cd sub; cat a.txt` | a `cd` after `&&`, which may not have run | `make && env -C sub cat a.txt` |
+| `env -C sub sh -c 'head -n 3 a.txt'` | a script that starts behind a wrapper option | `env -C sub head -n 3 a.txt` |
+| `env -C "$DIR" cat a.txt` | a directory named by a variable | `env -C /path/to/dir cat a.txt` |
 
 ### "unknown output bound for '`<prog>`'"
 
