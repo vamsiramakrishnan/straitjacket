@@ -448,9 +448,9 @@ to verify. `CTX_SEARCH_ENGINE=rg|python` bypasses the index for one call;
 `CTX_SEARCH_INDEX=off` disables it.
 
 The Python scan, which answers when the index cannot (not built and over its
-size guard, bypassed, or a pattern with no three literal bytes) and ripgrep
-cannot (not installed, or a filter such as `lang:` in the query), reads at
-most the first 5,000 files of the corpus in path order. Past them it says so:
+size guard, bypassed, or a pattern with no three literal bytes and no
+filter) and ripgrep cannot (not installed, or a filter such as `lang:` in the
+query), reads at most the first 5,000 files of the corpus in path order. Past them it says so:
 `scanned: 5,000 of 5,003 targets`, then a `capped:` line that counts the files
 it did not search, names the subtrees one level below the searched path that
 hold them (the first three, then how many more after the third in path
@@ -464,9 +464,10 @@ flags included:
 A subtree that is still over the cap names the subtrees below it in turn.
 Past three subtrees the others are counted, not named. A search through a
 workspace alias (`ws:<alias>/repo:`) names each subtree with the same
-`ws:<alias>/` prefix, so the search it names runs from the same workspace. The index and ripgrep
-have no file cap: once `ctx index --text` has built the index, the default
-engine answers a pattern with three literal bytes from it, over every file.
+`ws:<alias>/` prefix, so the search it names runs from the same workspace.
+The index and ripgrep have no file cap: once `ctx index --text` has built the
+index, the default engine answers from it, over every file, a pattern with
+three literal bytes and any query with a filter.
 
 ## Answer exactly, not approximately: `ctx index`
 
