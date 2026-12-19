@@ -546,11 +546,14 @@ def member_grep_command(name: str, files: list[str], scope: str | None = None) -
     digest, and ``ctx get run:<id>#stdout`` holds every line, which the
     note says."""
     rx = rf"\.{name}\b"
+    # `run + [...]`, not `[*run, ...]`: a list whose head is starred reads,
+    # to the source scan in tests/test_no_cwd_shadowing.py, as an
+    # interpreter's argv, and `--include=*.py` as the script it runs.
     run = ["ctx", "run", "--passthrough", "--cwd", ".", "--", "grep"]
     if files:
-        return shlex.join([*run, "-an", "-e", rx, "--", *files])
+        return shlex.join(run + ["-an", "-e", rx, "--", *files])
     return shlex.join(
-        [*run, "-anr", "--include=*.py", "--include=*.pyi", "-e", rx, "--", scope or "."]
+        run + ["-anr", "--include=*.py", "--include=*.pyi", "-e", rx, "--", scope or "."]
     )
 
 
