@@ -162,6 +162,54 @@ def test_shell_readers_match_the_read_tool_over_the_path_classes(world, flavor):
     assert not mismatches, mismatches
 
 
+#: Greps that print at most one line per file: a count, a file name, a status.
+ONE_LINE_GREPS = ("grep -c line {}", "grep --count line {}", "grep -ci line {}",
+                  "grep -Hc line {}", "grep -l line {}", "grep -L line {}", "grep -q line {}")
+
+
+def _runs_as(flavor: str, out: dict, typed: str) -> str | None:
+    """The command line the host runs for ``typed``, or None if it asks or refuses."""
+    if flavor == "antigravity":
+        if out.get("decision", "allow") != "allow":
+            return None
+        return (out.get("overwrite") or {}).get("CommandLine", typed)
+    hso = out.get("hookSpecificOutput") or {}
+    if hso.get("permissionDecision") in ("ask", "deny") or out.get("decision") == "block":
+        return None
+    return (hso.get("updatedInput") or {}).get("command", typed)
+
+
+@pytest.mark.parametrize("steering", ["auto", "rewrite", "deny"])
+def test_a_grep_that_prints_one_line_per_file_keeps_the_read_rules_and_runs_as_typed(
+        world, steering):
+    """Where the Read rules let a one-line grep run (a workspace file, a
+    directory the host handed the session), every host runs it as typed in
+    every steering mode: no -m cap, which changes the answer (57ff133 ran
+    `grep -m 25 -c line a.txt` on Antigravity and, under steering =
+    "rewrite", on Claude Code: a count that stops at 25), and no refusal
+    (57ff133 refused it on every host under steering = "deny"). Where they do
+    not (outside, a secret, a device), it gets the Read tool's decision for
+    the same file: the allow does not skip those rules. A wrapper with options
+    (`sudo -u`, `exec`) is an unknown command on Antigravity, so only bare
+    and `sudo` forms are run here."""
+    (world["ws"] / "ctx.toml").write_text(
+        f'version = 1\n[guard]\nsteering = "{steering}"\n', encoding="utf-8")
+    mismatches = []
+    for flavor in HOSTS:
+        for cls, rel in world["classes"].items():
+            read = _kind(flavor, _emit(flavor, _payload(flavor, world, path=_abs(world, rel))))
+            for tmpl in ONE_LINE_GREPS:
+                for prefix in ("", "sudo "):
+                    cmd = prefix + tmpl.format(rel)
+                    out = _emit(flavor, _payload(flavor, world, command=cmd))
+                    if cls in PASS_CLASSES:
+                        if _runs_as(flavor, out, cmd) != cmd or _read_rule_fired(out):
+                            mismatches.append((flavor, cls, cmd, out))
+                    elif _kind(flavor, out) != read or not _read_rule_fired(out):
+                        mismatches.append((flavor, cls, cmd, read, out))
+    assert not mismatches, mismatches
+
+
 AGY_UNCHANGED = {
     # command: emitted on Antigravity before and after (captured = rewritten
     # to `ctx run`)
