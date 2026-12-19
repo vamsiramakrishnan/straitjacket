@@ -150,7 +150,8 @@ class Stream:
     # A note the renderer prints LAST, after the redaction line, carried
     # through every stage like ``disclosure``: `refs` sets it to the member
     # pass's NUL note (``codeverbs.RefsLabel.trailer``), whose length a
-    # budget cut must never take from the rows above it. None otherwise.
+    # budget cut must never take from the rows above it; the stored
+    # ``ctx.q/v1`` answer keeps it as ``note``. None otherwise.
     trailer: str | None = None
 
 
@@ -1596,6 +1597,10 @@ def _render(
         payload["coverage"] = out.coverage
     if out.disclosure:
         payload["disclosure"] = out.disclosure
+    if out.trailer:
+        # Printed after the answer, not on the disclosure line; the stored
+        # answer keeps it, or a reader of the blob loses the caveat.
+        payload["note"] = out.trailer
     blob_id = store.put_blob(canonical_json(payload))
     short = short_id(blob_id)
 

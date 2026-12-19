@@ -1138,7 +1138,19 @@ def _cut_line_notes(cm: CapMap, a: int, b: int, in_head: bool, ref_text: str) ->
 def _capped_bytes(store, ws, ref_text, blob_hash, cm: CapMap, a, b, budget, eff_rtok,
                   header: list[str]):
     """``--bytes`` on a capped run stream, in the original stream's byte
-    offsets; the same one-segment rule as :func:`_capped_lines`."""
+    offsets; the same one-segment rule as :func:`_capped_lines`.
+
+    ``next:`` is always the window after the last byte the page covers, as
+    wide as the page, where the byte after the head's last is the tail's
+    first (``next_byte``). A page that ends at the head's last byte covers
+    the bytes its note declares not stored too, so a request that ran into
+    the dropped middle keeps its width in the tail (``2048:2118`` shows one
+    byte, and the tail is not read a byte a page); one that ran on into the
+    tail keeps its end. The page that ended at the head's last byte used to
+    name the tail only when its own request ran past it, so once a small
+    budget had narrowed the first page (MCP ``maxTokens`` 64: ``--bytes
+    1:52``, then ``53:104`` ...), the chain stopped at the head's end and
+    never reached the tail."""
     total = cm.total_bytes
     a, b = _window("bytes", a, b, total, "bytes")
     header.append(_capped_note(cm))
@@ -1152,18 +1164,26 @@ def _capped_bytes(store, ws, ref_text, blob_hash, cm: CapMap, a, b, budget, eff_
         a = cm.tail_start
     in_head = a <= cm.head_bytes
     seg_end = cm.head_bytes if in_head else total
-    continuation = None
+    to_tail = in_head and bool(cm.tail_bytes)
+
+    def next_byte(x: int) -> int | None:
+        if x < seg_end:
+            return x + 1
+        return cm.tail_start if to_tail else None
+
+    asked_b = b
     if b > seg_end:
-        if in_head and cm.tail_bytes and b >= cm.tail_start:
-            continuation = f"ctx get {ref_text} --bytes {cm.tail_start}:{b}"
         if in_head:
             header.append(f"note: bytes {seg_end + 1}:{min(b, cm.tail_start - 1)} "
                           "were not stored")
         b = seg_end
-    clipped = continuation is not None or b == seg_end < total
-    a, b, fit_next = _byte_window(ref_text, a, b, total, budget, result_tokens=eff_rtok)
-    if fit_next and (b < seg_end or not clipped):
-        continuation = fit_next
+    a, b, _ = _byte_window(ref_text, a, b, total, budget, result_tokens=eff_rtok)
+    continuation = None
+    covered = max(b, min(asked_b, cm.tail_start - 1)) if b == seg_end and to_tail else b
+    nxt = next_byte(covered)
+    if nxt is not None:
+        end = asked_b if asked_b >= nxt > b + 1 else nxt + (covered - a)
+        continuation = f"ctx get {ref_text} --bytes {nxt}:{min(total, end)}"
     off = cm.orig_byte_to_blob(a) - a
     stored = int(store.blob_path(store.resolve_id(blob_hash, kinds=("blob",))).stat().st_size)
 
@@ -1174,8 +1194,7 @@ def _capped_bytes(store, ws, ref_text, blob_hash, cm: CapMap, a, b, budget, eff_
 
     sel, _, body = render(b)
     header.insert(1, sel)
-    return a, b, body, continuation, _Window(
-        "--bytes", a, b, total, 1, render, lambda x: x + 1 if x < seg_end else None)
+    return a, b, body, continuation, _Window("--bytes", a, b, total, 1, render, next_byte)
 
 
 def _python_symbol_span(source: str, dotted: str) -> tuple[int, int] | None:

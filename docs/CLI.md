@@ -160,6 +160,12 @@ real line numbers. `ctx get --lines`/`--bytes` and `ctx search` use the original
 stream's line numbers and byte offsets; a range wholly inside the dropped middle
 is refused, a range that runs into it stops at the edge and says so, and
 `--records`, `--json-pointer`, spans and `ctx diff` refuse a capped stream.
+A `--lines` or `--bytes` page that ends at the head's last stored line or
+byte names the tail's first as `next:`, at any budget, so following `next:`
+reads the head and then the tail; a `--bytes` page whose request ran into
+the dropped middle keeps the request's width in the tail (`--bytes
+2048:2118` shows byte 2,048, says bytes 2,049-2,118 were not stored, and
+names `--bytes 3044:3114` when the tail starts at byte 3,044).
 
 Past the cap the command keeps running: its output is read and counted but not
 stored, until it exits or `--timeout` stops it, so a large build is never cut
@@ -351,7 +357,8 @@ at MCP `maxTokens` 65 a 7,920-byte read takes 76 pages, not 1,980 pages of
 line of a `--lines` window fits, the page shows that line cut by the budget
 and names a `--bytes` read of all of it, then the window after it:
 `next: ctx get run:<id>#stdout --bytes 1:10001 (all of L1), then ctx get run:<id>#stdout --lines 2:241`.
-Following `next:` from the first page reaches every line and byte. A
+Following `next:` from the first page reaches every stored line and byte
+(of a capped capture, the head and then the tail). A
 `--bytes` read whose header leaves the budget no room for one byte is
 refused with the size of that header (`the result budget cannot hold this
 answer's header and one byte`), and names the budgets to raise.
@@ -676,9 +683,11 @@ the file), or a file holding a NUL byte after its first 8 KiB. A file with a
 NUL byte inside its first 8 KiB gets a note of its own, because `ctx search`
 skips it as binary (`1 binary skipped`) and that search lists none of its
 accesses. That note is not part of the label: `ctx refs` and `ctx q` print
-it as their last line, after the sites, the coverage block and the
-redaction line (`ctx plan`'s `code.refs` and `q` nodes add it to the engine
-they print):
+it after the sites, the coverage block and the redaction line, as their
+last line but for a `next:` line (`ctx refs` past its site cap ends with
+`next: ctx refs charge --path <subtree> (narrow scope; 41 sites omitted)`;
+`ctx plan`'s `code.refs` and `q` nodes add the note to the engine they
+print):
 `note: member-access pass skipped 2 python files naming charge that hold a NUL byte, which ctx search skips as binary (gen/a.py L2, gen/big.py L40003); ctx get blob:<id> lists them with the commands that read each`.
 It names the files, each with the line the name first occurs on, only while
 the whole note is at most 512 bytes; past that it gives their count and the
@@ -730,9 +739,14 @@ rest. The NUL note takes no site's room: it gets what the answer above it
 leaves, so a cut reaches it first. When it does not fit, or not even one
 site does (the 64-token `maxTokens` minimum), the cut answer ends at
 `next: ctx get blob:<id> --bytes 1:<n>`, which pages the whole answer, the
-note included, under any budget. `ctx q` prints the note last the same way,
+note included, at any budget from the 64-token MCP minimum up. A
+`[budgets] result_tokens` under about 20 cannot hold a `--bytes` page's
+header, and that read is refused with the header's size (`the result budget
+cannot hold this answer's header and one byte`). `ctx q` prints the note last the same way,
 after its rows, the more-rows line, the `--trace` lines and the redaction
-line, and ends a cut answer at the same kind of read.
+line, and ends a cut answer at the same kind of read. The stored answer its
+header names (`blob:<id>`, a `ctx.q/v1` document) keeps the note as its
+`note` field, beside `disclosure`.
 
 Limits: the pass is Python-only, and it looks for member accesses only. A name
 used bare is not searched: `charge(subscription.amount)` through a parameter

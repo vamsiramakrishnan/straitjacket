@@ -1579,6 +1579,18 @@ def test_refs_member_pass_counts_a_python_file_holding_a_nul_byte(
     assert node["meta"]["engine"] == f"{label} · {label.trailer}"
     piped = OPS["q.pipe"].fn(pc, {"query": "refs charge"}, None)
     assert piped["meta"]["engine"] == f"q · refs engine: {label} · note: {label.trailer}"
+    # The stored `ctx q` answer keeps the note: off its disclosure line, the
+    # blob carried only `refs engine: <label>`, and its reader lost the caveat.
+    import json
+
+    from ctx.query import run_query
+
+    out, _ = run_query(ws, store, "refs charge")
+    blob = re.match(r"\[ctx q · .* · blob:([0-9a-f]{12})\]", out)
+    assert blob, out[:200]
+    doc = json.loads(store.get_blob(store.resolve_id(blob.group(1), kinds=("blob",))))
+    assert doc["disclosure"] == f"refs engine: {label}"
+    assert doc["note"] == f"note: {label.trailer}"
     # The same file with the NUL past the walk's 8 KiB sniff is read as text,
     # does not parse, and the search the note names finds its access.
     (workspace_dir / "billing" / "nul.py").write_bytes(b"#" * 9000 + b"\n" + body)
@@ -2408,6 +2420,65 @@ def test_get_bytes_never_names_its_own_window_as_next(state_home, workspace_dir)
             assert not nxt or nxt[-1] != sel, (via, command)
             sel = nxt[-1] if nxt else None
         assert upto == len(data), via
+
+
+@pytest.mark.parametrize("shape", ["head cut inside a line", "whole lines"])
+def test_get_bytes_follows_a_capped_capture_from_its_head_to_its_tail(
+        state_home, workspace_dir, shape):
+    """`ctx get --bytes` over a capped capture named the tail only when its
+    own request ran past the head; once a small budget had narrowed the
+    first page (MCP maxTokens 64: `--bytes 1:52`, then `53:104` ...), the
+    page that ended at the head's last byte named nothing, and the stored
+    tail was never offered. Following `next:` from `--bytes 1:<total>` now
+    reads every stored byte once, in order: the head, then the tail, with
+    only the dropped middle skipped. A page whose request ran into the
+    dropped middle keeps that width in the tail rather than the width of
+    the bytes it could show (one byte here), so the tail is not read a byte
+    a page."""
+    from ctx.execution import run_capture
+    from ctx.textutil import short_id
+
+    (workspace_dir / "ctx.toml").write_text(
+        "version = 1\n[store]\nmax_capture_bytes = 4096\n", encoding="utf-8")
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    if shape == "whole lines":
+        script = "print('\\n'.join(f'line {i:05d} value' for i in range(1, 600)))"
+    else:
+        script = "print('A' * 2500); print('\\n'.join(f'b{i:05d}' for i in range(2, 300)))"
+    m = run_capture(ws, [sys.executable, "-c", script], store=store).manifest
+    block = m["streams"]["stdout"]["capture"]
+    head, tail_start, total = block["headBytes"], block["tailStartByte"], block["totalBytes"]
+    assert block["capped"] and head + 1 < tail_start <= total
+    ref = f"run:{short_id(m['id'])}"
+    stored = head + total - tail_start + 1
+    for via in ({}, {"mcp": True}, {"mcp": True, "tokens": 64},
+                {"mcp": True, "tokens": 65}, {"mcp": True, "tokens": 100}):
+        sel: str | None = f"1:{total}"
+        spans: list[tuple[int, int]] = []
+        seen: set[str] = set()
+        while sel:
+            assert sel not in seen, (via, "next: names a page already read", sel)
+            seen.add(sel)
+            assert len(seen) <= stored // 20, (via, "pages of under 20 bytes")
+            page = _get_page(f"ctx get {ref}#stdout --bytes {sel}", workspace_dir, **via)
+            shown = re.search(r"^selector: --bytes (\d+):(\d+) of ", page, re.MULTILINE)
+            assert shown, (via, sel, page[:300])
+            spans.append((int(shown.group(1)), int(shown.group(2))))
+            nxt = re.findall(rf"^next: ctx get {ref}#stdout --bytes (\d+:\d+)$", page, re.MULTILINE)
+            sel = nxt[-1] if nxt else None
+        starts = [x for x, _ in spans]
+        ends = [y for _, y in spans]
+        assert starts[0] == 1 and ends[-1] == total, (via, spans[-3:])
+        assert [(y, x) for y, x in zip(ends, starts[1:]) if x != y + 1] == [(head, tail_start)], (
+            via, spans)
+    # A request that runs into the dropped middle: one byte shown, the rest
+    # declared not stored, and the tail named as wide as the request.
+    page = _get_page(f"ctx get {ref}#stdout --bytes {head}:{head + 70}", workspace_dir)
+    assert f"selector: --bytes {head}:{head} of " in page
+    assert f"note: bytes {head + 1}:{head + 70} were not stored" in page
+    assert page.rstrip().endswith(
+        f"next: ctx get {ref}#stdout --bytes {tail_start}:{tail_start + 70}")
 
 
 def test_bounded_cuts_at_a_character_boundary():
