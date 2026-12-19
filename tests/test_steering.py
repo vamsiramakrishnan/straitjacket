@@ -856,7 +856,11 @@ def test_the_capped_line_a_refusal_names_runs_when_it_is_retried(tmp_path):
     # where -m does not bound what grep prints (N1)
     ("grep -m 5 -z TODO n40.txt", False), ("grep -m 5 -a TODO n40.txt", False),
     ("grep -m 5 --binary-files=text TODO n40.txt", False),
-    ("grep -m 25 -B15 TODO n40.txt", True), ("grep -m 25 -B16 TODO n40.txt", False),
+    # 25 groups of N + 1 lines and the 24 `--` lines between them stay
+    # within 400 lines up to N = 14 (V2-9; these were -B15 True, -B16 False,
+    # which left the separators out)
+    ("grep -m 25 -B14 TODO n40.txt", True), ("grep -m 25 -B15 TODO n40.txt", False),
+    ("grep -m 25 -B15 --no-group-separator TODO n40.txt", True),
     ("grep -m 25 -A1 TODO n40.txt", False), ("grep -m 25 -C2 TODO n40.txt", False),
     ("grep -m 25 -2 TODO n40.txt", False),
     ("grep -m 25 TODO n40.txt n40.txt", False), ("grep -m 25 -r TODO .", False),
@@ -951,17 +955,169 @@ def test_the_cap_is_not_offered_where_m_does_not_bound_the_output(tmp_path, comm
     assert "-m 25" not in json.dumps(cc), cc
 
 
-@pytest.mark.parametrize("command", ["grep -n -B15 TODO n40.txt", "grep -n -B 2 -m 5 TODO n40.txt"])
+@pytest.mark.parametrize("command", ["grep -n -B14 TODO n40.txt", "grep -n -B 2 -m 5 TODO n40.txt"])
 def test_a_short_leading_context_keeps_the_cap(tmp_path, command):
-    """N1 guard: 25 selected lines with at most 15 lines of context each stay
-    within the head/tail cap of 400 lines, so a short -B keeps the cap (or
-    its own -m), as docs/HOST-CAPABILITIES.md says."""
+    """N1 guard: 25 selected lines with at most 14 lines of context each, and
+    the 24 separator lines between the groups, stay within the head/tail cap
+    of 400 lines, so a short -B keeps the cap (or its own -m), as
+    docs/HOST-CAPABILITIES.md says. (This was -B15 before V2-9 counted the
+    separators.)"""
     (tmp_path / "n40.txt").write_text(TODO_40, encoding="utf-8")
     d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
     if "-m 5" in command:
         assert d == {"decision": "allow"}, d
     else:
         assert _runs(d, command) == command.replace("grep ", "grep -m 25 ", 1), d
+
+
+#: A minified bundle: one line of 2,000,017 bytes, with foo near its end.
+BUNDLE = "var a=1;" * 250000 + "function foo(){}\n"
+
+
+def _claude_rewrite(command: str, ws: Path) -> dict:
+    """Claude Code under steering = "rewrite", which applies the cap."""
+    _steering(ws, "rewrite")
+    try:
+        return _invoke_hook(_payload({"command": command, "Cwd": str(ws)}, ws, tool_name="Bash"),
+                            flavor="claude-code", settings={})
+    finally:
+        (ws / "ctx.toml").unlink()
+
+
+@pytest.mark.parametrize("command", [
+    "grep -m 1 foo bundle.min.js", "grep -m 1 -n foo bundle.min.js", "grep -m 25 foo bundle.min.js",
+    "grep --max-count=3 foo bundle.min.js", "grep foo bundle.min.js", "grep -n foo bundle.min.js",
+])
+def test_a_capped_grep_over_a_long_line_is_captured_whole(tmp_path, command):
+    """V2-1. -m bounds the lines grep prints, not their bytes. `grep -m 1
+    foo bundle.min.js` over a one-line 2 MB bundle printed all 2,000,017
+    bytes as typed: the self-cap let it run on Antigravity 1.5.4+ and the
+    agy payload from before it, and the cap made the same line out of
+    `grep foo bundle.min.js` (a refusal naming it on agy before 1.5.4 and
+    dsh, the line itself on Claude Code under steering = "rewrite"). At
+    7be3f50 each was captured whole. Now neither the self-cap nor the cap
+    vouches for a line whose bytes it does not bound: every host gets the
+    capture, which runs and prints a preview of a few hundred bytes."""
+    (tmp_path / "bundle.min.js").write_text(BUNDLE, encoding="utf-8")
+    assert len(_sh(command, tmp_path)[1]) > 2_000_000
+    captured = _captured(command)
+    offered = "-m 25" not in command  # a line the cap would make
+    legacy = _legacy_agy(command, tmp_path)
+    assert legacy["decision"] == "deny", legacy
+    assert legacy["reason"].rsplit("Re-run it as: ", 1)[1] == captured, legacy
+    assert not offered or "-m 25" not in json.dumps(legacy), legacy
+    assert _legacy_agy(captured, tmp_path) == {"decision": "allow"}
+    new = _agy_new(command, tmp_path)
+    assert new.get("overwrite") == {"CommandLine": captured}, new
+    blocked = _dsh(command, tmp_path)
+    assert json.loads(blocked["reason"].rsplit("Retry with: ", 1)[1])["command"] == captured
+    cc = _claude_rewrite(command, tmp_path)
+    assert cc["hookSpecificOutput"]["updatedInput"]["command"] == captured, cc
+    assert not offered or "-m 25" not in json.dumps(cc), cc
+    ran = subprocess.run([sys.executable, "-m", "ctx", *shlex.split(captured)[1:]], cwd=tmp_path,
+                         capture_output=True, text=True, timeout=60, check=False,
+                         env={**os.environ, "PYTHONPATH": str(SRC),
+                              "CTX_STATE_HOME": str(tmp_path / "state")})
+    assert ran.returncode == 0 and len(ran.stdout) < 4096, (len(ran.stdout), ran.stderr)
+    get = next(ln.strip() for ln in ran.stdout.splitlines() if ln.strip().startswith("ctx get run:"))
+    got = subprocess.run([sys.executable, "-m", "ctx", *shlex.split(get)[1:]], cwd=tmp_path,
+                         capture_output=True, text=True, timeout=60, check=False,
+                         env={**os.environ, "PYTHONPATH": str(SRC),
+                              "CTX_STATE_HOME": str(tmp_path / "state")})
+    assert got.returncode == 0 and "var a=1;" in got.stdout, (get, got.stderr)
+
+
+#: 1,200 lines of 655 bytes, the newline included: 25 of them are 16,375
+#: bytes, within the default max_inline_bytes of 16,384.
+AT_THE_SHARE = "".join(f"TODO {i:04d} " + "x" * 644 + "\n" for i in range(1200))
+#: The same with every line one byte longer: 25 of them are 16,400 bytes.
+PAST_THE_SHARE = "".join(f"TODO {i:04d} " + "x" * 645 + "\n" for i in range(1200))
+
+
+@pytest.mark.parametrize("text,bounded", [(AT_THE_SHARE, True), (PAST_THE_SHARE, False)])
+def test_the_cap_holds_where_25_lines_fit_the_inline_budget(tmp_path, text, bounded):
+    """V2-1. The cap and the self-cap hold where no line is longer than its
+    share of max_inline_bytes: 16,384 / 25 = 655 bytes. A file of 787 KB
+    whose lines are 655 bytes keeps the cap and the self-capped line, and
+    what they print is within the budget; one byte more per line, and both
+    are captured whole on every host."""
+    (tmp_path / "wide.txt").write_text(text, encoding="utf-8")
+    for command in ("grep TODO wide.txt", "grep -m 25 TODO wide.txt"):
+        legacy = _legacy_agy(command, tmp_path)
+        if command == "grep TODO wide.txt":
+            assert legacy["decision"] == "deny", legacy
+            retry = legacy["reason"].rsplit("Re-run it as: ", 1)[1]
+            assert retry == ("grep -m 25 TODO wide.txt" if bounded else _captured(command)), legacy
+            cc = _claude_rewrite(command, tmp_path)["hookSpecificOutput"]["updatedInput"]["command"]
+            assert cc == retry
+        else:
+            assert (legacy == {"decision": "allow"}) is bounded, legacy
+            assert (_agy_new(command, tmp_path) == {"decision": "allow"}) is bounded
+            assert (_dsh(command, tmp_path)["action"] == "allow") is bounded
+    printed = _sh("grep -m 25 TODO wide.txt", tmp_path)[1]
+    assert (len(printed) <= 16384) is bounded, len(printed)
+
+
+@pytest.mark.parametrize("command,bounded", [
+    # -n is counted as 7 bytes in front of each line here (as many digits
+    # as the file's size has, and `:`): 25 x (655 + 7) is over 16,384
+    ("grep -m 25 -n TODO wide.txt", False), ("grep -m 24 -n TODO wide.txt", True),
+    ("grep -m 25 -H TODO wide.txt", False), ("grep -m 5 -Hnb TODO wide.txt", True),
+    # escape sequences around every match: not proven
+    ("grep -m 1 --color=always TODO wide.txt", False), ("grep -m 1 --colour TODO wide.txt", False),
+    ("grep -m 1 --color=never TODO wide.txt", True),
+    # 3 selected lines with 4 lines of context each, and 2 separators
+    ("grep -m 3 -B 4 TODO wide.txt", True), ("grep -m 5 -B 4 TODO wide.txt", False),
+    ("grep -m 0 TODO wide.txt", True),
+])
+def test_the_byte_bound_counts_what_grep_prints_around_a_line(tmp_path, command, bounded):
+    """V2-1. The bound is on what grep prints: each line's prefix (-H, -n,
+    -b, -T), the -B context and the group separators, and no escape
+    sequences. Where the hook vouches for the line, it prints within
+    max_inline_bytes."""
+    (tmp_path / "wide.txt").write_text(AT_THE_SHARE, encoding="utf-8")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert (d == {"decision": "allow"}) is bounded, (command, d)
+    if bounded:
+        assert len(_sh(command, tmp_path)[1]) <= 16384, command
+    else:
+        assert _runs(d, command) == _captured(command), (command, d)
+
+
+def test_a_file_too_large_to_scan_is_not_capped(tmp_path):
+    """V2-1. The hook reads at most _GREP_SCAN_MAX (4 MiB) of a file to find
+    its line lengths. A larger file is not proven bounded, however short its
+    lines: its grep is captured whole, as at 7be3f50, and the self-capped
+    line too. A file of short lines under the ceiling keeps both."""
+    from ctx.hook import _GREP_SCAN_MAX
+
+    line = "000000 INFO worker ok\n"
+    (tmp_path / "huge.log").write_text(line * (_GREP_SCAN_MAX // len(line) + 1), encoding="utf-8")
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    for name, bounded in (("huge.log", False), ("big.log", True)):
+        command = f"grep worker {name}"
+        retry = _legacy_agy(command, tmp_path)["reason"].rsplit("Re-run it as: ", 1)[1]
+        assert retry == (f"grep -m 25 worker {name}" if bounded else _captured(command)), retry
+        assert (_legacy_agy(f"grep -m 5 worker {name}", tmp_path) == {"decision": "allow"}) is bounded
+
+
+@pytest.mark.parametrize("at", [0, 1, 2])
+def test_a_long_line_across_a_read_chunk_is_found(tmp_path, at):
+    """V2-1. The scan reads 1 MiB at a time; a line that starts in one chunk
+    and ends in the next is measured whole, and a last line with no
+    newline counts the one grep adds."""
+    from ctx.hook import _lines_within
+
+    width = 700
+    edge = (1 << 20) - 300 + at * 150  # where the long line starts
+    head = ("x" * 99 + "\n") * (edge // 100) + ("y" * (edge % 100 - 1) + "\n" if edge % 100 else "")
+    assert len(head) == edge
+    for long, ok in ((width - 1, True), (width, False)):
+        path = tmp_path / f"f{long}"
+        path.write_text(head + "z" * long + "\n" + "short\n" * 10, encoding="utf-8")
+        assert _lines_within(str(path), width) is ok, (edge, long)
+        path.write_text(head + "z" * long, encoding="utf-8")  # no final newline
+        assert _lines_within(str(path), width) is ok, (edge, long)
 
 
 @pytest.mark.parametrize("command", [
@@ -1013,6 +1169,42 @@ def test_a_deny_line_that_keeps_env_puts_an_assignment_behind_env(tmp_path, comm
                          env={**os.environ, "PYTHONPATH": str(SRC),
                               "CTX_STATE_HOME": str(tmp_path / "state")})
     assert ran.returncode == 0 and "worker in sub" in ran.stdout, (ran.stdout, ran.stderr)
+
+
+@pytest.mark.parametrize("command,named", [
+    ("sudo -n cat big.log", "sudo -n cat big.log"),
+    ("sudo -u root cat big.log", "sudo -u root cat big.log"),
+    ("sudo --user root grep -n worker big.log", "sudo --user root grep -n worker big.log"),
+    ("doas -n cat big.log", "doas -n cat big.log"),
+    ("sudo -n env -C sub cat big.log", "sudo -n env -C sub cat big.log"),
+    ("time -p cat big.log", "cat big.log"),
+    ("time -f %e grep -n worker big.log", "grep -n worker big.log"),
+])
+def test_wrapper_options_are_not_read_as_the_program(tmp_path, command, named):
+    """V2-7. sudo, doas and time options were read as the program: `sudo -n
+    cat big.log` was asked about as "unknown output bound for '-n'" with the
+    advice `ctx run -- -n cat big.log`, which fails with "command not found:
+    -n". The program is cat now, captured as cat is. A sudo or doas option
+    can change what the program reads (`-D DIR`, `-R DIR`, `-i`), so the
+    advice keeps them, as it keeps env's; time's options do not, and the
+    advice is the program alone, which runs."""
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert "unknown output bound" not in json.dumps(d), d
+    if command.startswith("time -f"):  # the cap goes in after the word grep
+        assert _runs(d, command) == "time -f %e grep -m 25 -n worker big.log", d
+    else:
+        assert _runs(d, command) == _captured(command), d
+    _steering(tmp_path, "deny")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert d["decision"] == "deny" and f"Run it as: ctx run -- {named}\n" in d["reason"], d
+    if not named.startswith(("sudo", "doas")):
+        ran = subprocess.run([sys.executable, "-m", "ctx", "run", "--", *shlex.split(named)],
+                             cwd=tmp_path, capture_output=True, text=True, timeout=60,
+                             check=False, env={**os.environ, "PYTHONPATH": str(SRC),
+                                               "CTX_STATE_HOME": str(tmp_path / "state")})
+        assert ran.returncode == 0, (ran.stdout, ran.stderr)
 
 
 @pytest.mark.parametrize("command", [

@@ -350,3 +350,35 @@ def test_unwrap_takes_the_value_of_env_options_with_them(command, program):
     import shlex
 
     assert gate_policy.unwrap_argv(shlex.split(command)) == program
+
+
+@pytest.mark.parametrize("command,program", [
+    ("sudo -n cat f", ["cat", "f"]),
+    ("sudo -u root cat f", ["cat", "f"]),
+    ("sudo -uroot cat f", ["cat", "f"]),
+    ("sudo --user root cat f", ["cat", "f"]),
+    ("sudo --user=root cat f", ["cat", "f"]),
+    ("sudo --us root cat f", ["cat", "f"]),
+    ("sudo -nu root -g wheel cat f", ["cat", "f"]),
+    ("sudo -E -H cat f", ["cat", "f"]),
+    ("sudo --preserve-env cat f", ["cat", "f"]),
+    ("sudo -- cat f", ["cat", "f"]),
+    ("doas -n cat f", ["cat", "f"]),
+    ("doas -u root cat f", ["cat", "f"]),
+    ("time -p cat f", ["cat", "f"]),
+    ("time -f %e cat f", ["cat", "f"]),
+    ("time --format %e cat f", ["cat", "f"]),
+    ("time -o out.txt -a cat f", ["cat", "f"]),
+    ("sudo -n env -C sub cat f", ["cat", "f"]),
+    ("env -P /usr/bin cat f", ["cat", "f"]),
+    ("env -P/usr/bin cat f", ["cat", "f"]),
+    ("env -L root cat f", ["cat", "f"]),
+])
+def test_unwrap_reads_sudo_doas_and_time_options(command, program):
+    """V2-7, V2-3. sudo, doas and time options were read as the program
+    (`sudo -n cat f` was the program `-n`, and the advice named `ctx run --
+    -n cat f`); BSD env's `-P ALTPATH` lost its value to the program. Each
+    is read as getopt reads it, value included."""
+    import shlex
+
+    assert gate_policy.unwrap_argv(shlex.split(command)) == program

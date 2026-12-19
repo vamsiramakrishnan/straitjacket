@@ -441,6 +441,164 @@ def test_a_workspace_file_diff_reads_by_option_keeps_base(world, command):
         assert _run(world, flavor, command) == "pass", (flavor, command)
 
 
+#: A wrapper directory the hook cannot follow: the operands are judged where
+#: the program starts, as before the Read rule followed wrappers.
+DYNAMIC_DIR = (
+    'env -C "$X" head -n 3 ../outside.log', 'env -C "$(pwd)" head -n 3 ../outside.log',
+    'X=. env -C "$X" head -n 3 ../outside.log', 'sudo -D "$X" head -n 3 ../outside.log',
+    'env -C "$X" sh -c "cat ../outside.log"', 'find . -exec env -C "$X" cat ../outside.log {} +',
+    'ctx run --cwd "$X" -- head -n 3 ../outside.log', 'env -C sub env -C "$X" cat ../outside.log',
+)
+
+
+@pytest.mark.parametrize("command", DYNAMIC_DIR)
+def test_a_wrapper_directory_the_hook_cannot_follow_keeps_the_question(world, command):
+    """V2-2. N2 resolved a program's operands where env -C (or sudo -D) runs
+    it, and left them unjudged when that directory was not literal: `env -C
+    "$(pwd)" head -n 3 ../outside.log` read the file beside the workspace
+    with no question, where 7be3f50 asked about it. Such operands are judged
+    where the program starts, as at 7be3f50, on every host."""
+    for flavor in HOSTS:
+        out = _emit(flavor, _payload(flavor, world, command=command))
+        assert _kind(flavor, out) == ASKS[flavor], (flavor, command, out)
+        assert "path resolves outside" in json.dumps(out), (flavor, command, out)
+
+
+@pytest.mark.parametrize("command", ['env -C "$X" head -n 3 a.txt', 'sudo -D "$X" cat a.txt'])
+def test_a_wrapper_directory_the_hook_cannot_follow_keeps_base_for_a_workspace_file(world, command):
+    """V2-2 guard: judged where the program starts, a workspace file keeps
+    base's decision."""
+    for flavor in ("claude-code", "codex"):
+        assert _run(world, flavor, command) == "pass", (flavor, command)
+
+
+@pytest.mark.parametrize("command", [
+    "env -P /usr/bin head -n 3 ../outside.log", "env -P/usr/bin head -n 3 ../outside.log",
+    "env -iP /usr/bin cat ../outside.log", "env -L root head -n 3 ../outside.log",
+    "env -U root cat ../outside.log",
+])
+def test_bsd_env_options_keep_their_value(world, command):
+    """V2-3. BSD and macOS env take `-P ALTPATH` (FreeBSD also `-L`/`-U
+    USER`). Read with GNU env's options only, the value was taken for the
+    program, so `env -P /usr/bin head -n 3 ../outside.log` lost the outside
+    question it got at 7be3f50. GNU env rejects these options, so on Linux
+    the line reads nothing; on macOS it reads the file."""
+    for flavor in HOSTS:
+        out = _emit(flavor, _payload(flavor, world, command=command))
+        assert _kind(flavor, out) == ASKS[flavor], (flavor, command, out)
+        assert "path resolves outside" in json.dumps(out), (flavor, command, out)
+
+
+@pytest.mark.parametrize("command,where", [
+    ("ctx run --cwd . -- head -n 3 ../outside.log", "sub"),
+    ("ctx run --cwd=. -- cat ../outside.log", "sub"),
+    ("ctx run --cw . -- cat ../outside.log", "sub"),
+    ("ctx run --passthrough --cwd sub -- head -n 3 ../../outside.log", "ws"),
+    ("ctx run --cwd sub --shell -- 'cat ../../outside.log'", "ws"),
+    ("ctx --workspace {other} run -- head -n 3 hosts.txt", "ws"),
+    ("ctx --workspace={other} run --passthrough -- cat hosts.txt", "ws"),
+])
+def test_ctx_run_cwd_is_judged_from_the_workspace_root(world, command, where):
+    """V2-4. `ctx run --cwd DIR` runs the command in DIR resolved from the
+    workspace root, not from the shell's directory, and ctx's own
+    `--workspace W` names that root (the command runs at W when the shell's
+    directory is outside it). The Read rule judged the operands from the
+    shell's directory: from ws/sub, `ctx run --cwd . -- head -n 3
+    ../outside.log` printed the file beside the workspace with no question.
+    They are judged where ctx run runs them now."""
+    other = world["tmp"] / "other"
+    other.mkdir()
+    (other / "hosts.txt").write_text("other\n", encoding="utf-8")
+    command = command.format(other=other)
+    cwd = world["ws"] / "sub" if where == "sub" else world["ws"]
+    for flavor in HOSTS:
+        out = _emit(flavor, _payload(flavor, world, command=command, cwd=cwd))
+        assert _kind(flavor, out) == ASKS[flavor], (flavor, command, out)
+        assert "path resolves outside" in json.dumps(out), (flavor, command, out)
+
+
+def test_ctx_run_cwd_runs_where_the_hook_judges_it(world):
+    """V2-4: what the hook now judges is what runs. From ws/sub, `ctx run
+    --cwd . -- cat ../outside.log` prints the file beside the workspace, and
+    `ctx run --cwd sub -- cat ../a.txt` (a workspace file, guard) keeps
+    base's decision."""
+    import subprocess
+
+    sub = world["ws"] / "sub"
+    ran = subprocess.run([sys.executable, "-m", "ctx", "run", "--passthrough", "--cwd", ".", "--",
+                          "cat", "../outside.log"], cwd=sub, capture_output=True, text=True,
+                         timeout=60, check=False,
+                         env={**os.environ, "PYTHONPATH": os.path.dirname(hook.__file__) + "/.."})
+    assert ran.returncode == 0 and ran.stdout.startswith("outside\n"), (ran.stdout, ran.stderr)
+    for flavor in ("claude-code", "codex"):
+        assert _run(world, flavor, "ctx run --cwd sub -- cat ../a.txt", cwd=sub) == "pass", flavor
+
+
+@pytest.mark.parametrize("command", [
+    "diff --context {} a.txt", "diff --unified {} a.txt", "diff -u --context {} a.txt",
+])
+@pytest.mark.parametrize("cls,why", [
+    ("fifo", "not a regular file"), ("parent of workspace", "path resolves outside"),
+])
+def test_diff_context_takes_no_next_word(world, command, cls, why):
+    """V2-5. GNU diff's --context and --unified take an optional value, only
+    as =NUM; the next word is an operand. Read as taking it, `diff --context
+    ../outside.log a.txt` never judged the file it compares (diff printed
+    `*** ../outside.log`), and a FIFO there blocked diff with no question."""
+    command = command.format(world["classes"][cls])
+    for flavor in HOSTS:
+        out = _emit(flavor, _payload(flavor, world, command=command))
+        assert _kind(flavor, out) == ASKS[flavor], (flavor, command, out)
+        assert why in json.dumps(out), (flavor, command, out)
+
+
+@pytest.mark.parametrize("template", [
+    "rg -c --ignore-file {} line a.txt", "rg -c --ignore-file={} line a.txt",
+    "rg --ignore-file {} -n line a.txt",
+])
+@pytest.mark.parametrize("cls,why", [
+    ("fifo", "not a regular file"), ("device", "not a regular file"),
+    ("parent of workspace", "path resolves outside"), ("secret", "secret-bearing path"),
+])
+def test_an_rg_ignore_file_gets_the_read_rule(world, template, cls, why):
+    """V2-6. rg reads the file `--ignore-file` names before it searches: with
+    a FIFO there `rg -c --ignore-file pipe worker big.log` blocked, and it
+    was captured or allowed with no question (its value was taken for the
+    pattern). It is judged like rg's `-f` file, on every host."""
+    command = template.format(world["classes"][cls])
+    for flavor in HOSTS:
+        out = _emit(flavor, _payload(flavor, world, command=command))
+        assert _kind(flavor, out) == ASKS[flavor], (flavor, command, out)
+        assert why in json.dumps(out), (flavor, command, out)
+
+
+@pytest.mark.parametrize("command", [
+    "rg -c --ignore-file a.txt line a.txt", "diff --context=3 a.txt a.txt",
+    "diff --context a.txt a.txt",
+])
+def test_workspace_files_read_by_these_options_keep_base(world, command):
+    """V2-5/V2-6 guard."""
+    for flavor in ("claude-code", "codex"):
+        assert _run(world, flavor, command) == "pass", (flavor, command)
+
+
+@pytest.mark.parametrize("command", [
+    "sudo --user root head -n 3 ../outside.log", "sudo --user=root head -n 3 ../outside.log",
+    "sudo --us root cat ../outside.log", "sudo -n --group wheel cat ../outside.log",
+    "doas -u root head -n 3 ../outside.log", "time -f %e head -n 3 ../outside.log",
+    "time --format %e cat ../outside.log", "sudo -- head -n 3 ../outside.log",
+])
+def test_wrapper_options_with_a_value_keep_it_in_the_read_rule(world, command):
+    """V2-7. A sudo, doas or time option that takes the next word as its
+    value (`sudo --user root`) left that word to be read as the program, and
+    the reader after it went unjudged: `sudo --user root head -n 3
+    ../outside.log` got no question, `sudo -u root ...` did."""
+    for flavor in HOSTS:
+        out = _emit(flavor, _payload(flavor, world, command=command))
+        assert _kind(flavor, out) == ASKS[flavor], (flavor, command, out)
+        assert "path resolves outside" in json.dumps(out), (flavor, command, out)
+
+
 def test_in_place_edit_protection_runs_first(world):
     (world["ws"] / "t").mkdir()
     (world["ws"] / "t" / "x.py").write_text("a\n", encoding="utf-8")

@@ -72,7 +72,7 @@ ceiling is captured and shown as a bounded digest instead.
 | `digest_tokens` | `480` | Token budget for a digest. A digest that carries an evidence map gets `digest_tokens` plus exactly the map's own bytes (at most `evidence_map_bytes` plus its accounting and closing lines, so at most about 480 + 450 tokens at the defaults), on success and failure alike; `failure_budget_factor` applies only to digests without a map. |
 | `result_tokens` | `1200` | Token budget for a single retrieval (`ctx get`). |
 | `turn_retrieval_tokens` | `2800` | Cumulative retrieval budget per turn. |
-| `max_inline_bytes` | `16384` | Native-read size (input side) above which a read is bounded rather than pasted whole. |
+| `max_inline_bytes` | `16384` | Native-read size (input side) above which a read is bounded rather than pasted whole. Also the most a single-file grep that the hook caps at 25 matching lines, or lets run under its own `-m`, may print: where those lines could be longer, the grep is captured whole instead ([HOST-CAPABILITIES](HOST-CAPABILITIES.md)). |
 | `max_inline_lines` | `240` | Line cap injected when an oversized read is rewritten to a bounded window. |
 | `max_matches` | `80` | Maximum match count returned by a search. |
 | `session_read_budget_bytes` | `262144` (256 KiB) | Cumulative native-read budget per session before graduated pressure kicks in. |

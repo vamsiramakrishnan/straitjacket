@@ -243,10 +243,12 @@ not one of them, so it does not withdraw the ask).
 It is never captured. A compound command gets the strictest answer over all its parts.
 
 The paths judged: each operand of the reader (its pattern or program operand and option
-values skipped); a `-f`/`--file` script or pattern file and grep's `--exclude-from` list
+values skipped); a `-f`/`--file` script or pattern file, grep's `--exclude-from` list
 (grep's options read as grep reads them: abbreviations such as `--exclude-f=F`, clusters
-such as `-cfF`); diff's `--exclude-from`/`-X` list and its `--from-file`/`--to-file`, in
-every spelling diff takes (`--exclude-f=F`, `-XF`, `--fr F`, `--to F`); an input redirect (`< f`) and
+such as `-cfF`) and rg's `--ignore-file`; diff's `--exclude-from`/`-X` list and its
+`--from-file`/`--to-file`, in every spelling diff takes (`--exclude-f=F`, `-XF`, `--fr F`,
+`--to F`; `--context` and `--unified` take a value only as `=NUM`, so the word after
+them is a file diff compares); an input redirect (`< f`) and
 `$(< f)` anywhere, also in quotes and here-strings; the reader's own literal operands in
 `find … -exec <reader> <operands> {} +`; each brace alternative; a glob's matches (a
 glob whose literal directory is outside the workspace is outside, whatever it matches;
@@ -259,19 +261,26 @@ expansion, nested ones too (`${a:-${b:-/etc/x}}`), `$HOME`/`${HOME}`/`~` (the ac
 `$HOME`) and `$PWD`; relative paths after a literal `cd` in the same command (a `cd`
 inside `( … )`, `$( … )`, a pipeline or a background job `cd x &` ends there). The target of an output redirect
 (`> f`, `2> f`, `&> f`, `>& f`) is never a read. `sudo`, `doas`, `exec`, `builtin`, `!`,
-`nice`, `ionice`, `env`, `timeout` and their options never change the decision; under
-`sudo`/`doas` a path the caller cannot even inspect counts as outside. A wrapper that
-runs the program in another directory moves it as a literal `cd` does: env's `-C DIR`
-in every spelling env takes (`-CDIR`, `-iC DIR`, `--chdir DIR`, `--chdir=DIR`, `--ch
-DIR`), `sudo -D DIR` and `run0 -D DIR` (or `--chdir`). The program's relative operands
-are resolved there, so `env -C .. head -n 3 outside.txt` reads `../outside.txt` and is
-asked about like `cat ../outside.txt`; an input redirect is still the shell's, from its
-own directory. Before, the operands were resolved against the shell's directory, and a
-bounded reader of a file outside the workspace was allowed with no question.
+`nice`, `ionice`, `env`, `time`, `timeout` and their options are looked through to the
+program (an option's value, such as `sudo --user root` or BSD env's `-P ALTPATH`, is not
+taken for it); under `sudo`/`doas` a path the caller cannot even inspect counts as
+outside. Their options do not change the decision, except those that run the program in
+another directory, which move it as a literal `cd` does: env's `-C DIR` in every
+spelling env takes (`-CDIR`, `-iC DIR`, `--chdir DIR`, `--chdir=DIR`, `--ch DIR`),
+`sudo -D DIR` and `run0 -D DIR` (or `--chdir`), and `ctx run --cwd DIR`, which is
+resolved from the workspace root rather than the shell's directory (ctx's own
+`--workspace W` names that root). The program's relative operands are resolved there,
+so `env -C .. head -n 3 outside.txt` reads `../outside.txt` and is asked about like
+`cat ../outside.txt`; an input redirect is still the shell's, from its own directory.
+Before, the operands were resolved against the shell's directory, and a bounded reader
+of a file outside the workspace was allowed with no question. A directory ctx cannot
+follow (`env -C "$X"`, `env -C "$(pwd)"`, `sudo -D "$X"`) leaves the operands resolved
+against the shell's directory, as before, so `env -C "$(pwd)" head -n 3
+../outside.txt` is still asked about.
 
 Not judged, so the decision is the one ctx gave before this rule: a path produced at run
 time (`$(…)`, backticks, a variable set from a command or by `read`, any other
-environment variable such as `$TMPDIR`, a `cd`, `env -C` or `sudo -D` to one of those), positional
+environment variable such as `$TMPDIR`, a `cd` to one of those), positional
 parameters and `set --` (`cat $1`, `cat "$@"`), shell functions (their arguments, and a
 `cd` before the call), `xargs <reader>` and `find -files0-from` (their file names arrive
 on standard input or from a file), `env -S`/`--split-string` (env splits one string into
@@ -289,7 +298,11 @@ Antigravity's MCP schema files.
 force-asked in case its output is large or it mutates state. This prompt comes from
 Antigravity's guard; on Claude Code and Codex ctx no longer asks about an unknown
 output bound, and the host decides about the command. **Fix:** confirm a genuinely
-safe unknown command, or use `ctx run -- …` when it can flood. You can change `[guard]
+safe unknown command, or use `ctx run -- …` when it can flood. The program is the word
+after any `sudo`, `doas`, `env`, `time` or `timeout` in front and their options (`sudo
+-n cat f` names `cat`, not `-n`), and the `ctx run --` line the prompt names keeps `env`,
+`sudo` or `doas` in front when they carry an option, which can change what the program
+reads. You can change `[guard]
 unknown_command` (`allow` / `deny` / `ask` / `force_ask`), but a blanket `allow`
 removes the review boundary for both unclassified reads and unclassified mutations.
 Common read-only text tools (`nl`, `sort`, `cut`, `base64`, …) run on their own are

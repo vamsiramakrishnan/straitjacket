@@ -95,10 +95,13 @@ _BWRAP_ONE_ARG_FLAGS = frozenset({
     "--perms", "--size", "--cap-add", "--cap-drop", "--args",
 })
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-#: GNU env's short options that take a value (coreutils 9.4 ``-u NAME``,
-#: ``-C DIR``, ``-S STRING``; ``-a ARG`` from 9.5): the rest of the word, or
-#: else the next word, is the value, as for any getopt cluster (``-iC sub``).
-_ENV_SHORT_VALUED = frozenset("uCSa")
+#: env's short options that take a value: GNU's (coreutils 9.4 ``-u NAME``,
+#: ``-C DIR``, ``-S STRING``; ``-a ARG`` from 9.5) and the BSD ones GNU does
+#: not have (``-P ALTPATH`` on macOS and FreeBSD, ``-L``/``-U USER[/CLASS]``
+#: on FreeBSD; GNU env rejects them, so the line reads nothing there). The
+#: rest of the word, or else the next word, is the value, as for any getopt
+#: cluster (``-iC sub``).
+_ENV_SHORT_VALUED = frozenset("uCSaPLU")
 #: GNU env's long options: name -> whether it takes a value as the next word
 #: when none is attached with ``=`` (the signal options take one only so).
 _ENV_LONG: dict[str, bool] = {
@@ -107,6 +110,72 @@ _ENV_LONG: dict[str, bool] = {
     "default-signal": False, "ignore-signal": False, "list-signal-handling": False,
     "debug": False, "help": False, "version": False,
 }
+
+
+#: Wrappers whose own options come before the program, read as getopt
+#: reads them (a cluster ends at a letter that takes a value, which is the
+#: rest of the word or else the next word; ``--`` ends them; a long option
+#: may be any abbreviation getopt_long takes): the short letters that take
+#: a value, and each long option with whether it takes the next word as its
+#: value when none is attached with ``=``. Without this ``sudo -n cat f``
+#: was read as the program ``-n``, and the advice to run it named ``ctx run
+#: -- -n cat f``. sudo 1.9 (``parse_args.c``), OpenBSD doas, GNU time 1.9.
+_WRAPPER_GETOPT: dict[str, tuple[frozenset[str], dict[str, bool]]] = {
+    "sudo": (frozenset("aCcDgpRrTtUu"), {
+        "askpass": False, "auth-type": True, "background": False, "bell": False,
+        "close-from": True, "login-class": True, "chdir": True, "preserve-env": False,
+        "edit": False, "group": True, "set-home": False, "help": False, "host": True,
+        "login": False, "remove-timestamp": False, "reset-timestamp": False, "list": False,
+        "non-interactive": False, "preserve-groups": False, "prompt": True, "chroot": True,
+        "role": True, "stdin": False, "shell": False, "type": True, "command-timeout": True,
+        "other-user": True, "user": True, "version": False, "validate": False}),
+    "doas": (frozenset("aCu"), {}),
+    "time": (frozenset("fo"), {"append": False, "format": True, "help": False,
+                               "output": True, "portability": False, "quiet": False,
+                               "verbose": False, "version": False}),
+}
+
+
+def wrapper_short_valued(prog: str) -> frozenset[str] | None:
+    """The short options of wrapper ``prog`` that take a value, when its
+    options are modelled (:data:`_WRAPPER_GETOPT`), else None."""
+    entry = _WRAPPER_GETOPT.get(prog)
+    return entry[0] if entry is not None else None
+
+
+def wrapper_long_option(prog: str, name: str) -> tuple[str | None, bool]:
+    """``(full name, takes the next word)`` for ``--NAME`` of wrapper
+    ``prog`` (``name`` without ``--`` or ``=VALUE``), resolving an
+    abbreviation as getopt_long does; ``(None, False)`` when ``prog``'s
+    options are not modelled or ``name`` is none of them."""
+    longs = _WRAPPER_GETOPT[prog][1] if prog in _WRAPPER_GETOPT else {}
+    matches = [full for full in longs if full.startswith(name)] if name else []
+    full = name if name in longs else (matches[0] if len(matches) == 1 else None)
+    return full, bool(full is not None and longs[full])
+
+
+def wrapper_options_end(prog: str, argv: list[str], i: int) -> int:
+    """Index of the program after the options of wrapper ``prog`` (one of
+    :data:`_WRAPPER_GETOPT`), ``argv[i]`` being the first word after it."""
+    short = _WRAPPER_GETOPT[prog][0]
+    while i < len(argv):
+        word = argv[i]
+        if word == "--":
+            return i + 1
+        if not word.startswith("-") or word == "-":
+            return i
+        i += 1
+        if word.startswith("--"):
+            name, eq, _value = word[2:].partition("=")
+            if wrapper_long_option(prog, name)[1] and not eq:
+                i += 1
+            continue
+        for j in range(1, len(word)):
+            if word[j] in short:
+                if j + 1 == len(word):
+                    i += 1  # the value is the next word
+                break
+    return i
 
 
 def _env_options_end(argv: list[str], i: int) -> int | None:
@@ -260,6 +329,8 @@ def unwrap_argv(argv: list[str]) -> list[str]:
                 if end is None:
                     return argv[i - 1:]  # `env -S`: the program is env's to find
                 i = end
+            elif prog in _WRAPPER_GETOPT:
+                i = wrapper_options_end(prog, argv, i)
             continue
         break
     return argv[i:]
