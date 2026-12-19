@@ -311,9 +311,16 @@ async def run(prompt: str, root: pathlib.Path, model: str, timeout: float,
     )
     text, timed_out, error = "", False, ""
     async with Agent(cfg) as agent:
+
+        async def turn() -> str:
+            # chat() returns a streaming response at once (0.1.24); the model
+            # and tool calls run while text() drains it, so --timeout bounds
+            # both, not only the send.
+            resp = await agent.chat(prompt)
+            return await resp.text()
+
         try:
-            resp = await asyncio.wait_for(agent.chat(prompt), timeout=timeout)
-            text = await resp.text()
+            text = await asyncio.wait_for(turn(), timeout=timeout)
         except asyncio.TimeoutError:
             timed_out = True
         except Exception as e:  # noqa: BLE001

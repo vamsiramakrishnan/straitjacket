@@ -117,6 +117,24 @@ def test_json_record_names_the_policy_and_the_flag_approves(shim, fake_sdk, stat
     assert "nobody to confirm them" in " ".join(help_text.getvalue().split())
 
 
+def test_timeout_bounds_the_whole_turn_not_only_the_send(shim, fake_sdk, state_home, workspace_dir,
+                                                         monkeypatch):
+    """google-antigravity 0.1.24's chat() returns a streaming response at
+    once; the model and tool calls run while text() drains it. Only chat()
+    was under the wall limit, so a run whose model kept working went past
+    --timeout (a live code-profile run given 300 s was still running at
+    420 s) and reported timed_out false. The limit now bounds the turn."""
+    async def drains_slowly(self):
+        # Far past the 0.5 s limit; returns (and fails the test) rather than
+        # hanging when the limit does not reach the drain.
+        await asyncio.sleep(10)
+        return "drained past the limit"
+
+    monkeypatch.setattr(sdk._Resp, "text", drains_slowly)
+    result = run(shim.run("hi", workspace_dir, "m", 0.5, True, approve_commands=True))
+    assert result["timed_out"] is True and result["text"] == "" and result["error"] == ""
+
+
 # --------------------------------------------------------------- profiles
 @pytest.mark.parametrize("navigation", [True, False])
 @pytest.mark.parametrize("composition", [True, False])
