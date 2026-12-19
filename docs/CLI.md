@@ -460,8 +460,9 @@ query), reads at most the first 5,000 files of the corpus in path order. Past th
 `scanned: 5,000 of 5,003 targets`, then a `capped:` line that counts the files
 it did not search, names the subtrees one level below the searched path that
 hold them (the first three, then how many more after the third in path
-order), and gives the same search of the first subtree, patterns, filters and
-flags included:
+order), and gives the same search of the first subtree, with its patterns,
+filters, `--fixed`, `--all`, `--glob`, `--context` (above 0) and
+`--max-matches` (when given; a `--scope` is spelled as the subtree itself):
 
 ```text
   capped: the walk reads the first 5,000 files in path order; 3 files were not searched, in billing and zzz (ctx search repo:billing '\.charge\b' lang:python searches billing under a cap of its own, and repo:zzz in its place each of the others)
@@ -663,20 +664,27 @@ accesses. Its note names
 every such file, the ones past the three it names too, so the grep prints
 their accesses and nothing else (`-e` and `--` keep a file named `-n.py` an
 operand). `--passthrough` prints grep's own lines, whole, while they fit the
-inline budget (16 KiB and 240 lines by default, less when the context window
-is under pressure); past it the run prints its digest, which may show few of
-them or none, and the note says that `ctx get run:<id>#stdout`, with the id
-from the run's header, holds every line. A line grep prints can hold the NUL
-byte itself (an access on the NUL's line, or a file with CR-only line ends,
-which grep reads as one line); grep's output is then binary, the run prints a
-binary digest with no line, and `ctx get` refuses that output without
-`--bytes`. The note names such files and says so, with
-`ctx get run:<id>#stdout --bytes 1:<n>`, `n` being the byte count the digest
-prints; that read pages through the output with `next:`, and the span the
-note names with each file shows its first access at once. Past 20 files it names
-`ctx run --passthrough --cwd . -- grep -anr '--include=*.py' '--include=*.pyi' -e '\.charge\b' -- .`
-(or the `--path` subtree in place of `.`), which reads them among every other
-Python file under the tree, files the pass's walk leaves out (`.gitignore`,
+inline budget (16 KiB and 240 lines by default, adjusted to the context
+window: lower when it is under pressure, higher when it has room, from the
+base `[budgets]` sets); past it the run prints its digest, which may show few
+of them or none, and the note says that `ctx get run:<id>#stdout`, with the
+id from the run's header, holds every line, which its `next:` lines page
+through to the last. A line grep prints can hold the NUL byte itself (an
+access on the NUL's line, or a file with CR-only line ends, which grep reads
+as one line). `ctx run` looks for a NUL in the first 8 KiB of an output
+only: when such a line falls there, grep's output is binary, the run prints
+a binary digest with no line, and `ctx get` refuses that output without
+`--bytes`; when it falls later, the output is text. The note names such
+files and says both: `ctx get run:<id>#stdout` for a text digest, and
+`ctx get run:<id>#stdout --bytes 1:<n>`, `n` being the byte count a binary
+digest prints; that read pages through the output with `next:`, and the span
+the note names with each file shows its first access at once. Past 20 files,
+or when naming them would make the command longer than 2 KiB (20 files at
+120-character paths), it names
+`ctx run --passthrough --cwd . -- grep -anr '--include=*.py' '--include=*.pyi' -e '\.charge\b' -- <dir>`,
+`<dir>` being the deepest directory that holds them all (the `--path`
+subtree, or `.`, when they share none), which reads them among every other
+Python file under it, files the pass's walk leaves out (`.gitignore`,
 `.ctxignore`) included, so their lines come with every other file's; `--path`
 narrows it. `ctx run` needs the CLI: the MCP tool has no `run` op. Each file
 the note names comes with the line the name first occurs on, a member access
@@ -701,7 +709,15 @@ bare-name search the label names then says it `shares this pass's file cap`
 (under `--path` it is scoped to the subtree as well). A scan that failed says
 so with the search, scoped the same way and under the same cap. Each note
 appears whether or not anything was added, so a census of 1 from a definition
-the scan could not read still carries its caveat.
+the scan could not read still carries its caveat. However long the notes
+grow (long paths, several kinds of skipped file, a small result budget such
+as an MCP client's `maxTokens`), the header takes only what the budget leaves
+after the engine's sites, the coverage block and the snapshots (the added
+rows take what it leaves), and keeps at least 512 bytes: past that it shows
+its head and then
+`label cut at <k> of <n> bytes; the rest: ctx get blob:<id> --bytes <k+1>:<n>`,
+which reads the rest over the CLI or the MCP `get` op. `ctx q` cuts the
+disclosure line under its census to what its rows leave, the same way.
 
 Limits: the pass is Python-only, and it looks for member accesses only. A name
 used bare is not searched: `charge(subscription.amount)` through a parameter

@@ -586,7 +586,9 @@ def search(
                 + (f" · {skipped_binary} binary skipped" if skipped_binary else "")
                 + "\n" + _unread_note(ref, unread, tokens,
                                       fixed=fixed, mode_all=mode_all, glob=glob,
-                                      roots=list(ws.config.scopes.get(scope) or ()) if scope else None)
+                                      roots=list(ws.config.scopes.get(scope) or ()) if scope else None,
+                                      context=context,
+                                      max_matches=cap if max_matches is not None else None)
             )
         else:
             scanned = (
@@ -639,15 +641,19 @@ def _unread_subtrees(unread: list[str], roots: list[str]) -> list[str]:
 def _unread_note(
     ref: Ref, unread: list[str], tokens: list[str], *,
     fixed: bool, mode_all: bool, glob: str | None, roots: list[str] | None,
+    context: int = 0, max_matches: int | None = None,
 ) -> str:
     """The coverage line a search whose walk stopped at its file cap adds:
     how many files it did not read, the subtrees they are in (the first
     :data:`_UNREAD_NAMED`, then how many more), and the search of the first
-    subtree, with the same patterns, filters and flags, which reads it under
-    a cap of its own; the same search of each other subtree reads that one.
-    Each reference keeps the searched one's ``ws:<alias>/`` prefix: without
-    it, the search named from the aliasing workspace looked in that
-    workspace, where the subtree does not exist."""
+    subtree, which reads it under a cap of its own; the same search of each
+    other subtree reads that one. The search keeps the patterns and filters
+    and every flag that shapes the answer: ``--fixed``, ``--all``,
+    ``--glob``, ``--context`` (when above 0) and ``--max-matches`` (when
+    given); a ``--scope`` is spelled as the subtree itself. Each reference
+    keeps the searched one's ``ws:<alias>/`` prefix: without it, the search
+    named from the aliasing workspace looked in that workspace, where the
+    subtree does not exist."""
     import shlex
 
     ws_prefix = f"ws:{ref.workspace_alias}/" if ref.workspace_alias else ""
@@ -665,6 +671,13 @@ def _unread_note(
         argv.append("--all")
     if glob:
         argv += ["--glob", glob]
+    # The context and the match cap the search was given: without them the
+    # named search printed no context lines, and stopped at the default
+    # number of matches, for a reader who had asked for 500.
+    if context > 0:
+        argv += ["--context", str(context)]
+    if max_matches is not None:
+        argv += ["--max-matches", str(max_matches)]
     if any(t.startswith("-") for t in tokens):
         argv.append("--")  # a pattern such as `-file:x` is not an option
     argv += [f"{ws_prefix}repo:{subs[0]}", *tokens]

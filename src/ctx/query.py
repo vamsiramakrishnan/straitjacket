@@ -1612,6 +1612,7 @@ def _render(
             f"engine did not resolve (where via!={vias[0]} drops them)"
         )
     lines.append(census)
+    disclosed_at = len(lines)
     if out.disclosure:
         lines.append(out.disclosure)
     if out.coverage:
@@ -1660,6 +1661,19 @@ def _render(
     if trace is not None:
         lines.append("trace:")
         lines.extend(f"  {t}" for t in trace)
+    if out.disclosure:
+        # The disclosure takes what the result budget leaves after the other
+        # lines, the rows among them; past it, its head and a handle to the
+        # rest. A refs label naming 20 NUL files at 200-character paths
+        # filled the budget alone, and the rows under it were what was cut.
+        from ctx.bounds import budget_bytes
+        from ctx.codeverbs import clip_label
+        from ctx.textutil import encode_exact
+
+        limit = budget_bytes(ws.config.budgets.result_tokens)
+        rest = len(encode_exact("\n".join(lines))) - len(encode_exact(out.disclosure))
+        if rest + len(encode_exact(out.disclosure)) > limit:
+            lines[disclosed_at] = clip_label(store, out.disclosure, limit - rest)
     return "\n".join(lines)
 
 
