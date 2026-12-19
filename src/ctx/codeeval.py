@@ -19,16 +19,24 @@ environment the child gets.
   stdin bytes as ``<stdin>`` and runs them as ``__main__``. A traceback keeps
   only the script's own ``<stdin>`` frames, so neither the bootstrap nor a
   host library path is shown.
-* **Globs are ctx's one dialect.** The spec file also carries the source of
-  :mod:`ctx.pathglob` (stdlib only), which the bootstrap executes into a
-  private namespace, so ``ws.files("*.py")``, ``find_file`` and
-  ``ctx search --glob`` read a pattern the same way.
+* **Globs and line numbers are ctx's.** The spec file also carries the
+  source of :mod:`ctx.pathglob` and of :func:`ctx.textutil.index_lines`
+  (both stdlib only), which the bootstrap executes into a private namespace,
+  so ``ws.files("*.py")``, ``find_file`` and ``ctx search --glob`` read a
+  pattern the same way, and ``ws.read``/``ws.search`` number lines as
+  ``ctx get``, ``ctx search`` and ``grep -n`` do (a newline only; a form
+  feed or U+2028 does not start a line).
+* **Names that are not UTF-8 stay visible.** ``os.walk`` hands such a name
+  back with surrogate escapes (``caf\\udce9.py``); the list is stored and
+  passed with those escapes intact, so the child opens the same bytes.
 * **Reads never block and never name the host root.** The child opens each
   file non-blocking and refuses anything but a regular file, so a FIFO or a
   device in the tree cannot stall a script; an ``OSError`` from ``ws.read``
   names the repo-relative path only. ``ws.search`` decodes as ``ws.read``
   does and skips binary or unreadable files, declaring each one
-  (``ws.skipped``, and one stderr line when the script ends).
+  (``ws.skipped``, and one stderr line when the script ends). The bootstrap
+  writes that line and the traceback to the stderr it saved before the
+  script ran, so a script that reassigns ``sys.stderr`` does not hide them.
 * **Credential-like environment variables are dropped** by name
   (:func:`child_environment`), with ctx's existing secret-name rule
   (:func:`ctx.surface.secret_like_env_names`: ``*API_KEY*``, ``*TOKEN*``,
@@ -59,6 +67,7 @@ from typing import Any, Iterator
 
 from ctx import pathglob
 from ctx.sessiondir import LEDGER_DIR_NAME
+from ctx.textutil import index_lines
 
 #: Model-visible argv, as ``ctx py`` records it.
 RECORD_ARGV = ("python3", "-I", "-")
@@ -71,11 +80,12 @@ STATE_DIRS = (LEDGER_DIR_NAME, ".agdata")
 
 # Stdlib only; runs as `python -I -c WS_BOOTSTRAP <spec>`. The spec file
 # holds {"root": <abs root>, "files": [<sorted repo-relative paths>],
-# "pathglob": <source of ctx.pathglob>}.
+# "pathglob": <source of ctx.pathglob>,
+# "index_lines": <source of ctx.textutil.index_lines>}.
 WS_BOOTSTRAP = r'''
 import sys
 def _ctx_boot(spec_path):
-    import builtins, errno, json, linecache, os, posixpath, re, stat, traceback, types
+    import builtins, errno, io, json, linecache, os, posixpath, re, stat, traceback, types
     with open(spec_path, encoding="utf-8") as fh:
         spec = json.load(fh)
     root = spec["root"]
@@ -84,6 +94,19 @@ def _ctx_boot(spec_path):
     globs = {"__name__": "_ctx_pathglob"}
     exec(compile(spec["pathglob"], "<ctx.pathglob>", "exec"), globs)
     matches = globs["matches"]
+    geometry = {"__name__": "_ctx_textutil"}
+    exec(compile(spec["index_lines"], "<ctx.textutil>", "exec"), geometry)
+    index_lines = geometry["index_lines"]
+    # The bootstrap's own diagnostics go here even if the script reassigns
+    # sys.stderr (to silence warnings, say).
+    stderr = sys.stderr
+
+    def emit(text):
+        try:
+            stderr.write(text)
+            stderr.flush()
+        except ValueError:  # the script closed it
+            os.write(2, text.encode("utf-8", "backslashreplace"))
 
     def norm(path, who):
         if not isinstance(path, str):
@@ -133,9 +156,8 @@ def _ctx_boot(spec_path):
         kinds = ", ".join(str(n) + " " + kind for n, kind in
                           ((binary, "binary"), (len(names) - binary, "unreadable")) if n)
         shown = ", ".join(names[:5]) + (" and " + str(len(names) - 5) + " more" if len(names) > 5 else "")
-        sys.stderr.write("ws.search skipped " + str(len(names)) + (" file" if len(names) == 1 else " files")
-                         + " (" + kinds + "): " + shown + "; ws.skipped lists each with its reason\n")
-        sys.stderr.flush()
+        emit("ws.search skipped " + str(len(names)) + (" file" if len(names) == 1 else " files")
+             + " (" + kinds + "): " + shown + "; ws.skipped lists each with its reason\n")
 
     class Workspace:
         """Read-only view of the files ctx exposes in this workspace."""
@@ -145,11 +167,12 @@ def _ctx_boot(spec_path):
             return [f for f in visible if matches(f, str(glob))]
 
         def read(self, path, start=1, end=None):
-            """Lines start..end (1-based, inclusive) of a visible file, as one str."""
+            """Lines start..end (1-based, inclusive) of a visible file, as one str.
+            Lines are split on \\n only, as ctx get and grep -n number them."""
             rel = norm(path, "ws.read")
             if rel not in known:
                 raise refused("ws.read", path)
-            lines = load(rel).decode("utf-8", "replace").splitlines()
+            lines = index_lines(load(rel).decode("utf-8", "replace"))
             return "\n".join(lines[max(start, 1) - 1:end])
 
         @property
@@ -160,10 +183,11 @@ def _ctx_boot(spec_path):
         def search(self, pattern, path="", glob=None):
             """Per-line regex hits: [{'path', 'line', 'text'}], in path then line order.
 
-            Text is read as ws.read reads it (UTF-8, undecodable bytes
-            replaced). A binary file (a NUL byte in its first 8 KiB, as ctx
-            search judges it) or one that cannot be read is skipped, recorded
-            in ws.skipped and named on stderr when the script ends."""
+            Text is read and numbered as ws.read reads it (UTF-8, undecodable
+            bytes replaced, lines split on \\n only). A binary file (a NUL
+            byte in its first 8 KiB, as ctx search judges it) or one that
+            cannot be read is skipped, recorded in ws.skipped and named on
+            stderr when the script ends."""
             rx = re.compile(pattern)
             base = norm(path, "ws.search")
             if base in known:
@@ -187,7 +211,7 @@ def _ctx_boot(spec_path):
                     skips[rel] = "binary"
                     continue
                 text = data.decode("utf-8", "replace")
-                for number, line in enumerate(text.splitlines(), 1):
+                for number, line in enumerate(index_lines(text), 1):
                     if rx.search(line):
                         hits.append({"path": rel, "line": number, "text": line})
             return hits
@@ -197,7 +221,10 @@ def _ctx_boot(spec_path):
 
     sys.argv[:] = ["-"]
     src = sys.stdin.buffer.read()
-    linecache.cache["<stdin>"] = (len(src), None, src.decode("utf-8", "replace").splitlines(True), "<stdin>")
+    # Source lines for the traceback, split as the compiler numbers them
+    # (\n, \r\n or \r; a form feed or U+2028 is not a line break).
+    linecache.cache["<stdin>"] = (len(src), None, io.StringIO(src.decode("utf-8", "replace"),
+                                                              newline=None).readlines(), "<stdin>")
 
     def report(exc):
         te = traceback.TracebackException.from_exception(exc)
@@ -210,7 +237,7 @@ def _ctx_boot(spec_path):
             t.stack = traceback.StackSummary.from_list(
                 [f for f in t.stack if f.filename == "<stdin>"])
             pending.extend([t.__cause__, t.__context__, *(getattr(t, "exceptions", None) or ())])
-        sys.stderr.write("".join(te.format()))
+        emit("".join(te.format()))
 
     try:
         code = compile(src, "<stdin>", "exec", dont_inherit=True)
@@ -306,13 +333,17 @@ def prepare(ws: Any, store: Any, script: str) -> Iterator[EvalLaunch]:
     data = script.encode("utf-8")
     script_blob = store.put_blob(data)
     files = visible_files(ws)
-    listing = "".join(f + "\n" for f in files).encode("utf-8")
+    # A name that is not UTF-8 arrives surrogate-escaped from os.walk
+    # ("caf\udce9.py"): store the bytes on disk, and let json carry the
+    # escapes (ensure_ascii) so the child opens the same file.
+    listing = "".join(f + "\n" for f in files).encode("utf-8", "surrogateescape")
     files_blob = store.put_blob(listing)
     fd, spec = tempfile.mkstemp(prefix="ctx-eval-", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump({"root": str(ws.root), "files": files,
-                       "pathglob": inspect.getsource(pathglob)}, fh)
+                       "pathglob": inspect.getsource(pathglob),
+                       "index_lines": inspect.getsource(index_lines)}, fh)
         section = {"script": f"sha256:{script_blob}", "lines": script_lines(data),
                    "files": f"sha256:{files_blob}"}
         yield EvalLaunch(

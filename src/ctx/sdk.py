@@ -109,6 +109,7 @@ class ToolSession:
         # Hosts that cannot signal context loss must receive full reads.
         self.reuse: bool = context_epoch is not None
         self.task_id: str | None = None
+        self._call_seconds: float | None = None
         self.retry_failed: bool = retry_failed
         if durable or task_id is not None or limits is not None:
             from ctx.task_runtime import TaskRuntime
@@ -126,6 +127,9 @@ class ToolSession:
                     runtime = TaskRuntime.create(ws, store, task_id=task_id,
                         goal="ToolSession evidence and repair", limits=limits)
                 self.task_id = runtime.task_id
+                # Limits are immutable for the task's life (checked above on
+                # resume), so the per-call cap can be read once.
+                self._call_seconds = runtime.limits.call_seconds
                 state = runtime.checkpoint_value("tools.session", {})
                 self._admit(" ".join(state.get("handles", [])))
                 if state.get("epoch") == self.context_epoch:
@@ -142,6 +146,16 @@ class ToolSession:
                 self._delivery = {}
             self.context_epoch = epoch
             self.reuse = True
+
+    @property
+    def call_timeout(self) -> float:
+        """The longest one call can run: ``timeout``, capped by a durable task's
+        ``call_seconds``. A larger ``timeout_seconds`` is accepted up to
+        ``timeout`` but stopped here (typed ``timed_out``); the task's
+        remaining wall budget can stop a call sooner."""
+        if self._call_seconds is None:
+            return self.timeout
+        return min(self.timeout, self._call_seconds)
 
     @property
     def workspace_id(self) -> str:

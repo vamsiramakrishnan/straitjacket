@@ -185,7 +185,11 @@ def make_tools(root: pathlib.Path, *, timeout=600.0, profile="command-output", s
     if profile == "full":
         return [*tools, view_file, search_dir, list_dir, find_file]
 
-    code_timeout = min(CODE_TIMEOUT, timeout, session.timeout)
+    # A durable session (as run() builds it) stops each call at the task's
+    # call_seconds, which can be below the run's timeout: 600 s for the CLI
+    # default --timeout 900, or 60 s for a task --task-id creates.
+    code_limit = session.call_timeout
+    code_timeout = min(CODE_TIMEOUT, timeout, code_limit)
 
     async def ctx_code(script: str, timeout_seconds: float = code_timeout) -> str:
         if result_format == "compact":
@@ -194,7 +198,7 @@ def make_tools(root: pathlib.Path, *, timeout=600.0, profile="command-output", s
 
     # The model reads the numbers this run applies: a fixed "default 120"
     # invited timeout_seconds=120 on a 60 s run, which the session refuses.
-    ctx_code.__doc__ = code_doc(code_timeout, session.timeout)
+    ctx_code.__doc__ = code_doc(code_timeout, code_limit)
     return [*tools, list_dir, find_file, ctx_code]
 
 

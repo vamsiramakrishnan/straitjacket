@@ -28,11 +28,14 @@ the observation pipeline grammar, not arbitrary CLI commands.
 
 `--tool-profile code` is opt-in. It is `full` without `view_file` and
 `search_dir`, plus `ctx_code(script, timeout_seconds)` (default 120 s, or the
-run's timeout if that is lower; the docstring states both numbers): the same five
-builtins are disabled, and `run_command`, `ctx_get`, `ctx_search`, `ctx_repair`,
-`ctx_navigate`, `ctx_query`, `ctx_investigate`, `list_dir` and `find_file` stay
-(`--no-navigation` and `--no-composition` remove theirs as before). See
-[The code profile](#the-code-profile-opt-in).
+run's per-call limit if that is lower; the docstring states both numbers). The
+per-call limit is `ToolSession.call_timeout`: the run's timeout capped by the
+durable task's per-call seconds, which is 600 s for the default
+`--timeout 900`, or the task's own limit with `--task-id` (60 s for a task it
+creates). The same five builtins are disabled, and `run_command`, `ctx_get`,
+`ctx_search`, `ctx_repair`, `ctx_navigate`, `ctx_query`, `ctx_investigate`,
+`list_dir` and `find_file` stay (`--no-navigation` and `--no-composition`
+remove theirs as before). See [The code profile](#the-code-profile-opt-in).
 
 `CREATE_FILE`, `EDIT_FILE`, `ASK_QUESTION` and `FINISH` remain native in every
 profile.
@@ -81,7 +84,11 @@ The script finds `ws` in its globals:
   (UTF-8, undecodable bytes replaced). A binary file (a NUL byte in its first
   8 KiB, as `ctx search` judges it) or one that cannot be read is skipped,
   listed in `ws.skipped` with its reason, and named in one stderr line when the
-  script ends.
+  script ends, even if the script replaced `sys.stderr`.
+
+Both number lines as `ctx_get`, `ctx search` and `grep -n` do: only a newline
+ends a line, so a form feed or U+2028 inside a line does not shift the numbers
+and a `line` from `ws.search` is the line `ctx_get` returns.
 
 `ws` opens only regular files and never waits on a FIFO or a device. An error
 from `ws.read` names the repository-relative path, not the host path.
@@ -120,12 +127,14 @@ Not measured: this profile as shipped (advice in the docstring only, no system
 sentence, scripts in a subprocess, and a different `ws`). The measured helper
 read globs with `pathlib`, so `ws.files("*.py")` listed top-level files only and
 `ws.search(glob="src/*.py")` matched any `src/` directory; its `files` and
-`search` hid all dot-files, its `read` read any file in the tree, and `search`
-skipped non-UTF-8 files without saying so. The shipped `ws` reads globs as
-`find_file` does, relative to the search path, lists dot-files such as
-`.gitignore`, refuses files outside ctx's corpus and declares what `ws.search`
-skips. A script written against the measured helper can return a different
-answer. Also not measured: any model other than `gemini-4-hydrogen`, including
+`search` hid all dot-files, its `read` read any file in the tree, `search`
+skipped non-UTF-8 files without saying so, and both numbered lines with
+`str.splitlines()`, which also breaks at form feeds and U+2028. The shipped
+`ws` reads globs as `find_file` does, relative to the search path, lists
+dot-files such as `.gitignore`, refuses files outside ctx's corpus, declares
+what `ws.search` skips and numbers lines as `ctx_get` does. A script written
+against the measured helper can return a different answer. Also not
+measured: any model other than `gemini-4-hydrogen`, including
 the launcher default `gemini-3.6-flash`; edit or fix tasks, which may need the
 removed file views; repositories larger than the 42-file fixture; and dollar
 cost, which the comparison did not control for caching. n = 2 per cell.

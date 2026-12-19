@@ -180,7 +180,18 @@ without credential files and without `.ctx-session-reads/` or `.agdata/`. The
 child never imports ctx; it receives the list in a temporary file outside the
 workspace, which is deleted after the run. `ws.read` and `ws.search` refuse a
 path outside that set with a `PermissionError`. A traceback shows only the
-script's own `<stdin>` frames.
+script's own `<stdin>` frames, and quotes the source line the compiler
+numbered. A file name that is not UTF-8 (`caf\xe9.py` on disk) is listed the
+way `os.walk` returns it, with surrogate escapes (`'caf\udce9.py'`), and that
+string reads the file; the stored file list keeps the bytes on disk. That
+holds where ctx walks the tree itself (no git, no `fd`). The `fd` listing names
+the file with a replacement character, so `ws.search` declares it unreadable,
+and the git listing drops it; `search` and `corpus` read the same listings.
+
+`ws.read` and `ws.search` number lines as `get`, `search` and `grep -n` do:
+only a newline ends a line, and one trailing carriage return is dropped from
+each. A form feed, `\x1c`, U+2028 or a lone carriage return inside a line does
+not start a new one, so a `line` from `ws.search` is the line `get` returns.
 
 `ws` opens a file non-blocking and reads it only if it is a regular file, so a
 FIFO or a device in the tree cannot stall a script; the file list leaves such
@@ -193,7 +204,9 @@ cannot be read is skipped, never silently: it is listed in `ws.skipped` with
 its reason (`binary`, `not a regular file`, `unreadable: <error>`), and when
 the script ends one stderr line gives the count and the first five paths, for
 example `ws.search skipped 1 file (1 binary): blob.bin; ws.skipped lists each
-with its reason`.
+with its reason`. That line and the traceback go to the stderr the child
+started with, so a script that replaces `sys.stderr` (to silence warnings, say)
+does not hide them.
 
 A glob is read in ctx's one dialect (`ctx.pathglob`), as `ctx search --glob`
 and `corpus --glob` read it: `*` and `?` stay within one directory, `**`
@@ -262,6 +275,11 @@ names identify new calls; they cannot establish exact replay after a host restar
 Limits are immutable on resume. Default `ExecutionLimits` allow 128 steps,
 300 seconds total, 60 seconds per call and 256 KiB of capture per command.
 Capture-limit, timeout and cancellation flags remain visible.
+`session.call_timeout` is the longest one call can run: the session `timeout`,
+capped by the task's `call_seconds`. A `timeout_seconds` above it (up to
+`timeout`) is accepted and stopped at `call_timeout`, typed `timed_out`; the
+remaining wall budget can stop a call sooner. A tool surface that states a
+timeout should state this number.
 
 Commands and edit applications have mutation authority. An interrupted operation
 with unknown outcome blocks further mutations, even with `retry_failed=True`.

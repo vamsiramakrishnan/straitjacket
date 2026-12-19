@@ -550,5 +550,120 @@ def test_not_measured_names_how_ws_differs_from_the_measured_helper():
     """The measured prototype globbed with pathlib and hid dot-files; a
     script written to that helper can answer differently here."""
     not_measured = _flat(_evidence_section().split("Not measured", 1)[1])
-    for difference in ("pathlib", "top-level", "dot-files", "find_file"):
+    for difference in ("pathlib", "top-level", "dot-files", "find_file", "splitlines"):
         assert difference in not_measured, difference
+
+
+# --------------------------------------------------------------- review round 2
+def test_ws_numbers_lines_as_ctx_get_search_and_grep_do(state_home, workspace_dir):
+    """ws numbered lines with str.splitlines(), which also breaks at a form
+    feed, \\x1c, U+2028 and a bare \\r. A hit's line then sent ctx_get to the
+    wrong place and ws.read(path, 6, 6) returned a fragment of line 4."""
+    (workspace_dir / "mod.py").write_bytes(
+        b"line1\n\x0c\ndef target():  # L3\n    s = 'a\x1cb'  # L4\n"
+        b"    t = 'c\xe2\x80\xa8d'  # L5\ndef target2():  # L6\n")
+    (workspace_dir / "mac.txt").write_bytes(b"one\rtwo needle\rthree\n")
+    (workspace_dir / "dos.txt").write_bytes(b"first\r\nsecond needle\r\n")
+    session = ToolSession(workspace_dir)
+    script = ("import json\n"
+              "print(json.dumps([h['line'] for h in ws.search(r'def target')]))\n"
+              "print(json.dumps([[h['path'], h['line'], h['text']] for h in ws.search('needle')]))\n"
+              "print(json.dumps([ws.read('mod.py', 6, 6), len(ws.read('mod.py').split(chr(10))),"
+              " ws.read('dos.txt', 2, 2)]))\n")
+    result = run(session.eval(script))
+    assert result.command_exit_code == 0, result.stderr
+    lines, needles, reads = (json.loads(row) for row in result.stdout.splitlines())
+    assert lines == [3, 6]
+    assert needles == [["dos.txt", 2, "second needle"], ["mac.txt", 1, "one\rtwo needle\rthree"]]
+    assert reads == ["def target2():  # L6", 6, "second needle"]
+    # The same coordinates ctx's own tools print.
+    census = run(session.search("repo:mod.py", r"def target"))
+    assert ">L3: def target():" in census and ">L6: def target2():" in census
+    assert "L6: def target2():  # L6" in run(session.get("repo:mod.py", start_line=6, end_line=6))
+
+
+def test_eval_traceback_quotes_the_line_the_compiler_numbered(state_home, workspace_dir):
+    """The traceback's source text came from str.splitlines(), so after a form
+    feed it quoted the wrong line of the script."""
+    script = "x = 1\n\x0c\ny = 2\nraise ValueError('boom')\n"
+    result = run(ToolSession(workspace_dir).eval(script))
+    assert result.command_exit_code == 1
+    assert 'File "<stdin>", line 4, in <module>\n    raise ValueError(\'boom\')' in result.stderr
+    assert "y = 2" not in result.stderr
+
+
+@pytest.mark.parametrize("task", ["fresh", "existing"])
+def test_ctx_code_docstring_states_the_per_call_limit_run_applies(shim, fake_sdk, state_home, workspace_dir,
+                                                                    task):
+    """run() caps each call at the durable task's call_seconds: 600 s for the
+    CLI default --timeout 900, or the task's own limit with --task-id (60 s for
+    a new one). The docstring said 'default 120, at most 900' in both cases."""
+    from ctx.task_runtime import ExecutionLimits
+
+    def code_tool(timeout, **kw):
+        run(shim.run("hi", workspace_dir, "m", timeout, True, profile="code", **kw))
+        tool = {t.__name__: t for t in fake_sdk["tools"]}["ctx_code"]
+        return tool, " ".join(tool.__doc__.split())
+
+    if task == "fresh":
+        tool, doc = code_tool(900.0)
+        assert "timeout_seconds: default 120, at most 600." in doc
+        tool, doc = code_tool(900.0, task_id="task-docfresh1")
+        assert "timeout_seconds: default 60, at most 60." in doc
+        assert inspect.signature(tool).parameters["timeout_seconds"].default == 60
+        return
+    # An existing task keeps its own limits; scaled down, the kill lands at
+    # the number the docstring states, not at the timeout_seconds passed.
+    ToolSession(workspace_dir, durable=True, task_id="task-docsmall1",
+                limits=ExecutionLimits(wall_seconds=60.0, call_seconds=0.5))
+    tool, doc = code_tool(30.0, task_id="task-docsmall1")
+    assert "timeout_seconds: default 0.5, at most 0.5." in doc
+    view = run(tool("import time\nprint('started', flush=True)\ntime.sleep(3)\nprint('finished')",
+                    timeout_seconds=20))
+    assert "timed_out=true" in view and "finished" not in view
+
+
+def _non_utf8_name(workspace_dir: Path) -> None:
+    try:
+        with open(os.fsencode(workspace_dir) + b"/caf\xe9.py", "wb") as fh:
+            fh.write(b"needle two\n")
+    except OSError as exc:  # e.g. a filesystem that requires UTF-8 names
+        pytest.skip(f"cannot create a non-UTF-8 file name here: {exc}")
+
+
+def test_eval_works_with_a_non_utf8_file_name_on_the_walk_rung(state_home, workspace_dir, monkeypatch):
+    """os.walk returns 'caf\\udce9.py' for such a name, and storing the file
+    list raised UnicodeEncodeError: every ctx_code call in the workspace failed."""
+    monkeypatch.setenv("CTX_FILES_ENGINE", "python")  # no git, no fd: the walk rung
+    (workspace_dir / "a.py").write_text("needle\n")
+    _non_utf8_name(workspace_dir)
+    session = ToolSession(workspace_dir)
+    script = ("import json\nprint(json.dumps(ws.files()))\n"
+              "print(json.dumps([[h['path'], h['line']] for h in ws.search('needle')]))\n"
+              "print(json.dumps(ws.read(ws.files('caf*')[0])))\n")
+    result = run(session.eval(script))
+    assert result.command_exit_code == 0, result.stderr
+    files, hits, text = (json.loads(row) for row in result.stdout.splitlines())
+    assert files == ["a.py", "caf\udce9.py", "ctx.toml"]
+    assert hits == [["a.py", 1], ["caf\udce9.py", 1]] and text == "needle two"
+    store = make_store(make_ws(workspace_dir))
+    try:
+        listing = store.get_blob(store.get_manifest(result.ref[4:])["eval"]["files"][7:])
+    finally:
+        store.close()
+    assert listing == b"a.py\ncaf\xe9.py\nctx.toml\n", "the stored list names the bytes on disk"
+    assert "exit=0" in run(session.eval_model("print(len(ws.files()))"))
+
+
+def test_ws_declarations_survive_a_script_that_replaces_sys_stderr(state_home, workspace_dir):
+    """The skip line (and the bootstrap's traceback) went to whatever
+    sys.stderr the script left, so a script that silenced warnings lost them."""
+    (workspace_dir / "a.py").write_text("needle\n")
+    (workspace_dir / "blob.bin").write_bytes(b"\x00needle\n")
+    session = ToolSession(workspace_dir)
+    quiet = run(session.eval("import sys, io\nsys.stderr = io.StringIO()\nprint(len(ws.search('needle')))"))
+    assert quiet.stdout == "1\n"
+    assert quiet.stderr == ("ws.search skipped 1 file (1 binary): blob.bin; "
+                            "ws.skipped lists each with its reason\n")
+    crashed = run(session.eval("import sys, os\nsys.stderr = open(os.devnull, 'w')\nraise KeyError('k')"))
+    assert crashed.command_exit_code == 1 and "KeyError: 'k'" in crashed.stderr
