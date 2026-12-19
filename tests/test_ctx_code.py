@@ -433,7 +433,7 @@ def test_ws_files_honours_gitignore_in_a_git_workspace(state_home, git_workspace
     assert files == "['.gitignore', 'hello.py', 'new.py']\n"
 
 
-# --------------------------------------------------------------- review round 1
+# ------------------------------- ws reads and errors; what the docs promise
 def test_ws_search_reads_legacy_encodings_and_declares_what_it_skips(state_home, workspace_dir):
     """A latin-1 file used to drop out of ws.search with no sign while ws.read
     and ctx's own search both found it, so a census written with ws was short."""
@@ -574,7 +574,7 @@ def test_not_measured_names_how_ws_differs_from_the_measured_helper():
         assert difference in not_measured, difference
 
 
-# --------------------------------------------------------------- review round 2
+# ------------------------------- line numbers, tracebacks, odd file names
 def test_ws_numbers_lines_as_ctx_get_search_and_grep_do(state_home, workspace_dir):
     """ws numbered lines with str.splitlines(), which also breaks at a form
     feed, \\x1c, U+2028 and a bare \\r. A hit's line then sent ctx_get to the
@@ -689,7 +689,7 @@ def test_ws_declarations_survive_a_script_that_replaces_sys_stderr(state_home, w
     assert crashed.command_exit_code == 1 and "KeyError: 'k'" in crashed.stderr
 
 
-# --------------------------------------------------------------- review round 3
+# ------------------------------- approval, the root as a path, odd names
 @pytest.mark.parametrize("plant", ["pytest.py", "tests/conftest.py"])
 def test_unapproved_ctx_query_runs_no_workspace_code(shim, fake_sdk, state_home, workspace_dir, plant):
     """ctx_query is allowed without --approve-commands, and `fails last` with
@@ -810,19 +810,19 @@ def test_launcher_refuses_the_code_profile_without_approve_commands(shim, fake_s
     assert "The launcher refuses that combination (exit 2)" in readme
 
 
-# --------------------------------------------------------------- review round 4
+# ------------------------------- how ws quotes the root; its limits; plans
 def test_ws_quotes_the_root_as_ws_in_every_spelling_it_accepts(state_home, workspace_dir, tmp_path):
     """norm() took 'repo:' + an absolute path, and the root reached through a
     symlink, but a refusal quoted such a path whole, host root included; and
     '//' + the root, which the OS reads as '/', was refused as outside the
     workspace. Every spelling here names the root (or its alias) with 'repo:',
-    extra leading slashes, '.', 'x/..' or a doubled slash on the way. The
-    rest are refused: a NUL byte or a surrogate that escapes no byte
-    ('\\ud800') with a PermissionError, and the root's spelling after '..'
-    parts that climb to '/' (or after a repeated 'repo:') quotes as <ws>.
-    Review round 6: where the root's spelling does not reach the root (after
-    a NUL, as a name prefix, at the start of a relative path), it is quoted
-    as given, host path included; the short-root test below says why."""
+    extra leading slashes, '.', 'x/..' or a doubled slash on the way. The rest
+    are refused: a NUL byte or a surrogate that escapes no byte ('\\ud800')
+    with a PermissionError, and the root's spelling after '..' parts that climb
+    to '/' (or after a repeated 'repo:') quotes as <ws>. Where the root's
+    spelling does not reach the root (after a NUL, as a name prefix, at the
+    start of a relative path), it is quoted as given, host path included; the
+    short-root test below says why."""
     (workspace_dir / "src").mkdir()
     (workspace_dir / "src" / "a.py").write_text("needle\n")
     link = tmp_path / "linked"
@@ -858,11 +858,11 @@ def test_ws_quotes_the_root_as_ws_in_every_spelling_it_accepts(state_home, works
                 (label, "search", spelled + "/src/../../elsewhere",
                  f"PermissionError ws.search('{q}/src/../../elsewhere'): outside the workspace"),
             ]
-    # Review round 5: a path no file can have (a NUL byte, a surrogate that
-    # escapes no byte) before the root raised ValueError from
-    # os.path.realpath instead of the PermissionError; and a relative
-    # spelling that reaches the root (os.getcwd() as the script reads it,
-    # after a climb to '/') quoted the host root whole.
+    # In an earlier version of this change, a path no file can have (a NUL byte,
+    # a surrogate that escapes no byte) before the root raised ValueError from
+    # os.path.realpath instead of the PermissionError; and a relative spelling
+    # that reaches the root (os.getcwd() as the script reads it, after a climb
+    # to '/') quoted the host root whole.
     real = os.path.realpath(workspace_dir)
     climb = "../" * real.count("/")
     cases += [
@@ -876,19 +876,20 @@ def test_ws_quotes_the_root_as_ws_in_every_spelling_it_accepts(state_home, works
         ("repo:repo:", "read", "repo:repo:" + real + "/src/a.py",
          "PermissionError ws.read('repo:repo:<ws>/src/a.py'): not a visible workspace file"),
     ]
-    # Review round 7: after a climb to '/', only the root's own spelling read
-    # <ws>; through the symlink, or with '.', '//' or 'x/..' inside it, the
-    # host path was quoted whole. After a climb every spelling above does.
+    # In an earlier version of this change, after a climb to '/', only the
+    # root's own spelling read <ws>; through the symlink, or with '.', '//' or
+    # 'x/..' inside it, the host path was quoted whole. After a climb every
+    # spelling above does.
     for base in hosts:
         for label, tag, spelled in spellings(base):
             if not tag and spelled.startswith("/") and not spelled.startswith("//"):
                 cases.append((f"climb, then {label}", "read", climb + spelled.lstrip("/") + "/x.py",
                               f"PermissionError ws.read('{climb[:-1]}<ws>/x.py'): outside the workspace"))
-    # Review round 6: these hold the root's spelling where it does not reach
-    # the root, so <ws> there misquoted them; each is quoted as given (round
-    # 5 expected '/\x00<ws>/src/a.py', '<ws>\x00/src/a.py', '/\ud800<ws>',
-    # 'src/../<ws>/src/a.py' and '<ws>-other'). The NUL and surrogate ones
-    # are still refused with a PermissionError, not a ValueError.
+    # These hold the root's spelling where it does not reach the root, so <ws>
+    # there misquoted them; each is quoted as given (an earlier version of this
+    # test expected '/\x00<ws>/src/a.py', '<ws>\x00/src/a.py', '/\ud800<ws>',
+    # 'src/../<ws>/src/a.py' and '<ws>-other'). The NUL and surrogate ones are
+    # still refused with a PermissionError, not a ValueError.
     given = [
         ("nul, then the root", "read", "/\x00" + real + "/src/a.py", "outside the workspace"),
         ("the root's name, then nul", "read", real + "\x00/src/a.py", "outside the workspace"),
@@ -940,13 +941,13 @@ def test_ws_quotes_the_root_as_ws_in_every_spelling_it_accepts(state_home, works
 
 
 def test_ws_quotes_a_short_root_only_where_the_path_reaches_it(tmp_path):
-    """Review round 6: with the root at a short path (/srv, /app: a container's
-    WORKDIR), the root's text is also an ordinary directory name or name
-    prefix, and round 5 quoted it as <ws> wherever it started a path part:
-    'srv/missing.py' read '<ws>/missing.py' (the root's own file),
+    """With the root at a short path (/srv, /app: a container's WORKDIR), the
+    root's text is also an ordinary directory name or name prefix, and an
+    earlier version of this change quoted it as <ws> wherever it started a path
+    part: 'srv/missing.py' read '<ws>/missing.py' (the root's own file),
     'lib/srvutil.py' 'lib<ws>util.py', '../srvdata' '..<ws>data'. <ws> now
-    stands only where the path reaches the root: the leading run of an
-    absolute path, or the root's spelling after '..' parts that climb to '/'.
+    stands only where the path reaches the root: the leading run of an absolute
+    path, or the root's spelling after '..' parts that climb to '/'.
 
     The session root is the spec's (a short path that need not exist); the
     refusals quoted here read no file."""
@@ -1021,7 +1022,7 @@ def _ws_child(spec_dir, root, files, script):
 
 @pytest.mark.skipif(os.sep != "/", reason="POSIX symlinks and '..'")
 def test_ws_quotes_the_root_as_the_session_reads_the_path(tmp_path):
-    """Review round 8. The quote follows the reading ws itself uses: an
+    """The quote follows the reading ws itself uses: an
     absolute path lexically ('..' undoes the name before it, as
     posixpath.normpath does), each prefix resolved as root_run() resolves it.
 
@@ -1092,34 +1093,34 @@ def test_ws_quotes_the_root_as_the_session_reads_the_path(tmp_path):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="resource and symlinks are POSIX only")
 def test_ws_refusal_of_a_long_path_stays_linear(tmp_path):
-    """Review round 8: scrub() kept, per lexical prefix of a refused path, a
-    fresh tuple of every name so far, so its memory grew with the square of
-    the number of parts: a refused 'a/' * 20000 + 'x' (40 KB, as a script
-    passing file text as a path might) took 3 GB and 2.7 s.
+    """In an earlier version of this change, scrub() kept, per lexical prefix of
+    a refused path, a fresh tuple of every name so far, so its memory grew with
+    the square of the number of parts: a refused 'a/' * 20000 + 'x' (40 KB, as
+    a script passing file text as a path might) took 3 GB and 2.7 s.
 
-    Review round 9: root_run() still resolved every prefix of an absolute
-    path anew ('/' + 'x/' * 4000 took 17 s; 20000 parts, minutes), and a
-    self symlink repeated under a deep directory cost a copy of the resolved
-    names and a realpath of the whole path per repeat (8 s and 100 MB at
-    5000 repeats). The kernel's own limits now bound both: a path longer
-    than 4096 bytes is refused, and so is an absolute path whose reading
-    follows more than 40 symbolic links (a chain of 40 reads, as the OS
-    opens it; 41 does not; a link a later '..' cancels still counts, as it
-    does for the kernel). Such a refusal, or one whose quote would follow
-    more than 40, quotes the path by its length only. Round 8 asserted the
+    Once that was fixed, root_run() still resolved every prefix of an absolute
+    path anew ('/' + 'x/' * 4000 took 17 s; 20000 parts, minutes), and a self
+    symlink repeated under a deep directory cost a copy of the resolved names
+    and a realpath of the whole path per repeat (8 s and 100 MB at 5000
+    repeats). The kernel's own limits now bound both: a path longer than 4096
+    bytes is refused, and so is an absolute path whose reading follows more
+    than 40 symbolic links (a chain of 40 reads, as the OS opens it; 41 does
+    not; a link a later '..' cancels still counts, as it does for the kernel).
+    Such a refusal, or one whose quote would follow more than 40, quotes the
+    path by its length only. An earlier version of this test asserted the
     20000-part paths quoted in full ('a/a/a/...', '<ws>/a/a/...'); none of
-    their text is echoed now. Each refusal takes well under a second, and
-    the child's peak RSS grows by less than 16 MiB over all of them.
+    their text is echoed now. Each refusal takes well under a second, and the
+    child's peak RSS grows by less than 16 MiB over all of them.
 
-    Review round 10: the longest path Linux takes is 4095 bytes (PATH_MAX,
-    4096, counts the terminating NUL); ws took a 4096-byte path and called
-    4096 the limit. A 4096-byte path is now refused by its length, and the
-    message says "longer than 4095 bytes" (this test said 4096).
+    The longest path Linux takes is 4095 bytes (PATH_MAX, 4096, counts the
+    terminating NUL); an earlier version of this change took a 4096-byte path
+    and called 4096 the limit. A 4096-byte path is now refused by its length,
+    and the message says "longer than 4095 bytes" (this test said 4096).
 
-    Review round 11: those numbers are Linux's, not every OS's, and ws
-    applies them on every platform, so the two messages no longer call them
-    "the OS limit": they say "ws's limit (Linux's PATH_MAX)" and "ws's limit
-    (Linux's ELOOP count)". The same paths are refused, by their length."""
+    Those numbers are Linux's, not every OS's, and ws applies them on every
+    platform, so the two messages no longer call them "the OS limit": they say
+    "ws's limit (Linux's PATH_MAX)" and "ws's limit (Linux's ELOOP count)". The
+    same paths are refused, by their length."""
     real = tmp_path.resolve() / "ws"
     (real / "src").mkdir(parents=True)
     (real / "src" / "a.py").write_text("needle\n")
@@ -1204,12 +1205,12 @@ def test_ws_refusal_of_a_long_path_stays_linear(tmp_path):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="symlinks are POSIX only")
 def test_ws_refusal_through_links_into_a_deep_directory_is_bounded(tmp_path):
-    """Review round 10: within the byte and link limits, a Walk looked each name up
-    by its whole resolved path, so a symlink into a directory chain about
-    1,960 levels deep (4,000 bytes) cost some two million part lookups each
-    time it was followed: '<d>/L/..' * 39 + '/L/x' (40 links, under 300
-    bytes) took 10 s to refuse, and 69 s on a loaded machine. A Walk now
-    stops past 262,144 lookups, and the path is refused and quoted by its
+    """Within the byte and link limits, a Walk in an earlier version of this
+    change looked each name up by its whole resolved path, so a symlink into a
+    directory chain about 1,960 levels deep (4,000 bytes) cost some two million
+    part lookups each time it was followed: '<d>/L/..' * 39 + '/L/x' (40 links,
+    under 300 bytes) took 10 s to refuse, and 69 s on a loaded machine. A Walk
+    now stops past 262,144 lookups, and the path is refused and quoted by its
     length only, as past the other two limits. Each refusal here takes well
     under a second; a read through a link to the root still reads."""
     real = tmp_path.resolve() / "ws"
@@ -1265,7 +1266,7 @@ def test_ws_refusal_through_links_into_a_deep_directory_is_bounded(tmp_path):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="symlinks are POSIX only")
 def test_ws_byte_and_link_limits_are_called_ws_limits_not_the_os(tmp_path):
-    """Review round 11: the byte and link limits are Linux's numbers (4095
+    """The byte and link limits are Linux's numbers (4095
     bytes, PATH_MAX counting the terminating NUL; 40 links, the ELOOP count),
     and ws applies them on every platform, but both refusals said "the OS
     limit" and the docs called them the kernel's. Another OS may take other
@@ -1309,12 +1310,13 @@ def test_ws_byte_and_link_limits_are_called_ws_limits_not_the_os(tmp_path):
 
 
 def test_ws_checks_a_path_length_once_before_any_quote(tmp_path):
-    """Review round 11: shown() began with its own check of a path's length,
-    which no caller could reach: norm() refuses an over-long path before any
-    refusal quotes it, and refused() runs only after norm() returned. The
-    dead check is gone and norm() is the one place that reads MAX_BYTES.
-    Each way a refusal quotes a path (outside, absolute or by a climb; inside
-    but not listed) still refuses an over-long path by its length."""
+    """In an earlier version of this change, shown() began with its own check of
+    a path's length, which no caller could reach: norm() refuses an over-long
+    path before any refusal quotes it, and refused() runs only after norm()
+    returned. The dead check is gone and norm() is the one place that reads
+    MAX_BYTES. Each way a refusal quotes a path (outside, absolute or by a
+    climb; inside but not listed) still refuses an over-long path by its
+    length."""
     import ast
 
     from ctx import codeeval
@@ -1358,13 +1360,13 @@ def test_ws_checks_a_path_length_once_before_any_quote(tmp_path):
 @pytest.mark.parametrize("query", ["fails last", "fails last | top 3"])
 def test_plan_q_pipe_says_why_fails_last_is_empty(state_home, workspace_dir, query):
     """`ctx q` and ToolSession.query say that no test run was captured, that
-    the surface runs no tests, and the command to run; a plan's q.pipe over
-    the same stage returned a bare "0 rows" to ctx_investigate, the MCP
-    investigate op and `ctx plan`. Review round 5: `ctx plan` (tier cli) can
-    run a test.run node, so it no longer calls itself a read-only surface
+    the surface runs no tests, and the command to run; a plan's q.pipe over the
+    same stage returned a bare "0 rows" to ctx_investigate, the MCP investigate
+    op and `ctx plan`. `ctx plan` (tier cli) can run a test.run node, so it no
+    longer calls itself a read-only surface
     (test_cli_plan_q_pipe_names_a_test_run_node); and the conclusion line
-    printed "none — no failing test locates in a changed symbol", which read
-    as "no failing tests" when there was no run to read."""
+    printed "none — no failing test locates in a changed symbol", which read as
+    "no failing tests" when there was no run to read."""
     from ctx.mcp import dispatch_bounded
     from ctx.plan_exec import execute_plan
 
@@ -1432,7 +1434,7 @@ def test_cli_plan_q_pipe_names_a_test_run_node_not_a_read_only_surface(state_hom
     assert f"  none — f: {CLI_PLAN_NO_RUN}\n" in out
     assert "read-only surface" not in out
     assert re.search(r"\n  t · test\.run · engine run-capture · 1 rows · run:\w+ · outcome fail", out)
-    # Review round 7: the census is the failing_in_changed join. When it ran
+    # The census is the failing_in_changed join. When it ran
     # after the plan's test.run captured a run, an empty census is that run's
     # answer, not a missing run, and the line says so; f keeps its own note.
     # (A git workspace, so the join has a generation to read the run against.)
@@ -1452,9 +1454,9 @@ def test_cli_plan_q_pipe_names_a_test_run_node_not_a_read_only_surface(state_hom
     # A join that ran before any run was captured read none: f's note stays.
     out = plan_run("census-first", q_node, j_node, t_node)
     assert f"conclusion candidates (census): 0\n  none — f: {CLI_PLAN_NO_RUN}\n" in out, out
-    # Review round 8: a test.run node whose command ran no test runner
-    # captured no test run, so the census read none and f's note stays
-    # (round 7 printed the plain line for any test.run node that succeeded).
+    # A test.run node whose command ran no test runner captured no test run, so
+    # the census read none and f's note stays (an earlier version of this
+    # change printed the plain line for any test.run node that succeeded).
     for command in ("exit 3", "pytset tests -q"):
         no_tests = {"id": "t", "op": "test.run", "args": {"command": command}}
         out = plan_run("no-tests-" + command.split()[0], q_node, no_tests, j_node)
@@ -1473,10 +1475,10 @@ def test_cli_plan_q_pipe_names_a_test_run_node_not_a_read_only_surface(state_hom
     assert ("  f · q.pipe · engine q · 0 rows after stage 1 (fails): no failing tests in the "
             "latest captured pytest run\n") in out, out
     assert "  none — no failing test locates in a changed symbol this generation\n" in out
-    # Review round 9: whether t captured a test run is what the fact tier read
-    # from its output, not the name of the profile that digested it. A
-    # passing suite run through a wrapper script digests as text/v1, and a
-    # failing one capped at max_capture_bytes as capped/v1; round 8 printed
+    # Whether t captured a test run is what the fact tier read from its output,
+    # not the name of the profile that digested it. A passing suite run through
+    # a wrapper script digests as text/v1, and a failing one capped at
+    # max_capture_bytes as capped/v1; an earlier version of this change printed
     # f's note for both. Each captured a test run, so the plain line stays.
     plain = ("conclusion candidates (census): 0\n"
              "  none — no failing test locates in a changed symbol this generation\n")
@@ -1496,7 +1498,7 @@ def test_cli_plan_q_pipe_names_a_test_run_node_not_a_read_only_surface(state_hom
     out = plan_run("capped", q_node, t_node, j_node)
     assert re.search(r"\n  t · test\.run · engine run-capture · 1 rows · run:\w+ · outcome fail", out), out
     assert plain in out and "  none — f:" not in out, out
-    # Review round 10: the fact tier reads a run with the detected runner
+    # The fact tier reads a run with the detected runner
     # profile's extractor, and under any other profile (text/v1, capped/v1)
     # pytest's result lines only. A wrapper whose output has a runner's shape
     # (cargo's `test result: ok.`) captured a test run; a capped unittest

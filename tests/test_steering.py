@@ -718,13 +718,13 @@ def _second_file(spelling: str, name: str) -> str:
 @pytest.mark.parametrize("spelling", SECOND_FILE)
 def test_the_one_line_allow_does_not_vouch_for_a_line_that_reads_a_second_file(
         tmp_path, letter, spelling):
-    """grep-docs:F1. The allow is for a grep that reads one file. With
+    """The allow is for a grep that reads one file. With
     `--exclude-from` (or `-f`) it reads a second one, which the allow never
     looked at: `grep -c --exclude-from=pipe worker big.log` with a FIFO
     named pipe was allowed under every steering mode and blocked forever,
     and `--exclude-from=/dev/zero` grew grep to gigabytes. Such a line is
-    captured whole, as typed, and denied under steering = "deny" as at
-    57ff133; the second file itself gets the Read rule
+    captured whole, as typed, and denied under steering = "deny" as in
+    1.9.0; the second file itself gets the Read rule
     (test_a_grep_exclude_from_file_gets_the_read_rule)."""
     (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
     (tmp_path / "names.txt").write_text("nothing.log\n", encoding="utf-8")
@@ -742,7 +742,7 @@ def test_the_one_line_allow_does_not_vouch_for_a_line_that_reads_a_second_file(
 @pytest.mark.parametrize("spelling", [s for s in SECOND_FILE if "exclude" in s])
 @pytest.mark.parametrize("form", ["grep -c {opt} worker big.log", "grep -n {opt} worker big.log"])
 def test_a_grep_exclude_from_file_gets_the_read_rule(tmp_path, spelling, form):
-    """grep-docs:F1. The Read rule judged a `-f` pattern file and not an
+    """The Read rule judged a `-f` pattern file and not an
     `--exclude-from` list, in any spelling: a FIFO, a device, a secret or a
     file outside the workspace named there was read with no question, on
     the one-line allow and on the capture path alike. It is asked about
@@ -768,7 +768,7 @@ def test_a_grep_exclude_from_file_gets_the_read_rule(tmp_path, spelling, form):
     "grep -c -f - big.log", "grep -c --exclude-from=- worker big.log",
 ])
 def test_standard_input_is_not_vouched_for_as_a_file_named_dash(tmp_path, command):
-    """grep-docs:F7. An operand `-` (and `-` as the value of `-f` or
+    """An operand `-` (and `-` as the value of `-f` or
     `--exclude-from`) is standard input to grep, never the file `./-`; with
     such a file in the workspace the hook vouched for it and allowed the
     line, which then read standard input (a live one never ends)."""
@@ -789,7 +789,7 @@ def test_standard_input_is_not_vouched_for_as_a_file_named_dash(tmp_path, comman
     "grep --help -n worker big.log", "grep -n -V worker big.log",
 ])
 def test_help_and_version_are_not_one_line_forms(tmp_path, command):
-    """grep-docs:F6. With --help or -V grep reads no file and prints fixed
+    """With --help or -V grep reads no file and prints fixed
     text (74 and 10 lines with GNU grep 3.11), whatever else the line says:
     neither the one-line allow nor the cap's note ("grep stops after 25
     matching lines") describes it. Captured whole."""
@@ -822,7 +822,7 @@ def _dsh(command: str, ws: Path) -> dict:
 
 
 def test_the_capped_line_a_refusal_names_runs_when_it_is_retried(tmp_path):
-    """grep-docs:F8. Where the cap goes out as a refusal (an agy payload
+    """Where the cap goes out as a refusal (an agy payload
     from before 1.5.4, dsh), it ends with the capped line to run instead.
     Running it was refused again, this time naming `ctx run`: two turns
     for one grep. A single-file grep that already stops itself at 25
@@ -847,17 +847,17 @@ def test_the_capped_line_a_refusal_names_runs_when_it_is_retried(tmp_path):
     ("grep -m 25 -n TODO n40.txt", True), ("grep -m25 TODO n40.txt", True),
     ("grep --max-count=10 TODO n40.txt", True),
     # -o prints every match of a line on its own line: -m bounds nothing
-    # (N1; this case was True, pinning the defect)
+    # (an earlier version of this test had True here, pinning the defect)
     ("grep --max 3 -o TODO n40.txt", False),
     ("grep -m 25 -B1 TODO n40.txt", True), ("grep -m 25 -f pats n40.txt", True),
     ("grep -m 30 -m 5 TODO n40.txt", True),
     ("grep -m 26 TODO n40.txt", False), ("grep -m -1 TODO n40.txt", False),
     ("grep -m 5 -m 30 TODO n40.txt", False),
-    # where -m does not bound what grep prints (N1)
+    # where -m does not bound what grep prints
     ("grep -m 5 -z TODO n40.txt", False), ("grep -m 5 -a TODO n40.txt", False),
     ("grep -m 5 --binary-files=text TODO n40.txt", False),
-    # 25 groups of N + 1 lines and the 24 `--` lines between them stay
-    # within 400 lines up to N = 14 (V2-9; these were -B15 True, -B16 False,
+    # 25 groups of N + 1 lines and the 24 `--` lines between them stay within
+    # 400 lines up to N = 14 (an earlier version had -B15 True and -B16 False,
     # which left the separators out)
     ("grep -m 25 -B14 TODO n40.txt", True), ("grep -m 25 -B15 TODO n40.txt", False),
     ("grep -m 25 -B15 --no-group-separator TODO n40.txt", True),
@@ -867,7 +867,7 @@ def test_the_capped_line_a_refusal_names_runs_when_it_is_retried(tmp_path):
     ("grep -m 25 TODO -", False), ("grep TODO n40.txt -m 25", False),
 ])
 def test_a_grep_with_its_own_small_cap_runs_as_typed(tmp_path, command, runs_as_typed):
-    """grep-docs:F8: bounded by its own -m N (N <= 25), like the one-line
+    """Bounded by its own -m N (N <= 25), like the one-line
     forms by theirs. Not with trailing context (-m does not stop it), more
     than one file, recursion, standard input, or an option after the file
     (read two ways); not under steering = "deny", which never offers the
@@ -902,13 +902,14 @@ ONE_LONG_LINE = "worker " * 200000 + "\n"
     "grep -m 1 --text worker bin.dat", "grep -m1 -na worker bin.dat",
 ])
 def test_a_self_capped_grep_whose_output_m_does_not_bound_is_captured(tmp_path, command):
-    """N1. The self-cap allow (test_a_grep_with_its_own_small_cap_runs_as_typed)
-    let a grep with its own -m run as typed on Antigravity, which cannot
-    bound a tool result, when -m bounds nothing it prints: `grep -m 5 -z
-    worker big.log` printed all 440,001 bytes, `grep -m 1 -o o long.txt`
-    200,000 lines, `grep -m 1 -B 100000 019999 big.log` 20,000 lines. Such
-    a line is captured whole, as at 7be3f50, on the agy payloads before and
-    after 1.5.4 and on dsh; under steering = "deny" it is denied."""
+    """The self-cap allow (test_a_grep_with_its_own_small_cap_runs_as_typed)
+    let a grep with its own -m run as typed on Antigravity, which cannot bound
+    a tool result, when -m bounds nothing it prints: `grep -m 5 -z worker
+    big.log` printed all 440,001 bytes, `grep -m 1 -o o long.txt` 200,000
+    lines, `grep -m 1 -B 100000 019999 big.log` 20,000 lines. Such a line is
+    captured whole, as in an earlier version of this change, on the agy
+    payloads before and after 1.5.4 and on dsh; under steering = "deny" it is
+    denied."""
     (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
     (tmp_path / "long.txt").write_text(ONE_LONG_LINE, encoding="utf-8")
     (tmp_path / "bin.dat").write_bytes(b"\0" + b"worker " * 50000 + b"\n")
@@ -930,7 +931,7 @@ def test_a_self_capped_grep_whose_output_m_does_not_bound_is_captured(tmp_path, 
     "grep -n -B16 019999 big.log", "grep -a worker bin.dat", "grep --binary-files=text worker bin.dat",
 ])
 def test_the_cap_is_not_offered_where_m_does_not_bound_the_output(tmp_path, command):
-    """N1. On an agy payload from before 1.5.4 the cap goes out as a deny
+    """On an agy payload from before 1.5.4 the cap goes out as a deny
     ending "Re-run it as: grep -m 25 -z worker big.log". Following that
     advice printed 440 KB once the self-capped line ran as typed. Where -m
     does not bound the output, no cap is offered: the refusal names the
@@ -957,10 +958,10 @@ def test_the_cap_is_not_offered_where_m_does_not_bound_the_output(tmp_path, comm
 
 @pytest.mark.parametrize("command", ["grep -n -B14 TODO n40.txt", "grep -n -B 2 -m 5 TODO n40.txt"])
 def test_a_short_leading_context_keeps_the_cap(tmp_path, command):
-    """N1 guard: 25 selected lines with at most 14 lines of context each, and
-    the 24 separator lines between the groups, stay within the head/tail cap
-    of 400 lines, so a short -B keeps the cap (or its own -m), as
-    docs/HOST-CAPABILITIES.md says. (This was -B15 before V2-9 counted the
+    """Guard: 25 selected lines with at most 14 lines of context each, and the
+    24 separator lines between the groups, stay within the head/tail cap of 400
+    lines, so a short -B keeps the cap (or its own -m), as
+    docs/HOST-CAPABILITIES.md says. (This was -B15 before the bound counted the
     separators.)"""
     (tmp_path / "n40.txt").write_text(TODO_40, encoding="utf-8")
     d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
@@ -989,13 +990,13 @@ def _claude_rewrite(command: str, ws: Path) -> dict:
     "grep --max-count=3 foo bundle.min.js", "grep foo bundle.min.js", "grep -n foo bundle.min.js",
 ])
 def test_a_capped_grep_over_a_long_line_is_captured_whole(tmp_path, command):
-    """V2-1. -m bounds the lines grep prints, not their bytes. `grep -m 1
-    foo bundle.min.js` over a one-line 2 MB bundle printed all 2,000,017
-    bytes as typed: the self-cap let it run on Antigravity 1.5.4+ and the
-    agy payload from before it, and the cap made the same line out of
-    `grep foo bundle.min.js` (a refusal naming it on agy before 1.5.4 and
-    dsh, the line itself on Claude Code under steering = "rewrite"). At
-    7be3f50 each was captured whole. Now neither the self-cap nor the cap
+    """-m bounds the lines grep prints, not their bytes. `grep -m 1 foo
+    bundle.min.js` over a one-line 2 MB bundle printed all 2,000,017 bytes as
+    typed: the self-cap let it run on Antigravity 1.5.4+ and the agy payload
+    from before it, and the cap made the same line out of `grep foo
+    bundle.min.js` (a refusal naming it on agy before 1.5.4 and dsh, the line
+    itself on Claude Code under steering = "rewrite"). An earlier version of
+    this change captured each whole. Now neither the self-cap nor the cap
     vouches for a line whose bytes it does not bound: every host gets the
     capture, which runs and prints a preview of a few hundred bytes."""
     (tmp_path / "bundle.min.js").write_text(BUNDLE, encoding="utf-8")
@@ -1036,7 +1037,7 @@ PAST_THE_SHARE = "".join(f"TODO {i:04d} " + "x" * 645 + "\n" for i in range(1200
 
 @pytest.mark.parametrize("text,bounded", [(AT_THE_SHARE, True), (PAST_THE_SHARE, False)])
 def test_the_cap_holds_where_25_lines_fit_the_inline_budget(tmp_path, text, bounded):
-    """V2-1. The cap and the self-cap hold where no line is longer than its
+    """The cap and the self-cap hold where no line is longer than its
     share of max_inline_bytes: 16,384 / 25 = 655 bytes. A file of 787 KB
     whose lines are 655 bytes keeps the cap and the self-capped line, and
     what they print is within the budget; one byte more per line, and both
@@ -1071,7 +1072,7 @@ def test_the_cap_holds_where_25_lines_fit_the_inline_budget(tmp_path, text, boun
     ("grep -m 0 TODO wide.txt", True),
 ])
 def test_the_byte_bound_counts_what_grep_prints_around_a_line(tmp_path, command, bounded):
-    """V2-1. The bound is on what grep prints: each line's prefix (-H, -n,
+    """The bound is on what grep prints: each line's prefix (-H, -n,
     -b, -T), the -B context and the group separators, and no escape
     sequences. Where the hook vouches for the line, it prints within
     max_inline_bytes."""
@@ -1085,10 +1086,11 @@ def test_the_byte_bound_counts_what_grep_prints_around_a_line(tmp_path, command,
 
 
 def test_a_file_too_large_to_scan_is_not_capped(tmp_path):
-    """V2-1. The hook reads at most _GREP_SCAN_MAX (4 MiB) of a file to find
-    its line lengths. A larger file is not proven bounded, however short its
-    lines: its grep is captured whole, as at 7be3f50, and the self-capped
-    line too. A file of short lines under the ceiling keeps both."""
+    """The hook reads at most _GREP_SCAN_MAX (4 MiB) of a file to find its line
+    lengths. A larger file is not proven bounded, however short its lines: its
+    grep is captured whole, as in an earlier version of this change, and the
+    self-capped line too. A file of short lines under the ceiling keeps
+    both."""
     from ctx.hook import _GREP_SCAN_MAX
 
     line = "000000 INFO worker ok\n"
@@ -1111,16 +1113,16 @@ def test_a_file_too_large_to_scan_is_not_capped(tmp_path):
     ('cd "$X" && grep -m 1 foo index.js', "outside"),
 ])
 def test_a_grep_after_cd_is_measured_where_it_runs(tmp_path, command, outcome):
-    """NEW-1. The byte bound (V2-1) measured the file in the shell's
-    directory, not where a `cd` earlier in the same command moves grep. In
-    a monorepo with a 4-byte index.js at the root, `cd packages/web && grep
-    -m 3 foo index.js` ran as typed on Antigravity (both payload shapes)
-    and dsh and printed the 3 MB one-line bundle in packages/web. Round 5:
-    the bound applies only to a grep that is the whole line, so a grep
-    after a cd is captured whole, as at 7be3f50. A cd in a subshell, or to
-    a directory the hook cannot name, loses the directory for the whole
-    line: grep's relative file is asked about as outside (refused on
-    Codex), where 7be3f50 captured the line."""
+    """The byte bound measured the file in the shell's directory, not where a
+    `cd` earlier in the same command moves grep. In a monorepo with a 4-byte
+    index.js at the root, `cd packages/web && grep -m 3 foo index.js` ran as
+    typed on Antigravity (both payload shapes) and dsh and printed the 3 MB
+    one-line bundle in packages/web. Now the bound applies only to a grep that
+    is the whole line, so a grep after a cd is captured whole, as in an earlier
+    version of this change. A cd in a subshell, or to a directory the hook
+    cannot name, loses the directory for the whole line: grep's relative file
+    is asked about as outside (refused on Codex), where an earlier version of
+    this change captured the line."""
     (tmp_path / "index.js").write_text("foo\n", encoding="utf-8")
     web = tmp_path / "packages" / "web"
     web.mkdir(parents=True)
@@ -1143,11 +1145,11 @@ def test_a_grep_after_cd_is_measured_where_it_runs(tmp_path, command, outcome):
 
 
 def test_a_grep_after_cd_over_a_small_file_is_captured_whole(tmp_path):
-    """NEW-1, round 5. The byte bound applies only to a grep that is the
-    whole line: `cd sub && grep -m 1 foo small.js` ran as typed at ae50cd6
-    and is captured whole now (refused with the capture named where the
-    payload takes no rewrite). A one-line count after the cd still runs as
-    typed, and so does the grep with its own cap when it is the whole line."""
+    """The byte bound applies only to a grep that is the whole line: `cd sub &&
+    grep -m 1 foo small.js` ran as typed in an earlier version of this change
+    and is captured whole now (refused with the capture named where the payload
+    takes no rewrite). A one-line count after the cd still runs as typed, and
+    so does the grep with its own cap when it is the whole line."""
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "small.js").write_text("foo\n" * 10, encoding="utf-8")
     command = "cd sub && grep -m 1 foo small.js"
@@ -1161,7 +1163,7 @@ def test_a_grep_after_cd_over_a_small_file_is_captured_whole(tmp_path):
 
 
 def test_the_name_grep_prints_is_counted_in_bytes(tmp_path):
-    """NEW-6. With -H grep prints the file's name in front of every line,
+    """With -H grep prints the file's name in front of every line,
     and the bound counted it in characters: a name of 14 characters and 24
     bytes let `grep -m 25 -H TODO <name>` over 640-byte lines run as typed,
     and it printed 16,625 bytes against a budget of 16,384. It is counted
@@ -1186,7 +1188,7 @@ def test_the_name_grep_prints_is_counted_in_bytes(tmp_path):
 
 @pytest.mark.parametrize("at", [0, 1, 2])
 def test_a_long_line_across_a_read_chunk_is_found(tmp_path, at):
-    """V2-1. The scan reads 1 MiB at a time; a line that starts in one chunk
+    """The scan reads 1 MiB at a time; a line that starts in one chunk
     and ends in the next is measured whole, and a last line with no
     newline counts the one grep adds."""
     from ctx.hook import _lines_within
@@ -1209,7 +1211,7 @@ def test_a_long_line_across_a_read_chunk_is_found(tmp_path, at):
     "env --ch sub grep -c worker big.log", "env -u FOO -C sub grep -n worker big.log",
 ])
 def test_env_options_with_a_value_keep_it(tmp_path, command):
-    """grep-docs:F9. `env -C sub grep -n worker big.log` was read as the
+    """`env -C sub grep -n worker big.log` was read as the
     program `sub` and asked about with "run: ctx run -- sub grep ...",
     which would run a program named sub. env's -C, -u (and -a), in every
     spelling, take their value with them: the program is grep, which the
@@ -1235,7 +1237,7 @@ def test_env_options_with_a_value_keep_it(tmp_path, command):
     "LC_ALL=C env -u X -C sub cat big.log",
 ])
 def test_a_deny_line_that_keeps_env_puts_an_assignment_behind_env(tmp_path, command):
-    """N4. `ctx run --` runs its words with no shell, so the remediation
+    """`ctx run --` runs its words with no shell, so the remediation
     `ctx run -- FOO=1 env -C sub cat big.log` failed with "command not
     found: FOO=1" (rc 127). The assignments go behind an env that makes
     them, and the named line runs and reads sub/big.log."""
@@ -1264,7 +1266,7 @@ def test_a_deny_line_that_keeps_env_puts_an_assignment_behind_env(tmp_path, comm
     ("time -f %e grep -n worker big.log", "grep -n worker big.log"),
 ])
 def test_wrapper_options_are_not_read_as_the_program(tmp_path, command, named):
-    """V2-7. sudo, doas and time options were read as the program: `sudo -n
+    """sudo, doas and time options were read as the program: `sudo -n
     cat big.log` was asked about as "unknown output bound for '-n'" with the
     advice `ctx run -- -n cat big.log`, which fails with "command not found:
     -n". The program is cat now, captured as cat is. A sudo or doas option
@@ -1307,15 +1309,15 @@ PROGRAM_PICKED = (
 
 @pytest.mark.parametrize("command", PROGRAM_PICKED)
 def test_a_wrapper_option_that_picks_the_program_is_asked_about(tmp_path, command):
-    """NEW-2, NEW-3. V2-7 read sudo, doas and time options through to the
-    program, including the ones that pick it: `sudo -s` and `doas -s` were
-    left with no program and allowed with no question on Antigravity (both
-    payload shapes) and dsh, and so were `sudo -i head -n 3 .bash_history`
-    (root's history, read from root's home), `SUDO_ASKPASS=./x sudo -A
-    ...` (sudo runs ./x for the password), `sudo -R ./jail ls` (the ls
-    inside ./jail, as root) and BSD `env -P ./bin head ...` (./bin/head). At
-    7be3f50 each was an unknown program and asked about; it is again, with
-    the advice to run the line as typed."""
+    """An earlier version of this change read sudo, doas and time options
+    through to the program, including the ones that pick it: `sudo -s` and
+    `doas -s` were left with no program and allowed with no question on
+    Antigravity (both payload shapes) and dsh, and so were `sudo -i head -n 3
+    .bash_history` (root's history, read from root's home), `SUDO_ASKPASS=./x
+    sudo -A ...` (sudo runs ./x for the password), `sudo -R ./jail ls` (the ls
+    inside ./jail, as root) and BSD `env -P ./bin head ...` (./bin/head). A
+    still earlier version took each for an unknown program and asked about it;
+    it is again, with the advice to run the line as typed."""
     (tmp_path / "a.txt").write_text("a\n", encoding="utf-8")
     d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
     assert d["decision"] == "force_ask", (command, d)
@@ -1331,7 +1333,7 @@ def test_a_wrapper_option_that_picks_the_program_is_asked_about(tmp_path, comman
     "env --sp 'cat big.log'", "env -iS 'cat big.log'",
 ])
 def test_env_split_string_is_judged_as_env(tmp_path, command):
-    """grep-docs:F9, -S: env splits the string into the program and its
+    """With -S, env splits the string into the program and its
     first arguments, so no word names the program. `env -S'cat big.log'`
     was unwrapped to nothing and allowed as a bare `env`; `env -S 'cat
     big.log'` was asked about as the program `cat big.log`, with a line
@@ -1405,15 +1407,15 @@ TIME_WRITES = [
 
 @pytest.mark.parametrize("command,secret", TIME_WRITES)
 def test_a_time_that_writes_a_file_is_judged_as_written(tmp_path, monkeypatch, command, secret):
-    """A (introduced by aa58481). GNU time's `-o FILE` overwrites FILE with
-    its report (`-a` appends). aa58481 read those options through to the
-    program, so `/usr/bin/time -o .env true` was the program true and
-    approved on every host: Antigravity (both payload shapes) and dsh
-    allowed it, Claude Code and Codex had no decision. At 7be3f50 each was
-    asked about, as a secret path where the file is one. They are again:
-    the program stays time, a secret among its words is asked about (denied
-    on Codex), and anything else is an unknown program, asked about on
-    Antigravity and dsh and left to Claude Code and Codex."""
+    """GNU time's `-o FILE` overwrites FILE with its report (`-a` appends). An
+    earlier version of this change read those options through to the program,
+    so `/usr/bin/time -o .env true` was the program true and approved on every
+    host: Antigravity (both payload shapes) and dsh allowed it, Claude Code and
+    Codex had no decision. A still earlier version asked about each, as a
+    secret path where the file is one. They are again: the program stays time,
+    a secret among its words is asked about (denied on Codex), and anything
+    else is an unknown program, asked about on Antigravity and dsh and left to
+    Claude Code and Codex."""
     ws = tmp_path / "ws"
     (ws / "src").mkdir(parents=True)
     (ws / ".env").write_text("TOKEN=x\n", encoding="utf-8")
@@ -1488,20 +1490,19 @@ def _bash(command: str, cwd: Path, **env: str) -> bytes:
                          [(c, False) for c in CD_FORMS] + [(c, True) for c in CD_MAYBE_FORMS])
 def test_a_grep_after_a_cd_the_hook_did_not_follow_is_captured(tmp_path, monkeypatch, command,
                                                                 huge_at_root):
-    """B (introduced). The grep byte bound measured the file where a
-    literal `cd` or `pushd` first in its part moved the shell, and nowhere
-    else: `command cd sub && grep -m 1 foo f.js`, `FOO=1 cd sub && ...`,
-    `CDPATH= cd sub && ...`, `cd sub && bash -c 'grep ...'` and `env -C
-    sub bash -c 'grep ...'` were taken for no cd at all, and a cd that may
-    not run (`false && cd sub; grep
-    ...`, a function or `if` body), `popd`, or a CDPATH that sends `cd sub`
-    elsewhere was taken as run, so the hook measured the small f.js while
-    grep printed the 2 MB one. Each ran as typed on Antigravity (both
-    payload shapes) and dsh; 7be3f50 captured them. A cd behind
-    `NAME=VALUE`, `command` or `builtin` is followed now; one the hook
-    cannot follow, or cannot tell ran or where it landed, leaves the
-    directory unproven: no host runs the line as typed, and where the hook
-    captures it, the capture runs the line as typed."""
+    """Introduced by an earlier version of this change. The grep byte bound
+    measured the file where a literal `cd` or `pushd` first in its part moved
+    the shell, and nowhere else: `command cd sub && grep -m 1 foo f.js`, `FOO=1
+    cd sub && ...`, `CDPATH= cd sub && ...`, `cd sub && bash -c 'grep ...'` and
+    `env -C sub bash -c 'grep ...'` were taken for no cd at all, and a cd that
+    may not run (`false && cd sub; grep ...`, a function or `if` body), `popd`,
+    or a CDPATH that sends `cd sub` elsewhere was taken as run, so the hook
+    measured the small f.js while grep printed the 2 MB one. Each ran as typed
+    on Antigravity (both payload shapes) and dsh; a still earlier version
+    captured them. A cd behind `NAME=VALUE`, `command` or `builtin` is followed
+    now; one the hook cannot follow, or cannot tell ran or where it landed,
+    leaves the directory unproven: no host runs the line as typed, and where
+    the hook captures it, the capture runs the line as typed."""
     ws = _cd_world(tmp_path, huge_at_root)
     assert len(_bash(command, ws)) > 2_000_000, command
     got = _hosts(command, ws, monkeypatch, hosts=("agy", "agy-legacy", "dsh"))
@@ -1525,13 +1526,13 @@ CD_FOLLOWED_FORMS = [
 
 @pytest.mark.parametrize("command", CD_FOLLOWED_FORMS)
 def test_a_grep_after_a_cd_the_hook_follows_is_captured_whole(tmp_path, monkeypatch, command):
-    """B guard, round 5. A cd at the head of its list, also behind
-    `NAME=VALUE` or `command`, is followed, but the grep byte bound now
-    applies only to a grep that is the whole line: each of these ran as
-    typed at ae50cd6 and is captured whole now on Antigravity and dsh (a
-    deliberate change). The same line with a one-line count in place of
-    `-m 1` still runs as typed: its file is vouched for in sub/, where the
-    hook followed the cd."""
+    """Guard. A cd at the head of its list, also behind `NAME=VALUE` or
+    `command`, is followed, but the grep byte bound now applies only to a grep
+    that is the whole line: each of these ran as typed in an earlier version of
+    this change and is captured whole now on Antigravity and dsh (a deliberate
+    change). The same line with a one-line count in place of `-m 1` still runs
+    as typed: its file is vouched for in sub/, where the hook followed the
+    cd."""
     ws = _cd_world(tmp_path, huge_at_root=True)
     assert len(_bash(command, ws)) < 100, command
     got = _hosts(command, ws, monkeypatch, hosts=("agy", "agy-legacy", "dsh"))
@@ -1550,14 +1551,14 @@ def test_a_grep_after_a_cd_the_hook_follows_is_captured_whole(tmp_path, monkeypa
     "pushd -- sub; head -n 3 a.txt", "cd sub; cd ..; cd -; head -n 3 a.txt",
 ])
 def test_pushd_popd_and_cd_back_lose_the_directory(tmp_path, monkeypatch, command):
-    """V4-3, round 5. ae50cd6 kept the directory stack the command builds
-    and followed `popd`, `pushd` and `cd -` through it. A `popd` past what
-    the command pushed, or a rotation, lands where the hook cannot know,
-    and keeping the stack right took special cases. The simpler rule:
-    after `pushd`, `popd` or `cd -` the directory is lost until a cd to an
-    absolute directory, and a relative read is asked about as outside on
-    every host (refused on Codex). `pushd sub; popd; head -n 3 a.txt` was
-    judged at the root and ran at ae50cd6 (a deliberate change)."""
+    """An earlier version of this change kept the directory stack the command
+    builds and followed `popd`, `pushd` and `cd -` through it. A `popd` past
+    what the command pushed, or a rotation, lands where the hook cannot know,
+    and keeping the stack right took special cases. The simpler rule: after
+    `pushd`, `popd` or `cd -` the directory is lost until a cd to an absolute
+    directory, and a relative read is asked about as outside on every host
+    (refused on Codex). `pushd sub; popd; head -n 3 a.txt` was judged at the
+    root and ran in that version (a deliberate change)."""
     ws = _cd_world(tmp_path, huge_at_root=True)
     (ws / "a.txt").write_text("a\n", encoding="utf-8")
     (ws / "sub" / "a.txt").write_text("a\n", encoding="utf-8")
@@ -1569,7 +1570,7 @@ def test_pushd_popd_and_cd_back_lose_the_directory(tmp_path, monkeypatch, comman
 @pytest.mark.parametrize("command", ["time cd sub; grep -m 1 foo f.js",
                                      "time -p cd sub; grep -m 1 foo f.js"])
 def test_a_cd_behind_time_leaves_the_directory_unproven(tmp_path, monkeypatch, command):
-    """B. bash's `time` keyword runs `time cd sub` in the shell, which
+    """bash's `time` keyword runs `time cd sub` in the shell, which
     moves; under sh `time` is a program (or missing, as on this machine)
     and the shell stays where it was, so `time cd sub; grep -m 1 foo f.js`
     greps the 2 MB f.js beside the shell while the hook measured sub's
@@ -1588,7 +1589,7 @@ def test_a_cd_behind_time_leaves_the_directory_unproven(tmp_path, monkeypatch, c
 
 
 def test_an_inherited_cdpath_leaves_the_directory_unproven(tmp_path, monkeypatch):
-    """B. A CDPATH the shell inherits sends `cd sub` to its first directory
+    """A CDPATH the shell inherits sends `cd sub` to its first directory
     that holds sub: with CDPATH=cdp, `cd sub && grep -m 1 foo f.js` reads
     cdp/sub/f.js. Where it is set, such a cd loses the directory; `cd
     ./sub` (which no CDPATH redirects) is followed as before: a one-line
@@ -1605,8 +1606,9 @@ def test_an_inherited_cdpath_leaves_the_directory_unproven(tmp_path, monkeypatch
         for host, (kind, _reason, runs) in _hosts(command, ws, monkeypatch,
                                                   hosts=("agy", "agy-legacy", "dsh")).items():
             assert (kind, runs) == ("allow", command), host
-    # Round 5: a grep with its own cap after the cd is captured whole (it
-    # ran as typed at ae50cd6): the byte bound applies only to a whole line.
+    # A grep with its own cap after the cd is captured whole (it ran as typed
+    # in an earlier version of this change): the byte bound applies only to a
+    # whole line.
     _assert_captured_or_asked("cd ./sub && grep -m 1 foo f.js", ws, monkeypatch)
 
 
@@ -1632,14 +1634,14 @@ def _assert_captured_or_asked(command: str, ws: Path, monkeypatch) -> None:
 
 @pytest.mark.parametrize("command", CD_PIPE_TAIL_FORMS)
 def test_a_grep_after_a_cd_that_ends_a_pipeline_is_captured(tmp_path, monkeypatch, command):
-    """V4-4 (introduced by 9b03c24). A cd in a pipeline was taken to run in
-    a subshell and change nothing. Last in its pipeline it runs in the
-    shell under zsh, and under bash with lastpipe: `env BASHOPTS=lastpipe
-    bash -c 'true | cd sub; grep -m 1 foo f.js'` printed the 2 MB line
-    while the hook measured the small f.js beside the shell and let the
-    line run as typed on Antigravity (both payload shapes) and dsh. Such a
-    cd leaves the shell in either directory, and grep's bound is not proven
-    in two: the line is captured whole (asked about where a part is)."""
+    """Introduced by an earlier version of this change. A cd in a pipeline was
+    taken to run in a subshell and change nothing. Last in its pipeline it runs
+    in the shell under zsh, and under bash with lastpipe: `env
+    BASHOPTS=lastpipe bash -c 'true | cd sub; grep -m 1 foo f.js'` printed the
+    2 MB line while the hook measured the small f.js beside the shell and let
+    the line run as typed on Antigravity (both payload shapes) and dsh. Such a
+    cd leaves the shell in either directory, and grep's bound is not proven in
+    two: the line is captured whole (asked about where a part is)."""
     ws = _cd_world(tmp_path, huge_at_root=False)
     if not command.startswith("zsh"):
         lastpipe = command if command.startswith("bash") else f"bash -c {shlex.quote(command)}"
@@ -1658,13 +1660,13 @@ CD_MAY_FAIL_FORMS = [
 
 @pytest.mark.parametrize("command,shell", CD_MAY_FAIL_FORMS)
 def test_a_grep_after_a_cd_that_may_fail_is_captured(tmp_path, monkeypatch, command, shell):
-    """V4-5 (introduced by 9b03c24). `cd -@ sub; grep -m 1 foo f.js` was
-    followed into sub/, where the hook measured a small f.js; bash 5 says
-    `cd: -@: invalid option`, stays, and greps the 2 MB f.js beside the
-    shell, as typed on Antigravity (both payload shapes) and dsh. A cd the
+    """Introduced by an earlier version of this change. `cd -@ sub; grep -m 1
+    foo f.js` was followed into sub/, where the hook measured a small f.js;
+    bash 5 says `cd: -@: invalid option`, stays, and greps the 2 MB f.js beside
+    the shell, as typed on Antigravity (both payload shapes) and dsh. A cd the
     hook cannot show succeeds (an option bash, zsh or dash rejects, a
-    redirection that may fail, a directory that is not there) leaves the
-    parts after its `&&` list in either directory: the line is captured."""
+    redirection that may fail, a directory that is not there) leaves the parts
+    after its `&&` list in either directory: the line is captured."""
     ws = _cd_world(tmp_path, huge_at_root=True)
     ran = subprocess.run([shell, "-c", command], cwd=ws, capture_output=True, timeout=60,
                          check=False).stdout
@@ -1684,13 +1686,13 @@ def test_a_grep_after_a_cd_that_may_fail_is_captured(tmp_path, monkeypatch, comm
 ])
 def test_a_grep_with_its_own_cap_after_a_cd_is_captured_or_asked(tmp_path, monkeypatch,
                                                                   command, outcome):
-    """V4-5, round 5. Each of these ran as typed at ae50cd6 over a small
-    f.js in sub/ (a huge one at the root). The byte bound applies only to a
-    grep that is the whole line now, so where the hook follows every cd the
-    line is captured whole; a cd with an option, `cd -`, or a cd after a
-    piped one loses the directory, and grep's relative file is asked about
-    as outside on every host (refused on Codex). A cd to an absolute
-    directory finds it again. A deliberate change."""
+    """Each of these ran as typed in an earlier version of this change over a
+    small f.js in sub/ (a huge one at the root). The byte bound applies only to
+    a grep that is the whole line now, so where the hook follows every cd the
+    line is captured whole; a cd with an option, `cd -`, or a cd after a piped
+    one loses the directory, and grep's relative file is asked about as outside
+    on every host (refused on Codex). A cd to an absolute directory finds it
+    again. A deliberate change."""
     ws = _cd_world(tmp_path, huge_at_root=True)
     command = command.replace("ABS", shlex.quote(str(ws / "sub")))
     _assert_captured_or_asked(command, ws, monkeypatch)
@@ -1727,15 +1729,15 @@ def _one_line_world(tmp_path: Path, steering: str) -> Path:
 @pytest.mark.parametrize("command", ONE_LINE_AFTER_FOLLOWED_CD)
 def test_a_one_line_grep_after_a_cd_the_hook_follows_runs_as_typed(tmp_path, monkeypatch,
                                                                     command, steering):
-    """V4-6 (introduced by 2e169e6). A grep that prints one line (-c, -l,
-    -q) over one regular file runs as typed in every steering mode
-    (A-HOOK-8). 2e169e6 stopped vouching for its file after any cd it was
-    not sure of, so `test -d sub && cd sub && grep -c foo f.js` was
-    captured on Antigravity and refused with a retry on legacy Antigravity
-    and dsh under auto, asked about under deny, and rewritten on Claude
-    Code under rewrite. Its file is vouched for where the hook follows the
-    shell, and the line runs as typed on every host. (`make` stands for a
-    program the hook does not know: allowed here by a rule.)"""
+    """A grep that prints one line (-c, -l, -q) over one regular file runs as
+    typed in every steering mode (A-HOOK-8). An earlier version of this change
+    stopped vouching for its file after any cd it was not sure of, so `test -d
+    sub && cd sub && grep -c foo f.js` was captured on Antigravity and refused
+    with a retry on legacy Antigravity and dsh under auto, asked about under
+    deny, and rewritten on Claude Code under rewrite. Its file is vouched for
+    where the hook follows the shell, and the line runs as typed on every host.
+    (`make` stands for a program the hook does not know: allowed here by a
+    rule.)"""
     ws = _one_line_world(tmp_path, steering)
     for host, (kind, _reason, runs) in _hosts(command, ws, monkeypatch).items():
         want = "none" if host in ("claude-code", "codex") else "allow"
@@ -1746,12 +1748,12 @@ def test_a_one_line_grep_after_a_cd_the_hook_follows_runs_as_typed(tmp_path, mon
 @pytest.mark.parametrize("command", ONE_LINE_AFTER_LOST_CD)
 def test_a_one_line_grep_after_a_cd_that_may_not_run_is_asked_about(tmp_path, monkeypatch,
                                                                     command, steering):
-    """V4-6, round 5. ae50cd6 vouched for the file in every directory the
-    shell might be in after a cd that may not run (`true && cd sub; ...`,
-    an `if` body, a cd that ends a pipeline, a cd with an option), and the
-    line ran as typed. Under the flat-list rule such a cd loses the
-    directory: the grep's relative file is asked about as outside on every
-    host in every steering mode (refused on Codex). A deliberate change."""
+    """An earlier version of this change vouched for the file in every
+    directory the shell might be in after a cd that may not run (`true && cd
+    sub; ...`, an `if` body, a cd that ends a pipeline, a cd with an option),
+    and the line ran as typed. Under the flat-list rule such a cd loses the
+    directory: the grep's relative file is asked about as outside on every host
+    in every steering mode (refused on Codex). A deliberate change."""
     ws = _one_line_world(tmp_path, steering)
     for host, (kind, reason, _runs) in _hosts(command, ws, monkeypatch).items():
         want = "deny" if host == "codex" else "ask"
@@ -1760,10 +1762,10 @@ def test_a_one_line_grep_after_a_cd_that_may_not_run_is_asked_about(tmp_path, mo
 
 def test_a_one_line_grep_is_not_vouched_where_another_directory_holds_a_fifo(tmp_path,
                                                                             monkeypatch):
-    """V4-6 guard. A one-line grep reads its file to the end: where the
-    shell may be in a directory whose f.js is a FIFO, the line may never
-    end, and it is not vouched for (captured, or refused with the capture
-    named). 9b03c24 vouched for sub/f.js alone."""
+    """Guard. A one-line grep reads its file to the end: where the shell may be
+    in a directory whose f.js is a FIFO, the line may never end, and it is not
+    vouched for (captured, or refused with the capture named). An earlier
+    version of this change vouched for sub/f.js alone."""
     ws = _cd_world(tmp_path, huge_at_root=True)
     (ws / "f.js").unlink()
     os.mkfifo(ws / "f.js")
@@ -1777,12 +1779,12 @@ SPREAD = "".join(("y" * 35 + "\n") * 15 + "MATCH" + "z" * 30 + "\n" for _ in ran
 
 
 def test_the_group_separator_is_counted_in_bytes(tmp_path):
-    """C (introduced). The bound counted --group-separator in characters:
-    a separator of 100 euro signs is 300 bytes, and `grep -m 25 -B14
-    --group-separator=<it> MATCH s.log` printed 20,724 bytes against a
-    budget of 16,384 while the hook let it run as typed. It is counted in
-    bytes now, and the line is captured whole. Guard: a separator of 100
-    ASCII letters fits, and the line runs."""
+    """Introduced by an earlier version of this change. The bound counted
+    --group-separator in characters: a separator of 100 euro signs is 300
+    bytes, and `grep -m 25 -B14 --group-separator=<it> MATCH s.log` printed
+    20,724 bytes against a budget of 16,384 while the hook let it run as typed.
+    It is counted in bytes now, and the line is captured whole. Guard: a
+    separator of 100 ASCII letters fits, and the line runs."""
     (tmp_path / "s.log").write_text(SPREAD, encoding="utf-8")
     for sep, bounded in (("\u20ac" * 100, False), ("x" * 100, True)):
         command = f"grep -m 25 -B14 --group-separator={sep} MATCH s.log"
@@ -1802,12 +1804,13 @@ def test_the_group_separator_is_counted_in_bytes(tmp_path):
     ("time -- env -C sub cat big.log", "time -- ctx run -- env -C sub cat big.log"),
 ])
 def test_a_deny_line_keeps_the_time_keyword_in_front(tmp_path, monkeypatch, command, advice):
-    """E (pre-existing). `time` first on a line is bash's keyword, and there
-    may be no time program: the advice `ctx run -- time -p env -C sub cat
-    big.log` failed with "ctx run: command not found: time" (7be3f50 named
-    `ctx run -- -p ...`). The keyword and the options it takes stay in
-    front of ctx run, and the advised line runs under bash: the report on
-    stderr, the capture of sub/big.log on stdout."""
+    """Pre-existing in an earlier version of this change. `time` first on a
+    line is bash's keyword, and there may be no time program: the advice `ctx
+    run -- time -p env -C sub cat big.log` failed with "ctx run: command not
+    found: time" (a still earlier version named `ctx run -- -p ...`). The
+    keyword and the options it takes stay in front of ctx run, and the advised
+    line runs under bash: the report on stderr, the capture of sub/big.log on
+    stdout."""
     ws = tmp_path / "ws"
     (ws / "sub").mkdir(parents=True)
     (ws / "sub" / "big.log").write_text(WORKER_LOG, encoding="utf-8")
@@ -1839,13 +1842,14 @@ def test_a_deny_line_keeps_the_time_keyword_in_front(tmp_path, monkeypatch, comm
 ])
 def test_the_advised_line_keeps_bang_and_puts_assignments_behind_env(tmp_path, command,
                                                                        advice):
-    """V4-10 (pre-existing). The advice for `time -p FOO=1 env -C sub cat
-    big.log` was `ctx run -- time -p FOO=1 env ...` (9b03c24; after E,
-    `time -p ctx run -- FOO=1 env ...`), and for `! cat sub/big.log` it was
-    `ctx run -- '!' cat sub/big.log`: ctx run runs its words with no shell,
-    and each failed with "command not found". The shell's `!` and `time`
-    stay in front, NAME=VALUE words go behind an env, and the advised line
-    runs under bash and captures sub/big.log."""
+    """Pre-existing in earlier versions of this change. The advice for `time -p
+    FOO=1 env -C sub cat big.log` was `ctx run -- time -p FOO=1 env ...` (and,
+    once the time keyword was kept in front, `time -p ctx run -- FOO=1 env
+    ...`), and for `! cat sub/big.log` it was `ctx run -- '!' cat sub/big.log`:
+    ctx run runs its words with no shell, and each failed with "command not
+    found". The shell's `!` and `time` stay in front, NAME=VALUE words go
+    behind an env, and the advised line runs under bash and captures
+    sub/big.log."""
     ws = tmp_path / "ws"
     (ws / "sub").mkdir(parents=True)
     (ws / "sub" / "big.log").write_text(WORKER_LOG, encoding="utf-8")

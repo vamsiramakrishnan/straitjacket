@@ -184,10 +184,10 @@ def test_a_grep_that_prints_one_line_per_file_keeps_the_read_rules_and_runs_as_t
         world, steering):
     """Where the Read rules let a one-line grep run (a workspace file, a
     directory the host handed the session), every host runs it as typed in
-    every steering mode: no -m cap, which changes the answer (57ff133 ran
+    every steering mode: no -m cap, which changes the answer (1.9.0 ran
     `grep -m 25 -c line a.txt` on Antigravity and, under steering =
     "rewrite", on Claude Code: a count that stops at 25), and no refusal
-    (57ff133 refused it on every host under steering = "deny"). Where they do
+    (1.9.0 refused it on every host under steering = "deny"). Where they do
     not (outside, a secret, a device), it gets the Read tool's decision for
     the same file: the allow does not skip those rules. A wrapper with options
     (`sudo -u`, `exec`) is an unknown command on Antigravity, so only bare
@@ -348,7 +348,7 @@ MOVED_OUTSIDE = (
 
 @pytest.mark.parametrize("command", MOVED_OUTSIDE)
 def test_a_program_a_wrapper_moves_is_judged_where_it_runs(world, command):
-    """N2. The Read rule resolved the program's operands against the shell's
+    """The Read rule resolved the program's operands against the shell's
     directory, whatever env's -C (or sudo's -D) said: `env -C .. head -n 3
     outside.log` read the file beside the workspace and was allowed with no
     question on Claude Code and Codex (on Antigravity it was asked about only
@@ -383,7 +383,7 @@ def test_the_moved_line_reads_the_file_outside():
     "env -C .. cat < a.txt", "env -C sub sort < a.txt",
 ])
 def test_a_moved_program_reading_a_workspace_file_keeps_base(world, command):
-    """N2 guard: resolved where the program runs, a workspace file is still a
+    """Guard: resolved where the program runs, a workspace file is still a
     workspace file, and the shell's own redirect is resolved where the shell
     is."""
     for flavor in ("claude-code", "codex"):
@@ -393,7 +393,7 @@ def test_a_moved_program_reading_a_workspace_file_keeps_base(world, command):
 
 
 def test_a_redirect_from_outside_is_asked_about_wherever_env_moves_the_program(world):
-    """N2 guard: `< ../outside.log` is opened by the shell in the workspace,
+    """Guard: `< ../outside.log` is opened by the shell in the workspace,
     before env moves to sub, so it is the file beside the workspace."""
     command = "env -C sub cat < ../outside.log"
     for flavor in HOSTS:
@@ -418,13 +418,13 @@ DIFF_FILE_OPTIONS = (
     ("parent of workspace", "path resolves outside"), ("secret", "secret-bearing path"),
 ])
 def test_a_file_diff_reads_by_option_gets_the_read_rule(world, template, cls, why):
-    """N3. `--exclude-from` was added to the long options every reader takes
-    a value for (grep-docs:F1), but its value was judged only for grep, so
-    `diff --exclude-from pipe a.txt b.txt` lost the question it got as an
-    operand: GNU diff 3.10 reads the list while it parses its options, and
-    on a FIFO never ends. The attached spellings (`=pipe`, `-X pipe`) and
-    --from-file/--to-file were never judged. Each is asked about now, on
-    every host, as the Read tool asks about the same file."""
+    """`--exclude-from` was added to the long options every reader takes a
+    value for (when grep's list file got the Read rule), but its value was
+    judged only for grep, so `diff --exclude-from pipe a.txt b.txt` lost the
+    question it got as an operand: GNU diff 3.10 reads the list while it parses
+    its options, and on a FIFO never ends. The attached spellings (`=pipe`, `-X
+    pipe`) and --from-file/--to-file were never judged. Each is asked about
+    now, on every host, as the Read tool asks about the same file."""
     command = template.format(world["classes"][cls])
     for flavor in HOSTS:
         out = _emit(flavor, _payload(flavor, world, command=command))
@@ -437,7 +437,7 @@ def test_a_file_diff_reads_by_option_gets_the_read_rule(world, template, cls, wh
     "diff --from-file=a.txt a.txt", "diff --exclude=../x a.txt a.txt",
 ])
 def test_a_workspace_file_diff_reads_by_option_keeps_base(world, command):
-    """N3 guard: a workspace list keeps base's decision, and --exclude takes
+    """Guard: a workspace list keeps base's decision, and --exclude takes
     a pattern, not a file."""
     for flavor in ("claude-code", "codex"):
         assert _run(world, flavor, command) == "pass", (flavor, command)
@@ -455,13 +455,14 @@ DYNAMIC_DIR = (
 
 @pytest.mark.parametrize("command", DYNAMIC_DIR)
 def test_a_wrapper_directory_the_hook_cannot_follow_keeps_the_question(world, command):
-    """V2-2. N2 resolved a program's operands where env -C (or sudo -D) runs
-    it, and left them unjudged when that directory was not literal: `env -C
-    "$(pwd)" head -n 3 ../outside.log` read the file beside the workspace
-    with no question, where 7be3f50 asked about it. Such operands are asked
-    about on every host: judged where the program starts until round 7, and
-    since then where the program runs is lost (the reason says ctx cannot
-    tell whether the path resolves outside)."""
+    """An earlier version of this change resolved a program's operands where
+    env -C (or sudo -D) runs it, and left them unjudged when that directory was
+    not literal: `env -C "$(pwd)" head -n 3 ../outside.log` read the file
+    beside the workspace with no question, where a still earlier version asked
+    about it. Such operands are asked about on every host. An earlier version
+    judged them where the program starts; now the directory the program runs in
+    is lost (the reason says ctx cannot tell whether the path resolves
+    outside)."""
     for flavor in HOSTS:
         out = _emit(flavor, _payload(flavor, world, command=command))
         assert _kind(flavor, out) == ASKS[flavor], (flavor, command, out)
@@ -470,14 +471,15 @@ def test_a_wrapper_directory_the_hook_cannot_follow_keeps_the_question(world, co
 
 @pytest.mark.parametrize("command", ['env -C "$X" head -n 3 a.txt', 'sudo -D "$X" cat a.txt'])
 def test_a_wrapper_directory_the_hook_cannot_follow_loses_where_the_program_reads(world, command):
-    """Was the V2-2 guard, which asserted that a workspace file named after
-    `env -C "$X"` keeps base's decision (judged where the program starts).
-    Changed on purpose in round 7: the program reads `a.txt` in `$X`, which
-    may be anywhere (`env -C "$X" cat f.js` with X outside read the outside
-    file, captured on Antigravity at 57ff133, 7be3f50 and 2ef1c04), and an
-    unplaced directory behind env -C (`env -C ~+/..` on a line that may set
-    PWD) let a read beside the workspace be captured. Where a wrapper's
-    directory cannot be followed, the program's directory is lost."""
+    """Was a guard for the test above, which asserted that a workspace file
+    named after `env -C "$X"` keeps base's decision (judged where the program
+    starts). Changed on purpose in a later version of this change: the program
+    reads `a.txt` in `$X`, which may be anywhere (`env -C "$X" cat f.js` with X
+    outside read the outside file, captured on Antigravity in 1.9.0 and in
+    earlier versions of this change), and an unplaced directory behind env -C
+    (`env -C ~+/..` on a line that may set PWD) let a read beside the workspace
+    be captured. Where a wrapper's directory cannot be followed, the program's
+    directory is lost."""
     for flavor in HOSTS:
         out = _emit(flavor, _payload(flavor, world, command=command))
         assert _kind(flavor, out) == ASKS[flavor], (flavor, command, out)
@@ -517,7 +519,7 @@ READ_HOSTS = ("agy", "agy-legacy", "dsh", "claude-code", "codex")
     "cd -- .. && head -n 3 outside.log", "CDPATH= cd .. && head -n 3 outside.log",
 ])
 def test_a_read_after_a_cd_behind_a_prefix_is_judged_where_it_runs(world, command):
-    """B (pre-existing in the Read rule). Only a part whose first word was
+    """Pre-existing in the Read rule. Only a part whose first word was
     `cd` moved the directory relative paths are judged in: `command cd ..
     && head -n 3 outside.log` and `FOO=1 cd .. && cat outside.log` were
     judged in the workspace, where no outside.log exists, and read the file
@@ -543,9 +545,9 @@ CD_LANDS_ELSEWHERE = (
 )
 
 
-#: Lines whose cd leaves the directory lost under the flat-list rule
-#: (round 5), though the read lands in the workspace or never runs: each
-#: ran with no question at ae50cd6 (`cd $X && cat hosts` was captured).
+#: Lines whose cd leaves the directory lost under the flat-list rule, though
+#: the read lands in the workspace or never runs: each ran with no question in
+#: an earlier version of this change (`cd $X && cat hosts` was captured).
 CD_LOST_IN_WORKSPACE = (
     "cd nosuchdir && head -n 3 ../outside.log", "cd .. && cd ws; head -n 3 a.txt",
     "true | cd sub; head -n 3 a.txt", "cd -@ sub && head -n 3 ../a.txt", "cd $X && cat hosts",
@@ -557,24 +559,23 @@ CD_LOST_IN_WORKSPACE = (
                                      *CD_LOST_IN_WORKSPACE])
 def test_a_read_after_a_cd_that_may_land_elsewhere_is_judged_everywhere_it_may_run(world,
                                                                                    command):
-    """V4-3 (pre-existing in the Read rule). The Read rule judged a part's
-    relative paths in the directory the hook followed. `cd nosuchdir; head
-    -n 3 ../outside.log` was judged from ws/nosuchdir, where the name is in
-    the workspace, while bash stays in ws and prints the file beside it;
-    so did a failing `cd -@ sub`, `CDPATH=/ cd etc` (judged as ws/etc,
-    lands in /etc), `cd -` back out of the workspace, a cd that ends a
-    pipeline, and `$(cd ...)` (the substitution's cd was taken for the
-    outer shell's: one inside double quotes left every later part judged
-    as if in the substitution). Each ran with no question on Antigravity
-    (both payload shapes), dsh, Claude Code and Codex. A part is judged
-    now, and asked about as outside on every host. V4-9: `cd "$X" && env
-    -C .. head -n 3 outside.log` moves the program from a directory the
-    hook cannot name, and is asked about as outside too (it was captured
-    whole). Round 5 replaces "every directory the shell may be in" with
-    one rule: such a cd loses the directory, and every relative read after
-    it is asked about, also where it would land in the workspace
-    (CD_LOST_IN_WORKSPACE: a deliberate change from ae50cd6, which let
-    those lines run)."""
+    """Pre-existing in the Read rule. The Read rule judged a part's relative
+    paths in the directory the hook followed. `cd nosuchdir; head -n 3
+    ../outside.log` was judged from ws/nosuchdir, where the name is in the
+    workspace, while bash stays in ws and prints the file beside it; so did a
+    failing `cd -@ sub`, `CDPATH=/ cd etc` (judged as ws/etc, lands in /etc),
+    `cd -` back out of the workspace, a cd that ends a pipeline, and `$(cd
+    ...)` (the substitution's cd was taken for the outer shell's: one inside
+    double quotes left every later part judged as if in the substitution). Each
+    ran with no question on Antigravity (both payload shapes), dsh, Claude Code
+    and Codex. A part is judged now, and asked about as outside on every host.
+    Likewise `cd "$X" && env -C .. head -n 3 outside.log` moves the program
+    from a directory the hook cannot name, and is asked about as outside too
+    (it was captured whole). A later version of this change replaced "every
+    directory the shell may be in" with one rule: such a cd loses the
+    directory, and every relative read after it is asked about, also where it
+    would land in the workspace (CD_LOST_IN_WORKSPACE: a deliberate change from
+    the version that let those lines run)."""
     for host in READ_HOSTS:
         kind, text = _ask_kind(host, world, command)
         want = "deny" if host == "codex" else "ask"
@@ -583,7 +584,7 @@ def test_a_read_after_a_cd_that_may_land_elsewhere_is_judged_everywhere_it_may_r
 
 @pytest.mark.parametrize("command", CD_LANDS_ELSEWHERE)
 def test_the_lines_the_read_rule_judges_everywhere_read_outside(world, command):
-    """V4-3: each of those lines reads the file beside the workspace in bash
+    """Each of those lines reads the file beside the workspace in bash
     (with lastpipe, which zsh does by default, for the piped cd)."""
     import subprocess
 
@@ -598,10 +599,10 @@ def test_the_lines_the_read_rule_judges_everywhere_read_outside(world, command):
     "cd .. && cd ws && head -n 3 a.txt", "test -d sub && cd sub && head -n 3 ../a.txt",
 ])
 def test_a_read_after_a_cd_that_lands_in_the_workspace_keeps_base(world, command):
-    """V4-3 guard: after cds the hook follows, a workspace file read keeps
-    base's decision; a part `&&` guards runs only where its cd succeeded.
-    (Round 5 moved the lines whose cd the flat-list rule does not follow to
-    CD_LOST_IN_WORKSPACE, where they are asked about.)"""
+    """Guard: after cds the hook follows, a workspace file read keeps base's
+    decision; a part `&&` guards runs only where its cd succeeded. (A later
+    version of this change moved the lines whose cd the flat-list rule does not
+    follow to CD_LOST_IN_WORKSPACE, where they are asked about.)"""
     for host in READ_HOSTS:
         assert _ask_kind(host, world, command)[0] == "pass", (host, command)
 
@@ -612,12 +613,12 @@ def test_a_read_after_a_cd_that_lands_in_the_workspace_keeps_base(world, command
     "bash -c 'typeset; cat .env'", "declare; cat link_secret.txt",
 ])
 def test_a_declaration_with_no_names_keeps_the_rules_after_it(world, command):
-    """V4-1/V4-2. `typeset`, `export -p`, `declare -p`, `readonly`, `local`
-    or `export` with no names raised IndexError in the shell walk, and the
-    hook let the line through: `export -p; cat .env` printed the secret file
-    with no question on every host (`typeset` from 2e169e6 on; the others
-    since the walk read assignments). They list variables and change
-    nothing: the secret read after them is asked about on every host."""
+    """`typeset`, `export -p`, `declare -p`, `readonly`, `local` or `export`
+    with no names raised IndexError in the shell walk, and the hook let the
+    line through: `export -p; cat .env` printed the secret file with no
+    question on every host (`typeset` from an earlier version of this change
+    on; the others since the walk read assignments). They list variables and
+    change nothing: the secret read after them is asked about on every host."""
     for host in READ_HOSTS:
         kind, text = _ask_kind(host, world, command)
         want = "deny" if host == "codex" else "ask"
@@ -627,7 +628,7 @@ def test_a_declaration_with_no_names_keeps_the_rules_after_it(world, command):
 @pytest.mark.parametrize("command", ["typeset -p | grep -i token", "export -p | grep -i token",
                                      "declare -p | head -n 3"])
 def test_a_variable_listing_is_not_run_as_typed_where_ctx_captures(world, command):
-    """V4-2 guard: the listing of every variable is unbounded output; on
+    """Guard: the listing of every variable is unbounded output; on
     Antigravity and dsh it is not run as typed (captured or refused with
     the capture named)."""
     for host in ("agy", "agy-legacy", "dsh"):
@@ -647,14 +648,14 @@ NESTED_DYNAMIC = (
 
 @pytest.mark.parametrize("command", NESTED_DYNAMIC)
 def test_nested_wrapper_directories_with_one_unknown_are_asked_about(world, command):
-    """G (pre-existing). V2-2 judged a program's paths where it starts when
-    env -C names a directory the hook cannot resolve; nested in a second
-    env -C they escaped that: `env -C "$X" env -C .. head -n 3 outside.log`
-    was judged in the workspace and read $X/../outside.log with no question
-    (and `env -C .. env -C "$X" ...` the same). Where wrappers move a
-    program more than once and one move cannot be followed, where it reads
-    is not known: its relative paths, and a script's, are asked about as
-    outside on every host."""
+    """An earlier version of this change judged a program's paths where it
+    starts when env -C names a directory the hook cannot resolve; nested in a
+    second env -C they escaped that: `env -C "$X" env -C .. head -n 3
+    outside.log` was judged in the workspace and read $X/../outside.log with no
+    question (and `env -C .. env -C "$X" ...` the same). Where wrappers move a
+    program more than once and one move cannot be followed, where it reads is
+    not known: its relative paths, and a script's, are asked about as outside
+    on every host."""
     for host in READ_HOSTS:
         kind, text = _ask_kind(host, world, command)
         want = "deny" if host == "codex" else "ask"
@@ -666,10 +667,10 @@ def test_nested_wrapper_directories_with_one_unknown_are_asked_about(world, comm
     """env -C "$X" env -C .. bash -c 'cd / && cat /dev/null'""",
 ])
 def test_nested_wrapper_directories_the_hook_follows_keep_base(world, command):
-    """G guard: nested literal directories are followed, and a script that
-    cds to an absolute directory first is judged there. (`env -C "$X" head
-    -n 3 a.txt`, one unresolvable directory alone, was a guard here too; since
-    round 7 it is asked about: see
+    """Guard: nested literal directories are followed, and a script that cds to
+    an absolute directory first is judged there. (`env -C "$X" head -n 3
+    a.txt`, one unresolvable directory alone, was a guard here too in an
+    earlier version of this change; it is asked about now: see
     test_a_wrapper_directory_the_hook_cannot_follow_loses_where_the_program_reads.)"""
     for host in ("claude-code", "codex"):
         assert _ask_kind(host, world, command)[0] == "pass", (host, command)
@@ -681,11 +682,11 @@ def test_nested_wrapper_directories_the_hook_follows_keep_base(world, command):
     "env -U root cat ../outside.log",
 ])
 def test_bsd_env_options_keep_their_value(world, command):
-    """V2-3. BSD and macOS env take `-P ALTPATH` (FreeBSD also `-L`/`-U
-    USER`). Read with GNU env's options only, the value was taken for the
-    program, so `env -P /usr/bin head -n 3 ../outside.log` lost the outside
-    question it got at 7be3f50. GNU env rejects these options, so on Linux
-    the line reads nothing; on macOS it reads the file."""
+    """BSD and macOS env take `-P ALTPATH` (FreeBSD also `-L`/`-U USER`). Read
+    with GNU env's options only, the value was taken for the program, so `env
+    -P /usr/bin head -n 3 ../outside.log` lost the outside question it got in
+    an earlier version of this change. GNU env rejects these options, so on
+    Linux the line reads nothing; on macOS it reads the file."""
     for flavor in HOSTS:
         out = _emit(flavor, _payload(flavor, world, command=command))
         assert _kind(flavor, out) == ASKS[flavor], (flavor, command, out)
@@ -702,7 +703,7 @@ def test_bsd_env_options_keep_their_value(world, command):
     ("ctx --workspace={other} run --passthrough -- cat hosts.txt", "ws"),
 ])
 def test_ctx_run_cwd_is_judged_from_the_workspace_root(world, command, where):
-    """V2-4. `ctx run --cwd DIR` runs the command in DIR resolved from the
+    """`ctx run --cwd DIR` runs the command in DIR resolved from the
     workspace root, not from the shell's directory, and ctx's own
     `--workspace W` names that root (the command runs at W when the shell's
     directory is outside it). The Read rule judged the operands from the
@@ -721,7 +722,7 @@ def test_ctx_run_cwd_is_judged_from_the_workspace_root(world, command, where):
 
 
 def test_ctx_run_cwd_runs_where_the_hook_judges_it(world):
-    """V2-4: what the hook now judges is what runs. From ws/sub, `ctx run
+    """What the hook now judges is what runs. From ws/sub, `ctx run
     --cwd . -- cat ../outside.log` prints the file beside the workspace, and
     `ctx run --cwd sub -- cat ../a.txt` (a workspace file, guard) keeps
     base's decision."""
@@ -744,7 +745,7 @@ def test_ctx_run_cwd_runs_where_the_hook_judges_it(world):
     ("fifo", "not a regular file"), ("parent of workspace", "path resolves outside"),
 ])
 def test_diff_context_takes_no_next_word(world, command, cls, why):
-    """V2-5. GNU diff's --context and --unified take an optional value, only
+    """GNU diff's --context and --unified take an optional value, only
     as =NUM; the next word is an operand. Read as taking it, `diff --context
     ../outside.log a.txt` never judged the file it compares (diff printed
     `*** ../outside.log`), and a FIFO there blocked diff with no question."""
@@ -764,7 +765,7 @@ def test_diff_context_takes_no_next_word(world, command, cls, why):
     ("parent of workspace", "path resolves outside"), ("secret", "secret-bearing path"),
 ])
 def test_an_rg_ignore_file_gets_the_read_rule(world, template, cls, why):
-    """V2-6. rg reads the file `--ignore-file` names before it searches: with
+    """rg reads the file `--ignore-file` names before it searches: with
     a FIFO there `rg -c --ignore-file pipe worker big.log` blocked, and it
     was captured or allowed with no question (its value was taken for the
     pattern). It is judged like rg's `-f` file, on every host."""
@@ -780,7 +781,7 @@ def test_an_rg_ignore_file_gets_the_read_rule(world, template, cls, why):
     "diff --context a.txt a.txt",
 ])
 def test_workspace_files_read_by_these_options_keep_base(world, command):
-    """V2-5/V2-6 guard."""
+    """Guard for diff --context and rg --ignore-file."""
     for flavor in ("claude-code", "codex"):
         assert _run(world, flavor, command) == "pass", (flavor, command)
 
@@ -792,7 +793,7 @@ def test_workspace_files_read_by_these_options_keep_base(world, command):
     "time --format %e cat ../outside.log", "sudo -- head -n 3 ../outside.log",
 ])
 def test_wrapper_options_with_a_value_keep_it_in_the_read_rule(world, command):
-    """V2-7. A sudo, doas or time option that takes the next word as its
+    """A sudo, doas or time option that takes the next word as its
     value (`sudo --user root`) left that word to be read as the program, and
     the reader after it went unjudged: `sudo --user root head -n 3
     ../outside.log` got no question, `sudo -u root ...` did."""
@@ -807,7 +808,7 @@ def test_wrapper_options_with_a_value_keep_it_in_the_read_rule(world, command):
     "sudo -n -i head -n 3 a.txt", "sudo -u nobody -i cat a.txt", "sudo --login -n cat a.txt",
 ])
 def test_sudo_login_reads_from_the_target_users_home(world, command):
-    """NEW-2. `sudo -i` runs the program from the target user's home (`sudo
+    """`sudo -i` runs the program from the target user's home (`sudo
     -n -i pwd` prints /root), so `sudo -i head -n 3 .bash_history` reads
     root's history. The Read rule judged the name in the workspace and kept
     base's decision. It is judged from that home now (root's, or that of
@@ -826,7 +827,7 @@ def test_sudo_login_reads_from_the_target_users_home(world, command):
     "stdbuf --input 0 --error 0 cat ../outside.log", "run0 --user root cat ../outside.log",
 ])
 def test_long_wrapper_options_with_a_value_keep_it_in_the_read_rule(world, command):
-    """NEW-4. The value of a long option of nice, timeout, ionice, stdbuf or
+    """The value of a long option of nice, timeout, ionice, stdbuf or
     run0 given as its own word was taken for the program: `timeout --signal
     KILL 5 head -n 3 ../outside.log` and `nice --adjustment 5 head ...`
     printed the file beside the workspace, allowed with no question on
@@ -847,7 +848,7 @@ def test_long_wrapper_options_with_a_value_keep_it_in_the_read_rule(world, comma
     ("ctx run cat .env", "ws", "secret-bearing path"),
 ])
 def test_ctx_run_without_a_separator_is_judged_like_ctx_run_with_one(world, command, where, why):
-    """NEW-5. ctx run's parser hands the command every word from the first
+    """ctx run's parser hands the command every word from the first
     one that is not its own option, so `ctx run head -n 3 ../outside.log`
     runs head as `ctx run -- head ...` does. Without the `--` the Read rule
     judged nothing: from ws/sub, `ctx run --cwd . head -n 3 ../outside.log`
@@ -861,7 +862,7 @@ def test_ctx_run_without_a_separator_is_judged_like_ctx_run_with_one(world, comm
 
 
 def test_ctx_run_without_a_separator_runs_the_words_as_the_command(world):
-    """NEW-5: what the hook now judges is what runs. `ctx run --passthrough
+    """What the hook now judges is what runs. `ctx run --passthrough
     cat ../outside.log` prints the file; a workspace file read the same way
     keeps base's decision (guard)."""
     import subprocess

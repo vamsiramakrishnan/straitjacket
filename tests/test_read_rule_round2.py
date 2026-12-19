@@ -274,7 +274,7 @@ def test_antigravity_allow_rule_withdraws_the_outside_ask(world):
     "cd /etc | cat a.txt", "cd /etc & cat a.txt",
 ])
 def test_a_cd_in_a_subshell_pipeline_or_background_loses_the_directory(world, command):
-    # Round 5, a deliberate change: these were kept-base checks (776c57d).
+    # A deliberate change: in 1.9.0 these were kept-base checks.
     # A cd anywhere the flat-list rule does not model (a subshell, `$( )`,
     # a pipeline, a background list) loses the directory for the whole
     # line, and a relative read is asked about as outside (refused on Codex).

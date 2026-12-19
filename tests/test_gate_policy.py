@@ -343,7 +343,7 @@ def test_gate_telemetry_report_joins_fetches_and_reruns(tmp_path: Path) -> None:
     ("env -C sub", []),
 ])
 def test_unwrap_takes_the_value_of_env_options_with_them(command, program):
-    """grep-docs:F9. env's -C, -u and -a take a value (the rest of the word or
+    """env's -C, -u and -a take a value (the rest of the word or
     the next one, as getopt does): `env -C sub grep ...` was unwrapped to the
     program `sub`. With -S env takes the program from a string, so no word
     names it: unwrapping stops at env."""
@@ -376,7 +376,7 @@ def test_unwrap_takes_the_value_of_env_options_with_them(command, program):
     ("env -L root cat f", ["cat", "f"]),
 ])
 def test_unwrap_reads_sudo_doas_and_time_options(command, program):
-    """V2-7, V2-3. sudo, doas and time options were read as the program
+    """sudo, doas and time options were read as the program
     (`sudo -n cat f` was the program `-n`, and the advice named `ctx run --
     -n cat f`); BSD env's `-L USER` lost its value to the program. Each is
     read as getopt reads it, value included. (BSD env's `-P ALTPATH` was
@@ -404,16 +404,16 @@ def test_unwrap_reads_sudo_doas_and_time_options(command, program):
     "sudo -n", "doas -n", "time -p", "sudo --", "sudo -n env", "time -p env", "sudo -E env",
 ])
 def test_unwrap_keeps_a_wrapper_whose_options_pick_the_program(command):
-    """NEW-2, NEW-3. Reading every sudo, doas and time option through to the
-    program (V2-7) also read through the ones that choose what runs: `sudo
-    -s`, `sudo -i` and `doas -s` (a root shell) were left with no program,
-    and an empty program was allowed with no question on Antigravity and
-    dsh; `SUDO_ASKPASS=./x sudo -A head ...`, `sudo -R ./jail ls` and BSD
-    `env -P ./bin head ...` became the harmless head or ls. At 7be3f50 each
-    was the unknown program `-s`, `-A`, ... and asked about. Only the
-    options that change who runs the program or what it is given are looked
-    through now; any other keeps the wrapper as the program, and so do
-    options that leave no program."""
+    """Reading every sudo, doas and time option through to the program, as an
+    earlier version of this change did, also read through the ones that choose
+    what runs: `sudo -s`, `sudo -i` and `doas -s` (a root shell) were left with
+    no program, and an empty program was allowed with no question on
+    Antigravity and dsh; `SUDO_ASKPASS=./x sudo -A head ...`, `sudo -R ./jail
+    ls` and BSD `env -P ./bin head ...` became the harmless head or ls. A still
+    earlier version took each for the unknown program `-s`, `-A`, ... and asked
+    about it. Only the options that change who runs the program or what it is
+    given are looked through now; any other keeps the wrapper as the program,
+    and so do options that leave no program."""
     import shlex
 
     argv = shlex.split(command)
@@ -428,11 +428,11 @@ def test_unwrap_keeps_a_wrapper_whose_options_pick_the_program(command):
     "time -a true", "time --append true", "time --ap cat f",
 ])
 def test_unwrap_keeps_time_when_it_writes_a_file(command):
-    """A (introduced by aa58481). GNU time's `-o FILE`/`--output=FILE`
-    overwrites FILE with its report and `-a`/`--append` appends to it. They
-    were looked through, so `time -o .env true` was the harmless program
-    true and approved on every host, where 7be3f50 asked about the secret
-    path. No rule judges the file time writes, so these keep time as the
+    """GNU time's `-o FILE`/`--output=FILE` overwrites FILE with its report and
+    `-a`/`--append` appends to it. An earlier version of this change looked
+    through them, so `time -o .env true` was the harmless program true and
+    approved on every host, where a still earlier version asked about the
+    secret path. No rule judges the file time writes, so these keep time as the
     program, and the hook judges the line as written."""
     import shlex
 

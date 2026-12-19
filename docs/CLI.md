@@ -805,7 +805,7 @@ about 6,500 lines in about 480 files); the common names `get`, `append`,
 included, and move a little with every commit, so the `get` counts are rounded. End to end, warm
 (runs 2 to 6 of 6, pyright-langserver 1.1.414 on `PATH` answering each run),
 `ctx q 'refs append'` took 3.1 to 4.3 s, against 1.5 to 3.1 s for the code
-before the pass (57ff133's `src`, on main) on the same files. For `refs put_blob`
+before the pass (1.9.0's `src`, on main) on the same files. For `refs put_blob`
 pyright, resolving this repository's own `ctx` package, returned 88 sites; the
 pass adds the 39 accesses (on 38 lines in 25 files) it did not return, such as
 `store.put_blob(text.encode())` in `compress_stored(store, …)`, whose `store`

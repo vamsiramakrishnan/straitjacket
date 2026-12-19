@@ -482,7 +482,7 @@ def test_refs_adds_member_accesses_the_semantic_rung_did_not_return(
 
 
 #: What `ctx refs`/the MCP `refs` op and `ctx q` printed for the complete
-#: answer on the code before the member pass existed (57ff133), captured with
+#: answer on the code before the member pass existed (1.9.0), captured with
 #: this fixture. Snapshot ids name the workspace's path, so they are masked.
 _COMPLETE_REFS = (
     "[ctx refs charge · engine lsp (fake-ls)]\n"
@@ -570,7 +570,7 @@ def test_cmd_refs_marks_added_rows_and_counts_them(state_home, workspace_dir, mo
     assert "repo:billing/settle.py:L7:     return gateway.charge(amount), note · via ast" in lines
     assert "  sites: 5 · shown: 5 · via ast (receiver unchecked): 4" in lines
     # Narrowed with --path, the coverage counts what is left, and so does
-    # the header (it counted the pass's repo-wide 4 before; review round 3).
+    # the header (it counted the pass's repo-wide 4 before).
     scoped = cmd_refs(store, ws, "charge", "billing/gateway.py")
     assert "  sites: 2 · shown: 2 · via ast (receiver unchecked): 1" in scoped.splitlines()
     assert scoped.splitlines()[0] == (
@@ -598,7 +598,7 @@ def test_refs_member_pass_counts_python_files_it_could_not_parse(
     _fake_semantic_rung(monkeypatch, [DEF_SITE])
 
     sites, label = codeverbs.resolve_refs(store, ws, "charge")
-    # The note names files, so it rides the label as its trailer (R2-7).
+    # The note names files, so it rides the label as its trailer.
     assert label == ADDED_LABEL
     assert label.trailer == (
         "member-access pass skipped 1 python file naming charge "
@@ -784,7 +784,7 @@ def test_refs_member_pass_failure_is_declared_not_silent(state_home, workspace_d
     assert out.splitlines()[1:3] == ["rows (census): 1 · shown: 1", f"refs engine: {want}"]
 
 
-# ----------------------------- refs: the member pass after review (round 1)
+# ----------------------- refs: what the first version of the member pass missed
 # Each test below failed on the first version of the pass.
 
 
@@ -1146,9 +1146,9 @@ def test_refs_member_pass_names_searches_that_work_for_what_it_leaves_out(
     assert "renew.py" not in member
 
 
-# ----------------------------- refs: the member pass after review (round 2)
-# Each test below failed on the previous head (1054b4b) and on the code
-# before the pass (57ff133).
+# ------------------------- refs: the member pass's counts, ranks and gate
+# Each test below failed on an earlier version of this change and on
+# 1.9.0, before the pass.
 _SOURCE_CAP_REASON = (
     "all via ast candidates, after every row the engine returned; the source "
     "cap is 200 rows; ctx refs Store.get --path <subtree> narrows them"
@@ -1174,7 +1174,7 @@ _SOURCE_CAP_REASON = (
         # A stage that drops nothing keeps the source's reason as it reads.
         ("refs Store.get | where via!=ast",
          f"rows (census): 3 · shown: 3 · capped: 53 rows omitted upstream ({_SOURCE_CAP_REASON})"),
-        # File rows are not engine rows (review round 3: "2 engine rows").
+        # File rows are not engine rows (an earlier version said "2 engine rows").
         ("refs Store.get | files | top 1",
          (f"rows (census): 1 · shown: 1 · capped: 55 rows omitted upstream (53 at refs: "
           f"{_SOURCE_CAP_REASON} + 2 at top: declared; narrow with where/top)")),
@@ -1353,8 +1353,8 @@ def test_refs_member_pass_reads_a_file_saved_with_a_byte_order_mark(
     assert re.search(r"repo:bom\.py:L[23]: ", out), out
 
 
-# ----------------------------- refs: the member pass after review (round 3)
-# Each test below failed on the previous head (bab3f3f).
+# ---------------------- refs: the member pass's unparsed-file note and counts
+# Each test below failed on an earlier version of this change.
 _CHARGE_DEF = ("billing/gateway.py", 2, "    def charge(self, amount):")
 _CHARGE_USE = ("billing/use.py", 2, "    return gw.charge(1)")
 _MEMBER_SEARCH = "ctx search repo: '\\.charge\\b' lang:python"
@@ -1473,13 +1473,13 @@ def test_refs_unparsed_note_names_the_files_and_a_search_that_reads_them(
 
 
 def test_refs_unparsed_note_for_long_paths_names_no_file(state_home, workspace_dir, monkeypatch):
-    """The unparsed note named its first three files whatever their length:
-    at 1,400-character paths the label passed the result budget alone, and
-    the cut that kept the engine's site in the answer was the label's own
-    (a special case this round deletes). The note names files only while it
-    is at most 512 bytes now, as the NUL note does, so the label stays short
-    and the site is the line under it, at the CLI's budget and at maxTokens
-    300; the search it names still lists every file's access."""
+    """The unparsed note named its first three files whatever their length: at
+    1,400-character paths the label passed the result budget alone, and the cut
+    that kept the engine's site in the answer was the label's own (a special
+    case, since removed). The note names files only while it is at most 512
+    bytes now, as the NUL note does, so the label stays short and the site is
+    the line under it, at the CLI's budget and at maxTokens 300; the search it
+    names still lists every file's access."""
     import shlex
 
     from _cli_harness import run_ctx_inproc
@@ -1518,15 +1518,15 @@ def test_refs_unparsed_note_for_long_paths_names_no_file(state_home, workspace_d
 def test_refs_and_q_keep_the_site_above_an_unparsed_note_at_key_shaped_paths(
     state_home, workspace_dir, monkeypatch, files, depth
 ):
-    """The unparsed note was on the label's line, named its files while its
-    RAW bytes were at most 512, and redaction then lengthened each AKIA
-    directory into a longer marker: the label pushed the engine's site out
-    of the answer at MCP maxTokens 64-180 (`refs`) and 64-195 (`q`) for one
-    file twelve directories deep, and to 185/200 for three files four deep
-    (R2-7). The note rides the label's trailer now, as the NUL note does: it
-    is printed last, so the site shows at every budget from 128 tokens up
-    (under it the label's added-access note alone fills the answer), no key
-    prefix shows, and the label names no file."""
+    """The unparsed note was on the label's line, named its files while its RAW
+    bytes were at most 512, and redaction then lengthened each AKIA directory
+    into a longer marker: the label pushed the engine's site out of the answer
+    at MCP maxTokens 64-180 (`refs`) and 64-195 (`q`) for one file twelve
+    directories deep, and to 185/200 for three files four deep. The note rides
+    the label's trailer now, as the NUL note does: it is printed last, so the
+    site shows at every budget from 128 tokens up (under it the label's
+    added-access note alone fills the answer), no key prefix shows, and the
+    label names no file."""
     from ctx import codeverbs
     from ctx.mcp import _dispatch
 
@@ -1660,7 +1660,7 @@ def test_refs_member_pass_counts_a_python_file_holding_a_nul_byte(
     assert found[found.index("billing/nul.py:") + 1] == "  L3:     return gw.charge(1)"
 
 
-# ------------------------- refs: the NUL note, bounded by construction (round 5)
+# ---------------------------------- refs: the NUL note, bounded by construction
 # The note used to name a grep over every file and a `ctx get` span per file
 # on the label's own line; it grew with the files' paths, and the label's cut
 # that held it to the budget needed a redaction-aware special case that
@@ -2094,9 +2094,10 @@ def test_refs_nul_note_for_long_paths_leaves_the_engine_site_in_the_answer(
 #: Python files with a NUL byte at secret-shaped paths, by name: redaction
 #: lengthens an AKIA key and shortens a ghp_ token. Not real credentials.
 _NUL_SECRET_TREES = {
-    # 20 files the note does not name (their names pass 512 bytes); the
-    # label at 7be3f50..fd640c5 named a grep over all 20, which redaction
-    # lengthened past the budget: the site was lost at maxTokens 337-417.
+    # 20 files the note does not name (their names pass 512 bytes); the label
+    # in earlier versions of this change named a grep over all 20, which
+    # redaction lengthened past the budget: the site was lost at maxTokens
+    # 337-417.
     "aws20": {f"gen/{i:02}-AKIA{i:02}ABCDEFGHIJKLMN.py": i for i in range(20)},
     # One file at a 450-character path: the cut label's redaction line was
     # lost at refs 478-480 and q 470-472.
@@ -2115,14 +2116,13 @@ def test_refs_and_q_keep_the_site_and_redaction_line_above_the_nul_note(
     tree of NUL files at secret-shaped paths: no key prefix shows; an answer
     that shows a redaction marker shows the `redaction: applied` line; the
     engine's site shows from 128 tokens up; a budget larger than the answer
-    above the note (the site, the coverage block, the redaction line) shows
-    all of that, whatever the note's size; the note is the last line; and an
-    answer the budget cuts ends at a read that pages all of it, the note
-    included, without naming a page twice. Before, the label held the note
-    and was cut to fit as raw bytes, so redaction that lengthened it cut the
-    site (aws20, maxTokens 337-417) and the redaction line (ghp_long, 478-480)
-    instead (NEW-1), and the read of a cut answer named itself at maxTokens
-    64 (NEW-3)."""
+    above the note (the site, the coverage block, the redaction line) shows all
+    of that, whatever the note's size; the note is the last line; and an answer
+    the budget cuts ends at a read that pages all of it, the note included,
+    without naming a page twice. Before, the label held the note and was cut to
+    fit as raw bytes, so redaction that lengthened it cut the site (aws20,
+    maxTokens 337-417) and the redaction line (ghp_long, 478-480) instead, and
+    the read of a cut answer named itself at maxTokens 64."""
     from ctx.bounds import budget_bytes
     from ctx.mcp import _dispatch
 
@@ -2207,7 +2207,7 @@ def test_nul_listing_gives_a_masked_path_its_blob_read_and_no_grep(
 ):
     """The NUL listing is redacted when read, so a grep naming a key-shaped
     path named a file that does not exist (`grep: gen/[ctx:redacted:...]/
-    f0.py: No such file`, R2-6). Such a file is listed with its blob read
+    f0.py: No such file`). Such a file is listed with its blob read
     alone and a line that says why; the read shows the access, over the CLI
     and the MCP `get` op, and a file at a plain path keeps its grep."""
     ws = make_ws(workspace_dir)
@@ -2632,17 +2632,17 @@ def test_get_lines_chain_keeps_its_width_after_a_long_line(state_home, workspace
 
 def test_get_lines_chain_on_a_capped_capture_keeps_the_head_and_tail_widths(
         state_home, workspace_dir):
-    """The R2-3 width rule, on a capped capture. Sizing the next window from
-    the width left after the head's end clamped the page made the tail one
-    line a page when the head held one cut line (`ctx get` named `--lines
-    8:8`, then `9:9` ...: 293 CLI pages for 299 lines, 3 before), and a
-    narrowed head page named a window running past the head's end, so every
+    """The width rule of the test above, on a capped capture. Sizing the next
+    window from the width left after the head's end clamped the page made the
+    tail one line a page when the head held one cut line (`ctx get` named
+    `--lines 8:8`, then `9:9` ...: 293 CLI pages for 299 lines, 3 before), and
+    a narrowed head page named a window running past the head's end, so every
     head page carried the `lines ... were not stored` note and held one line
-    where two fit (236 pages at MCP maxTokens 64, 120 before). The tail
-    window is as wide as the request, a head window stops at the head's end,
-    and the tail's window after the head's last line is a whole page at
-    least (`[budgets] max_inline_lines`), since a head window clamped at the
-    head's end lost its width: 81 pages at maxTokens 64."""
+    where two fit (236 pages at MCP maxTokens 64, 120 before). The tail window
+    is as wide as the request, a head window stops at the head's end, and the
+    tail's window after the head's last line is a whole page at least
+    (`[budgets] max_inline_lines`), since a head window clamped at the head's
+    end lost its width: 81 pages at maxTokens 64."""
     from ctx.execution import run_capture
     from ctx.textutil import short_id
 
@@ -2993,18 +2993,19 @@ def _capped_cut_at(workspace_dir, head_end: str, head_rest: str, tail_pre: str, 
 @pytest.mark.parametrize("shape", list(_CUT_SECRETS))
 def test_a_capped_capture_never_shows_a_secret_its_cut_blanking_touches(
         state_home, workspace_dir, shape):
-    """The run beside a cut was blanked BEFORE redaction looked at the page,
-    so blanking took the words a pattern needs (`Bearer`, a URL's scheme,
-    `aws_secret_access_key`, `https` of a Slack webhook, a private key's
-    BEGIN) and showed the rest whole: a tail that started `Bearer <token>`
-    read `****** <token>`, where 7be3f50 redacted the token. Each blanked span
-    now grows over every redaction match, judged on the bytes as stored,
-    that crosses or touches it. A run is also cut at blanks, quotes and
-    `<>` only, so a URL password or a bearer token that holds `$` or `~`
-    is blanked whole at the head's end (`Bearer abcdefghij~***` showed 11
-    characters of the token; `postgres://admin:<password>$` showed it all).
-    No reader shows a fragment: `ctx get` over the CLI and MCP (maxTokens 64
-    and 300), the digest, `ctx search` and `ctx compress`."""
+    """The run beside a cut was blanked BEFORE redaction looked at the page, so
+    blanking took the words a pattern needs (`Bearer`, a URL's scheme,
+    `aws_secret_access_key`, `https` of a Slack webhook, a private key's BEGIN)
+    and showed the rest whole: a tail that started `Bearer <token>` read
+    `****** <token>`, where an earlier version of this change redacted the
+    token. Each blanked span now grows over every redaction match, judged on
+    the bytes as stored, that crosses or touches it. A run is also cut at
+    blanks, quotes and `<>` only, so a URL password or a bearer token that
+    holds `$` or `~` is blanked whole at the head's end (`Bearer
+    abcdefghij~***` showed 11 characters of the token;
+    `postgres://admin:<password>$` showed it all). No reader shows a fragment:
+    `ctx get` over the CLI and MCP (maxTokens 64 and 300), the digest, `ctx
+    search` and `ctx compress`."""
     from _cli_harness import run_ctx_inproc
 
     head_end, head_rest, tail_pre, tail_start, fragments = _CUT_SECRETS[shape]

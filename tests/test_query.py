@@ -1018,7 +1018,7 @@ def test_where_keeps_the_rank_when_the_disclosure_is_only_a_note(ws_store, monke
     One that is only a note (a file that did not parse, no candidate added)
     ranked nothing engine-first, yet `where` re-sorted the groups by size and
     key, so tied groups swapped and `top 1` kept a.py where the same pipeline
-    without the note (and 57ff133, before the pass) kept b.py. The order is
+    without the note (and 1.9.0, before the pass) kept b.py. The order is
     the note-free one again; only the disclosure line differs."""
     from ctx import codeverbs
 

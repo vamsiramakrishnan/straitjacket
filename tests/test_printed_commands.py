@@ -448,7 +448,7 @@ def _cc_emitted(ws, command):
 @pytest.mark.parametrize("command", Q_RUNS_SUITE)
 def test_a_q_whose_fails_stage_can_run_the_suite_is_not_approved(tmp_path, state_home,
                                                                 monkeypatch, command):
-    """agy:F1. ``ctx q 'fails last'`` with no captured run runs pytest (a
+    """``ctx q 'fails last'`` with no captured run runs pytest (a
     conftest.py, the tests, a workspace pytest.py): the hook must not
     approve it as a read. It is still not refused or rewritten (A-HOOK-4):
     Claude Code gets no decision and applies its own prompt."""
