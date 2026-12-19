@@ -352,9 +352,14 @@ that root as ctx does: the nearest directory, from there up to `/`, that holds a
 depth). ctx's own `--workspace W` names the root instead. Where no such directory
 exists, ctx asks git, whose answer a git directory's `core.worktree` setting can move,
 so the directory is lost; it is lost too on a line that names `ctx.toml`, `.git` or
-`gitdir`, which may make or change a marker before ctx runs. A `ctx run` inside another,
-or behind `find -exec`, runs from where the outer one runs (`ctx run --cwd sub -- ctx
-run --cwd . -- cat ../outside.txt` reads beside the workspace). Each of these
+`gitdir`, which may make or change a marker before ctx runs, and on a line that may
+change files before ctx starts without naming one: a part other than a `cd`, `test`, `[`,
+`true`, `false`, `:`, `pwd` or `echo` beside the `ctx run` (`cd sub && rm ctx.tom? &&
+ctx run --cwd . -- ...`, `git init -q sub && cd sub && ...`), or a `>` (a redirect may
+write), `<(`, `$(` or backtick anywhere on the line. A `ctx run` inside another runs from where the outer one runs (`ctx run --cwd sub
+-- ctx run --cwd . -- cat ../outside.txt` reads beside the workspace), and so does one
+behind `find -exec`, whose directory is lost when it has its own `--cwd` or
+`--workspace`. Each of these
 directories is a change of directory the kernel makes, so it is resolved through its
 links like a path (`env -C link/.. head -n 3 outside.txt`, with `link` pointing outside,
 runs beside where `link` points; in 1.9.0 the spellings `env --chdir=link/..` and `ctx
@@ -382,8 +387,8 @@ Not judged, so the decision is the one ctx gave before this rule: a path produce
 time (`$(…)`, backticks, a variable set from a command or by `read`, any other
 environment variable such as `$TMPDIR`, a `cd` to one of those), positional
 parameters and `set --` (`cat $1`, `cat "$@"`), shell functions (their arguments, and a
-`cd` before the call), `xargs <reader>` and `find -files0-from` (their file names arrive
-on standard input or from a file), `env -S`/`--split-string` (env splits one string into
+`cd` before the call), `xargs <reader>` (its file names arrive on standard input; `find
+-files0-from LIST -exec <reader>` is asked about, see below), `env -S`/`--split-string` (env splits one string into
 the program and its arguments), files opened by interpreters and scripts (`python`,
 `node`, a shell script file), and the entries of a glob past the first 5,000. On
 Antigravity a reader whose path is produced at run time is captured, as before.
@@ -399,7 +404,8 @@ does not follow ("One rule for every read" above says which), or a wrapper runs 
 reader in a directory ctx cannot name (`env -C "$X"`, `env -C ~-`), or `find -exec`
 hands a reader the files under a start point ctx cannot expand (`find "$X" -exec cat {}
 +`, `` find `pwd`/.. -exec head -n 1 {} \; ``, or a list read with `-files0-from`), or
-`ctx run --cwd` is resolved from a root ctx cannot name (see `ctx run --cwd` above), so ctx does not
+`ctx run --cwd` is resolved from a root ctx cannot name or runs behind `find -exec` (see
+`ctx run --cwd` above), so ctx does not
 know which directory a relative path, `$PWD` or `~+` is read from. The file may well be
 inside the workspace; ctx cannot tell, so it asks (refused on Codex, which has no ask).
 The same reason is given for a path named through `$OLDPWD` or `~-`, an expansion of

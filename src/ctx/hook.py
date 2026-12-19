@@ -4186,8 +4186,10 @@ def _shell_context_start(stripped: str, cwd: str | None, outer: dict[str, Any] |
         # Something on the line may change PWD itself: `$PWD` and `~+` stand
         # for no directory the hook can name (_pwd_may_change).
         "pwd_moves": bool(o.get("pwd_moves")) or _pwd_may_change(stripped, spans),
-        # The line names a file ctx's root walk reads (_ctx_run_dir).
-        "marks": bool(o.get("marks")) or _mentions_root_marker(stripped),
+        # The line names a file ctx's root walk reads, or may change files
+        # before ctx starts (_ctx_run_dir).
+        "marks": bool(o.get("marks")) or _mentions_root_marker(stripped)
+        or (spans is not None and _may_touch_files(stripped, spans)),
         # A cd in this `&&` list may not have run: the list's end loses the directory.
         "pending": False,
         "subst": bool(o.get("subst")) or "$(" in stripped or "`" in stripped,
@@ -4854,14 +4856,23 @@ def _find_exec_roots(argv: list[str]) -> tuple[list[str], list[str], list[str] |
             i += 1
         else:
             break
-    while i < len(argv) and not argv[i].startswith("-") and argv[i] not in ("(", "!", ","):
+    # GNU find takes `,` as a start point too (`find , .. -exec ...` reads
+    # under `..`); `(` and `!` begin the expression.
+    while i < len(argv) and not argv[i].startswith("-") and argv[i] not in ("(", "!"):
         roots.append(argv[i])
         i += 1
     if any(a == "-files0-from" or a.startswith("-files0-from=") for a in argv):
         roots.append("$(-files0-from)")  # names arriving from a file
     for j, a in enumerate(argv):
         if a in _FIND_EXEC and j + 1 < len(argv):
-            inner, _el, moved_to = _unwrap_for_read(argv[j + 1:])
+            # The command ends at its terminator, which find does not pass
+            # (`-exec ctx run --shell 'cat x' \;` runs the one string).
+            cmd: list[str] = []
+            for w in argv[j + 1:]:
+                if w == ";" or (w == "+" and cmd and cmd[-1] == "{}"):
+                    break
+                cmd.append(w)
+            inner, _el, moved_to = _unwrap_for_read(cmd)
             moved: list[str] | None = moved_to
             # Each `ctx run` taken off shortens the words, so this ends.
             for _nest in range(len(" ".join(inner)) + 1):
@@ -4977,6 +4988,26 @@ def _mentions_root_marker(text: str) -> bool:
                 or _ROOT_MARKER_RE.search(re.sub(r"[\'\"\\]", "", text)))
 
 
+#: Parts that change no file: a line made only of these and one ``ctx
+#: run`` leaves the root markers on disk as the hook reads them.
+_NO_WRITE_PROGS = frozenset({"cd", "test", "[", "true", "false", ":", "pwd", "echo"})
+
+
+def _may_touch_files(text: str, spans: list[tuple[str, int, int]] | None) -> bool:
+    """Whether something on the line ``text`` (parts ``spans``) other than
+    one ``ctx run`` may make, remove or change a file before ctx starts, so
+    the root markers the hook reads on disk now may not be the ones ctx
+    finds (``cd gd && rm .gi? && ctx run --cwd . -- cat ../x``): a second
+    part that is not a ``cd`` or a test, a redirect that writes, or a
+    substitution the shell runs first. True when the line does not split."""
+    if spans is None:
+        return True
+    if any(c in text for c in (">", "$(", "`", "<(")):
+        return True
+    words = [_command_word(text[start:end]) for _seg, start, end in spans]
+    return sum(w not in _NO_WRITE_PROGS for w in words) > 1
+
+
 def _ctx_found_root(start: str) -> str | None:
     """The workspace root ``ctx run`` finds when it starts in ``start`` with
     no ``--workspace`` (``workspace.resolve_workspace``): the nearest
@@ -5024,8 +5055,9 @@ def _ctx_run_dir(argv: list[str], workspace: str | None, start: str,
     and without ``--cwd`` the command then runs at ``start`` when that is
     inside W, else at W. Without either, ``start``. None when a value cannot
     be resolved, when ctx's root depends on git (no marker on the way up),
-    or when the line names a root marker (``marks``: ``touch ctx.toml``
-    before ``ctx run`` moves the root the hook reads on disk now)."""
+    or when the line names a root marker or may change files before ctx
+    starts (``marks``: ``touch ctx.toml`` or ``rm ctx.tom?`` before ``ctx
+    run`` moves the root the hook reads on disk now)."""
     values: dict[str, str] = {}
     sep = _ctx_run_command_at(argv)
     if sep is None:
@@ -5091,9 +5123,12 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
     argv, elevated, moved = _unwrap_for_read(argv)
     root = policy.get("_ws_root")
     trusted = policy.get("_trusted")
+    from ctx.shsplit import split_spans
+
     ctx = shctx if shctx is not None else {
         "vars": {}, "fors": {}, "cwd": cwd, "cwd_log": cwd, "subst": False,
-        "pwd_moves": _pwd_may_change(command, None), "marks": _mentions_root_marker(command)}
+        "pwd_moves": _pwd_may_change(command, None),
+        "marks": _mentions_root_marker(command) or _may_touch_files(command, split_spans(command))}
     # Physical, like every directory the hook follows (_physical_path); a
     # directory it cannot place is lost.
     placed = _physical_path(None, ctx.get("cwd") or cwd or root or "")

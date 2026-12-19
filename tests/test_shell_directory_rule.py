@@ -1288,6 +1288,22 @@ CTX_RUN_AFTER_CD_LINES = [
     # A line that names a marker may make one before ctx starts.
     ("touch sub/ctx.toml && cd sub && ctx run --cwd . -- head -n 3 a.txt", LOST),
     ("ls .git; ctx run --cwd sub -- head -n 3 a.txt", LOST),
+    # A line that may remove or change a marker before ctx starts, without
+    # naming it: the marker the hook reads on disk now may be gone then
+    # (nest/ctx.toml; gd/.git). Each reads tmp/outside.txt under bash.
+    ("cd nest && rm ctx.tom? && ctx run --cwd . -- cat ../outside.txt", LOST),
+    ("cd nest && rm ctx.tom? && GIT_Q=1 ctx run --cwd . -- cat ../outside.txt", LOST),
+    ("declare -x Q=1; cd nest && rm ctx.tom? && ctx run --cwd . -- cat ../outside.txt", LOST),
+    ("cd gd && : > .gi? && ctx run --cwd . -- cat ../outside.txt", LOST),
+    ("cd gd && ctx run --cwd . -- cat ../outside.txt > .gi?", LOST),
+    ("rm nest/ctx.* ; ctx run --cwd nest -- ctx run --cwd . -- cat ../outside.txt", LOST),
+    ("cd nest && x=$(rm ctx.tom?) && ctx run --cwd . -- cat ../outside.txt", LOST),
+    ("ctx run -- rm nest/ctx.tom? ; cd nest && ctx run --cwd . -- cat ../outside.txt", LOST),
+    ("bash -c 'cd nest && rm ctx.tom? && ctx run --cwd . -- cat ../outside.txt'", LOST),
+    # A marker made without naming it: git init makes sub/.git.
+    ("git init -q sub && cd sub && ctx run --cwd . -- head -n 3 a.txt", LOST),
+    # A test changes no file: the root is still judged.
+    ("test -d sub && cd sub && ctx run --cwd . -- head -n 3 ../outside.txt", OUTSIDE),
     # ctx run inside ctx run starts where the outer one runs it.
     ("ctx run -- ctx run -- cat ../outside.txt", OUTSIDE),
     # However deep: the hook follows every one.
@@ -1300,7 +1316,8 @@ CTX_RUN_AFTER_CD_LINES = [
 def _marker_world(tmp_path: Path) -> Path:
     """:func:`_link_world` with .git files ctx does not read as markers
     (brk: other text, emp: empty, bad8: not UTF-8, nogap: `gitdir:/x`),
-    a valid `gitdir: ` file in gd/, and a directory 66 levels deep."""
+    a valid `gitdir: ` file in gd/, a nested ctx.toml in nest/, and a
+    directory 66 levels deep."""
     ws = _link_world(tmp_path)
     for name, data in (("brk", b"not-a-gitdir\n"), ("emp", b""), ("bad8", b"\xff\xfe gitdir: x"),
                        ("nogap", b"gitdir:/x\n"), ("gd", b"gitdir: ../.nowhere\n")):
@@ -1308,6 +1325,8 @@ def _marker_world(tmp_path: Path) -> Path:
         (ws / name / ".git").write_bytes(data)
     (ws / "gd" / "a.txt").write_text("a\n", encoding="utf-8")
     (ws / Path(*["d"] * 66)).mkdir(parents=True)
+    (ws / "nest").mkdir()
+    (ws / "nest" / "ctx.toml").write_text("version = 1\n", encoding="utf-8")
     return ws
 
 
@@ -1405,6 +1424,10 @@ FIND_UNNAMED_ROOT_LINES = [
     ("find -O3 .. -maxdepth 1 -name '*.txt' -exec cat {} +", ("bash", "sh")),
     ("find -L -H .. -maxdepth 1 -name '*.txt' -exec cat {} +", ("bash", "sh")),
     ("find .. -maxdepth 1 -name outside.txt -exec ctx run -- cat {} +", ()),
+    # `,` is a start point to GNU find, which goes on to `..`.
+    ("find , .. -maxdepth 1 -name outside.txt -exec cat {} +", ("bash", "sh")),
+    # The terminator is not passed: ctx run --shell gets its one string.
+    ("find . -maxdepth 0 -exec ctx run --shell 'cat ../outside.txt' \\;", ()),
 ])
 def test_find_start_points_behind_its_options_are_judged(tmp_path, monkeypatch, command, shells):
     """Each reads tmp/outside.txt (under the shells named, GNU find). The
