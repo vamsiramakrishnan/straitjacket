@@ -24,6 +24,8 @@ tests that enforce it, or to a stated reason in `gaps` when no test does, and
 - [A-BUD-1] MUST cap every digest, search, get, stats, and MCP response.
 - [A-BUD-2] MUST reject or continue an oversized `get` request rather than returning it whole.
 - [A-BUD-3] MUST enforce per-turn cumulative retrieval budget when a conversation ID is available.
+- [A-BUD-4] MUST name, after a `ctx get --lines` or `--bytes` page that does not reach the end, the window that starts after the last line or byte shown, so that following `next:` reads every stored line and byte once, in order, skipping only a capped capture's dropped middle.
+- [A-BUD-5] MUST declare a search walk stopped at its 5,000-file cap, in `ctx search` and in a `ctx q` search stage, with how many files it read of how many and a narrower search.
 
 ## Evidence plans
 
@@ -32,6 +34,8 @@ tests that enforce it, or to a stated reason in `gaps` when no test does, and
 - [A-PLAN-3] MUST produce byte-identical investigation digests for an observe-only plan re-run against an unchanged worktree.
 - [A-PLAN-4] MUST reject execute-class ops on the MCP tier and refuse `ast.rewrite.apply` when the generation changed since preview.
 - [A-PLAN-5] MUST render the counterevidence section in every outcome, including its empty form.
+- [A-PLAN-6] MUST carry a `fails` q.pipe node's no-captured-run note into the plan's conclusion line, unless a `test.run` node from whose output the fact tier read a test result ran before the census join.
+- [A-PLAN-7] MUST validate a q.pipe node's fact stages (`fails`, `in-changed`, `decls`, `shared-cause`) the same in a fresh process as after a query.
 
 ## Repository behavior
 
@@ -55,8 +59,19 @@ tests that enforce it, or to a stated reason in `gaps` when no test does, and
 - [A-HOOK-4] MUST allow a command already routed through `ctx`.
 - [A-HOOK-5] MUST use `force_ask` for configured outside-root and secret-path cases.
 - [A-HOOK-6] MUST not depend on current working directory for locating the runtime.
-- [A-HOOK-8] MUST run as typed, in every steering mode, a `grep` over one existing workspace file whose own options print at most one line for it (`-c`, `-l`, `-L`, `-q`, their long forms, abbreviations and clusters, given before the first operand; an option after an operand is captured whole); an outside, secret or device path still gets the Read tool's decision.
+- [A-HOOK-8] MUST run as typed, in every steering mode, a `grep` over one existing regular workspace file whose own options print at most one line for it (`-c`, `-l`, `-L`, `-q`, in any spelling GNU grep accepts), when the grep is the whole line or follows a `cd` the hook follows, the shell expands or drops none of its words, it reads no standard input or second file (`-`, `-f`, `--exclude-from`), and the file is not outside the workspace, a secret, a device or a path the hook cannot place.
 - [A-HOOK-9] MUST NOT hand a host a rewrite that cuts what the command prints (the single-file `grep -m 25` cap) unless the note saying what it cut reaches the model on that host; elsewhere the line is captured whole.
+- [A-HOOK-10] MUST ask about (refuse on Codex), with the reason that ctx cannot tell whether the path resolves outside the workspace, a relative read or one through `$PWD`, `~+`, `$OLDPWD` or `~-` made after any change of directory other than a `cd` to one literal existing directory in a flat list of simple commands (joined by `;`, `&&`, `||`, `|` or a newline), or on a line that may set `PWD`.
+- [A-HOOK-11] MUST judge a read path, a `cd` target and a wrapper's directory where the kernel opens them, following symbolic links before `..`, and ask about as outside the workspace a path it cannot resolve that way (one holding a NUL or a lone surrogate, one reaching `/proc` as written or through a link, or one past 40 links).
+- [A-HOOK-12] MUST judge a program a wrapper moves from the directory it runs in (`env -C`/`--chdir`, `sudo -D` and `run0 -D` from that directory, `sudo -i` from the target user's home, `ctx run --cwd` from the root ctx finds where it starts), and treat a wrapper directory it cannot name, or a `find -exec` start point it cannot expand, as a lost directory (A-HOOK-10).
+- [A-HOOK-13] MUST read a wrapper's options as the wrapper reads them, so that an option's value is never taken for the program and an option that picks the program or writes a file (`env -S`, `env -P`, `sudo -s`, `time -o`) keeps the wrapper as the command judged.
+- [A-HOOK-14] MUST give a file a program reads by option (grep `-f` and `--exclude-from`, diff `--exclude-from` and `-X`, rg `--ignore-file`) the Read tool's decision.
+- [A-HOOK-15] MUST run a grep bounded only by `-m` (the 25-match cap, or its own `-m N` with N at most 25) as typed only when it is the whole command line (also behind `sudo` or `time`) and that cap bounds what it prints within `max_inline_bytes`.
+- [A-HOOK-16] MUST ask about, on Antigravity and dsh, a line that joins a part ctx does not vouch for (`mkdir`, a `sh -c` script) to a part whose output ctx would capture, and a shell script ctx cannot find among the shell's options or cannot split, rather than run or capture it.
+- [A-HOOK-17] MUST name, in a refusal's `ctx run` line, a command that runs what was typed: `!` and `time` with its options stay in front, and assignments go behind `env`.
+- [A-HOOK-18] MUST NOT approve on Claude Code a `ctx q` whose `fails` stage can run the test suite (any `fails` source other than `fails run:<id>`).
+- [A-HOOK-19] MUST judge `ctx run COMMAND` written without `--` as it judges `ctx run -- COMMAND`.
+- [A-HOOK-20] MUST judge the parts after a declaration that only lists variables (`export -p`, `declare -p`, `typeset`, `readonly` or `local` with no names) as it judges them on a line of their own.
 
 ## Skill and plugin
 
@@ -72,22 +87,29 @@ tests that enforce it, or to a stated reason in `gaps` when no test does, and
 - [A-SEC-3] MUST record that redaction occurred without printing the secret.
 - [A-SEC-4] MUST prevent `../` and symlink workspace escape unless explicitly authorized.
 - [A-SEC-5] MUST NOT run repository code from an observe-only surface (the MCP `q` op, `ToolSession.query`, a plan's `q.pipe`); a stage that would run the test suite names the command instead.
+- [A-SEC-6] MUST blank, one `*` per byte, in every model-visible reader of a capped run stream, the bytes beside its cuts that may belong to a cut secret: the run up to the nearest space, tab, line break, quote, `<` or `>` that ends the stored head, the one that starts the stored tail unless the tail starts a line, a private key's body whose BEGIN line was not stored, and every redaction match that crosses or touches those.
+- [A-SEC-7] MUST say which bytes beside a capped capture's cuts it blanked: `note: bytes A:B redacted (*)` on a `ctx get` page (except a `--bytes` page too small to hold it and one byte), a `blanked:` line in `ctx search`, and the digest's `not stored:` line.
 
 ## Code verbs
 
-- [A-REFS-1] MUST add to a semantic rung's `refs` answer for a Python symbol every Python member access of the name that the rung did not return, found with a parser (never in a comment, string or docstring), marked as added and counted in the engine label; another language's answer MUST be kept as given.
+- [A-REFS-1] MUST add to a semantic rung's `refs` answer for a Python symbol every Python member access of the name that the rung did not return, found with a parser (never in a comment, string or docstring), marked as added and counted in the engine label, and leave another language's answer as given.
 - [A-REFS-2] MUST keep every row the engine returned ahead of added rows through every cap and later stage, and declare each drop with its own count.
 - [A-REFS-3] MUST print `ctx refs`, `ctx q` and MCP `refs` output byte-identical to the ladder without the member pass when the engine already returned every access.
-- [A-REFS-4] MUST declare, with a count and a command that finds the rest, any Python file the member pass could not parse and any scan it could not finish, and MUST NOT lose the engine's own answer because of one.
+- [A-REFS-4] MUST declare, with a count and a command that finds the rest, any Python file the member pass could not parse and any scan it could not finish, without losing the engine's own answer because of one.
+- [A-REFS-5] MUST print the member pass's NUL-byte and unparsed-file notes after the answer, naming files inline only while a note is at most 512 bytes and otherwise a `ctx get blob:` listing whose every command reads the file it names.
+- [A-REFS-6] MUST hold the engine's sites to the result budget (at least one shown), count the sites left out, and end an answer that cannot hold one site at a `ctx get blob:<id> --bytes 1:<n>` read of the whole answer.
 
 ## SDK worker and code evaluation
 
 - [A-AGY-1] MUST, when the caller passes no policies, hand the Antigravity SDK a non-empty policy list with no rule named `allow_all`, keep workspace containment on, deny `run_command`, `ctx_repair` and `ctx_code` with a reason that names `--approve-commands`, and approve them by name only with that flag.
 - [A-AGY-2] MUST name in the `--json` record the policy that applied, pass a caller's policies through unchanged, refuse policies together with `approve_commands`, and launch an orchestrated `antigravity-sdk` node without approval.
-- [A-AGY-3] MUST compose the `code` tool profile as `full` without `view_file` and `search_dir` plus `ctx_code`, keep the system instruction byte-identical across profiles, and have the launcher refuse that profile without `--approve-commands`.
+- [A-AGY-3] MUST compose the `code` tool profile as `full` without `view_file` and `search_dir` plus `ctx_code`, keep the system instruction byte-identical across profiles, and have the launcher refuse that profile without `--approve-commands` or with `--no-contain`.
+- [A-AGY-4] MUST enable in a contained run only the native builtins ctx-agy names for its profile (`create_file`, `edit_file`, `finish`, and `view_file` in `command-output`).
 - [A-EVAL-1] MUST return from `ToolSession.eval` the typed result `run` returns (inline or a digest with an address, exit status, timeout), count it as a call and not a retrieval, replay a durable key, stop the child on cancellation, and never read two different scripts as a re-run.
 - [A-EVAL-2] MUST run an eval script in a fresh `python -I` process that never imports ctx, without credential-like environment names, recording `python3 -I -` and the script as a blob, with no host path in the manifest, the view, an error or a traceback.
 - [A-EVAL-3] MUST give an eval script only ctx's corpus file set, minus credential files and session state, refuse any other path, read globs as `find_file` does and number lines as `ctx get` does.
+- [A-EVAL-4] MUST quote the workspace root as `<ws>` in a `ws` refusal only where the path reaches the root, in any spelling `ws` accepts, and quote every other part of the path as typed.
+- [A-EVAL-5] MUST refuse, in well under a second, with a `PermissionError` that names the limit and quotes the path by its length only, a `ws` path longer than 4095 bytes, one whose reading follows more than 40 symbolic links, or one that takes more than 262,144 name lookups.
 
 ## Waiting and deciders
 

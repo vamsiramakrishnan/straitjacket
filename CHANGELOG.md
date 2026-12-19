@@ -7,22 +7,33 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 ## [Unreleased]
 
 - **The Antigravity SDK worker starts again, and refuses commands unless approved.** google-antigravity 0.1.24 refuses an agent that has write tools and no safety policy. `ctx-agy` passed `policies=[]`, so every `ctx-agy -p` launch, and every `antigravity-sdk` node of `ctx orchestrate`, failed in under a second before any model call. When the caller passes no `policies=`, the tools that run commands or code are now denied with a reason the model sees: `run_command` (with `--no-contain`, the native one), `ctx_repair` and `ctx_code`. A wildcard rule that is not named `allow_all` allows the rest, so the SDK keeps workspace containment on. `--approve-commands` (`run(..., approve_commands=True)`) approves those tools by name. A caller's `policies=` passes through unchanged, and passing both is an error. The `--json` record names the policy that applied: `confirm-commands`, `approve-commands` or `caller`. `ctx orchestrate` gives SDK nodes no approval, as it gives Claude Code and Codex nodes none. `evals/workflow_ablation.py`, whose tasks run commands, passes the flag, and `ctx wrap antigravity-sdk` names it.
+  - A contained run now enables only the native builtins it names: `create_file`, `edit_file` and `finish`, plus `view_file` in the `command-output` profile, with subagents off, so a builtin a later SDK adds stays off too. 1.9.0 switched off only the tools ctx replaces, which left 0.1.24's other defaults on: `search_web`, `read_url_content`, `invoke_subagent`, `run_workflow`, `schedule` and `generate_image`. `--no-contain` keeps the SDK's default set.
 - **Read-only surfaces no longer run the test suite.** In a pytest-shaped workspace with no captured run, `fails last` ran `<python> -m pytest tests -q` in the workspace. It did so from the MCP `q` op and `ToolSession.query` as well, and from a plan's `q.pipe` once a query had loaded the stage. An unapproved `ctx-agy` run could therefore execute a `conftest.py`, or a workspace `pytest.py` that `-m` imports ahead of the installed pytest, written with the native file tools. Only the CLI's `ctx q` runs the suite now. Everywhere else the stage names the command and says that surface does not run tests.
-- **Opt-in `code` tool profile for the SDK worker** (`--tool-profile code`, which needs `--approve-commands`; the launcher refuses it without the flag, exit 2). It is `full` without `view_file` and `search_dir`, plus `ctx_code(script, timeout_seconds)`, backed by the new `ToolSession.eval` / `eval_model` (docs/TOOL-SDK.md).
+  - Claude Code's hook no longer approves a `ctx q` whose `fails` stage can run the suite, as 1.9.0 approved `ctx q 'fails last'`. Only `fails run:<id>` is sure to read a captured run rather than run the suite. Such a line now gets no decision, so Claude Code asks as it does for any command. Every other `ctx q` stays approved.
+  - A plan's `q.pipe` that comes out empty names the stage it went empty at, as `ctx q` does, and an empty `fails` says why. On the observe-only tier (`ctx_investigate`, the MCP `investigate` op, `ToolSession.investigate`) it says that surface does not run tests and gives the `ctx run -- python -m pytest tests -q` line. Under `ctx plan run` it says to add a `test.run` node before it. The conclusion line repeats that note (`none — f: no captured test run …`) instead of saying that no failing test locates in a changed symbol. The exception is a plan where a `test.run` node ran before the census join and the fact tier read a result from its output (failing tests, or a pass, fail or error). The node records that result as `derived_outcome`, and a re-derived run keeps it.
+  - A plan's `fails`, `in-changed`, `decls` and `shared-cause` stages now validate in a fresh process. 1.9.0 rejected them as unknown stages until a query had loaded them.
+- **Opt-in `code` tool profile for the SDK worker** (`--tool-profile code`). The launcher refuses it, with exit 2, without `--approve-commands` (which `ctx_code` needs) and with `--no-contain` (which has no ctx tools). The profile is `full` without `view_file` and `search_dir`, plus `ctx_code(script, timeout_seconds)`, backed by the new `ToolSession.eval` / `eval_model` (docs/TOOL-SDK.md).
   - The script runs in a fresh `python -I` process, fed on stdin and stored as a blob. The manifest records `python3 -I -` and an `eval` section (script blob, line count, file-list blob), so no host path reaches a manifest or a digest.
   - Exit status and timeout are typed as for `run`. Large output becomes a digest with a `run:` address. An eval counts as a call, not a retrieval.
   - The default timeout is 120 s, never above the per-call limit the run applies, and the docstring states both numbers.
   - The script gets `ws.files` / `ws.read` / `ws.search` / `ws.skipped` over the file set ctx's corpus sees. That set honours `.gitignore`, `.ctxignore` and the deny list, and leaves out credential files, `.ctx-session-reads/` and `.agdata/`. The parent computes it and hands it over through a temporary file outside the workspace.
   - Globs are read as `find_file` reads them, and lines are numbered as `ctx get` and `grep -n` number them.
   - `ws` opens only regular files, non-blocking. `ws.search` skips binary or unreadable files and lists each in `ws.skipped` and on stderr.
-  - Errors name repo-relative paths and quote the workspace root as `<ws>`. Absolute paths inside the workspace, `os.getcwd()` included, are accepted, and on POSIX a name containing a backslash reads.
+  - Errors name repo-relative paths. They quote the workspace root as `<ws>` only where the path reaches it, in any spelling `ws` accepts: as `os.getcwd()` gives it, as the session was opened, through a symlink, after `repo:`, `//`, `.` or `x/..`, or after parts that climb to `/`. A name that only looks like the root is quoted as typed (`srv/x.py` with the root at `/srv`). Absolute paths inside the workspace, `os.getcwd()` included, are accepted, and on POSIX a name containing a backslash reads.
+  - Three limits bound what one path can cost. They are `ws`'s own and the same on every platform:
+    - 4095 bytes (Linux's PATH_MAX, which counts the NUL);
+    - 40 symbolic links followed (Linux's ELOOP count);
+    - 262,144 name lookups.
+
+    A path past one is refused in well under a second. The `PermissionError` names the limit and quotes the path by its length only: `ws.read(<a path of 5000 bytes>): longer than 4095 bytes, ws's limit (Linux's PATH_MAX)`. A path no file can have (a NUL byte, or a surrogate that escapes no byte) is refused like any path outside the set.
   - A traceback shows only the script's own frames.
   - Credential-like variables are left out of the script's environment. This keeps a script from printing a key by accident; it is not a security boundary.
   - The advice to print only the answer lives in the `ctx_code` docstring. The system instruction is byte-identical in every profile.
   - Why it is opt-in: the pre-registered comparison (12 runs, `gemini-4-hydrogen`; receipt `evals/agy-code-profile-2026-12-18.md`, with a model-free replay) did not meet its criteria. Scripts replaced grep-like calls in 4 of 4 runs, but correctness was undetermined (2 runs timed out), and the arms also differed in a system sentence.
 - The evidence for the three items above is hermetic: a fake SDK that copies 0.1.24's safety check and policy precedence, real `python -I` children, and real planted `conftest.py` / `pytest.py` payloads. A live check on 2026-12-19 ran the launcher `ctx wrap antigravity-sdk` writes against google-antigravity 0.1.24 and `gemini-4-hydrogen`, once per case ([evals/agy-code-profile-live-2026-12-19.md](evals/agy-code-profile-live-2026-12-19.md), replayed by `python evals/agy_code_profile.py --live`). The default run started and the model quoted the refusal of `run_command`. With `--approve-commands` the command ran. `--tool-profile code --approve-commands` answered the T1 task exactly (14 of 14 call sites, 7 `ctx_code` scripts). Without approval the launcher refused `code` with exit 2. That check ran on the tree before the final review fixes below.
 - *Not done* for the three items above:
-  - The code profile ran live once, with no comparison. The measured prototype differed (pathlib globs, hidden dot-files, unconfined reads, `splitlines` numbering), and the comparison was not re-run with the shipped profile.
+  - The pre-registered comparison of the code profile was not re-run with the shipped profile (no 160-run ablation). The profile ran live once, with no comparison, and the measured prototype differed from what ships (pathlib globs, hidden dot-files, unconfined reads, `splitlines` numbering).
+  - No live `ctx plan run`, and no live Claude Code session for the `ctx q` approval change.
   - `run_command`'s environment is not scrubbed, and `--approve-commands` approves it with the full environment.
   - `ws` still lists files such as `secrets.json` that the hook's secret-path guard flags.
   - A non-UTF-8 file name is dropped from `ws.files` in a git workspace and listed with U+FFFD under fd. Under fd, a name with a backslash is also listed with `/` (read from the code; fd was not installed here).
@@ -30,34 +41,150 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
   - The invocation schema has no `eval` key.
   - `ws.read` refuses a `pathlib.Path`.
   - The comparison's arm runner is not committed.
-- **A grep that prints one line per file runs as typed.** The guard put `-m 25` into every single-file grep it steered, including counts. On Antigravity, `grep -c worker big.log` over a 20,000-line file ran as `grep -m 25 -c worker big.log` and printed 25. Claude Code with `steering = "rewrite"` got the same rewrite, and `steering = "deny"` refused the call on every host. Now a grep over one existing regular file whose options print at most one line for it runs as typed on every host and in every steering mode. That covers `-c`/`--count`, `-l`, `-L` and `-q`/`--quiet`/`--silent`, their abbreviations, and clusters such as `-nc` and `-Hc`. An outside, secret or device path still gets the Read tool's decision. Options are read as GNU grep 3.11 reads them: a cluster ends at an option that takes a value (`-ec` is the pattern `c`, `-C3` is context 3), and an ambiguous abbreviation is grep's own error, so the line is captured whole.
-  - The `-m 25` cap on a plain grep (`grep PATTERN FILE`, `-e PAT FILE`, `-f F FILE`) now goes in right after the word `grep`, and the rest of the line runs as typed. Before, the hook rebuilt the line from the words left after removing wrappers and assignments. So `LC_ALL=C grep -i 'école' u.txt` lost its locale and matched ÉCOLE, `sudo` was dropped, and `env --chdir=sub grep TODO notes.txt` read a different notes.txt.
-  - The cap's reason is one line. It says grep stopped after 25 matching lines (with `-v`: lines that do not match), and gives the `grep -c` line that counts them all and the `ctx run` line that returns them. On Claude Code with `steering = "rewrite"` it also goes to the model as context. Before, a capped grep there showed 25 of 40 matches with no sign of the rest.
+  - macOS was not run. `ws` applies 4095 bytes and 40 links there too, though macOS's own limits are lower (1,024 bytes, 32 links).
+- **A grep that prints one line per file runs as typed.** 1.9.0 put `-m 25` into every single-file grep it steered, counts included. On Antigravity, `grep -c worker big.log` over a 20,000-line file ran as `grep -m 25 -c worker big.log` and printed 25. Claude Code with `steering = "rewrite"` got the same rewrite, and `steering = "deny"` refused the call on every host.
+  - Now such a grep runs as typed on every host and in every steering mode. It must be over one existing regular workspace file, with options that print at most one line for it, and be the whole line or follow a `cd` the hook follows. `test -d sub && cd sub && grep -c foo f.js`, which 1.9.0 captured, runs as typed.
+  - The options are `-c`/`--count`, `-l`, `-L` and `-q`/`--quiet`/`--silent`, their abbreviations, and clusters such as `-nc` and `-Hc`. They are read as GNU grep 3.11 reads them: a cluster ends at an option that takes a value (`-ec` is the pattern `c`, `-C3` is context 3), and an ambiguous abbreviation is grep's own error.
+  - The line is captured whole instead in these cases:
+    - an ambiguous abbreviation;
+    - the shell would expand or drop one of grep's words (an unquoted glob, `~`, `#`);
+    - grep reads standard input or a second file (`-`, `-f`, `--exclude-from`);
+    - `--help` or `-V` among the options;
+    - the operand is a directory or a missing file.
+  - An outside, secret or device path, a path the hook cannot place, and a file grep reads by option get the Read tool's decision. `grep -c --exclude-from=.env worker big.log`, which 1.9.0 capped, is asked about (refused on Codex).
+  - The `-m 25` cap on a plain grep (`grep PATTERN FILE`, `-e PAT FILE`, `-f F FILE`) now goes in right after the word `grep`, and the rest of the line runs as typed. 1.9.0 rebuilt the line from the words left after removing wrappers and assignments. So `LC_ALL=C grep -i 'école' u.txt` lost its locale and matched ÉCOLE, `sudo` was dropped, and `env --chdir=sub grep TODO notes.txt` read a different notes.txt.
+  - The cap's reason is one line. It says grep stopped after 25 matching lines (with `-v`: lines that do not match), and gives the `grep -c` line that counts them all and the `ctx run` line that returns them. On Claude Code with `steering = "rewrite"` it also goes to the model as context. 1.9.0 showed 25 of 40 matches there with no sign of the rest.
+  - A grep's own `-m N`, with N at most 25, now runs as typed, except under `steering = "deny"`. 1.9.0 captured it on Antigravity and refused it on dsh.
+  - The cap and a grep's own `-m` are trusted only where they bound what grep prints. All of these must hold:
+    - the grep is the whole line (also behind `sudo` or `time`);
+    - there is no `-o`, `-z`, `-a`, `--binary-files=text`, `--color` or trailing context, and `-B` is at most 14;
+    - the output fits `max_inline_bytes` (16,384 by default), counted with grep's prefixes and group separators by reading up to 4 MiB of the file.
+
+    Anything else is captured whole. `grep foo huge.log` over a 5 MB file, which 1.9.0 capped on Claude Code under `rewrite`, becomes `ctx run --passthrough --shell -- 'grep foo huge.log'`.
   - These cases are now captured whole instead of capped:
     - trailing context (`-A`, `-C`, `-NUM`): with `-m`, grep prints matches after the 25th as context lines;
-    - an option after the file: under `POSIXLY_CORRECT` grep reads it as a second file, and the hook cannot see that variable;
+    - an option after the file (`grep worker big.log -c`): under `POSIXLY_CORRECT` grep reads it as a second file, and the hook cannot see that variable;
     - a grep behind `env` with an option, or behind `bwrap`;
-    - a line the shell would split differently (an unquoted glob, `~` or `#`): next to a file named `*.log`, `grep -c worker *.log` counts every .log file;
     - every steered single-file grep on opencode, hermes and omp, whose plugins apply a rewrite's arguments and drop its note;
-    - every steered single-file grep on Antigravity 1.5.4 and later. agy applies a rewrite as an `allow` with an `overwrite` and shows the model its own fixed notice and the output, not the reason (the live 1.5.5 record, evals/agy-rewrite-live-2026-11-11.md), so a capped line showed 25 matching lines and nothing about the rest. An agy older than 1.5.4 gets the capped line as a deny, whose reason carries the note.
+    - every steered single-file grep on Antigravity 1.5.4 and later. agy applies a rewrite as an `allow` with an `overwrite` and shows the model its own fixed notice and the output, not the reason (the live 1.5.5 record, evals/agy-rewrite-live-2026-11-11.md). So a capped line showed 25 matching lines and nothing about the rest. Legacy Antigravity and dsh get a refusal whose reason names the capped line, the `grep -c` line and the capture.
   - Audited and left unchanged: the `ctx run --passthrough` capture (runs the line verbatim, keeps the child's exit status), the native Grep `head_limit` (content mode only), the read windows (each names `ctx get --lines`), `--bg-after`/`--timeout` steering, and collapse.
-  - The evidence is hermetic: hook payloads for Claude Code, Antigravity, Codex, opencode, hermes and omp go through the hook, and where a test says so the result is executed with GNU grep. The test ids added to tests/test_steering.py, test_agy_replay.py, test_native_hooks.py and test_reader_read_parity.py all fail with 1.9.0's hook and pass now. docs/HOST-CAPABILITIES.md lists the shapes the cap reaches.
+  - The evidence is hermetic. Hook payloads for Claude Code, Antigravity, Codex, opencode, hermes and omp go through the hook, and where a test says so the result is executed with GNU grep. docs/HOST-CAPABILITIES.md lists the shapes the cap reaches.
   - *Not done:*
     - No live run on Antigravity, opencode, hermes or omp.
     - The note does not reach the model through those three hosts' PostToolUse output; their after-hook payloads were not available to check.
     - The Read narrowing on opencode, hermes and omp (a 240-line `limit`) still drops its note the same way.
     - The option table is GNU grep's; BSD and busybox grep were not checked.
+    - `head -n N` of a file with a very long line runs as typed and is not bounded by bytes, as in 1.9.0: `head -n 2 big.js` prints a 2 MB first line.
+- **The hook judges a read where the program opens it, and asks where it cannot tell.** 1.9.0 let each of these run as typed on Antigravity and dsh, with no decision on Claude Code and Codex, while the command read a file outside the workspace or a secret:
+  - `command cd .. && head -n 3 outside.txt`
+  - `cd nosuchdir; head -n 3 ../outside.txt`
+  - `CDPATH=/ cd etc && head -n 3 hosts`
+  - `head -n 3 link/../outside.txt`
+  - `head -n 3 ~+/../outside.txt`
+  - `cd .. && head -n 3 /proc/self/cwd/outside.txt`
+  - `env --chdir=link/.. head -n 3 outside.txt`
+  - `ctx run --cwd link/.. -- head -n 3 outside.txt`
+  - `timeout --signal KILL 5 head -n 3 ../outside.txt`
+  - `find $(pwd)/.. -exec head -n 1 {} \;`
+  - `export -p; cat .env`
+  - `ctx run cat .env`
+
+  Each is now asked about on every host, and refused on Codex, which has no ask.
+  - **Directory.** The hook follows where each part runs only through a flat list of simple commands joined by `;`, `&&`, `||`, `|` or a newline, and only through a `cd` to one literal existing directory (also behind `NAME=VALUE`, `command` or `--`). Every other change of directory loses it:
+    - `builtin cd`, `pushd`, `popd`, `cd -`, and `chdir` as the word a part runs;
+    - a `cd` that may fail or may not run;
+    - an assignment to `PWD`, `OLDPWD`, `CDPATH` or `HOME`, and `set -r`;
+    - a directory change in a subshell, substitution, group, here-document or background `&`, or beside a comment;
+    - any line that runs `eval`, `source`, `.`, `alias`, `trap`, `enable`, `mapfile`, `readarray` or a word made at run time.
+
+    After that, a relative read is asked about with the reason "ctx cannot tell whether this path resolves outside the active workspace".
+  - **`$PWD` and `~+`** name the directory the hook follows. They name none on a line that may set `PWD`, which is a line that:
+    - names `PWD` other than as `$PWD` or `${PWD}`;
+    - is not a flat list;
+    - holds arithmetic (`$[...]`, an array subscript, `let`);
+    - has `unset`, `export`, `declare`, `typeset`, `readonly`, `local`, `read`, `printf`, `mapfile`, `readarray`, `getopts` or `wait` with an option or a word that is not literal.
+
+    A path through `$OLDPWD`, `~-` or a `PWD` expansion the hook does not compute is asked about wherever it stands.
+  - **Links.** A read path, a `cd` target and a wrapper's directory are resolved where the kernel opens them, links first, so `..` after a link climbs from the link's target. A path the hook cannot resolve that way is asked about as outside the workspace, on the Read tool too: one holding a NUL or a lone surrogate, one reaching `/proc` as written or through a link, or one past 40 links.
+  - **Wrapper directories.** The hook judges where a wrapper runs its program:
+    - under `env -C`/`--chdir`, `sudo -D` or `run0 -D`, in that directory;
+    - under `sudo -i`, in the target user's home;
+    - under `ctx run --cwd`, in the directory ctx resolves from the root it finds where it starts, so `cd .. && ctx run --cwd . -- head -n 3 outside.txt` is asked about.
+
+    A directory the hook cannot name (`env -C "$X"`) loses where the program reads, and so does a `find -exec` under a start point it cannot expand. `ctx run COMMAND` without `--` is judged as `ctx run -- COMMAND`.
+  - **Wrapper options** are read as each wrapper reads them, so an option's value is not taken for the program. `sudo -n cat big.log` and `env -C sub grep -n worker big.log`, which 1.9.0 asked about, are captured. An option that picks the program keeps the wrapper as the program and is asked about: `env -S'cat big.log'` and `env -P./bin head -n 3 a.txt` ran as typed on Antigravity and dsh in 1.9.0.
+  - **Files read by option** get the Read tool's decision: grep `-f`/`--exclude-from`, diff `--exclude-from`/`-X` and rg `--ignore-file`. A FIFO named there, which 1.9.0 captured, is asked about.
+  - **Unvouched parts.** A line that joins a part ctx does not vouch for (`mkdir`, a `sh -c` script) to a part whose output ctx would capture is asked about on Antigravity and dsh. `mkdir -p out; cat big.log` ran as typed there in 1.9.0. Claude Code and Codex get no decision, since their output gate bounds what it prints. A shell script ctx cannot find among the shell's options or cannot split (`bash -ec 'case …'`), which 1.9.0 captured, is put to the user the same way, and the reason says which.
+  - **Refusals.** The `ctx run` line a refusal names keeps `!` and `time` with its options in front and puts assignments behind `env`, so it runs what was typed. For `time -p FOO=1 env -C sub cat big.log`, 1.9.0 named `ctx run -- -p FOO=1 env -C sub cat big.log`; it now names `time -p ctx run -- env FOO=1 env -C sub cat big.log`.
+  - **Stricter on purpose.** These lines read only inside the workspace, and 1.9.0 captured them on Antigravity. The hook cannot place them, so they are now asked about, and refused on Codex:
+    - `for f in a.txt; do head -n 3 "$PWD/$f"; done`
+    - `export PATH="$PWD/bin:$PATH"; head -n 3 "$PWD/a.txt"`
+    - `cd sub && cat a.txt # show it`
+    - `(cd /tmp && ls); cat a.txt`
+    - `make && cd sub; cat a.txt`
+    - `env -C "$X" head -n 3 a.txt`
+
+    `head -n 3 /proc/self/cwd/a.txt`, which 1.9.0 let run, is asked about too. Some lines that 1.9.0 asked about only on Antigravity and dsh now ask on Claude Code and are refused on Codex, such as `env -C .. head -n 3 outside.txt` and `source .venv/bin/activate && cat a.txt`. docs/TROUBLESHOOTING.md lists what to write instead.
+  - The evidence is hermetic. Hook payloads for Claude Code, Codex, Antigravity (both payload shapes) and dsh go through the hook, with the lines run under bash 5.2 and dash where a test says so. Differential fuzzing compared each host's decision with what the shells read under strace; the classes it still finds are in the list below. The 1.9.0 behaviour above was re-checked against 57ff133.
+  - *Not done:*
+    - Approved read-only command spellings that run a program the model chooses are not judged (as in 1.9.0).
+    - Claude Code approves `ctx refs`, `ctx map` and `ctx view` itself (as in 1.9.0).
+    - Positional parameters in `bash -c` scripts are not judged: `bash -c 'cat "$1"' x ../outside.txt` is captured on Antigravity.
+    - A `<& 0` before `eval`, `source`, `.` or `chdir` hides them: with `s.sh` running `cd ..`, `<& 0 source s.sh; head -n 3 outside.txt` is captured on Antigravity and gets no decision on Claude Code and Codex.
+    - A shell behind options (`bash -o pipefail -c …`) inside `( )` or `{ }` is still captured on Antigravity, and under `ctx run --` it still runs as typed.
+    - Arithmetic through `test -v` with a quote-split subscript, and `set -P` or `set -o physical`, are not modelled, so `$PWD` after them is still taken as the logical directory.
+    - `${v:-default}` of a variable not assigned on the line is taken as its default.
+    - A line the splitter cannot split gets no decision on Claude Code and Codex.
+    - `find` with `--`, `-D` or `-O` before its start points (`find -- .. -exec cat {} +`) is not judged and runs as typed on Antigravity and dsh, as in 1.9.0.
+    - `ctx run --cwd` after a `cd` into a directory 70 levels deep, or one holding a `.git` file that is not a working gitdir pointer, is judged from a root ctx does not use. With such a file in `brk`, `cd brk && ctx run --cwd . -- cat ../outside.txt` runs as typed on Antigravity and dsh, as in 1.9.0.
+    - `wc` and `md5sum` are not content readers, so `wc -l ../outside.txt` runs as typed, as in 1.9.0.
+    - zsh, ksh and mksh were not run, only bash 5.2 and dash.
+    - macOS was not run, and no live host.
 - **`refs` no longer reports a confident census of 1 for a method reached through untyped receivers.** pyright, jedi and scip-python resolve a member access through the receiver's type, and an untyped parameter has none. In the Antigravity experiment, `ctx q 'refs charge'` printed `rows (census): 1` (the definition alone) in 2 of 2 runs, on a fixture with 24 `.charge` accesses. Now, when a semantic rung (SCIP, a language server, jedi) answers for a Python symbol, `ctx refs`, `ctx q 'refs …'` and the MCP `refs`/`q` ops add every Python member access of the name's last component (`<expr>.charge`, called or not) that the engine did not return. The accesses are found with `ast`, so comments, strings and docstrings never count.
   - The added rows are candidates, because the receiver is not checked: `d.get` on a dict joins `refs Store.get`. The header counts the accesses, and the lines when the two differ (`4 .charge member accesses on 2 lines …`). Each added line is marked `· via ast`. In `ctx q` the added rows carry `via: ast` and come after the engine's rows. The census line counts them, and the engine label is printed under the census whatever stages follow; `where via!=ast` gives the engine's answer alone.
   - Every `ctx q` source now declares each drop with its own count and stage, not only `refs`: `callers charge | top 1` used to give top's cut the source's reason (`unscoped: …`) and now says `2 at callers: unscoped: … + 3 at top: declared`.
   - Candidates never displace the engine's answer. `ctx refs` prints the engine's sites first and gives the candidates only the budget left after the coverage block. The `refs` stage drops candidates first at its 200-row cap. `group` ranks groups holding engine rows first, and a later `where` ranks them again over the rows it keeps. Each drop is declared with its own count and stage. `top` counts the engine rows it cut; rows derived by `files`, `count`, `distinct`, `histogram` and `outline` are not counted as engine rows.
+  - The engine's own sites are held to the result budget too. They take what the header leaves, at least one, and the coverage block counts what was left out (`next: ctx refs charge --path <subtree>`). When not even one site fits, the answer ends at `next: ctx get blob:<id> --bytes 1:<n>`, which pages the whole answer at any budget from the 64-token MCP minimum up. `ctx q` ends a cut answer the same way, over the CLI as over MCP.
   - Which symbols: the pass runs when the engine's answer cites a Python file. An answer citing only another language is kept as given, for example gopls for a Go method that shares a name with a Python one. When the engine returns nothing, the pass runs only if a Python file defines or assigns the name, or the scan could not rule that out.
-  - Nothing is skipped silently. A Python file that names the symbol but does not parse is counted and named (the first three, then how many more), with a search that reads it as text. That covers syntax errors, newer syntax, source nested too deeply for CPython's parser (which raised `MemoryError` and failed the whole command), and a NUL byte. A scan capped at 5,000 files, or one that failed, says so with the same search. `ctx refs --path` counts only inside the subtree.
+  - Nothing is skipped silently. A Python file that names the symbol but does not parse is counted and named (the first three, then how many more), with a search that reads it as text. That covers syntax errors, newer syntax, source nested too deeply for CPython's parser (which raised `MemoryError` and failed the whole command), and a NUL byte after the first 8 KiB.
+  - A file with a NUL byte in its first 8 KiB, which `ctx search` skips as binary, gets a note of its own. Both notes print after the answer, on one line, and the stored `ctx.q/v1` answer keeps the NUL note as `note`. A note names its files inline only while it is at most 512 bytes. Past that, the NUL note names a `ctx get blob:<id>` listing. For each file, the listing gives the line the name first occurs on, a `ctx get` span of the file and a `grep -ano` command that lists every access.
+  - A scan capped at 5,000 files, or one that failed, says so with the same search. `ctx refs --path` counts only inside the subtree.
   - Lines are counted the way the parser counts them, so a bare `\r` also ends a line. A file with a UTF-8 BOM parses, and the `ctx diag` py_compile fallback no longer reports a BOM file as `U+FEFF`.
   - When the engine already returned every access, the output is byte-identical to 1.9.0.
-  - Cost: one parse per Python file that spells the name, per call. On this repository (836 Python files) the scan takes 0.10 s for `resolve_refs`, 0.44 s for `put_blob` and 2.1 s for `get` (7,285 accesses).
+  - Cost: one parse per Python file that spells the name, per call. It was measured on 2026-12-19 on a fresh clone of this branch: 844 Python files as the pass walks them, 4 cores, CPython 3.13, best of 3 calls of the scan alone.
+    - `put_blob`: 0.52 s (130 accesses on 128 lines in 63 files).
+    - `get`: 2.38 s (7,420 accesses on 6,479 lines in 482 files).
+    - The common names `get`, `append`, `name`, `path` and `run` took 1.80 to 2.38 s.
   - Evidence: hermetic tests with stand-in language-server and SCIP rungs, plus local runs of pyright-langserver on this repository.
   - Not done: bare-name uses (`charge(x)` through a parameter bound to the method) are not searched, though the label names the search that lists them. Statically typed languages are left to their servers. There is no parse cache across calls. The Antigravity experiment was not re-run against the fix. `ctx diag` still checks only the first 200 `.py` files and no `.pyi` stubs.
+- **`ctx search` and `ctx q` say when the 5,000-file walk stopped.** In 1.9.0, a Python scan that reached its cap printed `scanned: 5,002 targets · 5,000 lines` and `matches: 0`, and `ctx q` said the evidence it reads may not exist yet. Now `ctx search` prints `scanned: 5,000 of 5,002 targets` and a `capped:` line that names a narrower search (`ctx search repo:billing '\.charge\b' lang:python`), keeping the workspace alias and the context and max-matches options. A `ctx q` search stage says `search scanned: 5,000 of 5,002 files · capped: …`, and an empty answer says there was no match in the files the walk read.
+  - Evidence: hermetic tests over 5,002 generated files.
+  - Not done: the walk still reads only the first 5,000 files in path order; the note names a narrower search, not the rest.
+- **`ctx get` paging reaches every line and byte.**
+  - In 1.9.0, a `--lines` page that fit whole named no `next:`: a 300-line run showed `--lines 1:240 of 300` and stopped.
+  - Over MCP, a page that `maxTokens` narrowed could skip lines or name itself as `next:`. At 64 tokens, `--lines 1:300` of a run whose lines hold keys showed 4 lines and named `--lines 241:300`, which then named itself. `--bytes` crept forward a few bytes at a time: an 8,030-byte read took 2,008 pages at 65 tokens.
+  - Now `next:` always names the window after the last line or byte shown, at the width the page was asked, and pages are sized by what they print after redaction. A line longer than the budget is named as `--bytes P:Q (all of Lk)`, then the next `--lines` window. A capped capture is followed from its head to its stored tail, with only the dropped middle skipped. A window named inside the head stops at the head's end.
+  - The 300-line read now takes 75 pages at 64 tokens and the 8,030-byte read 43 at 65, with no line or byte skipped. Budget cuts end on a UTF-8 character boundary.
+  - Evidence: hermetic tests over the CLI and over the MCP `get` op at `maxTokens` 64 and up.
+  - Not done:
+    - The `--bytes P:Q (all of Lk)` read shows raw bytes, control sequences included, and its `next:` chain runs on past the line.
+    - At MCP `maxTokens` 64, a `--bytes` request that starts inside the dropped middle of a one-line capture is refused with the budget it needs, as in 1.9.0.
+    - Small budgets still take many pages.
+- **Secrets cut by a capped capture stay hidden in every reader, and the hidden bytes are named.** Under `[store] max_capture_bytes`, the stored head ends and the stored tail starts mid-stream. A secret cut there could lose the part its pattern needs, so its stored rest was shown. In 1.9.0, `--bytes 2030:2048` of such a run ended `AKIAQWERT`, and the tail page started with a GitHub token's body.
+  - Now the bytes beside each cut are blanked with one `*` per byte, so offsets, widths and line counts do not move. Three things are blanked:
+    - the run up to the nearest space, tab, line break, quote or `<`/`>` that ends the stored head, and the one that starts the stored tail unless the tail starts a line;
+    - a private key's body whose BEGIN line was not stored;
+    - the whole of every redaction match that crosses or touches either of those, judged on the bytes as stored.
+  - The readers that blank are `ctx get` of a `run:` stream, the digest, `ctx search`, `ctx q`, `ctx compress` (its text and the `blob:` it stores for `retrieve`), an inline `ctx run --json` result and a semantic map's model view.
+  - Each reader says which bytes it blanked. A `ctx get` page that shows blanked bytes says `note: bytes A:B redacted (*)`. A `--bytes` page too small for that note and one byte goes without it. `ctx search` adds a `blanked:` line naming the bytes and counting the matches there it did not show. The digest names them under `not stored:`.
+  - Benign text beside a cut is blanked too. A stored head or tail that is one run (a long base64, hex or minified line) is all `*`, up to 64 KiB. Each page of a blanked line carries the note, so small budgets take more pages.
+  - Evidence: hermetic tests over eight cut shapes. They cover `ctx get` (CLI, and MCP at 64 and 300 tokens), the digest, `ctx search` and `ctx compress` with its `retrieve` read.
+  - Not done:
+    - `ctx view` of a capped stream names the stream's blob, and `ctx get blob:<sha>` shows its stored bytes unblanked.
+    - The `blanked:` count is taken on the stored bytes, so repeated searches can test guesses about the blanked text one pattern at a time.
+    - The `aws-secret-key` pattern misses the JSON form (`"aws_secret_access_key": "…"`), so that value shows at a cut and everywhere else, as in 1.9.0.
+    - A secret whose identifying words were not stored and whose value does not touch the cut (a tail starting `rer <token>`) is still shown.
+    - The inline `ctx run --json` result, the semantic map's view and `ctx compress`'s JSON blank the bytes but carry no note.
 
 ## [1.9.0] - 2026-12-18
 

@@ -18,9 +18,13 @@
     ],
     "A-AGY-3": [
       "tests/test_ctx_code.py::test_ctx_code_tool_runs_through_tool_session_eval",
+      "tests/test_ctx_code.py::test_launcher_refuses_the_code_profile_with_no_contain",
       "tests/test_ctx_code.py::test_launcher_refuses_the_code_profile_without_approve_commands",
       "tests/test_ctx_code.py::test_system_instruction_is_identical_across_profiles",
       "tests/test_ctx_code.py::test_tool_profiles_compose_the_named_tools"
+    ],
+    "A-AGY-4": [
+      "tests/test_ctx_code.py::test_contained_run_keeps_only_the_native_builtins_it_names"
     ],
     "A-BUD-1": [
       "tests/test_bounds.py::test_bounded_never_returns_more_than_unbounded_input",
@@ -36,6 +40,24 @@
     "A-BUD-3": [
       "tests/test_interrogate_and_ux.py::test_mcp_q_op_charges_turn_budget",
       "tests/test_retrieval.py::test_turn_budget_enforced"
+    ],
+    "A-BUD-4": [
+      "tests/test_codeverbs.py::test_get_lines_names_the_next_window_until_the_last_line",
+      "tests/test_codeverbs.py::test_get_lines_reaches_every_line_when_one_line_passes_the_budget",
+      "tests/test_codeverbs.py::test_get_bytes_never_names_its_own_window_as_next",
+      "tests/test_codeverbs.py::test_get_lines_chain_keeps_its_width_after_a_long_line",
+      "tests/test_codeverbs.py::test_get_lines_chain_on_a_capped_capture_keeps_the_head_and_tail_widths",
+      "tests/test_codeverbs.py::test_get_lines_reaches_the_stored_end_of_a_line_the_capture_cut",
+      "tests/test_codeverbs.py::test_get_bytes_follows_a_capped_capture_from_its_head_to_its_tail",
+      "tests/test_codeverbs.py::test_get_bytes_names_a_head_window_that_stops_at_the_heads_end",
+      "tests/test_codeverbs.py::test_get_bytes_into_a_capped_tail_names_the_tail_as_wide_as_the_page",
+      "tests/test_codeverbs.py::test_get_bytes_across_a_capped_capture_keeps_the_page_width_after_its_note"
+    ],
+    "A-BUD-5": [
+      "tests/test_codeverbs.py::test_search_declares_the_files_its_capped_walk_did_not_read",
+      "tests/test_codeverbs.py::test_search_capped_note_keeps_context_and_max_matches",
+      "tests/test_codeverbs.py::test_search_capped_note_keeps_the_workspace_alias",
+      "tests/test_query.py::test_search_stage_declares_the_files_its_capped_walk_did_not_read"
     ],
     "A-CAP-1": [
       "tests/test_capture_and_determinism.py::test_stdout_stderr_separated"
@@ -107,6 +129,17 @@
       "tests/test_ctx_code.py::test_ws_read_and_search_refuse_paths_outside_the_set",
       "tests/test_pathglob.py::test_every_path_glob_caller_is_on_the_shared_matcher"
     ],
+    "A-EVAL-4": [
+      "tests/test_ctx_code.py::test_ws_quotes_the_root_as_ws_in_every_spelling_it_accepts",
+      "tests/test_ctx_code.py::test_ws_quotes_a_short_root_only_where_the_path_reaches_it",
+      "tests/test_ctx_code.py::test_ws_quotes_the_root_as_the_session_reads_the_path"
+    ],
+    "A-EVAL-5": [
+      "tests/test_ctx_code.py::test_ws_refusal_of_a_long_path_stays_linear",
+      "tests/test_ctx_code.py::test_ws_refusal_through_links_into_a_deep_directory_is_bounded",
+      "tests/test_ctx_code.py::test_ws_byte_and_link_limits_are_called_ws_limits_not_the_os",
+      "tests/test_ctx_code.py::test_ws_checks_a_path_length_once_before_any_quote"
+    ],
     "A-HND-1": [
       "tests/test_retrieval.py::test_ambiguous_short_id_refused"
     ],
@@ -123,10 +156,118 @@
       "tests/test_hook.py::test_hook_emits_single_json_on_empty_stdin",
       "tests/test_hook.py::test_hook_emits_single_json_on_garbage_stdin"
     ],
+    "A-HOOK-10": [
+      "tests/test_shell_directory_rule.py::test_a_read_after_a_cd_the_flat_rule_does_not_follow_is_asked_about",
+      "tests/test_shell_directory_rule.py::test_a_grep_after_a_cd_the_flat_rule_does_not_follow_is_asked_about",
+      "tests/test_shell_directory_rule.py::test_a_cd_the_differential_fuzz_found_unfollowed_is_asked_about",
+      "tests/test_shell_directory_rule.py::test_a_read_after_a_cd_the_flat_rule_follows_keeps_base",
+      "tests/test_shell_directory_rule.py::test_a_pwd_path_where_the_directory_is_lost_is_asked_about",
+      "tests/test_shell_directory_rule.py::test_pwd_oldpwd_and_directory_tildes_are_judged",
+      "tests/test_shell_directory_rule.py::test_a_pwd_path_where_the_directory_is_followed_keeps_base",
+      "tests/test_shell_directory_rule.py::test_a_cd_next_to_whitespace_the_shell_does_not_split_on_is_asked_about",
+      "tests/test_shell_directory_rule.py::test_a_cd_that_may_fail_when_it_runs_loses_the_directory",
+      "tests/test_shell_directory_rule.py::test_builtin_cd_loses_the_directory",
+      "tests/test_shell_directory_rule.py::test_a_line_that_may_write_pwd_puts_pwd_nowhere",
+      "tests/test_shell_directory_rule.py::test_every_spelling_of_a_pwd_write_puts_pwd_nowhere",
+      "tests/test_shell_directory_rule.py::test_chdir_loses_the_directory",
+      "tests/test_shell_directory_rule.py::test_chdir_as_an_argument_keeps_the_directory",
+      "tests/test_shell_directory_rule.py::test_chdir_as_the_word_a_part_runs_still_loses_the_directory",
+      "tests/test_shell_directory_rule.py::test_text_the_hook_does_not_see_loses_the_directory",
+      "tests/test_shell_directory_rule.py::test_a_read_where_the_directory_is_lost_says_ctx_cannot_tell",
+      "tests/test_read_rule_round2.py::test_a_cd_in_a_subshell_pipeline_or_background_loses_the_directory",
+      "tests/test_steering.py::test_pushd_popd_and_cd_back_lose_the_directory",
+      "tests/test_steering.py::test_an_inherited_cdpath_leaves_the_directory_unproven"
+    ],
+    "A-HOOK-11": [
+      "tests/test_shell_directory_rule.py::test_a_dotdot_after_a_link_is_judged_where_the_kernel_opens_it",
+      "tests/test_shell_directory_rule.py::test_the_read_tool_judges_a_dotdot_after_a_link_where_the_kernel_opens_it",
+      "tests/test_shell_directory_rule.py::test_a_link_that_stays_in_the_workspace_keeps_base",
+      "tests/test_shell_directory_rule.py::test_a_path_the_hook_cannot_resolve_is_asked_about",
+      "tests/test_shell_directory_rule.py::test_the_read_tool_asks_about_a_path_the_hook_cannot_resolve",
+      "tests/test_shell_directory_rule.py::test_the_resolver_places_only_what_the_kernel_would_open_the_same_way",
+      "tests/test_shell_directory_rule.py::test_a_path_through_proc_is_asked_about"
+    ],
+    "A-HOOK-12": [
+      "tests/test_reader_read_parity.py::test_a_program_a_wrapper_moves_is_judged_where_it_runs",
+      "tests/test_reader_read_parity.py::test_the_moved_line_reads_the_file_outside",
+      "tests/test_reader_read_parity.py::test_a_moved_program_reading_a_workspace_file_keeps_base",
+      "tests/test_reader_read_parity.py::test_a_wrapper_directory_the_hook_cannot_follow_keeps_the_question",
+      "tests/test_reader_read_parity.py::test_a_wrapper_directory_the_hook_cannot_follow_loses_where_the_program_reads",
+      "tests/test_reader_read_parity.py::test_nested_wrapper_directories_with_one_unknown_are_asked_about",
+      "tests/test_reader_read_parity.py::test_nested_wrapper_directories_the_hook_follows_keep_base",
+      "tests/test_reader_read_parity.py::test_sudo_login_reads_from_the_target_users_home",
+      "tests/test_reader_read_parity.py::test_ctx_run_cwd_is_judged_from_the_workspace_root",
+      "tests/test_reader_read_parity.py::test_ctx_run_cwd_runs_where_the_hook_judges_it",
+      "tests/test_shell_directory_rule.py::test_a_wrapper_directory_the_hook_cannot_follow_loses_the_directory",
+      "tests/test_shell_directory_rule.py::test_ctx_run_cwd_is_resolved_from_the_root_ctx_finds_where_it_starts",
+      "tests/test_shell_directory_rule.py::test_ctx_run_cwd_inside_the_workspace_keeps_its_decision",
+      "tests/test_shell_directory_rule.py::test_ctx_run_cwd_runs_where_the_hook_now_judges_it",
+      "tests/test_shell_directory_rule.py::test_find_exec_under_a_start_point_ctx_cannot_expand_is_asked_about",
+      "tests/test_shell_directory_rule.py::test_find_exec_under_a_named_start_point_keeps_its_decision"
+    ],
+    "A-HOOK-13": [
+      "tests/test_gate_policy.py::test_unwrap_takes_the_value_of_env_options_with_them",
+      "tests/test_gate_policy.py::test_unwrap_reads_sudo_doas_and_time_options",
+      "tests/test_gate_policy.py::test_unwrap_keeps_a_wrapper_whose_options_pick_the_program",
+      "tests/test_gate_policy.py::test_unwrap_keeps_time_when_it_writes_a_file",
+      "tests/test_steering.py::test_wrapper_options_are_not_read_as_the_program",
+      "tests/test_steering.py::test_a_wrapper_option_that_picks_the_program_is_asked_about",
+      "tests/test_steering.py::test_env_split_string_is_judged_as_env",
+      "tests/test_steering.py::test_a_time_that_writes_a_file_is_judged_as_written",
+      "tests/test_steering.py::test_env_options_with_a_value_keep_it",
+      "tests/test_reader_read_parity.py::test_wrapper_options_with_a_value_keep_it_in_the_read_rule",
+      "tests/test_reader_read_parity.py::test_long_wrapper_options_with_a_value_keep_it_in_the_read_rule",
+      "tests/test_reader_read_parity.py::test_bsd_env_options_keep_their_value"
+    ],
+    "A-HOOK-14": [
+      "tests/test_steering.py::test_a_grep_exclude_from_file_gets_the_read_rule",
+      "tests/test_reader_read_parity.py::test_a_file_diff_reads_by_option_gets_the_read_rule",
+      "tests/test_reader_read_parity.py::test_a_workspace_file_diff_reads_by_option_keeps_base",
+      "tests/test_reader_read_parity.py::test_an_rg_ignore_file_gets_the_read_rule",
+      "tests/test_reader_read_parity.py::test_workspace_files_read_by_these_options_keep_base"
+    ],
+    "A-HOOK-15": [
+      "tests/test_shell_directory_rule.py::test_the_grep_bound_applies_only_to_a_whole_line",
+      "tests/test_steering.py::test_a_grep_with_its_own_small_cap_runs_as_typed",
+      "tests/test_steering.py::test_a_self_capped_grep_whose_output_m_does_not_bound_is_captured",
+      "tests/test_steering.py::test_the_cap_is_not_offered_where_m_does_not_bound_the_output",
+      "tests/test_steering.py::test_a_short_leading_context_keeps_the_cap",
+      "tests/test_steering.py::test_a_capped_grep_over_a_long_line_is_captured_whole",
+      "tests/test_steering.py::test_the_cap_holds_where_25_lines_fit_the_inline_budget",
+      "tests/test_steering.py::test_the_byte_bound_counts_what_grep_prints_around_a_line",
+      "tests/test_steering.py::test_a_file_too_large_to_scan_is_not_capped",
+      "tests/test_steering.py::test_the_name_grep_prints_is_counted_in_bytes",
+      "tests/test_steering.py::test_the_group_separator_is_counted_in_bytes",
+      "tests/test_steering.py::test_grep_with_trailing_context_is_captured_not_capped"
+    ],
+    "A-HOOK-16": [
+      "tests/test_shell_directory_rule.py::test_an_unvouched_part_beside_an_unbounded_one_is_asked_about",
+      "tests/test_shell_directory_rule.py::test_an_unvouched_part_beside_allowed_parts_still_runs_as_typed",
+      "tests/test_shell_directory_rule.py::test_a_shell_script_ctx_cannot_find_or_split_is_put_as_written",
+      "tests/test_shell_directory_rule.py::test_a_shell_script_ctx_can_find_and_split_keeps_its_decision",
+      "tests/test_shell_directory_rule.py::test_a_script_behind_shell_options_ctx_does_not_read_says_so"
+    ],
+    "A-HOOK-17": [
+      "tests/test_steering.py::test_a_deny_line_keeps_the_time_keyword_in_front",
+      "tests/test_steering.py::test_the_advised_line_keeps_bang_and_puts_assignments_behind_env",
+      "tests/test_steering.py::test_a_deny_line_that_keeps_env_puts_an_assignment_behind_env",
+      "tests/test_steering.py::test_the_capped_line_a_refusal_names_runs_when_it_is_retried"
+    ],
+    "A-HOOK-18": [
+      "tests/test_printed_commands.py::test_a_q_whose_fails_stage_can_run_the_suite_is_not_approved",
+      "tests/test_printed_commands.py::test_every_other_q_stays_approved"
+    ],
+    "A-HOOK-19": [
+      "tests/test_reader_read_parity.py::test_ctx_run_without_a_separator_is_judged_like_ctx_run_with_one",
+      "tests/test_reader_read_parity.py::test_ctx_run_without_a_separator_runs_the_words_as_the_command"
+    ],
     "A-HOOK-2": [
       "tests/test_hook.py::test_hook_emits_single_json_on_garbage_stdin",
       "tests/test_hook_fail_closed.py::test_absent_config_keeps_the_availability_safe_default",
       "tests/test_steering.py::test_fail_open_on_garbage_stdin_still_allows"
+    ],
+    "A-HOOK-20": [
+      "tests/test_reader_read_parity.py::test_a_declaration_with_no_names_keeps_the_rules_after_it"
     ],
     "A-HOOK-3": [
       "tests/test_hook.py::test_deny_unbounded_command_with_remediation",
@@ -160,10 +301,18 @@
     "A-HOOK-8": [
       "tests/test_agy_replay.py::test_replayed_count_grep_runs_as_typed_and_prints_the_whole_answer",
       "tests/test_reader_read_parity.py::test_a_grep_that_prints_one_line_per_file_keeps_the_read_rules_and_runs_as_typed",
+      "tests/test_steering.py::test_a_one_line_grep_after_a_cd_that_may_not_run_is_asked_about",
+      "tests/test_steering.py::test_a_one_line_grep_after_a_cd_the_hook_follows_runs_as_typed",
+      "tests/test_steering.py::test_a_one_line_grep_is_not_vouched_where_another_directory_holds_a_fifo",
+      "tests/test_steering.py::test_a_one_line_grep_the_shell_would_expand_is_captured_whole",
       "tests/test_steering.py::test_a_value_option_an_ambiguous_one_or_two_files_is_not_a_count",
       "tests/test_steering.py::test_bounded_single_file_grep_is_allowed_under_steering_deny_too",
       "tests/test_steering.py::test_count_grep_from_the_setup_report_prints_the_whole_count",
-      "tests/test_steering.py::test_single_file_grep_bounded_by_its_options_runs_as_typed"
+      "tests/test_steering.py::test_help_and_version_are_not_one_line_forms",
+      "tests/test_steering.py::test_single_file_grep_bounded_by_its_options_runs_as_typed",
+      "tests/test_steering.py::test_standard_input_is_not_vouched_for_as_a_file_named_dash",
+      "tests/test_steering.py::test_the_one_line_allow_does_not_vouch_for_a_line_that_reads_a_second_file",
+      "tests/test_steering.py::test_the_one_line_allow_reaches_one_file_and_not_two"
     ],
     "A-HOOK-9": [
       "tests/test_agy_replay.py::test_replayed_plain_grep_is_captured_whole_not_capped",
@@ -198,6 +347,14 @@
       "tests/test_investigate_contract.py::test_naming_counterevidence_without_witnessing_it_is_not_enough",
       "tests/test_plan_exec.py::test_end_to_end_diagnosis"
     ],
+    "A-PLAN-6": [
+      "tests/test_ctx_code.py::test_plan_q_pipe_says_why_fails_last_is_empty",
+      "tests/test_ctx_code.py::test_cli_plan_q_pipe_names_a_test_run_node_not_a_read_only_surface",
+      "tests/test_facts.py::test_a_rederived_run_reports_the_outcome_its_extraction_found"
+    ],
+    "A-PLAN-7": [
+      "tests/test_ctx_code.py::test_plan_validation_knows_the_fact_stages_in_a_fresh_process"
+    ],
     "A-REFS-1": [
       "tests/test_codeverbs.py::test_cmd_refs_marks_added_rows_and_counts_them",
       "tests/test_codeverbs.py::test_refs_adds_member_accesses_the_semantic_rung_did_not_return",
@@ -223,6 +380,25 @@
       "tests/test_codeverbs.py::test_refs_member_pass_counts_python_files_it_could_not_parse",
       "tests/test_codeverbs.py::test_refs_member_pass_failure_is_declared_not_silent",
       "tests/test_codeverbs.py::test_refs_unparsed_note_names_the_files_and_a_search_that_reads_them"
+    ],
+    "A-REFS-5": [
+      "tests/test_codeverbs.py::test_refs_member_pass_counts_a_python_file_holding_a_nul_byte",
+      "tests/test_codeverbs.py::test_refs_nul_byte_note_names_a_command_that_reads_the_file",
+      "tests/test_codeverbs.py::test_refs_nul_byte_grep_reads_a_file_named_like_an_option",
+      "tests/test_codeverbs.py::test_refs_nul_byte_grep_shows_every_line_for_twenty_long_paths",
+      "tests/test_codeverbs.py::test_refs_nul_grep_prints_text_when_a_line_holds_the_nul_byte",
+      "tests/test_codeverbs.py::test_refs_nul_byte_note_cites_the_line_and_a_span_around_it",
+      "tests/test_codeverbs.py::test_refs_and_q_keep_the_site_and_redaction_line_above_the_nul_note",
+      "tests/test_codeverbs.py::test_nul_listing_gives_a_masked_path_its_blob_read_and_no_grep",
+      "tests/test_codeverbs.py::test_refs_unparsed_note_names_the_files_and_a_search_that_reads_them",
+      "tests/test_codeverbs.py::test_refs_unparsed_note_for_long_paths_names_no_file"
+    ],
+    "A-REFS-6": [
+      "tests/test_codeverbs.py::test_refs_sizes_the_engine_sites_to_the_budget_and_counts_the_rest",
+      "tests/test_codeverbs.py::test_refs_cut_at_the_smallest_budget_ends_at_a_read_of_the_whole_answer",
+      "tests/test_codeverbs.py::test_cli_q_ends_a_cut_answer_at_the_whole_answer_read_once",
+      "tests/test_codeverbs.py::test_refs_nul_note_for_long_paths_leaves_the_engine_site_in_the_answer",
+      "tests/test_codeverbs.py::test_refs_and_q_keep_the_site_above_an_unparsed_note_at_key_shaped_paths"
     ],
     "A-REPO-2": [
       "tests/test_hook.py::test_longest_workspace_path_wins"
@@ -254,6 +430,17 @@
       "tests/test_ctx_code.py::test_unapproved_ctx_query_runs_no_workspace_code",
       "tests/test_facts.py::test_fails_last_on_an_observe_only_context_teaches_and_runs_nothing",
       "tests/test_facts.py::test_fails_last_runs_no_repository_code_from_mcp_or_the_sdk"
+    ],
+    "A-SEC-6": [
+      "tests/test_codeverbs.py::test_a_capped_capture_blanks_a_secret_cut_at_either_edge",
+      "tests/test_codeverbs.py::test_a_capped_capture_blanks_a_private_key_whose_begin_was_not_stored",
+      "tests/test_codeverbs.py::test_a_capped_capture_never_shows_a_secret_its_cut_blanking_touches",
+      "tests/test_codeverbs.py::test_a_capped_capture_tool_result_and_semantic_view_blank_the_cuts",
+      "tests/test_codeverbs.py::test_ctx_compress_blanks_a_capped_capture_cut_and_its_retrieve_read"
+    ],
+    "A-SEC-7": [
+      "tests/test_codeverbs.py::test_a_capped_capture_says_which_bytes_beside_its_cuts_are_blanked",
+      "tests/test_codeverbs.py::test_a_capped_bytes_page_too_small_for_its_blanked_note_goes_without_it"
     ],
     "A-SKL-2": [
       "tests/test_workspace_and_plugin.py::test_installer_renders_valid_plugin"
