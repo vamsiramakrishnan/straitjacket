@@ -2663,11 +2663,11 @@ def test_get_lines_chain_on_a_capped_capture_keeps_the_head_and_tail_widths(
                 seen.add(command)
                 page = _get_page(command, workspace_dir, **via)
                 pages += 1
-                sel = re.search(r"^selector: --lines (\d+):(\d+) ", page, re.M)
+                sel = re.search(r"^selector: --lines (\d+):(\d+) ", page, re.MULTILINE)
                 if shape == "lines" and sel and int(sel.group(1)) > 1:
                     # A head page after the first names no unstored line.
                     assert "were not stored" not in page or int(sel.group(1)) > 400, page
-                nxt = re.findall(r"^next: (ctx get \S+ --lines \S+)$", page, re.M)
+                nxt = re.findall(r"^next: (ctx get \S+ --lines \S+)$", page, re.MULTILINE)
                 command = nxt[-1] if nxt else None
             assert pages <= most, (shape, via, pages)
 
@@ -2836,7 +2836,7 @@ def test_a_capped_capture_blanks_a_secret_cut_at_either_edge(
     assert "\n" + "*" * (len(tail_tok) - 10) + " " + "z" * (40 - len(tail_tok) + 10) + "\n" in page
     for via in ({}, {"mcp": True, "tokens": 64}, {"mcp": True, "tokens": 300}):
         clean(_get_page(f"ctx get {ref}", workspace_dir, **via), via)
-        for sel in (f"2040:2048", f"{tail_start}:{tail_start + 30}", f"1:{total}"):
+        for sel in ("2040:2048", f"{tail_start}:{tail_start + 30}", f"1:{total}"):
             seen: set[str] = set()
             nxt: str | None = sel
             while nxt and nxt not in seen and len(seen) < 400:
@@ -2889,7 +2889,12 @@ def test_a_capped_capture_blanks_a_private_key_whose_begin_was_not_stored(
     fell in a capture's dropped middle, the stored tail started inside the
     key and `ctx get` and `ctx search` showed its body lines. The tail is
     blanked up to the end of its first END PRIVATE KEY line when no BEGIN
-    line comes before it."""
+    line comes before it.
+
+    At MCP maxTokens 64 the page's note that those bytes are redacted
+    (`note: bytes A:B redacted (*)`) leaves the line itself no room, so the
+    blanked line is checked on the `--bytes` read of all of it that the page
+    names; this test read the line on the page itself before that note."""
     from _cli_harness import run_ctx_inproc
 
     from ctx.execution import run_capture
@@ -2909,12 +2914,241 @@ def test_a_capped_capture_blanks_a_private_key_whose_begin_was_not_stored(
     ref = f"run:{short_id(m['id'])}#stdout"
     for via in ({}, {"mcp": True, "tokens": 64}, {"mcp": True, "tokens": 300}):
         page = _get_page(f"ctx get {ref} --lines {block['tailFirstLine']}:367", workspace_dir, **via)
-        assert re.search(r"^L\d+: \*{20}", page, re.MULTILINE), (via, page[:400])
         assert "MIIEbody" not in page and "END RSA" not in page, (via, page[:400])
+        assert re.search(rf"^note: bytes {block['tailStartByte']}:\d+ redacted \(\*\)$",
+                         page, re.MULTILINE), (via, page[:400])
+        whole = re.search(r"^next: (ctx get \S+ --bytes \d+:\d+) \(all of L\d+\)", page, re.MULTILINE)
+        if whole:  # the budget had no room for the line: read all of it
+            page = _get_page(whole.group(1), workspace_dir, **via)
+            assert re.search(r"^\*{20}", page, re.MULTILINE), (via, page[:400])
+            assert "MIIEbody" not in page, (via, page[:400])
+        else:
+            assert re.search(r"^L\d+: \*{20}", page, re.MULTILINE), (via, page[:400])
         assert re.search(r"^L367: done 4$", _get_page(
             f"ctx get {ref} --lines 367:367", workspace_dir, **via), re.MULTILINE)
     done = run_ctx_inproc(["search", ref.split("#")[0], "MIIEbody"], cwd=workspace_dir)
     assert "matches: 0" in done.stdout, done.stdout
+
+
+#: Secrets cut by a capped capture (`[store] max_capture_bytes` 4096: the
+#: head is the first 2,048 bytes, the tail the last 2,048), by where the cut
+#: falls: (head's stored end, its cut rest) or (tail's cut start, its stored
+#: start), and the fragments no reader may show.
+_CUT_SECRETS = {
+    "bearer token at the tail's start": (
+        "", "", "Authorization: ", "Bearer Zx9Qm2Lp7Rt4Vw8Yb3Nc6Hd1Fg5Jk0", ("Zx9Qm2", "Fg5Jk0")),
+    "URL password, tail inside the scheme": (
+        "", "", "po", "stgres://admin:Sup3rS3cretPassw0rd@db.example.com/app", ("Sup3rS3cret",)),
+    "aws_secret_access_key at the tail's start": (
+        "", "", "", "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        ("wJalrXUtnFEMI", "EXAMPLEKEY")),
+    "Slack webhook at the tail's start": (
+        "", "", "", "https://hooks.slack.com/services/REMOVED",
+        ("T0ABCDEFG", "q1w2e3r4t5")),
+    "one-line JSON private key at the tail's start": (
+        "", "", '{"private_key": "',
+        "-----BEGIN PRIVATE KEY-----\\n" + "\\n".join(f"MIIEjsonbody{i:02d}" + "J" * 50 for i in range(10))
+        + "\\n-----END PRIVATE KEY-----\\n\"}", ("MIIEjsonbody",)),
+    "URL password after a $ at the tail's start": (
+        "", "", "postgres://admin:", "$Sup3rS3cretPassw0rdTail@db.example.com/app", ("Sup3rS3cret",)),
+    "bearer token with ~ at the head's end": (
+        "Authorization: Bearer abcdefghij~klmnopqrst", "uvwxyz0123456789", "", "",
+        ("abcdefghij", "klmnopqrst")),
+    "URL password ending $ at the head's end": (
+        "postgres://admin:Sup3rS3cretPassw0rd$", "Tail9@db.example.com/app", "", "", ("Sup3rS3cret",)),
+}
+
+
+def _capped_cut_at(workspace_dir, head_end: str, head_rest: str, tail_pre: str, tail_start: str):
+    """A one-line capture under a 4,096-byte cap whose stored head ends with
+    ``head_end`` (``head_rest`` follows it, not stored) and whose stored tail
+    starts with ``tail_start`` (after ``tail_pre``, not stored), among
+    words. Returns (ws, store, manifest, ref, tail start byte, total)."""
+    from ctx.execution import run_capture
+    from ctx.textutil import short_id
+
+    (workspace_dir / "ctx.toml").write_text(
+        "version = 1\n[store]\nmax_capture_bytes = 4096\n", encoding="utf-8")
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    head = ("word " * 500)[:2047 - len(head_end)] + " " + head_end
+    middle = head_rest + " " + "m " * 2000 + tail_pre
+    tail = tail_start + " " + ("z " * 2000)[:2047 - len(tail_start)]
+    path = workspace_dir / "out.txt"
+    path.write_text(head + middle + tail, encoding="utf-8")
+    script = f"import sys; sys.stdout.write(open({str(path)!r}).read())"
+    m = run_capture(ws, [sys.executable, "-c", script], store=store).manifest
+    block = m["streams"]["stdout"]["capture"]
+    total = len(head + middle + tail)
+    assert (block["headBytes"], block["tailStartByte"], block["totalBytes"]) == (
+        2048, total - 2047, total), block
+    return ws, store, m, f"run:{short_id(m['id'])}#stdout", total - 2047, total
+
+
+@pytest.mark.parametrize("shape", list(_CUT_SECRETS))
+def test_a_capped_capture_never_shows_a_secret_its_cut_blanking_touches(
+        state_home, workspace_dir, shape):
+    """The run beside a cut was blanked BEFORE redaction looked at the page,
+    so blanking took the words a pattern needs (`Bearer`, a URL's scheme,
+    `aws_secret_access_key`, `https` of a Slack webhook, a private key's
+    BEGIN) and showed the rest whole: a tail that started `Bearer <token>`
+    read `****** <token>`, where 7be3f50 redacted the token. Each blanked span
+    now grows over every redaction match, judged on the bytes as stored,
+    that crosses or touches it. A run is also cut at blanks, quotes and
+    `<>` only, so a URL password or a bearer token that holds `$` or `~`
+    is blanked whole at the head's end (`Bearer abcdefghij~***` showed 11
+    characters of the token; `postgres://admin:<password>$` showed it all).
+    No reader shows a fragment: `ctx get` over the CLI and MCP (maxTokens 64
+    and 300), the digest, `ctx search` and `ctx compress`."""
+    from _cli_harness import run_ctx_inproc
+
+    head_end, head_rest, tail_pre, tail_start, fragments = _CUT_SECRETS[shape]
+    _ws, _store, _m, ref, ts, _total = _capped_cut_at(
+        workspace_dir, head_end, head_rest, tail_pre, tail_start)
+
+    def clean(text: str, where) -> None:
+        for frag in fragments:
+            assert frag not in text, (where, frag, text[:600])
+
+    edge = f"{ts}:{ts + 120}" if tail_start else "1990:2048"
+    for via in ({}, {"mcp": True, "tokens": 64}, {"mcp": True, "tokens": 300}):
+        nxt: str | None = edge
+        for _ in range(12):  # the pages over the secret and past it
+            if not nxt:
+                break
+            page = _get_page(f"ctx get {ref} --bytes {nxt}", workspace_dir, **via)
+            clean(page, (via, nxt))
+            more = re.findall(rf"^next: ctx get {re.escape(ref)} --bytes (\d+:\d+)$", page, re.MULTILINE)
+            nxt = more[-1] if more else None
+        clean(_get_page(f"ctx get {ref}", workspace_dir, **via), (via, "first page"))
+    run = ref.split("#")[0]
+    out = workspace_dir / "out.txt"
+    done = run_ctx_inproc(["run", "--", sys.executable, "-c",
+                           f"import sys; sys.stdout.write(open({str(out)!r}).read())"],
+                          cwd=workspace_dir)
+    clean(done.stdout, "digest")
+    for frag in fragments:
+        done = run_ctx_inproc(["search", run, frag[2:8]], cwd=workspace_dir)
+        clean(done.stdout, "search")
+    done = run_ctx_inproc(["compress", "--query", fragments[0][:4], "--budget-bytes", "8000", ref],
+                          cwd=workspace_dir)
+    clean(done.stdout, "compress")
+    handle = re.search(r'"retrieve": "ctx get (blob:[0-9a-f]+) --lines A:B"', done.stdout)
+    assert handle, done.stdout[-400:]
+    done = run_ctx_inproc(["get", handle.group(1), "--lines", "1:2"], cwd=workspace_dir)
+    assert done.returncode == 0, done.stderr
+    clean(done.stdout, "compress retrieve")
+
+
+def test_ctx_compress_blanks_a_capped_capture_cut_and_its_retrieve_read(
+        state_home, workspace_dir):
+    """`ctx compress` read a run stream's blob as stored, and the `retrieve:
+    ctx get blob:<sha> --lines A:B` it handed out read that blob, with no
+    capture map to blank the bytes beside its cuts: a GitHub token's body at
+    the tail's start and an AKIA key's first eleven characters at the head's
+    end were shown by both. Its source text is the stream with those bytes
+    blanked, so its text and the blob it stores hold neither."""
+    from _cli_harness import run_ctx_inproc
+
+    akia, ghp = "AKIAQWERTYUIOPASDFGH", "ghp_" + "Zx9" * 12
+    m, _total, _ts, _ = _capped_one_line(workspace_dir, akia, ghp)
+    from ctx.textutil import short_id
+
+    ref = f"run:{short_id(m['id'])}#stdout"
+    fragments = (akia[:9], ghp[10:])
+    for query in ("AKIA ghp", "Zx9"):
+        done = run_ctx_inproc(["compress", "--query", query, "--budget-bytes", "8000", ref],
+                              cwd=workspace_dir)
+        for frag in fragments:
+            assert frag not in done.stdout, (query, frag)
+        handle = re.search(r'"retrieve": "ctx get (blob:[0-9a-f]+) --lines A:B"', done.stdout)
+        assert handle, done.stdout[-400:]
+        got = run_ctx_inproc(["get", handle.group(1), "--lines", "1:2"], cwd=workspace_dir)
+        assert got.returncode == 0 and "L1: " in got.stdout, got.stdout
+        for frag in fragments:
+            assert frag not in got.stdout, (query, frag, got.stdout[-300:])
+
+
+def test_a_capped_capture_says_which_bytes_beside_its_cuts_are_blanked(
+        state_home, workspace_dir):
+    """The bytes beside a cut were blanked with nothing on the page to say
+    so: `ctx get --bytes 1:200` of a one-line capture printed 200 `*` under
+    its selector, `ctx search` reported `matches: 0` over bytes it had
+    blanked, and the digest showed them the same way. A `ctx get` page that
+    shows blanked bytes says which (`note: bytes A:B redacted (*)`, in the
+    original stream's offsets), a page that shows none says nothing, `ctx
+    search` names them and counts the matches there it did not show, and
+    the digest names them under the stream's capture lines."""
+    from _cli_harness import run_ctx_inproc
+
+    tok = "Zx9Qm2Lp7Rt4Vw8Yb3Nc6Hd1Fg5Jk0"
+    _ws, _store, _m, ref, ts, _total = _capped_cut_at(
+        workspace_dir, "AKIAQWERTYUIOP", "ASDFGH", "Authorization: ", f"Bearer {tok}")
+    head_span, tail_span = "2035:2048", f"{ts}:{ts + len(tok) + 6}"
+    for via in ({}, {"mcp": True, "tokens": 64}, {"mcp": True, "tokens": 300}):
+        page = _get_page(f"ctx get {ref} --bytes 2030:2048", workspace_dir, **via)
+        assert f"note: bytes {head_span} redacted (*)\n" in page, (via, page)
+        page = _get_page(f"ctx get {ref} --bytes {ts}:{ts + 50}", workspace_dir, **via)
+        assert f"note: bytes {tail_span} redacted (*)\n" in page, (via, page)
+        page = _get_page(f"ctx get {ref} --bytes {ts + 60}:{ts + 90}", workspace_dir, **via)
+        assert "redacted (*)" not in page, (via, page)
+        page = _get_page(f"ctx get {ref} --bytes 100:140", workspace_dir, **via)
+        assert "redacted (*)" not in page, (via, page)
+    page = _get_page(f"ctx get {ref}", workspace_dir)  # the head's part of L1
+    assert f"note: bytes {head_span} redacted (*)\n" in page, page
+    page = _get_page(f"ctx get {ref} --bytes 2030:{ts + 50}", workspace_dir)
+    assert f"note: bytes {head_span} redacted (*)\n" in page, page
+    run = ref.split("#")[0]
+    done = run_ctx_inproc(["search", run, "Zx9Q|AKIA"], cwd=workspace_dir)
+    assert "matches: 0" in done.stdout, done.stdout
+    assert (f"blanked: {ref} bytes {head_span} and {tail_span} beside the capture's cuts are "
+            "blanked (*) by redaction and searched as blanked; 2 matches there not shown"
+            in done.stdout), done.stdout
+    done = run_ctx_inproc(["search", run, "word"], cwd=workspace_dir)
+    assert "searched as blanked\n" in done.stdout, done.stdout
+    out = workspace_dir / "out.txt"
+    done = run_ctx_inproc(["run", "--", sys.executable, "-c",
+                           f"import sys; sys.stdout.write(open({str(out)!r}).read())"],
+                          cwd=workspace_dir)
+    assert (f"  blanked (*) by redaction: bytes {head_span} and {tail_span} beside the cuts\n"
+            in done.stdout), done.stdout
+
+
+def test_get_bytes_names_a_head_window_that_stops_at_the_heads_end(
+        state_home, workspace_dir):
+    """`--bytes` named the window after a narrowed head page as far as the
+    request asked, past the head's end, so at MCP maxTokens 300 `--bytes
+    1:8144` named `945:8144`, then `1889:8144`, and each head page said
+    `bytes 2041:8143 were not stored`. A window named in the head stops at
+    its last stored byte, and the note is on the page that reaches it."""
+    from ctx.execution import run_capture
+    from ctx.textutil import short_id
+
+    (workspace_dir / "ctx.toml").write_text(
+        "version = 1\n[store]\nmax_capture_bytes = 4096\n", encoding="utf-8")
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    script = "print('\\n'.join(f'line {i:05d} value' for i in range(1, 600)))"
+    m = run_capture(ws, [sys.executable, "-c", script], store=store).manifest
+    block = m["streams"]["stdout"]["capture"]
+    head, tail_start, total = block["headBytes"], block["tailStartByte"], block["totalBytes"]
+    ref = f"run:{short_id(m['id'])}#stdout"
+    for via in ({"mcp": True, "tokens": 300}, {"mcp": True, "tokens": 64}):
+        sel: str | None = f"1:{tail_start + 100}"
+        noted = []
+        while sel:
+            page = _get_page(f"ctx get {ref} --bytes {sel}", workspace_dir, **via)
+            shown = re.search(r"^selector: --bytes (\d+):(\d+) of ", page, re.MULTILINE)
+            assert shown, page
+            if "were not stored" in page:
+                noted.append(int(shown.group(2)))
+            nxt = re.findall(rf"^next: ctx get {re.escape(ref)} --bytes (\d+):(\d+)$", page, re.MULTILINE)
+            if not nxt or int(nxt[-1][0]) > head:
+                break
+            assert int(nxt[-1][1]) <= head, (via, sel, nxt)
+            sel = f"{nxt[-1][0]}:{nxt[-1][1]}"
+        assert noted in ([], [head]), (via, noted)
+    assert total > tail_start
 
 
 def test_get_bytes_into_a_capped_tail_names_the_tail_as_wide_as_the_page(
@@ -2975,7 +3209,13 @@ def test_get_bytes_across_a_capped_capture_keeps_the_page_width_after_its_note(
     the page was asked, a window named inside the head stops at its last
     stored byte, and the tail's window after the head is a whole inline
     page at least, so the chain goes as many bytes a page as the budget
-    holds."""
+    holds.
+
+    The one-line shape is words now, not one 20,479-byte run of `x`: every
+    stored byte of such a run lies beside a cut and is blanked, so every
+    page carries the note that says so and holds less (`one run` below, 140
+    pages); words keep the blanked runs to the few bytes at each cut, which
+    is what this test measures."""
     from ctx.execution import run_capture
     from ctx.textutil import short_id
 
@@ -2985,7 +3225,8 @@ def test_get_bytes_across_a_capped_capture_keeps_the_page_width_after_its_note(
     store = make_store(ws)
     scripts = {
         "lines": "print('\\n'.join(f'line {i:05d} value' for i in range(1, 600)))",
-        "one line": "print('x' * 20479)",
+        "one line": "print(' '.join(['x' * 9] * 2048))",
+        "one run": "print('x' * 20479)",
     }
     for shape, script in scripts.items():
         m = run_capture(ws, [sys.executable, "-c", script], store=store).manifest
@@ -3001,6 +3242,11 @@ def test_get_bytes_across_a_capped_capture_keeps_the_page_width_after_its_note(
         ends, starts = [y for _, y in spans], [x for x, _ in spans]
         assert [(y, x) for y, x in zip(ends, starts[1:]) if x != y + 1] == [
             (head, tail_start)], (shape, spans)
+        if shape == "one run":
+            # Each page carries `note: bytes 1:2048 redacted (*)` (or the
+            # tail's), about 30 of the 64 bytes a page holds.
+            assert pages <= stored // 25, (shape, pages, spans[:4])
+            continue
         # The first page carries the note; the pages after it do not, and
         # each shows about as much as the budget holds (64 bytes here).
         assert pages <= stored // 50, (shape, pages, spans[:4])

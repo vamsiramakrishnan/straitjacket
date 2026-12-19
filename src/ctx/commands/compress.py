@@ -8,6 +8,17 @@ import sys
 _HANDLE_PREFIXES = ("run:", "blob:", "snapshot:", "checkpoint:", "ws:")
 
 
+def _run_stream_text(store, ws, info: dict) -> str:
+    """A run stream's text; a capped stream's bytes beside its cuts blanked,
+    as every reader of it blanks them, so neither the compressed text nor
+    the ``blob:`` it stores for ``retrieve`` holds what they hide."""
+    from ctx.capture import CapMap, cut_masked_read
+
+    stored = store.get_blob(str(info["blob"]).removeprefix("sha256:"))
+    read = cut_masked_read(CapMap.of(info), lambda a, b: stored[a:b], ws.config.redaction)
+    return read(0, len(stored)).decode("utf-8", "replace")
+
+
 def _read_handle_text(ws, store, spec: str) -> str:
     from ctx._retrieval.common import _routed_workspace
     from ctx.checkpoint import render_checkpoint
@@ -36,16 +47,12 @@ def _read_handle_text(ws, store, spec: str) -> str:
                 info = streams.get(ref.stream)
                 if not isinstance(info, dict) or "blob" not in info:
                     raise RefError(f"run has no stream {ref.stream!r}")
-                return target_store.get_blob(str(info["blob"]).removeprefix("sha256:")).decode(
-                    "utf-8", "replace"
-                )
+                return _run_stream_text(target_store, target_ws, info)
             parts: list[str] = []
             for stream_name in ("stdout", "stderr"):
                 info = streams.get(stream_name)
                 if isinstance(info, dict) and info.get("blob"):
-                    chunk = target_store.get_blob(str(info["blob"]).removeprefix("sha256:")).decode(
-                        "utf-8", "replace"
-                    )
+                    chunk = _run_stream_text(target_store, target_ws, info)
                     if chunk:
                         parts.append(chunk)
             return "\n".join(parts)

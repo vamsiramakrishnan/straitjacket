@@ -27,23 +27,31 @@ def _glob_match(rel: str, glob: str) -> bool:
     return pathglob.matches(rel, glob)
 
 
-def _stream_text(store: Store, blob_ref: str, capture: Any = None) -> str:
-    """A stored stream's text. ``capture`` is a capped run stream's
-    :class:`ctx.capture.CapMap`: the bytes beside its cuts are blanked
-    (:func:`ctx.capture.cut_masked_read`, under the active redaction
-    policy)."""
+def _stream_bytes(store: Store, blob_ref: str) -> bytes:
+    """A stored stream's bytes; :class:`RetrievalError` for a binary one."""
     blob_hash = str(blob_ref).removeprefix("sha256:")
     # Bounded memory (task 3): sniff only the first 8 KiB before deciding to
     # load the rest — a huge binary blob must not be fully read into memory
     # just to be rejected. See the perf-pass benchmark in the report.
     if b"\x00" in _peek_blob(store, blob_hash):
         raise RetrievalError("binary stream: use --bytes selectors on blob content")
-    data = store.get_blob(blob_hash)
-    if capture is not None:
-        from ctx.capture import cut_masked_read
+    return store.get_blob(blob_hash)
 
-        data = cut_masked_read(capture, lambda a, b: data[a:b])(0, len(data))
-    return data.decode("utf-8", "replace")
+
+def _stream_text(store: Store, blob_ref: str) -> str:
+    """A stored stream's text."""
+    return _stream_bytes(store, blob_ref).decode("utf-8", "replace")
+
+
+def _blanked_line(data: bytes, x: int, y: int) -> tuple[str, int, int]:
+    """The stored lines holding bytes ``[x, y)``, as stored, and where
+    those bytes lie in them (characters): what a search matches to count
+    the matches the blanking withheld."""
+    ls = data.rfind(b"\n", 0, x) + 1
+    le = data.find(b"\n", y)
+    le = len(data) if le < 0 else le
+    a = len(data[ls:x].decode("utf-8", "replace"))
+    return data[ls:le].decode("utf-8", "replace"), a, a + len(data[x:y].decode("utf-8", "replace"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +68,11 @@ class SearchTarget:
     #: A capped run stream's ctx.capture.CapMap: ``text`` is the stored head
     #: and tail, and line numbers are mapped back to the original stream.
     capture: Any = None
+    #: Of a capped stream, the bytes beside its cuts that ``text`` has
+    #: blanked (``bytes 2041:2048 and 9953:9989``, original offsets), and the
+    #: stored lines that hold them as stored, with where they lie in each.
+    blanked: str = ""
+    blanked_lines: tuple[tuple[str, int, int], ...] = ()
 
     @property
     def n_lines(self) -> int:
@@ -92,7 +105,7 @@ class SearchTarget:
 
 
 def _resolve_run_targets(
-    store: Store, ref: Ref, *, glob: str | None = None
+    store: Store, ref: Ref, *, glob: str | None = None, policy: Any = None
 ) -> tuple[list[SearchTarget], int]:
     """Returns (targets, streams_skipped_binary).
 
@@ -112,18 +125,32 @@ def _resolve_run_targets(
         meta = manifest["streams"].get(name)
         if not meta or not meta["bytes"]:
             continue
-        from ctx.capture import CapMap
+        from ctx.capture import CapMap, blanked_read
 
         cm = CapMap.of(meta)
         try:
-            text = _stream_text(store, meta["blob"], cm)
+            data = _stream_bytes(store, meta["blob"])
         except RetrievalError:
             skipped_binary += 1
             continue
         label = f"run:{short}#{name}"
         if glob and not _glob_match(label, glob):  # --glob was documented but never threaded into run: search, making it a silent no-op
             continue
-        targets.append(SearchTarget(label=label, text=text, capture=cm))
+        # A capped stream: the bytes beside its cuts are blanked (under
+        # ``policy``, the workspace's redaction section), as every reader of
+        # it blanks them, and the search says so.
+        stored = data
+
+        def read(a: int, b: int, d: bytes = stored) -> bytes:
+            return d[a:b]
+
+        spans = cm.cut_spans(read, policy) if cm is not None else []
+        if spans:
+            data = blanked_read(read, spans)(0, len(stored))
+        targets.append(SearchTarget(
+            label=label, text=data.decode("utf-8", "replace"), capture=cm,
+            blanked=cm.blanked_text(spans) if cm is not None else "",
+            blanked_lines=tuple(_blanked_line(stored, x, y) for x, y in spans)))
     return targets, skipped_binary
 
 

@@ -48,6 +48,16 @@ class CappedProfile(Profile):
     def detect(self, ctx: DigestContext) -> str | None:
         return "capture capped" if capped_streams(ctx.manifest) else None
 
+    def _blanked(self, ctx: DigestContext, name: str, cm: CapMap) -> str:
+        """The bytes beside the stream's cuts that every reader blanks
+        (``bytes 1:2048 and 9953:9989``), or ""."""
+        store = ctx.store
+        if store is None:
+            return ""
+        blob = str(ctx.manifest["streams"][name]["blob"]).removeprefix("sha256:")
+        path = store.blob_path(store.resolve_id(blob, kinds=("blob",)))
+        return cm.blanked_text(cm.cut_spans(file_reader(path), ctx.ws.config.redaction))
+
     def _tail_lines(self, ctx: DigestContext, name: str, n: int) -> list[str]:
         meta = ctx.manifest["streams"][name]
         store = ctx.store
@@ -98,6 +108,9 @@ class CappedProfile(Profile):
             out.append(f"  kept: {cm.kept_text()} (first {fmt_int(cm.head_bytes)} and "
                        f"last {fmt_int(cm.tail_bytes)} bytes)")
             out.append(f"  not stored: {cm.gap_text()}")
+            blanked = self._blanked(ctx, view.name, cm)
+            if blanked:
+                out.append(f"  blanked (*) by redaction: {blanked} beside the cuts")
         for view in (ctx.stdout, ctx.stderr):
             if not view.bytes:
                 continue

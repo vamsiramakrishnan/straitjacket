@@ -165,8 +165,9 @@ byte names the tail's first as `next:`, at any budget, so following `next:`
 reads the head and then the tail. The window after a page the budget narrowed
 is as wide as that page was asked. A window named inside the head stops at its
 last stored line or byte, so a head page carries no note about what was not
-stored, and the tail's window after the head reaches as far as the request
-asked and is at least `[budgets] max_inline_lines` (240) lines or
+stored (a `--bytes` request that runs past the head says so on the page that
+reaches its end), and the tail's window after the head reaches as far as that
+page's request asked and is at least `[budgets] max_inline_lines` (240) lines or
 `max_inline_bytes` (16,384) bytes wide. When the head's last line goes on in the
 tail (a line longer than the cap), the page that shows its head part names
 a read of all of it, from its start in the head to its end in the tail
@@ -175,11 +176,16 @@ output of 20,480 bytes); that read's pages skip the dropped middle and say so.
 `--bytes 2048:2118` shows byte 2,048, says bytes 2,049-2,118 were not stored,
 and names `--bytes 3044:19427` when the tail starts at byte 3,044 (or up to the
 last byte, if that comes first).
-The bytes beside a cut are blanked, one `*` per byte, in every reader: the run of
-token characters that ends at the head's last stored byte or starts the tail inside a
-line, and a private key's body when its BEGIN line was not stored. The part of a
-secret that says what it is may be in the dropped middle, so these runs are blanked
-whatever they hold ([redaction](CONFIGURATION.md#redaction-secret-redaction)).
+The bytes beside a cut are blanked, one `*` per byte: the run up to the nearest
+blank, quote or `<`/`>` that ends at the head's last stored byte or starts the tail
+inside a line, a private key's body when its BEGIN line was not stored, and the whole
+of any secret such a run is part of (`Bearer <token>`, a URL with its password). The
+part of a secret that says what it is may be in the dropped middle, so these runs are
+blanked whatever they hold ([redaction](CONFIGURATION.md#redaction-secret-redaction)).
+A `ctx get` page that shows blanked bytes says which, in the stream's offsets
+(`note: bytes 2035:2048 redacted (*)`); `ctx search` names them on a `blanked:` line
+and counts the matches there it did not show, and the digest names them under the
+stream's `not stored:` line.
 
 Past the cap the command keeps running: its output is read and counted but not
 stored, until it exits or `--timeout` stops it, so a large build is never cut

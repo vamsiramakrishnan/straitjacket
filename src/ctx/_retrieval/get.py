@@ -10,7 +10,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-from ctx.capture import CapMap, cut_masked_read
+from ctx.capture import CapMap, blanked_read
 from ctx.execution import snapshot_file
 from ctx.store import Store
 from ctx.textutil import index_lines, decode_exact, encode_exact, fmt_int, short_id
@@ -1081,11 +1081,13 @@ def _capped_lines(store, ws, ref_text, blob_hash, cm: CapMap, selector, budget, 
     # the tail's start: a head page shows only its head part.
     cut = cm.head_lines if in_head and cm.tail_lines and cm.tail_first == cm.head_lines else None
     blob_a = cm.blob_line(a, prefer_tail=not in_head)
-    blob_b = blob_a + (b - a)
+    blob_b, b0 = blob_a + (b - a), b  # stored line blob_b is original line b0
     idx = store.line_index(blob_hash)
+    raw = blob_reader(store, blob_hash)
+    spans = cm.cut_spans(raw, ws.config.redaction)
+    first_byte = int(idx[blob_a - 1])  # the window's first stored byte
     all_lines = index_lines(edge_masked_bytes(
-        cut_masked_read(cm, blob_reader(store, blob_hash), ws.config.redaction),
-        int(idx[blob_a - 1]), int(idx[blob_b]),
+        blanked_read(raw, spans), first_byte, int(idx[blob_b]),
         int(idx[-1]) if len(idx) else 0, ws.config.redaction))
     rendered = anchors.render_window(all_lines, a, tagged=selector.hashlines)
     # A window named inside the head stops at the head's end: past it the
@@ -1096,8 +1098,10 @@ def _capped_lines(store, ws, ref_text, blob_hash, cm: CapMap, selector, budget, 
     rendered = rendered[: b - a + 1]
 
     def render(b2: int) -> tuple[str, list[str], str]:
+        notes = _cut_line_notes(cm, a, b2, in_head, ref_text)
+        blanked = cm.blanked_note(spans, first_byte, int(idx[blob_b - (b0 - b2)]))
         return (f"selector: --lines {a}:{b2} of {fmt_int(total)}",
-                _cut_line_notes(cm, a, b2, in_head, ref_text), "\n".join(rendered[: b2 - a + 1]))
+                notes + ([blanked] if blanked else []), "\n".join(rendered[: b2 - a + 1]))
 
     def next_line(x: int) -> int | None:
         if cm.blob_line(x + 1) is not None:
@@ -1204,11 +1208,11 @@ def _capped_bytes(store, ws, ref_text, blob_hash, cm: CapMap, a, b, budget, eff_
         return cm.tail_start if to_tail else None
 
     asked_b = b
-    if b > seg_end:
-        if in_head:
-            header.append(f"note: bytes {seg_end + 1}:{min(b, cm.tail_start - 1)} "
-                          "were not stored")
-        b = seg_end
+    # Said on the page that reaches the head's end, not on one the budget
+    # narrowed short of it, which names the rest of the head as its next.
+    gap_note = (f"note: bytes {seg_end + 1}:{min(b, cm.tail_start - 1)} were not stored"
+                if in_head and b > seg_end else None)
+    b = min(b, seg_end)
     a, b, _ = _byte_window(ref_text, a, b, total, budget, result_tokens=eff_rtok)
     # The width this page was asked at, which the window after a page the
     # budget narrows keeps (the first page of a read across the dropped
@@ -1225,20 +1229,29 @@ def _capped_bytes(store, ws, ref_text, blob_hash, cm: CapMap, a, b, budget, eff_
     nxt = next_byte(b)
     if nxt is not None:
         end = max(asked_b, nxt + width - 1)
+        if nxt <= cm.head_bytes:
+            end = min(end, cm.head_bytes)  # a window named in the head stops at its end
         continuation = f"ctx get {ref_text} --bytes {nxt}:{min(total, end)}"
     off = cm.orig_byte_to_blob(a) - a
     stored = int(store.blob_path(store.resolve_id(blob_hash, kinds=("blob",))).stat().st_size)
-    read = cut_masked_read(cm, blob_reader(store, blob_hash), ws.config.redaction)
+    raw = blob_reader(store, blob_hash)
+    spans = cm.cut_spans(raw, ws.config.redaction)
+    read = blanked_read(raw, spans)
 
     def render(b2: int) -> tuple[str, list[str], str]:
-        return (f"selector: --bytes {a}:{b2} of {fmt_int(total)}", [],
+        notes = [gap_note] if gap_note and b2 == seg_end else []
+        blanked = cm.blanked_note(spans, a - 1 + off, b2 + off)
+        return (f"selector: --bytes {a}:{b2} of {fmt_int(total)}", notes + ([blanked] if blanked else []),
                 edge_masked_bytes(read, a - 1 + off, b2 + off, stored,
                                   ws.config.redaction, exact=True))
 
-    sel, _, body = render(b)
+    sel, notes, body = render(b)
     header.insert(1, sel)
+    notes_at = len(header)
+    header.extend(notes)
     return a, b, body, continuation, _Window(
         "--bytes", a, b, total, 1, render, next_byte, width=asked,
+        notes_at=notes_at, n_notes=len(notes),
         end_of=lambda x: cm.head_bytes if x <= cm.head_bytes else total)
 
 

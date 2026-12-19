@@ -443,7 +443,8 @@ def search(
         if index_targets is not None:
             targets, considered, skipped_binary, engine_note, oversized = index_targets
         elif ref.kind == "run":
-            targets, skipped_binary = _resolve_run_targets(store, ref, glob=glob)
+            targets, skipped_binary = _resolve_run_targets(
+                store, ref, glob=glob, policy=ws.config.redaction)
             considered = len(targets) + skipped_binary
         elif ref.kind == "blob":
             blob_id = store.resolve_id(ref.id or "", kinds=("blob",))
@@ -600,6 +601,16 @@ def search(
             scanned += (f"\n  capped: {t.label} searched {fmt_int(cm.head_bytes + cm.tail_bytes)} "
                         f"stored of {fmt_int(cm.total_bytes)} bytes; not stored or searched: "
                         f"{cm.gap_text()}; line numbers are the original stream's")
+            if t.blanked:
+                # Matched as blanked, so a match there is not shown; counted
+                # on the bytes as stored, so "matches: 0" is not read as none.
+                held = sum(1 for line, x, y in t.blanked_lines for rx in rxs
+                           for m in rx.finditer(line)
+                           if x <= m.start() < y or m.start() < x < m.end())
+                scanned += (f"\n  blanked: {t.label} {t.blanked} beside the capture's cuts "
+                            "are blanked (*) by redaction and searched as blanked"
+                            + (f"; {fmt_int(held)} match{'es' if held != 1 else ''} there "
+                               "not shown" if held else ""))
         return _render_search(
             store, ws, ref, ref_text, patterns, rows,
             mode_all=mode_all,

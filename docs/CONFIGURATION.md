@@ -612,13 +612,22 @@ false`, or a pattern removed from `patterns`, nothing is blanked for it.
 A capped capture's cuts (the end of its stored head and the start of its stored tail,
 see [Output that never stops](CLI.md#output-that-never-stops)) have nothing stored
 past them, so a secret cut there may have lost the part its pattern needs (`AKIA`
-plus sixteen characters, `ghp_` plus twenty). Every reader of a capped stream blanks,
-one `*` per byte, the run of token characters (letters, digits and `_.+/=-`) that ends
-at the head's last stored byte and the one that starts at the tail's first stored
-byte when the tail starts inside a line, whatever they hold. It also blanks the stored
-tail up to the end of its first `-----END ... PRIVATE KEY-----` line when no BEGIN line
-comes before it. The readers are `ctx get`, the digest, `ctx search`, `ctx q`, an
-inline `ctx run --json` result and a semantic map's model view.
+plus sixteen characters, `ghp_` plus twenty). So a reader blanks, one `*` per byte,
+the run that ends at the head's last stored byte and the one that starts at the tail's
+first stored byte when the tail starts inside a line, whatever they hold. A run goes
+up to the nearest space, tab, line break, quote or `<`/`>`: no pattern's secret part
+holds one of those, so a URL password with `$` in it or a bearer token with `~` lies
+inside its run. The stored tail is also blanked up to the end of its first `-----END
+... PRIVATE KEY-----` line when no BEGIN line comes before it. Then each blanked span
+grows over every match of an enabled pattern, judged on the bytes as stored, that
+crosses or touches it, so blanking never takes from a pattern the words it needs
+(`Bearer`, a URL's scheme, `aws_secret_access_key`, a BEGIN line) and leaves the
+rest of the secret to be shown: a tail that starts `Bearer <token>` is blanked
+whole. The readers that blank are `ctx get` of a `run:` stream (it says so on the
+page: `note: bytes 2035:2048 redacted (*)`), the digest and `ctx search` (which name
+the blanked bytes), `ctx q`, `ctx compress` (its text, and the `blob:` it stores for
+`retrieve`), an inline `ctx run --json` result and a semantic map's model view. A
+`blob:` read of the stream's own blob shows what is stored, as for any blob.
 
 That is a real line from `ctx run -- cat` on a file whose line holds a synthetic
 `ghp_` token (36 random characters) that crosses the digest's display width: the
@@ -634,7 +643,10 @@ useful.
 - A run of token characters longer than 64 KiB is not judged at a cut, so a byte piece
   inside a token that long shows raw token characters. Unbounded tokens (JWT, `sk-`,
   `ghp_` and similar) up to 60 KiB are fully masked. At a capped capture's cut, only
-  the 64 KiB of the run nearest the cut are blanked.
+  the 64 KiB of the run nearest the cut are blanked, and a span grows only over the
+  matches found within 64 KiB more.
+- At a capped capture's cut, benign text is blanked too: a stored head or tail that is
+  one run (a long base64, hex or minified line) is all `*`, up to 64 KiB of it.
 - At a capped capture's cut, a secret whose value does not touch the cut is not
   blanked when the words that identify it were not stored: a tail that starts
   `rer <token>` (the rest of `Bearer`) or `_key = <value>` shows the value.
