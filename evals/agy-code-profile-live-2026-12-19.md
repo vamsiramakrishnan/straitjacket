@@ -69,6 +69,5 @@ s); the model provider answered with HTTP 503 ("high demand") during r3, and
 scripts came 68 to 87 s apart, with one gap of 255 s. They measure that
 afternoon's provider, not ctx. No output contained the API key.
 
-Not done: the commits after `477edfc` (the hook's root walk and nested
-`ctx run`) change only how `run_command` lines are judged and were not run
-live.
+Not done: no change to the shell hook was run live on any host. Both live
+checks ran the SDK worker, which does not use the hook.
