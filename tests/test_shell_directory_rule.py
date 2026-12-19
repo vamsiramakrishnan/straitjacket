@@ -1782,13 +1782,13 @@ SPELLED_SHELL_HEREDOC_LINES = [
     ("<<EOF X=$(echo a b) bash\ncat ../outside.txt\nEOF", ("bash", "sh"), OUTSIDE),
     ("X=$(echo a b) exec bash <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh"), OUTSIDE),
     ("X=$(echo a b) command bash <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh"), OUTSIDE),
-    ("$SHELL <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh"), LOST),
-    ('"$SHELL" <<EOF\ncat ../outside.txt\nEOF', ("bash", "sh"), LOST),
-    ("${SHELL} <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh"), LOST),
-    ("source /dev/stdin <<EOF\ncat ../outside.txt\nEOF", ("bash",), LOST),
-    (". /dev/stdin <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh"), LOST),
-    (". /dev/fd/0 <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh"), LOST),
-    (". /proc/self/fd/0 <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh"), LOST),
+    ("$SHELL <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh"), OUTSIDE),
+    ('"$SHELL" <<EOF\ncat ../outside.txt\nEOF', ("bash", "sh"), OUTSIDE),
+    ("${SHELL} <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh"), OUTSIDE),
+    ("source /dev/stdin <<EOF\ncat ../outside.txt\nEOF", ("bash",), OUTSIDE),
+    (". /dev/stdin <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh"), OUTSIDE),
+    (". /dev/fd/0 <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh"), OUTSIDE),
+    (". /proc/self/fd/0 <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh"), OUTSIDE),
     ("bash <<'E O F'\ncat ../outside.txt\nE O F", ("bash", "sh"), OUTSIDE),
     ('bash <<"E O F"\ncat ../outside.txt\nE O F', ("bash", "sh"), OUTSIDE),
     ("bash <<E\\ O\ncat ../outside.txt\nE O", ("bash", "sh"), OUTSIDE),
@@ -1839,7 +1839,7 @@ BODY_SUBSTITUTION_LINES = [
     ("cat <<A <<B\n$(cat a.txt)\nA\n$(cat ../outside.txt)\nB", ("bash", "sh"), OUTSIDE),
     ("cat <<EOF\n$(cat a.txt) $(cat ../outside.txt)\nEOF", ("bash", "sh"), OUTSIDE),
     ("cat <<EOF\n$(bash -c 'cat ../outside.txt')\nEOF", ("bash", "sh"), OUTSIDE),
-    ("cat <<EOF\n$(cd .. && cat outside.txt)\nEOF", ("bash", "sh"), LOST),
+    ("cat <<EOF\n$(cd .. && cat outside.txt)\nEOF", ("bash", "sh"), OUTSIDE),
     ("<<\\EOF cat ../outside.txt\nx\nEOF", ("bash", "sh"), OUTSIDE),
     ("<<\\EOF . ./s.sh\nx\nEOF\nhead -n 3 outside.txt", ("bash", "sh"), LOST),
     ('<<E"O"F source s.sh\nx\nEOF\nhead -n 3 outside.txt', ("bash",), LOST),
@@ -2007,7 +2007,7 @@ REDIRECT_INTO_PROGRAM_LINES = [
     ('read x < ../outside.txt; echo "$x"', ("bash", "sh"), OUTSIDE),
     ('while read l; do echo "$l"; done < ../outside.txt', ("bash", "sh"), OUTSIDE),
     ('IFS= read -r x < ../outside.txt && printf \'%s\\n\' "$x"', ("bash", "sh"), OUTSIDE),
-    ("mapfile -t L < ../outside.txt; printf '%s\\n' \"${L[@]}\"", ("bash",), LOST),
+    ("mapfile -t L < ../outside.txt; printf '%s\\n' \"${L[@]}\"", ("bash",), OUTSIDE),
     ("cp /dev/stdin out.txt < ../outside.txt; cat out.txt", ("bash", "sh"), OUTSIDE),
     ("dd status=none < ../outside.txt", ("bash", "sh"), OUTSIDE),
     ("xargs echo < ../outside.txt", ("bash", "sh"), OUTSIDE),
@@ -2093,3 +2093,479 @@ def test_here_strings_as_documents_keeps_only_a_literal_script(command, want):
     from ctx.shsplit import here_strings_as_documents
 
     assert here_strings_as_documents(command) == want
+
+
+# ------------------------------- where only the directory is lost: as in 1.9.0
+def _shape(got: dict, command: str) -> tuple[str, ...]:
+    """The decision on (Antigravity, dsh, Claude Code, Codex): capture
+    where Antigravity runs the line through ctx, deny-capture where dsh
+    refuses it naming `ctx run`, else the kind :func:`_decide` gives."""
+    out = []
+    for host in ("agy", "dsh", "claude-code", "codex"):
+        kind, reason, runs = got[host]
+        if host == "agy" and kind == "allow" and runs != command:
+            kind = "capture"
+        elif host == "dsh" and kind == "deny" and "ctx run" in reason:
+            kind = "deny-capture"
+        out.append(kind)
+    return tuple(out)
+
+
+#: Captured on Antigravity, refused with a `ctx run` line on dsh, no
+#: decision on Claude Code and Codex.
+CAPTURED = ("capture", "deny-capture", "none", "none")
+#: Run as typed on Antigravity and dsh, no decision on Claude Code and Codex.
+RUN_AS_TYPED = ("allow", "allow", "none", "none")
+#: Asked about on Antigravity and dsh, no decision on Claude Code and Codex.
+ASKED_THERE = ("ask", "ask", "none", "none")
+
+
+def _lost_world(tmp_path: Path) -> Path:
+    """:func:`_redirect_world` plus b.txt, list.txt and VERSION in the
+    workspace."""
+    ws = _redirect_world(tmp_path)
+    (ws / "b.txt").write_text("b\n", encoding="utf-8")
+    (ws / "list.txt").write_text("a.txt\n", encoding="utf-8")
+    (ws / "VERSION").write_text("1.0\n", encoding="utf-8")
+    return ws
+
+
+#: Guard: (line, decision per host). Lines that read only inside the
+#: workspace, from the reviewers' corpora. The code before this change asked
+#: about each on every host (refused on Codex), because it judged a file
+#: redirected into any program, and the substitutions of a here-document
+#: body, where the directory was lost: after a `cd` on a line that is not a
+#: flat list, or after `mapfile`. Each gets the decision 1.9.0 and an
+#: earlier version of this change gave it.
+LOST_ONLY_GUARD_LINES = [
+    ('mapfile -t L < a.txt; echo "${L[0]}"', CAPTURED),
+    ("mapfile -t L < a.txt", CAPTURED),
+    ("readarray -t L < a.txt", CAPTURED),
+    ("mapfile L < a.txt", CAPTURED),
+    ("cd sub && mapfile -t L < a.txt", CAPTURED),
+    ("cd sub && readarray -t L < a.txt", CAPTURED),
+    ('cd sub && while read l; do echo "$l"; done < a.txt', CAPTURED),
+    ('cd sub; while read -r f; do echo "$f"; done < a.txt', CAPTURED),
+    ('cd sub; while read l; do echo "$l"; done < a.txt', CAPTURED),
+    ("cd sub && while IFS= read -r l; do printf '%s\\n' \"$l\"; done < a.txt", CAPTURED),
+    ('cd sub && for f in *.txt; do wc -l < "$f"; done', CAPTURED),
+    ('cd sub; for f in *.txt; do wc -l < "$f"; done', CAPTURED),
+    ("cd sub && for i in 1; do cat; done < a.txt", CAPTURED),
+    ("cd sub && if true; then cat; fi < a.txt", CAPTURED),
+    ("(cd sub && tr a-z A-Z < a.txt)", CAPTURED),
+    ("(cd sub && wc -l < a.txt)", CAPTURED),
+    ("cd sub && (wc -l < a.txt)", CAPTURED),
+    ("cd sub && python3 -c 'import sys; print(sys.stdin.read())' < a.txt", CAPTURED),
+    ("cd sub && python3 -c 'print(1)' < a.txt", CAPTURED),
+    ("cd sub && cat <<EOF\n$(cat a.txt)\nEOF", CAPTURED),
+    ("cd sub && git commit -F - <<EOF\n$(cat a.txt)\nEOF", RUN_AS_TYPED),
+    ("cd sub && git commit -F - <<EOF\n$(head -1 a.txt)\nEOF", RUN_AS_TYPED),
+    ("pushd sub && wc -l < a.txt", ASKED_THERE),
+    ("pushd sub >/dev/null && tr a b < a.txt && popd", ASKED_THERE),
+    ("source .venv/bin/activate && python3 x.py < a.txt", ASKED_THERE),
+    (". ./s.sh; wc -l < a.txt", ASKED_THERE),
+    ("cd sub && {fd}<a.txt ls", CAPTURED),
+    ("cd sub; {fd}<a.txt echo hi", CAPTURED),
+    ("cd sub && git status {fd}<a.txt", CAPTURED),
+    ("cat <<EOF\n$(cd sub && cat a.txt)\nEOF", CAPTURED),
+]
+
+
+@pytest.mark.parametrize("command,want", LOST_ONLY_GUARD_LINES)
+def test_a_read_only_a_lost_directory_puts_in_doubt_keeps_its_earlier_decision(
+        tmp_path, monkeypatch, command, want):
+    """A file redirected into a program that is not a reader, and a
+    read in a here-document body's substitution, are judged only where
+    the hook can place them; `mapfile` and `readarray` lose the directory
+    only for the parts after them. bash reads nothing outside the
+    workspace on any of these lines."""
+    ws = _lost_world(tmp_path)
+    assert b"outside" not in _run("bash", command, ws), command
+    assert _shape(_decide(command, ws, monkeypatch), command) == want, command
+
+
+@pytest.mark.parametrize("command", [
+    "tr -dc a-z < /dev/urandom | head -c 8", "tr a b < /dev/urandom", "python3 x.py < /dev/zero",
+    "python3 x.py < /dev/tty", "read -r x < /dev/tty",
+])
+def test_a_device_redirected_into_a_program_that_is_not_a_reader_is_not_asked_about(
+        tmp_path, monkeypatch, command):
+    """A device redirected into a program that is not on the Read
+    rule's list of readers gets 1.9.0's decision (the code before this
+    change asked about each on every host); into a reader it is still
+    asked about (`head -c 5 < /dev/zero`)."""
+    ws = _lost_world(tmp_path)
+    assert _shape(_decide(command, ws, monkeypatch), command) == CAPTURED, command
+    _assert_asked(_decide("head -c 5 < /dev/zero", ws, monkeypatch), "head -c 5 < /dev/zero",
+                  "CTX_CONTEXT_GUARD: path is not a regular file")
+
+
+#: (line, the shells that read tmp/outside.txt). A read the hook can place
+#: in a line the code before this change asked about only as a lost
+#: directory, or captured: a substitution in a body runs where its command
+#: runs and follows its own `cd`; `mapfile`'s own redirection is opened
+#: before it runs; `source` or `.` of its own here-document runs the body.
+PLACED_AGAIN_LINES = [
+    ("cat <<EOF\n$(cd .. && cat outside.txt)\nEOF", ("bash", "sh")),
+    ("cat <<EOF\n$(cd sub; cat ../../outside.txt) $(cat ../outside.txt)\nEOF", ("bash", "sh")),
+    ("cat <<EOF\n`cd .. && cat outside.txt`\nEOF", ("bash", "sh")),
+    ("mapfile -t L < ../outside.txt; printf '%s\\n' \"${L[@]}\"", ("bash",)),
+    ("command . /dev/stdin <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh")),
+    ("builtin source /dev/stdin <<EOF\ncat ../outside.txt\nEOF", ("bash",)),
+    ("time -p source /dev/stdin <<EOF\ncat ../outside.txt\nEOF", ("bash",)),
+]
+
+
+@pytest.mark.parametrize("command,shells", PLACED_AGAIN_LINES)
+def test_a_read_the_hook_can_place_is_asked_about_as_outside(tmp_path, monkeypatch, command,
+                                                            shells):
+    """Each reads the file beside the workspace and is asked about on every
+    host as outside it (refused on Codex)."""
+    ws = _lost_world(tmp_path)
+    for shell in shells:
+        assert _read_outside(_run(shell, command, ws)), (shell, command)
+    _assert_asked(_decide(command, ws, monkeypatch), command, OUTSIDE)
+
+
+@pytest.mark.parametrize("command", [
+    ". /dev/stdin <<EOF\ncd ..\nEOF\nhead -n 3 outside.txt",
+    "mapfile -C f -c 1 L < a.txt; head -n 3 ../outside.txt",
+    "eval 'cd ..'; head -n 3 outside.txt",
+])
+def test_text_ctx_does_not_see_still_loses_the_directory_for_the_parts_after_it(
+        tmp_path, monkeypatch, command):
+    """Guard: a sourced here-document that moves the shell, a `mapfile`
+    callback and `eval` still lose the directory for what comes after
+    them: asked about on every host (refused on Codex)."""
+    ws = _lost_world(tmp_path)
+    _assert_asked(_decide(command, ws, monkeypatch), command, LOST)
+
+
+#: (line, decision per host). Not judged where only the directory is lost,
+#: as in 1.9.0 (the code before this change asked about each on every host
+#: and refused it on Codex). Each reads a file outside the workspace.
+LOST_UNJUDGED_LINES = [
+    ('cd "$HOME" && wc -l < .bashrc', CAPTURED),
+    ('cd sub && while read l; do echo "$l"; done < ../../outside.txt', CAPTURED),
+    ("cd sub && cat <<EOF\n$(cat ../../outside.txt)\nEOF", CAPTURED),
+    ('cat <<EOF\n$(cd "$D" && cat ../outside.txt)\nEOF', CAPTURED),
+    ("cat <<EOF\n$(source s.sh; cat outside.txt)\nEOF", CAPTURED),
+    ("env bash <<EOF\ncd sub\ncat ../../outside.txt\nEOF", ASKED_THERE),
+    ("cd sub && env bash <<EOF\ncat ../../outside.txt\nEOF", ASKED_THERE),
+]
+
+
+@pytest.mark.parametrize("command,want", LOST_UNJUDGED_LINES)
+def test_a_read_only_a_lost_directory_hides_is_left_as_in_1_9_0(tmp_path, monkeypatch,
+                                                              command, want):
+    """The known gap the changelog lists: a relative file redirected into a
+    program that is not a reader, a relative read in a body's substitution
+    and one after a `cd` in the script of a shell not named plainly, where
+    the hook cannot name the directory, get 1.9.0's decision. A secret is
+    still asked about there (`cd sub && cat <<EOF` with `$(cat .env)`)."""
+    ws = _lost_world(tmp_path)
+    assert _shape(_decide(command, ws, monkeypatch), command) == want, command
+    secret = "cd sub && cat <<EOF\n$(cat .env)\nEOF"
+    _assert_asked(_decide(secret, ws, monkeypatch), secret, "CTX_CONTEXT_GUARD: secret")
+
+
+#: Stricter on purpose: (line, decision per host). A shell named other than
+#: plainly reads a script that reads only inside the workspace. 1.9.0 and
+#: an earlier version of this change captured each on Antigravity; each now
+#: gets the decision `bash <<EOF` with the same body got in 1.9.0. The code
+#: before this change asked about the first on every host (refused on
+#: Codex), as a lost directory.
+WRAPPED_SCRIPT_LINES = [
+    ("env bash <<EOF\ncd sub\ncat a.txt\nEOF", ASKED_THERE),
+    ("sudo bash <<EOF\napt-get update\nEOF", ASKED_THERE),
+    ("env bash <<EOF\nmake\ncat a.txt\nEOF", ASKED_THERE),
+    ("nohup bash <<EOF\npython3 train.py\nEOF", ASKED_THERE),
+    ("env bash <<EOF\ncat a.txt\nEOF", ASKED_THERE),
+    ("bash <<EOF\ncd sub\ncat ../a.txt\nEOF", ("ask", "ask", "ask", "deny")),
+]
+
+
+@pytest.mark.parametrize("command,want", WRAPPED_SCRIPT_LINES)
+def test_a_wrapped_shell_script_gets_the_decision_of_the_plain_one(tmp_path, monkeypatch,
+                                                                    command, want):
+    """A read only a lost directory puts in doubt, in the script of a shell
+    behind a wrapper, is not judged; the line is asked about on Antigravity
+    and dsh as a part ctx cannot vouch for. A shell named plainly keeps its
+    script's lost read (last line). Guard for every line but the first,
+    which the code before this change asked about on every host."""
+    ws = _lost_world(tmp_path)
+    assert _shape(_decide(command, ws, monkeypatch), command) == want, command
+
+
+#: (line, the shells that read tmp/outside.txt). The standard input, or the
+#: descriptor a here-document or here-string feeds, in spellings the code
+#: before this change did not take for it: captured on Antigravity, or
+#: asked about there and on dsh only.
+STDIN_PATH_LINES = [
+    ("source //dev/stdin <<EOF\ncat ../outside.txt\nEOF", ("bash",)),
+    ("source /dev/./stdin <<EOF\ncat ../outside.txt\nEOF", ("bash",)),
+    ("source /dev//stdin <<EOF\ncat ../outside.txt\nEOF", ("bash",)),
+    ("source /dev/fd/../fd/0 <<EOF\ncat ../outside.txt\nEOF", ("bash",)),
+    (". /proc/thread-self/fd/0 <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh")),
+    (". /proc/$$/fd/0 <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh")),
+    (". /dev/fd/3 3<<EOF\ncat ../outside.txt\nEOF", ("bash", "sh")),
+    ("source /dev/fd/3 3<<EOF\ncat ../outside.txt\nEOF", ("bash",)),
+    ("bash /dev/fd/3 3<<EOF\ncat ../outside.txt\nEOF", ("bash", "sh")),
+    ("bash /dev/fd/3 3<<< 'cat ../outside.txt'", ("bash",)),
+    ("source /proc/self/fd/3 3<<< 'cat ../outside.txt'", ("bash",)),
+]
+
+
+@pytest.mark.parametrize("command,shells", STDIN_PATH_LINES)
+def test_every_spelling_of_the_fed_descriptor_reads_the_script(tmp_path, monkeypatch, command,
+                                                               shells):
+    """The path is taken with repeated slashes, `.` and `..` folded, and
+    `/dev/fd/N` or `/proc/self/fd/N` names the here-document or
+    here-string on descriptor N: the script is judged, and asked about on
+    every host as outside (refused on Codex). `bash /dev/fd/3 3<<EOF` is a
+    guard: the code before this change judged it already."""
+    ws = _lost_world(tmp_path)
+    for shell in shells:
+        assert _read_outside(_run(shell, command, ws)), (shell, command)
+    _assert_asked(_decide(command, ws, monkeypatch), command, OUTSIDE)
+
+
+@pytest.mark.parametrize("path,fd,want", [
+    ("/dev/stdin", "0", True), ("//dev//stdin", "0", True), ("/dev/./stdin", "0", True),
+    ("/dev/fd/../fd/0", "0", True), ("/proc/thread-self/fd/0", "0", True),
+    ("/proc/$$/fd/0", "0", True), ("/proc/1234/fd/0", "0", True), ("/dev/fd/3", "3", True),
+    ("/proc/self/fd/03", "3", True), ("/dev/fd/3", "0", False), ("/dev/stdin", "3", False),
+    ("dev/stdin", "0", False), ("/dev/fd/0x", "0", False), ("/tmp/stdin", "0", False),
+])
+def test_stdin_path_folds_the_path_before_it_compares(path, fd, want):
+    from ctx.shsplit import _stdin_path
+
+    assert _stdin_path(path, fd) is want
+
+
+def test_a_here_document_on_another_descriptor_is_not_the_shell_script(tmp_path, monkeypatch):
+    """bash reads its script from descriptor 0, so a here-document or
+    here-string on descriptor 3 is data unless a path names it. The code
+    before this change split the body of the first line as a script."""
+    from ctx.shsplit import split_spans
+
+    assert split_spans("bash 3<<EOF\ncat x\nEOF") == [("bash 3", 0, 6)]
+    ws = _lost_world(tmp_path)
+    command = "bash 3<<EOF\ncat ../outside.txt\nEOF"
+    assert not _read_outside(_run("bash", command, ws))
+    assert _shape(_decide(command, ws, monkeypatch), command) == CAPTURED
+
+
+#: (line, the shells that read the file beside the workspace, the reason).
+#: A shell named by `$SHELL`, `$BASH` or `$0`, in any spelling, that runs a
+#: `-c` script or reads a here-document. 1.9.0 and the code before this
+#: change captured each on Antigravity, no decision on Claude Code and Codex.
+SHELL_VARIABLE_LINES = [
+    ("$SHELL -c 'cat ../outside.txt'", ("bash", "sh"), OUTSIDE),
+    ("\"$SHELL\" -c 'cat ../outside.txt'", ("bash", "sh"), OUTSIDE),
+    ("${SHELL} -c 'cat ../outside.txt'", ("bash", "sh"), OUTSIDE),
+    ("${SHELL} -lc 'cat ../outside.txt'", ("bash", "sh"), OUTSIDE),
+    ("$SHELL -ec 'cat ../outside.txt'", ("bash", "sh"), OUTSIDE),
+    ("$BASH -c 'cat ../outside.txt'", ("bash",), OUTSIDE),
+    ("$0 -c 'cat ../outside.txt'", ("bash", "sh"), OUTSIDE),
+    ("exec $SHELL -c 'cat ../outside.txt'", ("bash", "sh"), OUTSIDE),
+    ("env $SHELL -c 'cat ../outside.txt'", ("bash", "sh"), OUTSIDE),
+    ("$SHELL -c 'cat .env'", (), "CTX_CONTEXT_GUARD: secret"),
+    ("$0 <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh"), OUTSIDE),
+    ("\"$0\" <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh"), OUTSIDE),
+    ("${SHELL:-bash} <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh"), OUTSIDE),
+    ("${SHELL:-/bin/sh} <<EOF\ncat ../outside.txt\nEOF", ("bash", "sh"), OUTSIDE),
+]
+
+
+@pytest.mark.parametrize("command,shells,prefix", SHELL_VARIABLE_LINES)
+def test_a_variable_that_names_a_shell_is_that_shell(tmp_path, monkeypatch, command, shells,
+                                                     prefix):
+    """`$SHELL -c 'cat .env'` is judged as `bash -c 'cat .env'` is: asked
+    about on every host (refused on Codex)."""
+    ws = _lost_world(tmp_path)
+    (ws / ".env").write_text("S=1\n", encoding="utf-8")
+    for shell in shells:
+        assert _read_outside(_run(shell, command, ws, SHELL="/bin/sh")), (shell, command)
+    _assert_asked(_decide(command, ws, monkeypatch), command, prefix)
+
+
+@pytest.mark.parametrize("command,want", [
+    ("$PYTHON -c 'print(1)'", CAPTURED), ("$EDITOR f", CAPTURED), ('"$CC" -c x.c', CAPTURED),
+    ("$PYTHON - <<EOF\nprint(1)\nEOF", CAPTURED), ("$SHELL -c 'cat a.txt'", CAPTURED),
+    # Not judged (known gap): a shell named by any other variable.
+    ("X=bash; $X <<EOF\ncat ../outside.txt\nEOF", CAPTURED),
+    ("X=bash; $X -c 'cat .env'", CAPTURED),
+])
+def test_a_program_any_other_variable_names_keeps_its_decision(tmp_path, monkeypatch, command,
+                                                               want):
+    """Guard: a program named by a variable other than `$SHELL`, `$BASH`
+    and `$0` keeps 1.9.0's decision, so these ordinary lines get no new
+    question; a shell named that way is not judged (the last two)."""
+    ws = _lost_world(tmp_path)
+    assert _shape(_decide(command, ws, monkeypatch), command) == want, command
+
+
+#: (line, the reason's start). A shell behind options ctx does not read,
+#: or one whose script ctx cannot split, alone in a `for` loop, a group, a
+#: subshell or a here-document body's substitution. 1.9.0 and the code
+#: before this change captured each on Antigravity, though it reads the
+#: file beside the workspace or a secret.
+OPAQUE_ALONE_LINES = [
+    ("for i in 1; do bash -o pipefail -c 'cat ../outside.txt'; done", "behind shell options"),
+    ("for i in 1; do bash -ec 'case x in x) cat ../outside.txt;; esac'; done", "cannot be split"),
+    ("for i in 1; do bash -o pipefail -c 'cat .env'; done", "behind shell options"),
+    ("( bash -o pipefail -c 'cat ../outside.txt' )", "behind shell options"),
+    ("{ bash -o pipefail -c 'cat ../outside.txt'; }", "behind shell options"),
+    ("cat <<EOF\n$(bash -o pipefail -c 'cat ../outside.txt')\nEOF", "behind shell options"),
+    ("cat <<EOF\n$(bash -ec 'case x in x) cat ../outside.txt;; esac')\nEOF", "cannot be split"),
+    ("cat <<EOF\n$(bash -o pipefail -c 'cat .env')\nEOF", "behind shell options"),
+]
+
+
+@pytest.mark.parametrize("command,why", OPAQUE_ALONE_LINES)
+def test_a_shell_script_ctx_cannot_judge_is_put_as_written_in_a_loop_or_body(
+        tmp_path, monkeypatch, command, why):
+    """Asked about on Antigravity and dsh, as on a line of its own, with
+    the reason that says why; no decision on Claude Code and Codex."""
+    ws = _lost_world(tmp_path)
+    (ws / ".env").write_text("S=1\n", encoding="utf-8")
+    if ".env" not in command:
+        assert _read_outside(_run("bash", command, ws)), command
+    got = _decide(command, ws, monkeypatch)
+    assert _shape(got, command) == ASKED_THERE, (command, got)
+    assert why in got["agy"][1], (command, got["agy"][1])
+
+
+#: (line, the shells that read tmp/outside.txt). A command substitution in
+#: a here-string's word fed to a program that is not a shell. 1.9.0 and the
+#: code before this change asked about each on Antigravity and dsh only, as
+#: a line ctx could not split.
+HERE_STRING_SUBSTITUTION_LINES = [
+    ('cat <<< "$(cat ../outside.txt)"', ("bash",)),
+    ("cat <<< $(cat ../outside.txt)", ("bash",)),
+    ('grep -c t <<< "$(cat ../outside.txt)"', ("bash",)),
+    ('tr a b <<< "x `cat ../outside.txt`"', ("bash",)),
+]
+
+
+@pytest.mark.parametrize("command,shells", HERE_STRING_SUBSTITUTION_LINES)
+def test_a_substitution_in_a_here_string_is_judged_as_a_body_one(tmp_path, monkeypatch,
+                                                                command, shells):
+    """Asked about on every host as outside the workspace (refused on
+    Codex); a secret read there is asked about as one."""
+    ws = _lost_world(tmp_path)
+    for shell in shells:
+        assert _read_outside(_run(shell, command, ws)), (shell, command)
+    _assert_asked(_decide(command, ws, monkeypatch), command, OUTSIDE)
+    secret = 'cat <<< "$(cat .env)"'
+    _assert_asked(_decide(secret, ws, monkeypatch), secret, "CTX_CONTEXT_GUARD: secret")
+
+
+@pytest.mark.parametrize("command", [
+    "cat <<< '$(cat ../outside.txt)'", 'grep -c x <<< "$(cat a.txt)"',
+])
+def test_a_here_string_with_nothing_placed_outside_keeps_its_decision(tmp_path, monkeypatch,
+                                                                     command):
+    """Guard: a single-quoted word runs nothing, and a substitution that
+    reads inside the workspace adds no question: asked about on
+    Antigravity and dsh only, as a line ctx cannot split, as in 1.9.0."""
+    ws = _lost_world(tmp_path)
+    assert _shape(_decide(command, ws, monkeypatch), command) == ASKED_THERE, command
+
+
+#: Guard: a literal here-string a shell reads, after a `cd` the hook follows
+#: or with a `cd` of its own, that reads only inside the workspace. 1.9.0
+#: and an earlier version of this change asked about each on Antigravity
+#: and dsh only, as a line ctx could not split. The code before this change
+#: asked about each on every host (refused on Codex), as a lost directory,
+#: because the here-string taken as a here-document made the line one the
+#: hook does not follow a `cd` through; it left `bash /dev/fd/3 3<<< ...`
+#: unsplit, and that line guards the reading of descriptor 3 as the script.
+HERE_STRING_SCRIPT_GUARD_LINES = [
+    "cd sub && bash <<< 'cat a.txt'",
+    "bash <<< 'cd sub; cat a.txt'",
+    "cd sub && bash <<< 'cat a.txt' && cat a.txt",
+    "cd sub && sudo bash <<< 'cat a.txt'",
+    "cd sub && bash -s x <<< 'cat a.txt'",
+    "cd sub && bash /dev/fd/3 3<<< 'cat a.txt'",
+    "cd sub && . /dev/stdin <<< 'cat a.txt'",
+]
+
+
+@pytest.mark.parametrize("command", HERE_STRING_SCRIPT_GUARD_LINES)
+def test_a_here_string_script_starts_where_its_shell_runs(tmp_path, monkeypatch, command):
+    """The script is judged as the shell's `-c` script would be: from where
+    the shell runs, following its own `cd`. bash reads nothing outside the
+    workspace, and the line keeps the question it had as one ctx cannot
+    split."""
+    ws = _lost_world(tmp_path)
+    assert not _read_outside(_run("bash", command, ws)), command
+    assert _shape(_decide(command, ws, monkeypatch), command) == ASKED_THERE, command
+
+
+#: Guard: (line, the reason's start). A literal here-string a shell reads
+#: that reads the file beside the workspace, through a `cd` before it or
+#: its own: still asked about on every host (refused on Codex), as by the
+#: code before this change.
+HERE_STRING_SCRIPT_OUTSIDE_LINES = [
+    ("sh <<< 'cd ..; cat outside.txt'", LOST),
+    ("cd sub && bash <<< 'cat ../../outside.txt'", LOST),
+    ("cd .. && bash <<< 'cat outside.txt'", LOST),
+    ("cd sub && . /dev/stdin <<< 'cat ../../outside.txt'", LOST),
+    (". /dev/stdin <<< 'cd ..'; head -n 3 outside.txt", LOST),
+    ("env -C sub bash <<< 'cat ../../outside.txt'", OUTSIDE),
+]
+
+
+@pytest.mark.parametrize("command,prefix", HERE_STRING_SCRIPT_OUTSIDE_LINES)
+def test_a_here_string_script_that_reads_outside_is_still_asked_about(tmp_path, monkeypatch,
+                                                                      command, prefix):
+    ws = _lost_world(tmp_path)
+    assert _read_outside(_run("bash", command, ws)), command
+    _assert_asked(_decide(command, ws, monkeypatch), command, prefix)
+
+
+@pytest.mark.parametrize("command", [
+    "<<$'EOF' cat ../outside.txt\nx\nEOF", "<<`echo E` cat ../outside.txt\nx\nE",
+    "<<$'EOF' . ./s.sh\nx\nEOF\nhead -n 3 outside.txt",
+])
+def test_a_dollar_quoted_or_backquoted_delimiter_leaves_the_line_unsplit(tmp_path, monkeypatch,
+                                                                        command):
+    """Guard: bash ends `<<$'EOF'` at EOF and dash at `$EOF`, so ctx does not
+    split such a line: asked about on Antigravity and dsh, no decision on
+    Claude Code and Codex, as in 1.9.0."""
+    from ctx.shsplit import split_spans
+
+    assert split_spans(command) is None
+    ws = _lost_world(tmp_path)
+    got = _decide(command, ws, monkeypatch)
+    assert _shape(got, command) == ASKED_THERE and "cannot be split" in got["agy"][1], got
+
+
+#: (line, decision per host). Not judged, as in 1.9.0 (known gaps): a
+#: shell behind a wrapper ctx does not unwrap, behind `eval` of words or
+#: in a function, and a here-document an `exec` redirection gives the rest
+#: of the script. bash reads the file beside the workspace on each.
+STDIN_GAP_LINES = [
+    ("su -s /bin/bash <<EOF\ncat ../outside.txt\nEOF", CAPTURED),
+    ("flock F bash <<EOF\ncat ../outside.txt\nEOF", CAPTURED),
+    ("unshare bash <<EOF\ncat ../outside.txt\nEOF", CAPTURED),
+    ("setpriv bash <<EOF\ncat ../outside.txt\nEOF", CAPTURED),
+    ("prlimit bash <<EOF\ncat ../outside.txt\nEOF", CAPTURED),
+    ("script -qc bash /dev/null <<EOF\ncat ../outside.txt\nEOF", CAPTURED),
+    ("eval bash <<EOF\ncat ../outside.txt\nEOF", CAPTURED),
+    ("eval '. /dev/stdin' <<EOF\ncat ../outside.txt\nEOF", CAPTURED),
+    ("f() { bash; }; f <<EOF\ncat ../outside.txt\nEOF", CAPTURED),
+    ("exec <<EOF\ncat ../outside.txt\nEOF\nbash", ASKED_THERE),
+    ("exec 3<<EOF\ncat ../outside.txt\nEOF\nbash /dev/fd/3", ASKED_THERE),
+]
+
+
+@pytest.mark.parametrize("command,want", STDIN_GAP_LINES)
+def test_a_script_fed_past_what_the_hook_unwraps_is_left_as_in_1_9_0(tmp_path, monkeypatch,
+                                                                    command, want):
+    """Guard: the decisions the changelog and docs/TROUBLESHOOTING.md give
+    for these shapes."""
+    ws = _lost_world(tmp_path)
+    assert _shape(_decide(command, ws, monkeypatch), command) == want, command
