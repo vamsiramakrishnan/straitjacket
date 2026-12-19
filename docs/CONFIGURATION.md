@@ -359,7 +359,10 @@ range flags `--lines`, `--bytes`, `--records`, `--json-pointer`, `--span`), `sea
 deny or ask rule and no outside-directory block is visible in any settings source and
 nothing leaves the workspace: `view <file>`, `get`, `search` and `stats` on paths and
 `repo:` references, `q`, `map`, `def`, `refs`, and the `blob:`, `snapshot:`, `search:`
-and `checkpoint:` handles. **Never approved:** `run`, the other forms of `intake` (a
+and `checkpoint:` handles. **Never approved:** `run`; a `q` whose `fails` stage is not
+`fails run:<id>` (`ctx q 'fails last'`: with no captured test run it runs the workspace's
+test suite, which is repository code, so it gets the prompt `pytest` would; the MCP `q`
+op never runs the suite and stays approved); the other forms of `intake` (a
 path, stdin, the clipboard, `--copy`), `--snapcompact`, `stats --session`, and anything
 that writes; these go through the host's own prompts. A token that looks like a handle
 but is not one (for example `run:../../etc/passwd`) is never approved. A `Read` rule in a source ctx cannot read (managed policy, `--settings`)

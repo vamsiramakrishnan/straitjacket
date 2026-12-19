@@ -121,7 +121,9 @@ Other facts from the same runs:
   no `Read` deny or ask rule and no outside-directory block is visible in any settings
   source, and nothing leaves the workspace, for `view <file>`, `get`/`search`/`stats` on
   paths, `q`, `map`, `def`, `refs` and the `blob:`, `snapshot:`, `search:` and
-  `checkpoint:` handles; never for `run`, other `intake` forms or anything that writes. A `Read` rule in a source ctx cannot read (managed policy) does not
+  `checkpoint:` handles; never for `run`, a `q` whose `fails` stage is not `fails run:<id>`
+  (with no captured test run, `ctx q 'fails last'` runs the test suite, repository code),
+  other `intake` forms or anything that writes. A `Read` rule in a source ctx cannot read (managed policy) does not
   bind those verbs; deny `Bash(ctx:*)` and `mcp__ctx__*` there if that matters. Upgrading
   consequence: commands an earlier ctx approved silently now go through Claude Code's own
   prompts, as they do without ctx. If you want those prompts gone, add your own allow

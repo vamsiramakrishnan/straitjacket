@@ -6819,7 +6819,11 @@ def _untouched(decision: dict[str, Any], ws_root: str | None = None) -> dict[str
 #: approved only when no Read deny rule, no Read ask rule and no
 #: ``blockReadsOutsideWorkingDirectories`` is visible in any settings source,
 #: every source ctx knows how to find was readable, and no argument leaves
-#: the workspace (absolute, ``..``, a link out, ``ws:``). ``view`` writes only
+#: the workspace (absolute, ``..``, a link out, ``ws:``). A ``ctx q`` whose
+#: ``fails`` stage is not ``fails run:<id>`` is not approved at all: with no
+#: captured test run the CLI's ``fails`` runs the workspace's test suite,
+#: repository code (:func:`_q_may_run_suite`), so the host's own prompt
+#: decides it. The MCP ``q`` op never runs it and stays a path read. ``view`` writes only
 #: into ctx's store, a private temporary directory and
 #: ``.ctx-session-reads/media/`` (ctx.media.materialize). Nothing else of
 #: ``intake`` is approved: not a path, not stdin, not the clipboard.
@@ -7075,6 +7079,33 @@ def _query_pipeline_targets(pipeline: str) -> list[str] | None:
     return targets
 
 
+def _q_may_run_suite(pipeline: str) -> bool:
+    """Whether ``ctx q PIPELINE`` on the command line can run a command: a
+    ``fails`` stage whose arguments are not exactly one ``run:`` handle.
+    With no captured pytest run, the CLI's ``fails`` (``fails``, ``fails
+    last``) runs the workspace's test suite itself (ctx.facts
+    ``_self_heal_empty_fails``, ``may_execute=True`` in ``cmd_q``), and that
+    runs repository code: ``conftest.py``, the tests, a ``pytest.py`` in the
+    workspace. ``fails run:<id>`` reads that run's stored failures and runs
+    nothing. Stages are found both ways a pipeline can be split: on ``|``
+    words, as ctx.query.parse_query does, and on every unquoted ``|``, as
+    :func:`_split_query_stages` does; a pipeline neither can read counts."""
+    try:
+        words = shlex.split(pipeline)
+        stages: list[list[str]] = [[]]
+        for word in words:
+            if word == "|":
+                stages.append([])
+            else:
+                stages[-1].append(word)
+        stages += [shlex.split(s) for s in _split_query_stages(pipeline) or []]
+    except ValueError:
+        return True
+    return any(stage[:1] == ["fails"]
+               and not (len(stage) == 2 and _RUN_HANDLE_RE.fullmatch(stage[1]))
+               for stage in stages)
+
+
 def _printed_read(verb: str, args: list[str]) -> tuple[str | None, list[str]]:
     """``(kind, targets)``. Arguments are classified by POSITION, from each
     verb's own parser (cli.py): a flag's value is never a target, whatever it
@@ -7144,7 +7175,9 @@ def _printed_read(verb: str, args: list[str]) -> tuple[str | None, list[str]]:
             return None, []
         return "path", ([values["--path"]] if "--path" in values else [])
     if verb == "q":
-        if len(pos) != 1:
+        # Not a read when its fails stage can run the test suite: the host's
+        # own prompt decides that one, as it would for `pytest`.
+        if len(pos) != 1 or _q_may_run_suite(pos[0]):
             return None, []
         q_targets = _query_pipeline_targets(pos[0])
         return ("path", q_targets) if q_targets is not None else (None, [])

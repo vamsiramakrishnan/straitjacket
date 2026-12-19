@@ -412,3 +412,89 @@ def test_commands_printed_by_the_read_guard_and_steering_are_approved(tmp_path, 
         payload = {"tool_name": "Bash", "cwd": str(ws), "tool_input": {"command": c}}
         assert hook._ctx_self_approved(payload, str(ws)), c
     print("printed by the read guard / steering:", runnable)
+
+
+# ------------------------------------- a q that can run the test suite
+#: ``fails`` with no ``run:`` handle: with no captured pytest run the CLI's
+#: ``ctx q`` runs the workspace's test suite itself (repository code).
+Q_RUNS_SUITE = [
+    "ctx q 'fails last'", "ctx q fails", "ctx q 'fails last | top 3'",
+    "ctx q 'fails last | in-changed'", "ctx q 'fails | shared-cause'",
+    "ctx q --trace 'fails last'", "ctx q \"'fails' last\"", "ctx q 'fai\"\"ls last'",
+    "ctx q 'fails run:0660dede8dbe last'", "ctx q 'fails last run:0660dede8dbe'",
+    "ctx q 'fails --x run:0660dede8dbe'", "ctx q 'fails|top 3'",
+]
+#: Every other q stays a read ctx approves, a fails stage over a stored run included.
+Q_READS = [
+    "ctx q 'fails run:0660dede8dbe'", "ctx q 'fails run:0660dede8dbe | in-changed'",
+    "ctx q 'fails run:0660dede8dbe | top 3'", "ctx q 'search fails'",
+    "ctx q 'refs fails | group file | top 3'", "ctx q 'refs Foo | group file | top 3'",
+]
+
+
+def _cc_emitted(ws, command):
+    payload = {"tool_name": "Bash", "cwd": str(ws), "session_id": "qf",
+               "tool_input": {"command": command}}
+    old = sys.stdin, sys.stdout
+    sys.stdin, sys.stdout = io.StringIO(json.dumps(payload)), io.StringIO()
+    try:
+        hook.main_pre_tool_use("claude-code")
+        raw = sys.stdout.getvalue()
+    finally:
+        sys.stdin, sys.stdout = old
+    return json.loads(raw) if raw.strip() else {}
+
+
+@pytest.mark.parametrize("command", Q_RUNS_SUITE)
+def test_a_q_whose_fails_stage_can_run_the_suite_is_not_approved(tmp_path, state_home,
+                                                                monkeypatch, command):
+    """agy:F1. ``ctx q 'fails last'`` with no captured run runs pytest (a
+    conftest.py, the tests, a workspace pytest.py): the hook must not
+    approve it as a read. It is still not refused or rewritten (A-HOOK-4):
+    Claude Code gets no decision and applies its own prompt."""
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "ctx.toml").write_text("version = 1\n")
+    payload = {"tool_name": "Bash", "cwd": str(ws), "tool_input": {"command": command}}
+    words = hook.ctx_command_words(command)
+    assert words is not None, command
+    assert hook.ctx_read_kind(words[1:]) is None, command
+    assert hook._ctx_self_approved(payload, str(ws)) is False, command
+    hso = _cc_emitted(ws, command).get("hookSpecificOutput", {})
+    assert "permissionDecision" not in hso and "updatedInput" not in hso, (command, hso)
+    # The canonical decision every other host gets is unchanged: allowed as typed.
+    d = hook.classify({"tool_name": "run_command", "cwd": str(ws),
+                       "tool_input": {"CommandLine": command}})
+    assert d["decision"] == "allow" and "rewrite" not in d and "_rewrite" not in d, (command, d)
+
+
+@pytest.mark.parametrize("command", Q_READS)
+def test_every_other_q_stays_approved(tmp_path, state_home, monkeypatch, command):
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "ctx.toml").write_text("version = 1\n")
+    payload = {"tool_name": "Bash", "cwd": str(ws), "tool_input": {"command": command}}
+    assert hook._ctx_self_approved(payload, str(ws)) is True, command
+    hso = _cc_emitted(ws, command).get("hookSpecificOutput", {})
+    assert hso.get("permissionDecision") == "allow", (command, hso)
+
+
+def test_the_mcp_q_op_never_runs_the_suite_and_stays_approved(tmp_path, monkeypatch):
+    """The MCP ``q`` op is observe-only (may_execute=False: ``fails last``
+    teaches the command), so it stays a path read the hook approves."""
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    for pipeline in ("fails last", "fails last | in-changed", "fails run:0660dede8dbe"):
+        payload = {"tool_name": "mcp__ctx__ctx", "cwd": str(ws),
+                   "tool_input": {"op": "q", "options": {"pipeline": pipeline}}}
+        assert hook._ctx_self_approved(payload, str(ws)) is True, pipeline
+

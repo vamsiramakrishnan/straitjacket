@@ -501,6 +501,8 @@ def cmd_q(ws, ns) -> int:
     try:
         # The CLI is the one surface where `fails last` may run the test
         # suite itself (the caller already has a shell); MCP and the SDK may not.
+        # Running it runs repository code, so ctx's Claude Code hook does not
+        # approve this form (hook._q_may_run_suite): the host's prompt decides.
         text, code = run_query(ws, store, ns.query, trace=ns.trace, may_execute=True)
         if code != 0:
             print(text, file=sys.stderr)
