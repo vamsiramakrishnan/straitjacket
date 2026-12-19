@@ -55,6 +55,8 @@ tests that enforce it, or to a stated reason in `gaps` when no test does, and
 - [A-HOOK-4] MUST allow a command already routed through `ctx`.
 - [A-HOOK-5] MUST use `force_ask` for configured outside-root and secret-path cases.
 - [A-HOOK-6] MUST not depend on current working directory for locating the runtime.
+- [A-HOOK-8] MUST run as typed, in every steering mode, a `grep` over one existing workspace file whose own options print at most one line for it (`-c`, `-l`, `-L`, `-q`, in any spelling GNU grep accepts); an outside, secret or device path still gets the Read tool's decision.
+- [A-HOOK-9] MUST NOT hand a host a rewrite that cuts what the command prints (the single-file `grep -m 25` cap) unless the note saying what it cut reaches the model on that host; elsewhere the line is captured whole.
 
 ## Skill and plugin
 
@@ -69,6 +71,23 @@ tests that enforce it, or to a stated reason in `gaps` when no test does, and
 - [A-SEC-2] MUST redact configured secret fixtures deterministically.
 - [A-SEC-3] MUST record that redaction occurred without printing the secret.
 - [A-SEC-4] MUST prevent `../` and symlink workspace escape unless explicitly authorized.
+- [A-SEC-5] MUST NOT run repository code from an observe-only surface (the MCP `q` op, `ToolSession.query`, a plan's `q.pipe`); a stage that would run the test suite names the command instead.
+
+## Code verbs
+
+- [A-REFS-1] MUST add to a semantic rung's `refs` answer for a Python symbol every Python member access of the name that the rung did not return, found with a parser (never in a comment, string or docstring), marked as added and counted in the engine label; another language's answer MUST be kept as given.
+- [A-REFS-2] MUST keep every row the engine returned ahead of added rows through every cap and later stage, and declare each drop with its own count.
+- [A-REFS-3] MUST print `ctx refs`, `ctx q` and MCP `refs` output byte-identical to the ladder without the member pass when the engine already returned every access.
+- [A-REFS-4] MUST declare, with a count and a command that finds the rest, any Python file the member pass could not parse and any scan it could not finish, and MUST NOT lose the engine's own answer because of one.
+
+## SDK worker and code evaluation
+
+- [A-AGY-1] MUST, when the caller passes no policies, hand the Antigravity SDK a non-empty policy list with no rule named `allow_all`, keep workspace containment on, deny `run_command`, `ctx_repair` and `ctx_code` with a reason that names `--approve-commands`, and approve them by name only with that flag.
+- [A-AGY-2] MUST name in the `--json` record the policy that applied, pass a caller's policies through unchanged, refuse policies together with `approve_commands`, and launch an orchestrated `antigravity-sdk` node without approval.
+- [A-AGY-3] MUST compose the `code` tool profile as `full` without `view_file` and `search_dir` plus `ctx_code`, keep the system instruction byte-identical across profiles, and have the launcher refuse that profile without `--approve-commands`.
+- [A-EVAL-1] MUST return from `ToolSession.eval` the typed result `run` returns (inline or a digest with an address, exit status, timeout), count it as a call and not a retrieval, replay a durable key, stop the child on cancellation, and never read two different scripts as a re-run.
+- [A-EVAL-2] MUST run an eval script in a fresh `python -I` process that never imports ctx, without credential-like environment names, recording `python3 -I -` and the script as a blob, with no host path in the manifest, the view, an error or a traceback.
+- [A-EVAL-3] MUST give an eval script only ctx's corpus file set, minus credential files and session state, refuse any other path, read globs as `find_file` does and number lines as `ctx get` does.
 
 ## Waiting and deciders
 
