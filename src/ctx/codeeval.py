@@ -36,8 +36,11 @@ environment the child gets.
   does and skips binary or unreadable files, declaring each one
   (``ws.skipped``, and one stderr line when the script ends). A path is
   repo-relative or absolute inside the root (``os.getcwd()`` itself
-  included), a refusal quotes the root as ``<ws>``, and on POSIX a
-  backslash is a name character, so every listed name reads. The bootstrap
+  included), a refusal quotes the root as ``<ws>`` (wherever its spelling
+  starts a path part, relative paths included), a path no file can have (a
+  NUL byte, a lone surrogate) is refused like any other outside the set,
+  and on POSIX a backslash is a name character, so every listed name
+  reads. The bootstrap
   writes that line and the traceback to the stderr it saved before the
   script ran, so a script that reassigns ``sys.stderr`` does not hide them.
 * **Credential-like environment variables are dropped** by name
@@ -117,6 +120,10 @@ def _ctx_boot(spec_path):
     roots = sorted({r.rstrip("/") + "/" for r in (root, os.path.realpath(root))},
                    key=len, reverse=True)
     real_root = os.path.realpath(root)
+    # The same spellings as text, longest first: an error quotes each one as
+    # <ws> wherever it starts a path part (see shown()).
+    root_texts = [re.compile("(?:^|/)" + re.escape(r.strip("/")))
+                  for r in roots if r.strip("/")]
 
     def unrepo(path):
         """('repo:' or '', the path without it, with '/' as the separator)."""
@@ -128,19 +135,34 @@ def _ctx_boot(spec_path):
             rest = rest.replace(os.sep, "/")
         return tag, rest
 
+    def resolves_to_root(head):
+        try:
+            return os.path.realpath(head) == real_root
+        except ValueError:  # a NUL byte or a lone surrogate: it names no file
+            return False
+
     def root_run(parts):
         """How many leading parts of an absolute path name the workspace root,
         the shortest such run: spelled as a root (after '.', '..', doubled or
         extra leading slashes), or a symlink to it (/tmp/link). None if none."""
         for i in range(1, len(parts) + 1):
             head = posixpath.normpath("/" + "/".join(parts[:i]).lstrip("/"))
-            if head.rstrip("/") + "/" in roots or os.path.realpath(head) == real_root:
+            if head.rstrip("/") + "/" in roots or resolves_to_root(head):
                 return i
         return None
 
+    def scrub(text):
+        """Every place the root's own spelling starts a path part reads <ws>,
+        its leading '/' included: with the root at /w/r, '../../w/r/x' reads
+        '../..<ws>/x' and '/w/r-old' reads '<ws>-old'."""
+        for pattern in root_texts:
+            text = pattern.sub("<ws>", text)
+        return text
+
     def shown(path):
         """The path as an error quotes it: the leading run that names the
-        workspace root, however spelled, reads <ws>; the rest is as given."""
+        workspace root, however spelled, reads <ws>, and so does the root's
+        spelling anywhere else in it; the rest is as given."""
         if not isinstance(path, str):
             return repr(path)
         tag, rest = unrepo(path)
@@ -149,8 +171,9 @@ def _ctx_boot(spec_path):
             i = root_run(parts)
             if i is not None:
                 tail = parts[i:]
-                return repr(tag + "<ws>" + ("/" + "/".join(tail) if tail else ""))
-        return repr(path)
+                return repr(tag + "<ws>" + (scrub("/" + "/".join(tail)) if tail else ""))
+        scrubbed = scrub(rest)
+        return repr(path if scrubbed == rest else tag + scrubbed)
 
     def norm(path, who):
         if not isinstance(path, str):

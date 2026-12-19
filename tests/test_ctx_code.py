@@ -796,7 +796,9 @@ def test_ws_quotes_the_root_as_ws_in_every_spelling_it_accepts(state_home, works
     symlink, but a refusal quoted such a path whole, host root included; and
     '//' + the root, which the OS reads as '/', was refused as outside the
     workspace. Every spelling here names the root (or its alias) with 'repo:',
-    extra leading slashes, '.', 'x/..' or a doubled slash on the way."""
+    extra leading slashes, '.', 'x/..' or a doubled slash on the way. The
+    rest are refused: a NUL byte or a lone surrogate with a PermissionError,
+    and a path that holds the root's spelling elsewhere quotes it as <ws>."""
     (workspace_dir / "src").mkdir()
     (workspace_dir / "src" / "a.py").write_text("needle\n")
     link = tmp_path / "linked"
@@ -832,6 +834,34 @@ def test_ws_quotes_the_root_as_ws_in_every_spelling_it_accepts(state_home, works
                 (label, "search", spelled + "/src/../../elsewhere",
                  f"PermissionError ws.search('{q}/src/../../elsewhere'): outside the workspace"),
             ]
+    # Review round 5: a path no file can have (a NUL byte, a lone surrogate)
+    # before the root raised ValueError from os.path.realpath instead of the
+    # PermissionError; and a relative spelling that contains the root
+    # (os.getcwd() as the script reads it) quoted the host root whole.
+    real = os.path.realpath(workspace_dir)
+    climb = "../" * real.count("/")
+    cases += [
+        ("nul in a part", "read", "/tm\x00p/x.py",
+         "PermissionError ws.read('/tm\\x00p/x.py'): outside the workspace"),
+        ("nul alone", "search", "/\x00", "PermissionError ws.search('/\\x00'): outside the workspace"),
+        ("nul, then the root", "read", "/\x00" + real + "/src/a.py",
+         "PermissionError ws.read('/\\x00<ws>/src/a.py'): outside the workspace"),
+        ("the root's name, then nul", "read", real + "\x00/src/a.py",
+         "PermissionError ws.read('<ws>\\x00/src/a.py'): outside the workspace"),
+        ("lone surrogate, then the root", "search", "/\ud800" + real,
+         "PermissionError ws.search('/\\ud800<ws>'): outside the workspace"),
+        ("nul below the root", "read", real + "/src/a\x00.py",
+         "PermissionError ws.read('<ws>/src/a\\x00.py'): not a visible workspace file"),
+        ("climb to the root", "read", climb + real.lstrip("/") + "/src/a.py",
+         f"PermissionError ws.read('{climb[:-1]}<ws>/src/a.py'): outside the workspace"),
+        ("src/.. then the root", "read", "src/../" + real + "/src/a.py",
+         "PermissionError ws.read('src/../<ws>/src/a.py'): not a visible workspace file"),
+        ("repo:repo:", "read", "repo:repo:" + real + "/src/a.py",
+         "PermissionError ws.read('repo:repo:<ws>/src/a.py'): not a visible workspace file"),
+        ("a sibling", "search", real + "-other",
+         "PermissionError ws.search('<ws>-other'): outside the workspace"),
+    ]
+
     def script(batch):
         return ("import json\n"
                 f"cases = json.loads({json.dumps(json.dumps([c[1:3] for c in batch]))})\n"

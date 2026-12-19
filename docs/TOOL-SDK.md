@@ -181,13 +181,16 @@ files (`.gitignore` in a git workspace, `.ctxignore`, the built-in deny list),
 without credential files and without `.ctx-session-reads/` or `.agdata/`. The
 child never imports ctx; it receives the list in a temporary file outside the
 workspace, which is deleted after the run. `ws.read` and `ws.search` refuse a
-path outside that set with a `PermissionError`. A path is repository-relative,
+path outside that set with a `PermissionError`, also one no file can have (a
+NUL byte or a lone surrogate in it). A path is repository-relative,
 or absolute inside the workspace (`os.getcwd()` is the root, so
 `ws.search(p, os.getcwd())` searches every file). The root may be spelled as
 `os.getcwd()` gives it, as the session was opened, or through a symlink to it,
 with `repo:` before it, extra leading slashes (`//` reads as `/`, as the OS
 reads it), `.` or `x/..` on the way; an error quotes the root as `<ws>` in each
-of those spellings, never the host path. On POSIX a backslash is part of a file
+of those spellings, and wherever else the root's own spelling (as `os.getcwd()`
+gives it) starts a path part (`../..<ws>/x`, `repo:repo:<ws>/x`, `<ws>-old`),
+never the host path. On POSIX a backslash is part of a file
 name, not a separator, so every name `ws.files()` lists can be read. A traceback shows only
 the script's own `<stdin>` frames, and quotes the source line the compiler
 numbered. A file name that is not UTF-8 (`caf\xe9.py` on disk) is listed the
