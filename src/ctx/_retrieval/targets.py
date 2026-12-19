@@ -27,14 +27,23 @@ def _glob_match(rel: str, glob: str) -> bool:
     return pathglob.matches(rel, glob)
 
 
-def _stream_text(store: Store, blob_ref: str) -> str:
+def _stream_text(store: Store, blob_ref: str, capture: Any = None) -> str:
+    """A stored stream's text. ``capture`` is a capped run stream's
+    :class:`ctx.capture.CapMap`: the bytes beside its cuts are blanked
+    (:func:`ctx.capture.cut_masked_read`, under the active redaction
+    policy)."""
     blob_hash = str(blob_ref).removeprefix("sha256:")
     # Bounded memory (task 3): sniff only the first 8 KiB before deciding to
     # load the rest — a huge binary blob must not be fully read into memory
     # just to be rejected. See the perf-pass benchmark in the report.
     if b"\x00" in _peek_blob(store, blob_hash):
         raise RetrievalError("binary stream: use --bytes selectors on blob content")
-    return store.get_blob(blob_hash).decode("utf-8", "replace")
+    data = store.get_blob(blob_hash)
+    if capture is not None:
+        from ctx.capture import cut_masked_read
+
+        data = cut_masked_read(capture, lambda a, b: data[a:b])(0, len(data))
+    return data.decode("utf-8", "replace")
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,17 +112,18 @@ def _resolve_run_targets(
         meta = manifest["streams"].get(name)
         if not meta or not meta["bytes"]:
             continue
+        from ctx.capture import CapMap
+
+        cm = CapMap.of(meta)
         try:
-            text = _stream_text(store, meta["blob"])
+            text = _stream_text(store, meta["blob"], cm)
         except RetrievalError:
             skipped_binary += 1
             continue
         label = f"run:{short}#{name}"
         if glob and not _glob_match(label, glob):  # --glob was documented but never threaded into run: search, making it a silent no-op
             continue
-        from ctx.capture import CapMap
-
-        targets.append(SearchTarget(label=label, text=text, capture=CapMap.of(meta)))
+        targets.append(SearchTarget(label=label, text=text, capture=cm))
     return targets, skipped_binary
 
 

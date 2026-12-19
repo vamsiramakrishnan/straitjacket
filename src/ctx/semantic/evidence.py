@@ -45,7 +45,10 @@ def read_document(store: Store, ref: str, *, cap=8 * 1024 * 1024) -> dict:
 
 
 def _source(ws, store, handle: str, remaining: int):
+    from ctx.capture import CapMap, cut_masked_read, file_reader
+
     ref = parse_ref(handle)
+    capture: CapMap | None = None
     if ref.workspace_alias:
         raise SemanticError("select evidence in one workspace per semantic map")
     if ref.kind == "repo":
@@ -61,6 +64,7 @@ def _source(ws, store, handle: str, remaining: int):
             if ref.kind == "run":
                 if ref.stream is None:
                     raise SemanticError("select #stdout or #stderr explicitly")
+                capture = CapMap.of(manifest["streams"][ref.stream])
                 blob = manifest["streams"][ref.stream]["blob"].removeprefix("sha256:")
             else:
                 blob = manifest["blob"].removeprefix("sha256:")
@@ -71,8 +75,11 @@ def _source(ws, store, handle: str, remaining: int):
         data = fh.read(remaining + 1)
     if len(data) > remaining:
         raise SemanticError("selected evidence exceeds source_bytes; narrow the selection or raise the limit")
+    # A capped run stream: the model's view has the bytes beside its cuts
+    # blanked (the source blob keeps them, as it keeps every secret).
+    shown = cut_masked_read(capture, file_reader(path, data), ws.config.redaction)(0, len(data))
     try:
-        text = data.decode("utf-8")
+        text = shown.decode("utf-8")
     except UnicodeError as exc:
         raise SemanticError("semantic evidence must be UTF-8 text") from exc
     if "\0" in text:

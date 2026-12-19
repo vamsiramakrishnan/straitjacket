@@ -609,6 +609,17 @@ false`, or a pattern removed from `patterns`, nothing is blanked for it.
   first signal stdout:L3001: ERROR: deploy step failed with xxxx…xxxx ***************
 ```
 
+A capped capture's cuts (the end of its stored head and the start of its stored tail,
+see [Output that never stops](CLI.md#output-that-never-stops)) have nothing stored
+past them, so a secret cut there may have lost the part its pattern needs (`AKIA`
+plus sixteen characters, `ghp_` plus twenty). Every reader of a capped stream blanks,
+one `*` per byte, the run of token characters (letters, digits and `_.+/=-`) that ends
+at the head's last stored byte and the one that starts at the tail's first stored
+byte when the tail starts inside a line, whatever they hold. It also blanks the stored
+tail up to the end of its first `-----END ... PRIVATE KEY-----` line when no BEGIN line
+comes before it. The readers are `ctx get`, the digest, `ctx search`, `ctx q`, an
+inline `ctx run --json` result and a semantic map's model view.
+
 That is a real line from `ctx run -- cat` on a file whose line holds a synthetic
 `ghp_` token (36 random characters) that crosses the digest's display width: the
 visible part of the token is blanked at the same width, and no prefix of it is shown.
@@ -622,7 +633,11 @@ useful.
 
 - A run of token characters longer than 64 KiB is not judged at a cut, so a byte piece
   inside a token that long shows raw token characters. Unbounded tokens (JWT, `sk-`,
-  `ghp_` and similar) up to 60 KiB are fully masked.
+  `ghp_` and similar) up to 60 KiB are fully masked. At a capped capture's cut, only
+  the 64 KiB of the run nearest the cut are blanked.
+- At a capped capture's cut, a secret whose value does not touch the cut is not
+  blanked when the words that identify it were not stored: a tail that starts
+  `rer <token>` (the rest of `Bearer`) or `_key = <value>` shows the value.
 - A window inside a private-key block is masked only when its BEGIN line is at most
   16 KiB behind the window.
 - Fixed-shape secrets are judged on 1,024 characters around a cut: the second half of a

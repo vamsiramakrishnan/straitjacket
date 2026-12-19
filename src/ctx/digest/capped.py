@@ -13,7 +13,13 @@ work on the stored part. Nothing here claims coverage of the dropped middle.
 from __future__ import annotations
 
 from ctx import bounds
-from ctx.capture import RUNAWAY_FACTOR, CapMap, command_cap
+from ctx.capture import (
+    RUNAWAY_FACTOR,
+    CapMap,
+    command_cap,
+    cut_masked_read,
+    file_reader,
+)
 from ctx.digest.base import DigestContext, Profile, result_status
 from ctx.textutil import (
     EVIDENCE_LINE_CHARS,
@@ -50,9 +56,9 @@ class CappedProfile(Profile):
         blob = str(meta["blob"]).removeprefix("sha256:")
         path = store.blob_path(store.resolve_id(blob, kinds=("blob",)))
         size = int(meta["bytes"])
-        with path.open("rb") as fh:
-            fh.seek(max(0, size - _TAIL_READ))
-            data = fh.read()
+        # The bytes beside a cut blanked, as everywhere a capped stream is read.
+        data = cut_masked_read(CapMap.of(meta), file_reader(path),
+                               ctx.ws.config.redaction)(max(0, size - _TAIL_READ), size)
         lines = index_lines(data.decode("utf-8", "replace"))
         if size > _TAIL_READ and lines:
             lines = lines[1:]  # the first may be a fragment of a longer line

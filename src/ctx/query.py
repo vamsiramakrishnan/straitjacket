@@ -149,7 +149,8 @@ class Stream:
     disclosure: str | None = None
     # A note the renderer prints LAST, after the redaction line, carried
     # through every stage like ``disclosure``: `refs` sets it to the member
-    # pass's NUL note (``codeverbs.RefsLabel.trailer``), whose length a
+    # pass's notes that name files (``codeverbs.RefsLabel.trailer``: the
+    # files that did not parse, the NUL note), whose length a
     # budget cut must never take from the rows above it; the stored
     # ``ctx.q/v1`` answer keeps it as ``note``. None otherwise.
     trailer: str | None = None
@@ -516,7 +517,7 @@ def _stage_refs(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
 
     rows = [row(rel, line, text) for (rel, line), text in sorted(uniq.items())]
     out = Stream("sites", rows)
-    # The member pass's NUL note: printed after the answer, not on the
+    # The member pass's notes that name files: printed after the answer, not on the
     # disclosure line (see Stream.trailer); the note channel, which the plan
     # surfaces print as the engine, keeps the whole label.
     trailer = getattr(engine, "trailer", None)

@@ -5,11 +5,7 @@ from __future__ import annotations
 
 import sys
 
-from ctx.commands.emit import (
-    _delivery_plan,
-    _emit_bounded_digest,
-    _emit_retrieval,
-)
+from ctx.commands.emit import _emit_retrieval
 
 
 def _bad_input_errors() -> tuple[type[BaseException], ...]:
@@ -491,9 +487,11 @@ def cmd_pack(ws, ns) -> int:
 def cmd_q(ws, ns) -> int:
     """`ctx q '<stage> | …'` — the M-H composition algebra (docs/ALGEBRA.md).
     Total by construction (no loops, ≤8 stages), so its cost is statically
-    boundable — the property that makes it MCP-tier-safe later (no MCP
-    wiring this wave). Emission rides the same engagement filter + bounded
-    backstop as the other verbs."""
+    boundable. ``run_query`` already bounds the answer to ``result_tokens``
+    and ends a cut one at a read of the whole answer, so it is emitted as
+    ``ctx refs`` and the MCP ``q`` op emit theirs, not bounded again: a
+    second cut ended it at the stored ``ctx.q/v1`` blob instead, with two
+    truncation markers."""
     from ctx.query import run_query
     from ctx.store import Store
 
@@ -507,12 +505,7 @@ def cmd_q(ws, ns) -> int:
         if code != 0:
             print(text, file=sys.stderr)
             return code
-        plan = _delivery_plan(
-            ws, outcome="success", family="q",
-            base_tokens=ws.config.budgets.result_tokens,
-        )
-        _emit_bounded_digest(ws, store, text, plan)
-        return 0
+        return _emit_retrieval(ws, store, text)
     finally:
         store.close()
 

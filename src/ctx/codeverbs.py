@@ -35,6 +35,7 @@ from ctx.textutil import (
     fmt_bytes,
     fmt_int,
     index_lines,
+    sanitize_for_model,
     short_id,
 )
 from ctx.workspace import Workspace
@@ -520,12 +521,13 @@ class RefsLabel(str):
 
     Compared, hashed and printed as the label alone, so every caller that
     treats the label as a string (the header line, ``ctx q``'s disclosure,
-    equality in tests) is unchanged. ``trailer`` is the member pass's NUL
-    note (:func:`_nul_note`) or None: :func:`cmd_refs` and ``ctx q`` print
-    it after the sites, the coverage block and the redaction line, so a
-    budget cut reaches it before any of them. In the label's line it grew
-    with the files' paths and pushed the engine's own sites out of the
-    budget. A plain ``str`` label (a stand-in rung) has no trailer:
+    equality in tests) is unchanged. ``trailer`` is the member pass's notes
+    that name files, joined by `` · ``: the files that did not parse, then
+    the NUL note (:func:`_nul_note`); or None. :func:`cmd_refs` and
+    ``ctx q`` print it after the sites, the coverage block and the
+    redaction line, so a budget cut reaches it before any of them. In the
+    label's line it grew with the files' paths, which redaction can
+    lengthen, and pushed the engine's own sites out of the budget. A plain ``str`` label (a stand-in rung) has no trailer:
     ``getattr(label, "trailer", None)``.
     """
 
@@ -905,11 +907,11 @@ def _add_unresolved_members(
     :data:`_NOTE_NAMED_MAX` bytes) with the search that reads it as text.
     A file with a NUL byte inside its first 8 KiB is counted in
     a note of its own, :func:`_nul_note`: `ctx search` skips it as binary,
-    so the note names a listing that reads each such file another way. That
-    note is not part of the label's line: it rides the returned label as
-    :attr:`RefsLabel.trailer`, which a renderer prints after the answer
-    (its sites, coverage and redaction line), so a budget cut reaches it
-    first. A scan capped at ``_MEMBER_SCAN_MAX_FILES`` names ``--path``,
+    so the note names a listing that reads each such file another way.
+    Neither note is part of the label's line: the two ride the returned
+    label as :attr:`RefsLabel.trailer`, which a renderer prints after the
+    answer (its sites, coverage and redaction line), so a budget cut reaches
+    them first. A scan capped at ``_MEMBER_SCAN_MAX_FILES`` names ``--path``,
     which scans a subtree on its own (the searches share the cap, and the
     bare-name one says so), and a scan that failed names the search. Each
     note appears whether or not anything was added. Nothing to add and
@@ -967,6 +969,7 @@ def _add_unresolved_members(
     unparsed = [rel for rel in scan.unparsed if _under(rel, path)]
     binary = [rel for rel in scan.binary if _under(rel, path)]
     notes: list[str] = []
+    after: list[str] = []
     capped = scan.considered > scan.read
     if added:
         n = len(added)
@@ -996,8 +999,13 @@ def _add_unresolved_members(
         )
         tail = f"{member_search_command(name, path=path)} finds the accesses as text)"
         note = f"{head}{_named(unparsed)}; {tail}"
-        notes.append(note if len(encode_exact(note)) <= _NOTE_NAMED_MAX else head + tail)
-    trailer = _nul_note(store, ws, name, binary, scan.binary_at) if binary else None
+        after.append(note if len(encode_exact(note)) <= _NOTE_NAMED_MAX else head + tail)
+    if binary:
+        after.append(_nul_note(store, ws, name, binary, scan.binary_at))
+    # The notes that name files grow with their paths, which redaction can
+    # lengthen further: they ride the label as its trailer, printed after
+    # the answer, so a budget cut takes them before any site.
+    trailer = " · ".join(after) or None
     if capped:
         # The searches share this cap (the first 5,000 Python files in path
         # order), so "ctx search ... for the rest" found none of the rest.
@@ -1041,9 +1049,12 @@ def _nul_note(
     A:B`` of the 1 KiB around it, and the grep that lists every ``.name`` in
     the file (:func:`member_grep_command`; ``ctx run`` is a CLI verb). The
     read names the file's content by its blob, not its path, so a long or
-    secret-shaped path leaves it short and runnable. A file ``ctx get``
-    would refuse (excluded by policy, gone since the scan) is listed with
-    its grep alone.
+    secret-shaped path leaves it short and runnable. The listing is redacted
+    when read, so a grep that redaction would change (a key-shaped path)
+    names no file and is not listed: the line says why, and the blob read,
+    which holds the whole file, is the way in. A file ``ctx get`` would
+    refuse (excluded by policy, gone since the scan) is listed with its grep
+    alone.
 
     It used to carry a grep naming every file, which grew with their paths
     (20 files at 200-character paths made a 4 KB command) and filled the
@@ -1065,12 +1076,29 @@ def _nul_note(
     for rel in rels:
         line, a, b = at[rel]
         listing.append(f"{rel} L{line}")
+        read = None
         try:
             blob = str(snapshot_file(store, ws, rel)["blob"]).removeprefix("sha256:")
-            listing.append(f"  ctx get blob:{short_id(blob)} --bytes {a}:{b}")
+            read = f"ctx get blob:{short_id(blob)} --bytes {a}:{b}"
+            listing.append(f"  {read}")
         except (ExecutionError, WorkspaceError, OSError):
             pass  # ctx get refuses it; the grep below still reads it
-        listing.append(f"  {member_grep_command(name, rel)}")
+        grep = member_grep_command(name, rel)
+        # The listing is redacted (and its control bytes dropped) when read:
+        # a grep whose text that changes (a key-shaped path) names a file that
+        # does not exist, so it is not listed. The read above names the
+        # content by its blob, not its path.
+        if sanitize_for_model(grep, ws.config.redaction)[0] == grep:
+            listing.append(f"  {grep}")
+        elif read is not None:
+            listing.append(
+                "  (no grep: its path is masked when this listing is read, so a "
+                "command naming it would not run; the ctx get above reads the "
+                "whole file, by a wider range or by following next:)")
+        else:
+            listing.append(
+                "  (no command: its path is masked when this listing is read, so a "
+                "command naming it would not run, and ctx get refuses the file)")
     short = short_id(store.put_blob(encode_exact("\n".join(listing) + "\n")))
     head = (
         f"member-access pass skipped {fmt_int(k)} python file{'s' if k != 1 else ''} "
@@ -1254,7 +1282,8 @@ def cmd_refs(
     leaves, at least one, so the coverage block and the ``next:`` count
     describe the sites printed.
 
-    The member pass's NUL note (``label.trailer``, :class:`RefsLabel`) is
+    The member pass's notes that name files (``label.trailer``,
+    :class:`RefsLabel`: the files that did not parse, the NUL note) are
     printed last, after the redaction line, as ``note: ...``: the budget
     cuts it before any site, the coverage block or the redaction line, and
     no fitting of it is needed. It takes room from no site: the sites are

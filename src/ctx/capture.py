@@ -29,6 +29,7 @@ seconds instead of burning the whole timeout.
 from __future__ import annotations
 
 import os
+import re
 import select
 import signal as signal_mod
 import subprocess
@@ -323,6 +324,96 @@ class CapMap:
                  f"line{'s' if self.dropped_lines != 1 else ''})"
                  if b >= a else "no whole line (the cut fell inside one line)")
         return f"{self.dropped_bytes:,} bytes, {lines}"
+
+    def cut_spans(self, read) -> list[tuple[int, int]]:
+        """Stored bytes ``[a, b)`` (0-based) beside a cut, which a reader
+        blanks (:func:`cut_masked_read`).
+
+        A window edge is judged for secrets with the stream around it; a
+        cut has nothing around it, because the bytes past it were dropped.
+        So the part of a token that says what it is (``ghp_``, ``AKIA``) may
+        be gone and the stored rest matches no pattern: the head ended
+        ``AKIAFUPDSFT``, the tail started with a GitHub token's body. The
+        rule is conservative, not a pattern match: the run of token
+        characters (letters, digits, ``_.+/=-``) that ends at the head's last
+        stored byte, and the run that starts at the tail's first stored byte
+        unless the tail starts a line, whatever they hold; and the tail up to
+        the end of its first ``-----END ... PRIVATE KEY-----`` line when no
+        BEGIN line comes before it (the block's BEGIN was not stored). Each
+        is followed at most :data:`TOKEN_RUN_SCAN_BYTES` from its cut.
+        ``read(a, b)`` returns stored bytes ``[a, b)``."""
+        spans: list[tuple[int, int]] = []
+        hb = self.head_bytes
+        if hb:
+            # Matched on the reversed bytes: a search for a run anchored at
+            # the end would retry from every start inside a long run.
+            m = _TOKEN_RUN.match(read(max(0, hb - TOKEN_RUN_SCAN_BYTES), hb)[::-1])
+            if m:
+                spans.append((hb - m.end(), hb))
+        if self.tail_bytes:
+            ts = hb + self.added  # the tail's first stored byte
+            first = read(ts, ts + min(self.tail_bytes, TOKEN_RUN_SCAN_BYTES))
+            m = _TOKEN_RUN.match(first)
+            run_end = ts + m.end() if m and self.c.get("tailStartsLine") is not True else ts
+            pem_end = ts
+            e = first.find(b"-----END ")
+            if e >= 0 and b"-----BEGIN " not in first[:e]:
+                nl = first.find(b"\n", e)
+                nl = len(first) if nl < 0 else nl
+                if b"PRIVATE KEY-----" in first[e:nl]:
+                    pem_end = ts + nl
+            if max(run_end, pem_end) > ts:
+                spans.append((ts, max(run_end, pem_end)))
+        return spans
+
+
+#: How far from a cut :meth:`CapMap.cut_spans` follows a run (the bound
+#: ``ctx.textutil`` puts on a token run it follows from a window's edge).
+TOKEN_RUN_SCAN_BYTES = 65536
+_TOKEN_RUN = re.compile(rb"[A-Za-z0-9_.+/=-]+")
+
+
+def cut_masked_read(cm: CapMap | None, read, policy=None):
+    """``read`` over a stored stream, with the bytes beside its cuts
+    (:meth:`CapMap.cut_spans`) blanked to ``*``, one per byte and newlines
+    kept, so every offset, width and line count stays what it was. ``read``
+    itself for an uncapped stream (``cm`` None) or when ``policy`` turns
+    redaction off. Every reader of a capped run stream's bytes goes
+    through this: ``ctx get``, its digest, ``ctx search`` and ``ctx q``."""
+    if cm is None:
+        return read
+    from ctx.textutil import active_patterns
+
+    if not active_patterns(policy):
+        return read
+    spans = cm.cut_spans(read)
+    if not spans:
+        return read
+
+    def masked(a: int, b: int) -> bytes:
+        data = read(a, b)
+        out: bytearray | None = None
+        for x, y in spans:
+            lo, hi = max(x, a), min(y, a + len(data))
+            if lo < hi:
+                out = bytearray(data) if out is None else out
+                out[lo - a:hi - a] = bytes(c if c == 10 else 42 for c in out[lo - a:hi - a])
+        return data if out is None else bytes(out)
+
+    return masked
+
+
+def file_reader(path: Path, prefix: bytes = b""):
+    """``read(a, b)`` over the file at ``path`` -- bytes ``[a, b)`` --
+    served from ``prefix`` (the file's first bytes, already read) when the
+    range lies inside it."""
+    def read(a: int, b: int) -> bytes:
+        if b <= len(prefix):
+            return prefix[a:b]
+        with Path(path).open("rb") as fh:
+            fh.seek(a)
+            return fh.read(max(0, b - a))
+    return read
 
 
 # ----------------------------------------------------------------- pumping

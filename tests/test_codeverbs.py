@@ -598,8 +598,10 @@ def test_refs_member_pass_counts_python_files_it_could_not_parse(
     _fake_semantic_rung(monkeypatch, [DEF_SITE])
 
     sites, label = codeverbs.resolve_refs(store, ws, "charge")
-    assert label == (
-        ADDED_LABEL + " · member-access pass skipped 1 python file naming charge "
+    # The note names files, so it rides the label as its trailer (R2-7).
+    assert label == ADDED_LABEL
+    assert label.trailer == (
+        "member-access pass skipped 1 python file naming charge "
         "that did not parse (legacy/old.py; ctx search repo: '\\.charge\\b' "
         "lang:python finds the accesses as text)"
     )
@@ -977,7 +979,10 @@ def test_refs_member_pass_runs_when_the_defining_file_does_not_parse(
     assert label == (
         f"{base} · 2 .charge member accesses not returned by the engine added via ast "
         "(receiver type unchecked; bare-name uses not searched: ctx search repo: "
-        "'\\bcharge\\b' lang:python) · member-access pass skipped 1 python file naming "
+        "'\\bcharge\\b' lang:python)"
+    )
+    assert label.trailer == (
+        "member-access pass skipped 1 python file naming "
         "charge that did not parse (billing/gateway.py; ctx search repo: "
         "'\\.charge\\b' lang:python finds the accesses as text)"
     )
@@ -1408,8 +1413,8 @@ def test_refs_member_pass_counts_a_file_too_complex_for_the_parser(
 
     sites, label = codeverbs.resolve_refs(store, ws, "charge")
     assert sites == [_CHARGE_DEF, _CHARGE_USE]
-    assert label.endswith(
-        " · member-access pass skipped 1 python file naming charge that did not "
+    assert label.trailer == (
+        "member-access pass skipped 1 python file naming charge that did not "
         f"parse (gen/table.py; {_MEMBER_SEARCH} finds the accesses as text)"
     )
     header = f"[ctx refs charge · engine {label}]"
@@ -1451,12 +1456,12 @@ def test_refs_unparsed_note_names_the_files_and_a_search_that_reads_them(
 
     sites, label = codeverbs.resolve_refs(store, ws, "charge")
     assert sites == [_CHARGE_DEF, _CHARGE_USE]
-    assert label.endswith(
-        " · member-access pass skipped 4 python files naming charge that did not parse "
+    assert label.trailer == (
+        "member-access pass skipped 4 python files naming charge that did not parse "
         f"(legacy/a.py, legacy/b.py, stubs/api.pyi and 1 more; {_MEMBER_SEARCH} finds "
         "the accesses as text)"
     )
-    assert "ctx diag" not in label
+    assert "ctx diag" not in label and "ctx diag" not in label.trailer
     done = run_ctx_inproc(shlex.split(_MEMBER_SEARCH)[1:], cwd=workspace_dir)
     assert done.returncode == 0, done.stderr
     found = done.stdout.splitlines()
@@ -1491,10 +1496,10 @@ def test_refs_unparsed_note_for_long_paths_names_no_file(state_home, workspace_d
     _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
 
     _, label = codeverbs.resolve_refs(store, ws, "charge")
-    assert label.endswith(
-        " · member-access pass skipped 3 python files naming charge that did not parse "
+    assert label.trailer == (
+        "member-access pass skipped 3 python files naming charge that did not parse "
         f"({_MEMBER_SEARCH} finds the accesses as text)"
-    ), label[-300:]
+    ), label.trailer
     assert len(label.encode()) < 600
     done = run_ctx_inproc(["refs", "charge"], cwd=workspace_dir)
     assert done.returncode == 0, done.stderr
@@ -1505,6 +1510,52 @@ def test_refs_unparsed_note_for_long_paths_names_no_file(state_home, workspace_d
     found = run_ctx_inproc(shlex.split(_MEMBER_SEARCH)[1:], cwd=workspace_dir).stdout.splitlines()
     for i, rel in enumerate(broken):
         assert found[found.index(f"{rel}:") + 1] == f"  L2:     return gw.charge({i})", rel
+
+
+@pytest.mark.parametrize("files,depth", [(1, 12), (3, 4)])
+def test_refs_and_q_keep_the_site_above_an_unparsed_note_at_key_shaped_paths(
+    state_home, workspace_dir, monkeypatch, files, depth
+):
+    """The unparsed note was on the label's line, named its files while its
+    RAW bytes were at most 512, and redaction then lengthened each AKIA
+    directory into a longer marker: the label pushed the engine's site out
+    of the answer at MCP maxTokens 64-180 (`refs`) and 64-195 (`q`) for one
+    file twelve directories deep, and to 185/200 for three files four deep
+    (R2-7). The note rides the label's trailer now, as the NUL note does: it
+    is printed last, so the site shows at every budget from 128 tokens up
+    (under it the label's added-access note alone fills the answer), no key
+    prefix shows, and the label names no file."""
+    from ctx import codeverbs
+    from ctx.mcp import _dispatch
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    _seed_charge(workspace_dir, {
+        "g/" + "/".join(f"AKIA{i:02}{j:02}ABCDEFGHIJKL" for j in range(depth)) + f"/f{i}.py":
+            f"def s(gw):\n    return gw.charge({i}\n"
+        for i in range(files)
+    })
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+    _, label = codeverbs.resolve_refs(store, ws, "charge")
+    assert "did not parse" not in label and "AKIA" not in label, label
+    assert label.trailer.startswith(
+        f"member-access pass skipped {files} python file{'s' if files > 1 else ''} "
+        "naming charge that did not parse ("), label.trailer
+    site = "repo:billing/gateway.py:L2"
+    for op in ("refs", "q"):
+        options = {"symbol": "charge"} if op == "refs" else {"pipeline": "refs charge"}
+        for tokens in [*range(64, 260, 4), None]:
+            req = {"op": op, "workspace": str(workspace_dir), "options": options}
+            if tokens is not None:
+                req["maxTokens"] = tokens
+            text = _dispatch(req)
+            where = (op, tokens)
+            assert "AKIA" not in text, (where, text)
+            if tokens is None or tokens >= 128:
+                assert any(ln.startswith(site) for ln in text.splitlines()), (where, text)
+            if "[ctx:truncated" not in text:
+                assert text.splitlines()[-1].startswith(
+                    "note: member-access pass skipped "), (where, text)
 
 
 def test_refs_member_pass_counts_accesses_and_the_lines_they_are_on(
@@ -1596,11 +1647,11 @@ def test_refs_member_pass_counts_a_python_file_holding_a_nul_byte(
     (workspace_dir / "billing" / "nul.py").write_bytes(b"#" * 9000 + b"\n" + body)
     sites, label = codeverbs.resolve_refs(store, ws, "charge")
     assert sites == [_CHARGE_DEF, _CHARGE_USE]
-    assert label.endswith(
-        " · member-access pass skipped 1 python file naming charge that did not parse "
+    assert "did not parse" not in label and "NUL" not in label.trailer
+    assert label.trailer == (
+        "member-access pass skipped 1 python file naming charge that did not parse "
         f"(billing/nul.py; {_MEMBER_SEARCH} finds the accesses as text)"
     )
-    assert getattr(label, "trailer", None) is None
     done = run_ctx_inproc(shlex.split(_MEMBER_SEARCH)[1:], cwd=workspace_dir)
     assert done.returncode == 0, done.stderr
     found = done.stdout.splitlines()
@@ -1685,7 +1736,8 @@ def _follow_lines(first: str, cwd, **via) -> dict[int, str]:
 def _nul_listing(cwd, note: str, **via):
     """A NUL note's match, and the listing it names, read whole by following
     ``next:``: its first line, and per file the line it cites and the two
-    commands it gives (``get`` absent when `ctx get` refuses the file)."""
+    commands it gives (``get`` absent when `ctx get` refuses the file;
+    ``grep`` absent, and ``why`` saying so, when the path is masked)."""
     m = _NUL_NOTE.fullmatch(note)
     assert m, note
     shown = _follow_lines(f"ctx get {m.group(4)}", cwd, **via)
@@ -1698,6 +1750,8 @@ def _nul_listing(cwd, note: str, **via):
             cur["get"] = ln[2:]
         elif ln.startswith("  ctx run "):
             cur["grep"] = ln[2:]
+        elif ln.startswith("  ("):
+            cur["why"] = ln[2:]
         else:
             rel, _, n = ln.rpartition(" L")
             cur = entries[rel] = {"line": int(n)}
@@ -2144,6 +2198,45 @@ def test_refs_and_q_keep_the_site_and_redaction_line_above_the_nul_note(
     assert whole_read, "no budget cut the answer: the sweep starts too high"
 
 
+@pytest.mark.skipif(shutil.which("grep") is None, reason="the plain path's remedy runs grep")
+@pytest.mark.parametrize("tree", ["aws1", "ghp1", "aws20"])
+def test_nul_listing_gives_a_masked_path_its_blob_read_and_no_grep(
+    state_home, workspace_dir, monkeypatch, tree
+):
+    """The NUL listing is redacted when read, so a grep naming a key-shaped
+    path named a file that does not exist (`grep: gen/[ctx:redacted:...]/
+    f0.py: No such file`, R2-6). Such a file is listed with its blob read
+    alone and a line that says why; the read shows the access, over the CLI
+    and the MCP `get` op, and a file at a plain path keeps its grep."""
+    ws = make_ws(workspace_dir)
+    make_store(ws)
+    files = {**_NUL_SECRET_TREES[tree], "gen/plain.py": 99}
+    _seed_charge(workspace_dir, {
+        rel: f"def s(gw):\n    return gw.charge({i})\nX = '\x00'\n".encode()
+        for rel, i in files.items()
+    })
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+    out = _run_lines("ctx refs charge", workspace_dir)
+    _, _, entries = _nul_listing(workspace_dir, _note_line(out))
+    assert len(entries) == len(files), entries
+    by_rel = dict(zip(sorted(files), entries.values()))
+    for rel, entry in by_rel.items():
+        access = f"    return gw.charge({files[rel]})"
+        for via in ({}, {"mcp": True}):
+            page = _get_page(entry["get"], workspace_dir, **via)
+            assert access in page.splitlines(), (rel, via, page)
+        if rel == "gen/plain.py":
+            assert entry["grep"] == _nul_grep(rel) and "why" not in entry, entry
+            found = _run_lines(entry["grep"], workspace_dir)
+            assert found[:-1] == [f"2:{access}"], found
+            continue
+        assert "grep" not in entry, (rel, entry)
+        assert entry["why"] == (
+            "(no grep: its path is masked when this listing is read, so a command "
+            "naming it would not run; the ctx get above reads the whole file, by a "
+            "wider range or by following next:)"), entry
+
+
 def test_refs_cut_at_the_smallest_budget_ends_at_a_read_of_the_whole_answer(
     state_home, workspace_dir, monkeypatch
 ):
@@ -2201,6 +2294,55 @@ def test_refs_cut_at_the_smallest_budget_ends_at_a_read_of_the_whole_answer(
     done = run_ctx_inproc(shlex.split(m.group(1))[1:], cwd=workspace_dir)
     assert done.returncode == 0, done.stderr
     assert done.stdout.split("\n", 2)[2].rstrip("\n") == whole
+
+
+@pytest.mark.parametrize("tokens", [64, 100])
+def test_cli_q_ends_a_cut_answer_at_the_whole_answer_read_once(
+    state_home, workspace_dir, monkeypatch, tokens
+):
+    """`ctx q` over the CLI bounded run_query's answer, already bounded
+    with a read of the whole answer as its `next:`, a second time under its
+    delivery plan: under `[budgets] result_tokens` 64 the output carried two
+    `[ctx:truncated` markers and ended at `next: ctx get blob:<q blob>`,
+    and at 100 the note was cut mid-sentence and the answer ended there
+    too. It is emitted as `ctx refs` and the MCP `q` op emit theirs now:
+    one marker, then the read that pages the whole answer."""
+    import shlex
+
+    from _cli_harness import run_ctx_inproc
+
+    (workspace_dir / "ctx.toml").write_text(
+        f"version = 1\n[budgets]\nresult_tokens = {tokens}\n", encoding="utf-8")
+    ws = make_ws(workspace_dir)
+    make_store(ws)
+    _seed_charge(workspace_dir, {
+        rel: f"def s(gw):\n    return gw.charge({i})\nX = '\x00'\n".encode()
+        for rel, i in _NUL_SECRET_TREES["aws1"].items()
+    })
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+    for argv in (["q", "refs charge"], ["refs", "charge"]):
+        done = run_ctx_inproc(argv, cwd=workspace_dir)
+        assert done.returncode == 0, done.stderr
+        out = done.stdout.rstrip("\n").splitlines()
+        assert done.stdout.count("[ctx:truncated") == 1, (argv, out)
+        assert out[-2].startswith("[ctx:truncated "), (argv, out[-3:])
+        m = re.fullmatch(r"next: (ctx get blob:[0-9a-f]{12} --bytes 1:\d+)", out[-1])
+        assert m, (argv, out[-1])
+        # The read, followed at the same budget, pages to the note.
+        command: str | None = m.group(1)
+        whole, seen = "", set()
+        while command:
+            assert command not in seen, command
+            seen.add(command)
+            page = run_ctx_inproc(shlex.split(command)[1:], cwd=workspace_dir)
+            assert page.returncode == 0, page.stderr
+            rest = page.stdout.split("\n", 2)[2]
+            nxt = re.search(r"\nnext: (ctx get blob:\S+ --bytes \S+)\n?$", rest)
+            whole += re.sub(r"\nredaction: applied \[[^\]\n]*\]\Z", "",
+                            rest[: nxt.start()] if nxt else rest.rstrip("\n"))
+            command = nxt.group(1) if nxt else None
+        assert "\nnote: member-access pass skipped " in whole, (argv, whole[-300:])
+        assert "AKIA" not in whole, argv
 
 
 def test_refs_sizes_the_engine_sites_to_the_budget_and_counts_the_rest(
@@ -2422,6 +2564,113 @@ def test_get_bytes_never_names_its_own_window_as_next(state_home, workspace_dir)
         assert upto == len(data), via
 
 
+def _chain_pages(first: str, cwd, spans: list | None = None, **via) -> int:
+    """Pages read following ``next:`` from ``first`` the way a reader would:
+    a `--bytes P:Q (all of L<n>)[, then <read>]` is read up to Q, then
+    <read>. ``spans`` collects the byte ranges the `--bytes` pages showed."""
+    pages, command, seen = 0, first, set()
+
+    def read(cmd: str) -> str:
+        nonlocal pages
+        assert cmd not in seen, cmd
+        seen.add(cmd)
+        pages += 1
+        page = _get_page(cmd, cwd, **via)
+        shown = re.search(r"^selector: --bytes (\d+):(\d+) of ", page, re.MULTILINE)
+        if shown and spans is not None:
+            spans.append((int(shown.group(1)), int(shown.group(2))))
+        return page
+
+    while command:
+        page = read(command)
+        nxt = re.findall(r"^next: (ctx get .*)$", page, re.MULTILINE)
+        command = nxt[-1] if nxt else None
+        m = re.fullmatch(r"(ctx get \S+) --bytes (\d+):(\d+) \(all of L\d+\)(?:, then (.*))?",
+                         command or "")
+        if m:
+            command = m.group(4)
+            part: str | None = f"{m.group(2)}:{m.group(3)}"
+            while part:
+                got = read(f"{m.group(1)} --bytes {part}")
+                more = re.findall(r"^next: ctx get \S+ --bytes (\d+):(\d+)$", got, re.MULTILINE)
+                part = (f"{more[-1][0]}:{more[-1][1]}"
+                        if more and int(more[-1][0]) <= int(m.group(3)) else None)
+    return pages
+
+
+def test_get_lines_chain_keeps_its_width_after_a_long_line(state_home, workspace_dir):
+    """A `--lines` page narrowed to fit the budget named the next window as
+    wide as the part it showed, so once one long line narrowed a page to
+    that line, every later page was one line wide: following `next:` over a
+    300-line output with a few lines of 2-7 KB took 282 pages at the CLI
+    default (`--bytes 1:<total>` took 32), and 374 at MCP maxTokens 300.
+    The next window is as wide as the page was asked now, and each page is
+    narrowed to what fits."""
+    from ctx.execution import run_capture
+    from ctx.textutil import short_id
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    long = {1: 7000, 26: 5500, 47: 2000, 77: 4800, 153: 6000, 291: 3600}
+    text = "".join(f"row {i} " + "x" * long.get(i, 40 + (i * 37) % 160) + "\n"
+                   for i in range(1, 301))
+    (workspace_dir / "out.txt").write_text(text, encoding="utf-8")
+    script = f"import sys; sys.stdout.write(open({str(workspace_dir / 'out.txt')!r}).read())"
+    m = run_capture(ws, [sys.executable, "-c", script], store=store).manifest
+    handle = f"ctx get run:{short_id(m['id'])}#stdout"
+    for via in ({}, {"mcp": True, "tokens": 300}, {"mcp": True, "tokens": 1000}):
+        by_lines = _chain_pages(handle, workspace_dir, **via)
+        by_bytes = _chain_pages(f"{handle} --bytes 1:{len(text)}", workspace_dir, **via)
+        assert by_lines <= 2 * by_bytes, (via, by_lines, by_bytes)
+    assert _follow_every_line(handle, workspace_dir) == {
+        i: ln for i, ln in enumerate(text.splitlines(), start=1)}
+
+
+@pytest.mark.parametrize("shape", ["oneline", "justover", "utf8_nonl", "akia_nonl"])
+def test_get_lines_reaches_the_stored_end_of_a_line_the_capture_cut(
+        state_home, workspace_dir, shape):
+    """A capped capture whose head's last line goes on in the tail (one line
+    over the cap): the `--lines` page that showed its head part named no
+    `next:` for the stored end (only the cut-line note did, and a small
+    budget cut the note away), and the `(all of L1)` read named the head
+    part alone. That page names a read of all of the line now, from its
+    start in the head to its end in the tail, so following `next:` from the
+    first page reaches the tail at every budget."""
+    import random
+
+    from ctx.execution import run_capture
+    from ctx.textutil import short_id
+
+    (workspace_dir / "ctx.toml").write_text(
+        "version = 1\n[store]\nmax_capture_bytes = 4096\n", encoding="utf-8")
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    rnd = random.Random(7)
+    data = {
+        "oneline": "x" * 20480,
+        "justover": "y" * 4097,
+        "utf8_nonl": "…é€😀" * 2000,
+        "akia_nonl": " ".join("AKIA" + "".join(rnd.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+                                               for _ in range(16)) for _ in range(400)),
+    }[shape]
+    (workspace_dir / "out.txt").write_text(data, encoding="utf-8")
+    script = f"import sys; sys.stdout.write(open({str(workspace_dir / 'out.txt')!r}).read())"
+    m = run_capture(ws, [sys.executable, "-c", script], store=store).manifest
+    block = m["streams"]["stdout"]["capture"]
+    assert block["headLines"] == block["tailFirstLine"] == 1, block
+    total, tail_start = block["totalBytes"], block["tailStartByte"]
+    handle = f"ctx get run:{short_id(m['id'])}#stdout"
+    for via in ({}, {"mcp": True, "tokens": 64}, {"mcp": True, "tokens": 300}):
+        spans: list[tuple[int, int]] = []
+        _chain_pages(handle, workspace_dir, spans, **via)
+        assert any(x == tail_start for x, _ in spans), (via, spans[-3:])
+        assert max(y for _, y in spans) == total, (via, spans[-3:])
+        if shape == "akia_nonl":
+            for x, y in spans:
+                page = _get_page(f"{handle} --bytes {x}:{y}", workspace_dir, **via)
+                assert "AKIA" not in page, (via, x, y)
+
+
 @pytest.mark.parametrize("shape", ["head cut inside a line", "whole lines"])
 def test_get_bytes_follows_a_capped_capture_from_its_head_to_its_tail(
         state_home, workspace_dir, shape):
@@ -2479,6 +2728,173 @@ def test_get_bytes_follows_a_capped_capture_from_its_head_to_its_tail(
     assert f"note: bytes {head + 1}:{head + 70} were not stored" in page
     assert page.rstrip().endswith(
         f"next: ctx get {ref}#stdout --bytes {tail_start}:{tail_start + 70}")
+
+
+def _capped_one_line(workspace_dir, head_tok: str, tail_tok: str):
+    """A capture under a 4,096-byte cap of one line that holds ``head_tok``
+    across the head's cut (its first 9 characters stored) and ``tail_tok``
+    across the tail's (its first 10 not stored). Returns the manifest,
+    total bytes and tail start."""
+    from ctx.execution import run_capture
+
+    (workspace_dir / "ctx.toml").write_text(
+        "version = 1\n[store]\nmax_capture_bytes = 4096\n", encoding="utf-8")
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    before = "p" * 2038 + " " + head_tok + " " + "m" * 3000 + " "
+    total = len(before) + 1 + 2057  # the tail's 2,048 bytes start 10 into tail_tok
+    line = before + tail_tok + " " + "z" * (total - len(before) - len(tail_tok) - 2)
+    path = workspace_dir / "out.txt"
+    path.write_text(line + "\n", encoding="utf-8")
+    script = f"import sys; sys.stdout.write(open({str(path)!r}).read())"
+    capture = run_capture(ws, [sys.executable, "-c", script], store=store)
+    m = capture.manifest
+    block = m["streams"]["stdout"]["capture"]
+    assert (block["headBytes"], block["tailStartByte"], block["totalBytes"]) == (
+        2048, len(before) + 11, total), block
+    return m, total, len(before) + 11, (ws, store, capture)
+
+
+@pytest.mark.parametrize("head_secret", ["AKIA key at the head's cut", "ghp_ token at the head's cut"])
+def test_a_capped_capture_blanks_a_secret_cut_at_either_edge(
+        state_home, workspace_dir, head_secret):
+    """A capture's head end and tail start are cuts with nothing stored past
+    them, so a secret cut there lost the part its pattern needs (`AKIA` plus
+    sixteen, `ghp_` plus twenty) and was shown raw: `--bytes 2000:2048`
+    ended `AKIAFUPDSFT`, the tail started with a GitHub token's body, and
+    the digest's first and last lines and `ctx search` showed the same.
+    The run of token characters that touches either cut is blanked to `*`
+    now, at the same width, in every reader: `ctx get --bytes` and
+    `--lines` over the CLI and MCP (maxTokens 64 and 300), the digest and
+    `ctx search`."""
+    from _cli_harness import run_ctx_inproc
+
+    from ctx.textutil import short_id
+
+    akia, ghp = "AKIAQWERTYUIOPASDFGH", "ghp_" + "Zx9" * 12
+    head_tok, tail_tok = (akia, ghp) if head_secret.startswith("AKIA") else (ghp, akia)
+    m, total, tail_start, _ = _capped_one_line(workspace_dir, head_tok, tail_tok)
+    fragments = (head_tok[:9], tail_tok[10:])
+    ref = f"run:{short_id(m['id'])}#stdout"
+
+    def clean(text: str, where) -> None:
+        for frag in fragments:
+            assert frag not in text, (where, frag)
+
+    page = _get_page(f"ctx get {ref} --bytes 2030:2048", workspace_dir)
+    assert "\n" + "p" * 9 + " " + "*" * 9 + "\n" in page, page
+    page = _get_page(f"ctx get {ref} --bytes {tail_start}:{tail_start + 40}", workspace_dir)
+    assert "\n" + "*" * (len(tail_tok) - 10) + " " + "z" * (40 - len(tail_tok) + 10) + "\n" in page
+    for via in ({}, {"mcp": True, "tokens": 64}, {"mcp": True, "tokens": 300}):
+        clean(_get_page(f"ctx get {ref}", workspace_dir, **via), via)
+        for sel in (f"2040:2048", f"{tail_start}:{tail_start + 30}", f"1:{total}"):
+            seen: set[str] = set()
+            nxt: str | None = sel
+            while nxt and nxt not in seen and len(seen) < 400:
+                seen.add(nxt)
+                page = _get_page(f"ctx get {ref} --bytes {nxt}", workspace_dir, **via)
+                clean(page, (via, nxt))
+                more = re.findall(rf"^next: ctx get {re.escape(ref)} --bytes (\d+:\d+)$",
+                                  page, re.MULTILINE)
+                nxt = more[-1] if more else None
+            assert nxt is None, (via, sel, "the chain did not end")
+    out = workspace_dir / "out.txt"
+    done = run_ctx_inproc(["run", "--", sys.executable, "-c",
+                           f"import sys; sys.stdout.write(open({str(out)!r}).read())"],
+                          cwd=workspace_dir)
+    assert "first lines (stdout):" in done.stdout and "last lines (stdout):" in done.stdout
+    clean(done.stdout, "digest")
+    for pattern in fragments:
+        done = run_ctx_inproc(["search", ref.split("#")[0], pattern[3:9]], cwd=workspace_dir)
+        assert "matches: 0" in done.stdout, done.stdout
+        clean(done.stdout, "search")
+
+
+def test_a_capped_capture_tool_result_and_semantic_view_blank_the_cuts(
+        state_home, workspace_dir):
+    """Two more readers show a capped stream's stored bytes to a model: the
+    SDK's inline tool result (under a small `[store] max_capture_bytes` a
+    capped stream is small enough to inline) and the model view of a
+    semantic map's `run:` source. Both blank the runs beside the cuts; the
+    semantic source blob keeps the bytes as stored."""
+    from ctx.semantic.evidence import _source
+    from ctx.textutil import short_id
+    from ctx.toolresult import render_command_result
+
+    akia, ghp = "AKIAQWERTYUIOPASDFGH", "ghp_" + "Zx9" * 12
+    m, _total, _ts, (ws, store, capture) = _capped_one_line(workspace_dir, akia, ghp)
+    fragments = (akia[:9], ghp[10:])
+    res = render_command_result(ws, store, capture)
+    assert res.delivery == "inline", res.delivery
+    for frag in fragments:
+        assert frag not in res.stdout, frag
+    assert "p " + "*" * 9 + "\n" in res.stdout
+    raw, view, _red = _source(ws, store, f"run:{short_id(m['id'])}#stdout", 1 << 20)
+    for frag in fragments:
+        assert frag.encode() in raw and frag.encode() not in view, frag
+
+
+def test_a_capped_capture_blanks_a_private_key_whose_begin_was_not_stored(
+        state_home, workspace_dir):
+    """A private-key block is redacted from its BEGIN line; when that line
+    fell in a capture's dropped middle, the stored tail started inside the
+    key and `ctx get` and `ctx search` showed its body lines. The tail is
+    blanked up to the end of its first END PRIVATE KEY line when no BEGIN
+    line comes before it."""
+    from _cli_harness import run_ctx_inproc
+
+    from ctx.execution import run_capture
+    from ctx.textutil import short_id
+
+    (workspace_dir / "ctx.toml").write_text(
+        "version = 1\n[store]\nmax_capture_bytes = 4096\n", encoding="utf-8")
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    body = [f"MIIEbody{i:02d}" + "Q" * 56 for i in range(60)]
+    lines = ([f"fill {i:04d}" for i in range(300)] + ["-----BEGIN RSA PRIVATE KEY-----"]
+             + body + ["-----END RSA PRIVATE KEY-----"] + [f"done {i}" for i in range(5)])
+    script = f"print({chr(10).join(lines)!r})"
+    m = run_capture(ws, [sys.executable, "-c", script], store=store).manifest
+    block = m["streams"]["stdout"]["capture"]
+    assert block["tailFirstLine"] > 301 and block["tailStartsLine"], block
+    ref = f"run:{short_id(m['id'])}#stdout"
+    for via in ({}, {"mcp": True, "tokens": 64}, {"mcp": True, "tokens": 300}):
+        page = _get_page(f"ctx get {ref} --lines {block['tailFirstLine']}:367", workspace_dir, **via)
+        assert re.search(r"^L\d+: \*{20}", page, re.MULTILINE), (via, page[:400])
+        assert "MIIEbody" not in page and "END RSA" not in page, (via, page[:400])
+        assert re.search(r"^L367: done 4$", _get_page(
+            f"ctx get {ref} --lines 367:367", workspace_dir, **via), re.MULTILINE)
+    done = run_ctx_inproc(["search", ref.split("#")[0], "MIIEbody"], cwd=workspace_dir)
+    assert "matches: 0" in done.stdout, done.stdout
+
+
+def test_get_bytes_into_a_capped_tail_names_the_tail_as_wide_as_the_page(
+        state_home, workspace_dir):
+    """A `--bytes` request that ran a few bytes into a capped capture's tail
+    kept its own end as the tail's window: `--bytes 1:<tail start>` showed
+    the head and named `--bytes <tail start>:<tail start>`, and every page
+    after it was one byte (2,040 pages for the tail); `2035:8149` read the
+    tail six bytes a page. The tail window is as wide as the bytes the page
+    covered now, the dropped middle included."""
+    from ctx.execution import run_capture
+    from ctx.textutil import short_id
+
+    (workspace_dir / "ctx.toml").write_text(
+        "version = 1\n[store]\nmax_capture_bytes = 4096\n", encoding="utf-8")
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    script = "print('\\n'.join(f'line {i:05d} value' for i in range(1, 600)))"
+    m = run_capture(ws, [sys.executable, "-c", script], store=store).manifest
+    block = m["streams"]["stdout"]["capture"]
+    head, tail_start, total = block["headBytes"], block["tailStartByte"], block["totalBytes"]
+    assert block["capped"] and head + 100 < tail_start, block
+    ref = f"ctx get run:{short_id(m['id'])}#stdout"
+    for sel in (f"1:{tail_start}", f"{head - 5}:{tail_start + 5}"):
+        for via in ({}, {"mcp": True, "tokens": 300}):
+            spans: list[tuple[int, int]] = []
+            pages = _chain_pages(f"{ref} --bytes {sel}", workspace_dir, spans, **via)
+            assert max(y for _, y in spans) == total, (sel, via, spans[-3:])
+            assert pages <= 12, (sel, via, pages, spans[:4])
 
 
 def test_bounded_cuts_at_a_character_boundary():
@@ -2762,8 +3178,12 @@ def test_cmd_refs_path_counts_the_header_inside_the_path(state_home, workspace_d
     assert scoped[0] == (
         "[ctx refs charge · path billing · engine lsp (fake-ls) · 1 .charge member access "
         "not returned by the engine added via ast (receiver type unchecked; bare-name uses "
-        f"not searched: {bare}) · member-access pass skipped 1 python file naming charge "
-        f"that did not parse (billing/bad.py; {member} finds the accesses as text)]"
+        f"not searched: {bare})]"
+    )
+    # The skipped file's note is the subtree's too, printed after the answer.
+    assert scoped[-1] == (
+        "note: member-access pass skipped 1 python file naming charge "
+        f"that did not parse (billing/bad.py; {member} finds the accesses as text)"
     )
     assert "  sites: 2 · shown: 2 · via ast (receiver unchecked): 1" in scoped
     mcp = _dispatch({"op": "refs", "workspace": str(workspace_dir),
@@ -2776,9 +3196,9 @@ def test_cmd_refs_path_counts_the_header_inside_the_path(state_home, workspace_d
         "[ctx refs charge · path billing/gateway.py · engine lsp (fake-ls)]"
     )
     # Unscoped, the header counts the whole tree, as before.
-    whole = codeverbs.cmd_refs(store, ws, "charge", None).splitlines()[0]
-    assert " · 30 .charge member accesses not returned" in whole
-    assert "skipped 1 python file naming charge that did not parse (other/broken.py;" in whole
+    whole = codeverbs.cmd_refs(store, ws, "charge", None).splitlines()
+    assert " · 30 .charge member accesses not returned" in whole[0]
+    assert "skipped 1 python file naming charge that did not parse (other/broken.py;" in whole[-1]
 
 
 def test_refs_path_scans_the_subtree_past_the_member_pass_cap(

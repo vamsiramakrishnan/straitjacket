@@ -162,10 +162,20 @@ is refused, a range that runs into it stops at the edge and says so, and
 `--records`, `--json-pointer`, spans and `ctx diff` refuse a capped stream.
 A `--lines` or `--bytes` page that ends at the head's last stored line or
 byte names the tail's first as `next:`, at any budget, so following `next:`
-reads the head and then the tail; a `--bytes` page whose request ran into
-the dropped middle keeps the request's width in the tail (`--bytes
-2048:2118` shows byte 2,048, says bytes 2,049-2,118 were not stored, and
-names `--bytes 3044:3114` when the tail starts at byte 3,044).
+reads the head and then the tail. When the head's last line goes on in the
+tail (a line longer than the cap), the page that shows its head part names
+a read of all of it, from its start in the head to its end in the tail
+(`next: ctx get run:<id>#stdout --bytes 1:20480 (all of L1)` for a one-line
+output of 20,480 bytes); that read's pages skip the dropped middle and say so. A `--bytes` page whose request ran into
+the dropped middle or on into the tail names the tail as wide as the bytes
+it covered, the dropped ones included (`--bytes 2048:2118` shows byte 2,048,
+says bytes 2,049-2,118 were not stored, and names `--bytes 3044:3114` when
+the tail starts at byte 3,044).
+The bytes beside a cut are blanked, one `*` per byte, in every reader: the run of
+token characters that ends at the head's last stored byte or starts the tail inside a
+line, and a private key's body when its BEGIN line was not stored. The part of a
+secret that says what it is may be in the dropped middle, so these runs are blanked
+whatever they hold ([redaction](CONFIGURATION.md#redaction-secret-redaction)).
 
 Past the cap the command keeps running: its output is read and counted but not
 stored, until it exits or `--timeout` stops it, so a large build is never cut
@@ -348,7 +358,9 @@ ends before the last line or byte names the next window, as wide as itself,
 with `next:`, whether the budget cut it or it fit whole (`ctx get
 run:<id>#stdout --lines 109:216` of a 300-line output names `--lines
 217:300`; past the stored head of a capped capture, the next page is its
-tail). A page is sized by the bytes it prints, after redaction (an AKIA
+tail). A `--lines` page the budget narrowed names a window as wide as the
+page was asked, not as the part that fit, so one long line does not leave
+every page after it one line wide. A page is sized by the bytes it prints, after redaction (an AKIA
 key's marker is longer than the key), so its `next:` starts after the last
 line or byte it showed and never names the page itself. A `--bytes` window
 is fitted the same way at a small budget, not cut to a fixed header reserve:
@@ -357,6 +369,10 @@ at MCP `maxTokens` 65 a 7,920-byte read takes 76 pages, not 1,980 pages of
 line of a `--lines` window fits, the page shows that line cut by the budget
 and names a `--bytes` read of all of it, then the window after it:
 `next: ctx get run:<id>#stdout --bytes 1:10001 (all of L1), then ctx get run:<id>#stdout --lines 2:241`.
+That read is an ordinary `--bytes` read: it shows the line's raw bytes, terminal
+control sequences included (a `--lines` page strips them), and its own `next:` goes
+on past the line's end like any `--bytes` page, so to keep reading by lines, stop
+at byte 10,001 and take the `--lines` window after it.
 Following `next:` from the first page reaches every stored line and byte
 (of a capped capture, the head and then the tail). A
 `--bytes` read whose header leaves the budget no room for one byte is
@@ -682,11 +698,12 @@ tables can have; the parser raises `MemoryError` and Python itself cannot load
 the file), or a file holding a NUL byte after its first 8 KiB. A file with a
 NUL byte inside its first 8 KiB gets a note of its own, because `ctx search`
 skips it as binary (`1 binary skipped`) and that search lists none of its
-accesses. That note is not part of the label: `ctx refs` and `ctx q` print
-it after the sites, the coverage block and the redaction line, as their
+accesses. Neither note is part of the label: `ctx refs` and `ctx q` print
+them after the sites, the coverage block and the redaction line, on one line
+(the files that did not parse, ` · `, then the NUL note), their
 last line but for a `next:` line (`ctx refs` past its site cap ends with
 `next: ctx refs charge --path <subtree> (narrow scope; 41 sites omitted)`;
-`ctx plan`'s `code.refs` and `q` nodes add the note to the engine they
+`ctx plan`'s `code.refs` and `q` nodes add the notes to the engine they
 print):
 `note: member-access pass skipped 2 python files naming charge that hold a NUL byte, which ctx search skips as binary (gen/a.py L2, gen/big.py L40003); ctx get blob:<id> lists them with the commands that read each`.
 It names the files, each with the line the name first occurs on, only while
@@ -714,9 +731,11 @@ its digest, and `ctx get run:<id>#stdout`, with the id from the run's
 header, pages every line with `next:`. `ctx run` needs the CLI: the MCP tool
 has no `run` op, and the `ctx get` of each file is its way there. That read
 names the file's content by its blob, so a long path, or one shaped like a
-key (which redaction masks in the listing, the grep's line included), leaves
-it short and runnable; a file `ctx get` would refuse (excluded by policy) is
-listed with its grep alone. A file
+key, leaves it short and runnable. The listing is redacted when read, so a
+grep naming a key-shaped path would name a file that does not exist: such a
+file gets no grep, and a line in its place says so and that its `ctx get`
+reads the whole file (a wider `--bytes` range, or `next:`). A file `ctx get`
+would refuse (excluded by policy) is listed with its grep alone. A file
 saved with a UTF-8 byte-order mark parses, as it does for Python. `ctx diag`
 is not the way to find them: it checks the first 200 `.py` files and no `.pyi` stub. A scan
 that stopped at its 5,000-file cap says how many Python files it read of how
@@ -729,8 +748,9 @@ bare-name search the label names then says it `shares this pass's file cap`
 so with the search, scoped the same way and under the same cap. Each note
 appears whether or not anything was added, so a census of 1 from a definition
 the scan could not read still carries its caveat. The unparsed note, too,
-names its files only while it is at most 512 bytes, so the label stays short
-whatever the paths. Under a small result budget, such as an MCP client's
+names its files only while it is at most 512 bytes, and it is printed after
+the answer with the NUL note, so a path that redaction lengthens takes no
+site's room. Under a small result budget, such as an MCP client's
 `maxTokens`, the sites come first: the engine's sites take what the header
 leaves, at least one, and the added rows what is left after all of the
 engine's, the coverage block and the snapshots; the coverage block says how
@@ -744,7 +764,9 @@ note included, at any budget from the 64-token MCP minimum up. A
 header, and that read is refused with the header's size (`the result budget
 cannot hold this answer's header and one byte`). `ctx q` prints the note last the same way,
 after its rows, the more-rows line, the `--trace` lines and the redaction
-line, and ends a cut answer at the same kind of read. The stored answer its
+line, and ends a cut answer at the same kind of read, over the CLI as over the
+MCP `q` op: the answer is bounded once, to `[budgets] result_tokens` (or
+`maxTokens`), and not cut again on its way out. The stored answer its
 header names (`blob:<id>`, a `ctx.q/v1` document) keeps the note as its
 `note` field, beside `disclosure`.
 

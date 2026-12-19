@@ -454,8 +454,14 @@ def render_command_result(ws, store, capture, *, focus=None, delivery="auto", re
         for s in streams.values())
     if inline:
         views, redactions = {}, set()
+        from ctx.capture import CapMap, cut_masked_read
+
         for name in ("stdout", "stderr"):
             data = store.get_blob(streams[name]["blob"].removeprefix("sha256:"))
+            # A capped stream (a small [store] max_capture_bytes) can be this
+            # small: the bytes beside its cuts are blanked, as in its digest.
+            data = cut_masked_read(CapMap.of(streams[name]), lambda a, b, d=data: d[a:b],
+                                   ws.config.redaction)(0, len(data))
             views[name], removed = sanitize_for_model(data.decode("utf-8", "replace"), ws.config.redaction)
             redactions.update(removed)
         candidate = CommandResult(**values, delivery="inline", **views, redactions=tuple(sorted(redactions)))
