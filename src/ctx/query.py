@@ -142,8 +142,10 @@ class Stream:
     # `refs` sets it when Python member accesses the semantic engine did not
     # return were added (rows marked ``via``): a later `count` or `files`
     # sheds the marked rows' identity, so the executor carries this through
-    # every stage and the renderer prints it under the census. None for an
-    # answer that needs no caveat, which keeps those outputs byte-identical.
+    # every stage and the renderer prints it under the census. `search` sets
+    # it when its walk stopped at the file cap (``_declare_unread``). None
+    # for an answer that needs no caveat, which keeps those outputs
+    # byte-identical.
     disclosure: str | None = None
 
 
@@ -669,7 +671,8 @@ def _stage_search(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
         rx = re.compile(pattern, flags)
     except re.error as e:
         raise QueryError(f"ctx q: invalid search pattern {pattern!r} ({e})") from e
-    targets = _search_targets(qc, sq, pattern, glob)
+    unread: list[str] = []
+    targets = _search_targets(qc, sq, pattern, glob, unread=unread)
     rows = []
     for t in targets:  # targets arrive path-sorted
         for i, ln in enumerate(index_lines(t.text), start=1):  # \n-only split to match store's line_index geometry
@@ -686,13 +689,66 @@ def _stage_search(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
                         "text": clip_redacting(ln.strip(), EVIDENCE_LINE_CHARS),
                     }
                 )
-    return Stream("sites", rows)
+    out = Stream("sites", rows)
+    if unread:
+        _declare_unread(out, pos, sq, glob, unread)
+    return out
 
 
-def _search_targets(qc: _Ctx, sq, pattern: str, glob: str | None):
+def _declare_unread(
+    out: Stream, pos: list[str], sq, glob: str | None, unread: list[str]
+) -> None:
+    """Say what a search stage whose walk stopped at its file cap did not
+    read. The walk reads the first ``REPO_SCAN_MAX_FILES`` files in path
+    order, as ``ctx search``'s Python scan does, and said nothing of the
+    rest: `search '\\.charge\\b' lang:python` on a 5,007-file tree returned
+    0 rows, and the empty diagnosis told the reader the evidence "may not
+    exist yet", for an access in a file past the cap.
+
+    The statement rides ``disclosure``, so it is printed under the census
+    whatever stages follow (a `count` of 0 is no answer either): how many
+    files the walk read of how many, then ``ctx search``'s own capped line,
+    which counts the files it did not read, names the subtrees holding them
+    and gives the ``ctx search`` of the first, with the stage's pattern and
+    filters (only the first pattern: it is the only one the stage
+    searches). ``note`` makes a 0-row result say so instead of blaming the
+    source."""
+    from ctx._retrieval.search import _unread_note
+    from ctx._retrieval.targets import REPO_SCAN_MAX_FILES
+    from ctx.refs import parse_ref
+
+    tokens: list[str] = []
+    first = True
+    for tok in pos:
+        if tok in sq.patterns:  # a token is a filter or a pattern by itself
+            if not first:
+                continue
+            first = False
+        tokens.append(tok)
+    capped = _unread_note(
+        parse_ref("repo:"), unread, tokens, fixed=False, mode_all=False, glob=glob, roots=None
+    ).strip()
+    read = REPO_SCAN_MAX_FILES
+    k = len(unread)
+    out.disclosure = (
+        f"search scanned: {fmt_int(read)} of {fmt_int(read + k)} files · {capped}"
+    )
+    out.note = (
+        f"no match in the {fmt_int(read)} files the walk read; the {fmt_int(k)} "
+        f"past its cap {'were' if k != 1 else 'was'} not searched (the search scanned "
+        "line under the census names the search that reads them)"
+    )
+
+
+def _search_targets(
+    qc: _Ctx, sq, pattern: str, glob: str | None, *, unread: list[str] | None = None
+):
     """The files a search stage reads: index candidates when the index can
-    narrow, else the whole (filtered) corpus."""
+    narrow, else the whole (filtered) corpus, of which the walk reads the
+    first ``REPO_SCAN_MAX_FILES`` in path order. ``unread``, when given,
+    receives the paths past that cap (the index path has none)."""
     from ctx import codeindex, searchq
+    from ctx._retrieval.targets import REPO_SCAN_MAX_FILES
     from ctx.refs import parse_ref
     from ctx.retrieval import _resolve_repo_targets
 
@@ -706,7 +762,8 @@ def _search_targets(qc: _Ctx, sq, pattern: str, glob: str | None):
             idx = None
     if idx is None:
         targets, _, _ = _resolve_repo_targets(
-            qc.store, qc.ws, parse_ref("repo:"), glob=glob, scope=None, keep=keep
+            qc.store, qc.ws, parse_ref("repo:"), glob=glob, scope=None, keep=keep,
+            max_files=REPO_SCAN_MAX_FILES, unread=unread,
         )
         # The session ledger is bookkeeping, never evidence (hook.py rule;
         # execution.py excludes it from generation hashing likewise) — and

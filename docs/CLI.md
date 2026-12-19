@@ -851,6 +851,24 @@ puts them after the engine's own rows (so its row cap drops them first, and
 census for the rest of the pipeline (see "Python receivers no engine can type"
 above). When several stages drop rows, the census declares each drop with its
 own count and reason.
+The `search` stage reads the text index's candidates when the index can narrow
+the files; otherwise (the index off, or not built and over the size it is built
+at implicitly, or a pattern with no three literal bytes and no `sym:`) it walks
+them, and the walk reads the first 5,000 files in path order, as `ctx search`'s
+Python scan does. Past them it says so under the census, whatever stages follow,
+with `ctx search`'s own `capped:` line (see `ctx search` above), which names the
+`ctx search` of the first subtree it did not read with the stage's pattern and
+filters:
+
+```text
+rows (census): 0 · shown: 0
+search scanned: 5,000 of 5,002 files · capped: the walk reads the first 5,000 files in path order; 2 files were not searched, in billing and zzz (ctx search repo:billing '\.charge\b' lang:python searches billing under a cap of its own, and repo:zzz in its place each of the others)
+0 rows after stage 1 (search): no match in the 5,000 files the walk read; the 2 past its cap were not searched (the search scanned line under the census names the search that reads them)
+```
+
+A 0-row result then says no match was found in the files the walk read, where it
+used to say the evidence might not exist yet. The MCP `q` op prints the same
+line, and the plan's `q.pipe` node carries it in its engine.
 The algebra is deliberately total: bounded stages, no loops, no recursion. This makes
 costs statically boundable and every stage’s result addressable.
 

@@ -556,6 +556,101 @@ def test_search_never_reads_the_session_ledger(ws_store):
     assert "rows (census): 0" in out  # the ledger file itself never matches
 
 
+def test_search_stage_declares_the_files_its_capped_walk_did_not_read(
+    state_home, workspace_dir
+):
+    """The stage walks the files when the text index cannot narrow them
+    (here it is not built, and the tree is over the size the index is built
+    at implicitly), and the walk reads the first 5,000 files in path order.
+    On a 5,002-file tree `search '\\.charge\\b' lang:python` returned 0 rows
+    with no word of the cap, and the empty diagnosis blamed the source ("the
+    evidence it reads may not exist yet") for accesses in the two files past
+    it. The census now carries how many files the walk read of how many and
+    `ctx search`'s capped line, through later stages and on the MCP and plan
+    surfaces, and the search that line names finds the accesses."""
+    import json
+    import shlex
+
+    from _cli_harness import run_ctx_inproc
+    from conftest import make_store, make_ws
+
+    from ctx.mcp import _dispatch
+    from ctx.plan_ops import OPS, PlanContext
+    from ctx.query import run_query
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    (workspace_dir / "aaa").mkdir()
+    for i in range(5000):
+        (workspace_dir / "aaa" / f"f{i:04}.py").write_text(f"X{i} = {i}\n", encoding="utf-8")
+    for rel, text in (("billing/use.py", "def settle(gw):\n    return gw.charge(1)\n"),
+                      ("zzz/late.py", "def late(gw):\n    return gw.charge(9)\n")):
+        (workspace_dir / rel).parent.mkdir()
+        (workspace_dir / rel).write_text(text, encoding="utf-8")
+
+    def search(cmd: str) -> list[str]:
+        done = run_ctx_inproc(shlex.split(cmd)[1:], cwd=workspace_dir)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.splitlines()
+
+    named = "ctx search repo:billing '\\.charge\\b' lang:python"
+    capped = (
+        "search scanned: 5,000 of 5,002 files · capped: the walk reads the first 5,000 "
+        "files in path order; 2 files were not searched, in billing and zzz "
+        f"({named} searches billing under a cap of its own, and repo:zzz in its place "
+        "each of the others)"
+    )
+    out, code = run_query(ws, store, "search '\\.charge\\b' lang:python")
+    lines = out.splitlines()
+    assert code == 0
+    assert lines[1:4] == [
+        "rows (census): 0 · shown: 0",
+        capped,
+        (
+            "0 rows after stage 1 (search): no match in the 5,000 files the walk read; "
+            "the 2 past its cap were not searched (the search scanned line under the "
+            "census names the search that reads them)"
+        ),
+    ], out
+    assert "may not exist yet" not in out
+    blob = re.search(r"blob:([0-9a-f]{12})", lines[0]).group(1)
+    assert json.loads(store.get_blob(store.resolve_id(blob, kinds=("blob",))))["disclosure"] == capped
+    assert "  L2:     return gw.charge(1)" in search(named)
+    assert "  L2:     return gw.charge(9)" in search(named.replace("repo:billing", "repo:zzz"))
+
+    # A count of 0 is no answer either: the line rides every later stage,
+    # and the MCP op and the plan's q.pipe carry it.
+    pipeline = "search '\\.charge\\b' lang:python | count"
+    out, _ = run_query(ws, store, pipeline)
+    assert out.splitlines()[1:4] == ["rows (census): 1 · shown: 1", capped, "n=0"], out
+    mcp = _dispatch({"op": "q", "workspace": str(workspace_dir), "options": {"pipeline": pipeline}})
+    assert capped in mcp.splitlines()
+    piped = OPS["q.pipe"].fn(PlanContext(ws=ws, store=store), {"query": pipeline}, None)
+    assert piped["meta"]["engine"] == f"q · {capped}"
+
+    # The search it names keeps the stage's glob and filters (`--` before a
+    # dash-leading one) and only its first pattern, the one it searches; a
+    # result with rows carries the line as well.
+    out, _ = run_query(ws, store, "search '\\.charge\\b' unused -file:^aaa/f0001 lang:python "
+                                  "--glob '*/*.py'")
+    lines = out.splitlines()
+    named = "ctx search --glob '*/*.py' -- repo:zzz '\\.charge\\b' '-file:^aaa/f0001' lang:python"
+    assert lines[1:4] == [
+        "rows (census): 1 · shown: 1",
+        (
+            "search scanned: 5,000 of 5,001 files · capped: the walk reads the first "
+            f"5,000 files in path order; 1 file was not searched, in zzz ({named} "
+            "searches zzz under a cap of its own)"
+        ),
+        "repo:billing/use.py:L2: return gw.charge(1)",
+    ], out
+    assert "  L2:     return gw.charge(9)" in search(named)
+    # Under the cap the output is what it was.
+    out, _ = run_query(ws, store, "search '\\.charge\\b' lang:python --glob 'zzz/*'")
+    assert out.splitlines()[1:3] == ["rows (census): 1 · shown: 1",
+                                     "repo:zzz/late.py:L2: return gw.charge(9)"], out
+
+
 # --------------------------------------- emission: teaching is evidence
 def test_empty_teaching_survives_engagement_filter(ws_store):
     """Teaching-on-emptiness is evidence, not a suggestion: the engagement
