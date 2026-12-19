@@ -20,9 +20,10 @@ re-derives what the receipt states from the committed record:
   (15 searches), 22 using ``ast``;
 * the run counts the receipt's table and the ctx-agy README cite.
 
-With ``--live`` it replays evals/agy-code-profile-live-2026-12-19.json instead:
-the four runs of the shipped launcher, re-grading the code-profile answer
-against the regenerated fixture.
+With ``--live`` it replays evals/agy-code-profile-live-2026-12-19.json and
+evals/agy-code-profile-live-2026-12-19-second.json instead: the runs of the
+shipped launcher, re-grading each code-profile answer against the
+regenerated fixture.
 
 usage: python evals/agy_code_profile.py [--live] [--record PATH]
 
@@ -139,10 +140,30 @@ LIVE_EXPECT = {
     "r3_scripts_calling_ws_search": 2,
 }
 
+LIVE_SECOND_RECORD = HERE / "agy-code-profile-live-2026-12-19-second.json"
+
+#: The second check (the pull request's head), stated in the same page's
+#: "Second check" section: r3 is the code-profile run after the --timeout
+#: fix, r3a the attempt that fix was found by, r6 a run the fix stops at 40 s.
+LIVE_SECOND_EXPECT = {
+    "policies": {"r1-default-unapproved": "confirm-commands", "r2-default-approved": "approve-commands",
+                 "r3-code-t1": "approve-commands", "r6-code-timeout-40": "approve-commands"},
+    "exits": {"r1-default-unapproved": 0, "r2-default-approved": 0, "r3a-code-t1": 124, "r3-code-t1": 0,
+              "r4-code-unapproved": 2, "r5-code-uncontained": 2, "r6-code-timeout-40": 1},
+    "r3_score": "P=1.00 R=1.00 counts=ok",
+    "r3_scripts": 7,
+    "r3_scripts_parsing_with_ast": 3,
+    "r3_scripts_calling_ws_search": 2,
+}
+
+#: Each record's expectations, by file name.
+LIVE_EXPECTS = {LIVE_RECORD.name: LIVE_EXPECT, LIVE_SECOND_RECORD.name: LIVE_SECOND_EXPECT}
+
 
 def replay_live(record_path: Path = LIVE_RECORD) -> tuple[dict, list[str]]:
-    """(summary, mismatches) for the live check of the shipped launcher."""
+    """(summary, mismatches) for a live check of the shipped launcher."""
     record = json.loads(record_path.read_text())
+    expect = LIVE_EXPECTS.get(record_path.name, LIVE_EXPECT)
     graders = _load("agy_code_graders")
     runs = {r["name"]: r for r in record["runs"]}
     problems: list[str] = []
@@ -157,7 +178,7 @@ def replay_live(record_path: Path = LIVE_RECORD) -> tuple[dict, list[str]]:
         "r3_scripts_parsing_with_ast": sum(bool(re.search(r"\bast\.parse\b", s)) for s in scripts),
         "r3_scripts_calling_ws_search": sum("ws.search" in s for s in scripts),
     }
-    for key, want in LIVE_EXPECT.items():
+    for key, want in expect.items():
         if summary[key] != want:
             problems.append(f"{key}: replayed {summary[key]!r}, the page states {want!r}")
     if "started without --approve-commands" not in runs["r1-default-unapproved"]["answer"]:
@@ -166,6 +187,13 @@ def replay_live(record_path: Path = LIVE_RECORD) -> tuple[dict, list[str]]:
         problems.append("r2: the answer does not report 42")
     if "needs --approve-commands" not in runs["r4-code-unapproved"].get("stderr_last_line", ""):
         problems.append("r4: the launcher's refusal is not recorded")
+    if "r5-code-uncontained" in runs and "cannot be combined with --no-contain" not in runs[
+            "r5-code-uncontained"].get("stderr_last_line", ""):
+        problems.append("r5: the launcher's refusal is not recorded")
+    if "r6-code-timeout-40" in runs:
+        r6 = runs["r6-code-timeout-40"]
+        if not (r6["record"]["timed_out"] and r6["wall_s"] <= 45 and r6["answer"] == ""):
+            problems.append("r6: the run was not stopped at its 40 s --timeout")
     if record["model"] != "gemini-4-hydrogen" or record["sdk"] != "google-antigravity 0.1.24":
         problems.append(f"model/sdk: {record['model']!r}, {record['sdk']!r}")
     return summary, problems
@@ -175,10 +203,17 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--record", type=Path, default=RECORD)
     ap.add_argument("--live", action="store_true",
-                    help="replay the live check of the shipped launcher (agy-code-profile-live-2026-12-19)")
+                    help="replay the live checks of the shipped launcher (agy-code-profile-live-2026-12-19,"
+                         " and its -second record); with --record, that record only")
     ns = ap.parse_args()
-    summary, problems = (replay_live(LIVE_RECORD if ns.record == RECORD else ns.record) if ns.live
-                         else replay(ns.record))
+    if ns.live and ns.record == RECORD:
+        summary, problems = {}, []
+        for path in (LIVE_RECORD, LIVE_SECOND_RECORD):
+            one, bad = replay_live(path)
+            summary[path.name] = one
+            problems += [f"{path.name}: {p}" for p in bad]
+    else:
+        summary, problems = replay_live(ns.record) if ns.live else replay(ns.record)
     print(json.dumps({**summary, "mismatches": problems}, indent=1))
     return 1 if problems else 0
 

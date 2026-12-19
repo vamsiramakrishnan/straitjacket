@@ -40,3 +40,24 @@ def test_live_check_replays_without_a_mismatch():
                   "policy `confirm-commands`", "policy `approve-commands`", "exit 2", "all 14 call sites"):
         assert claim in page, claim
     assert summary["exits"]["r4-code-unapproved"] == 2
+
+
+def test_second_live_check_replays_without_a_mismatch():
+    """The "Second check" section of the same page: the pull request's head,
+    each run at the commit the record names. r3a is the run the --timeout
+    fix was found by; r6 is a run that fix stops at 40 s."""
+    spec = importlib.util.spec_from_file_location("agy_code_profile", ROOT / "evals/agy_code_profile.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _summary, problems = module.replay_live(module.LIVE_SECOND_RECORD)
+    assert problems == []
+    page = " ".join((ROOT / "evals/agy-code-profile-live-2026-12-19.md").read_text().split())
+    second = page.split("## Second check", 1)[1]
+    for claim in ("`P=1.00 R=1.00 counts=ok`", "7 `ctx_code` scripts, 3 of them parsing with `ast` and 2 calling `ws.search`",
+                  "exit 124", "`timed_out` true, exit 1", "cannot be combined with --no-contain", "| 823 |", "| 41 |"):
+        assert claim in second, claim
+    record = module.json.loads(module.LIVE_SECOND_RECORD.read_text())
+    commits = {r["name"]: r["ctx_commit"] for r in record["runs"]}
+    assert commits["r3-code-t1"] == commits["r6-code-timeout-40"] == "477edfc"
+    assert f"| r3 | `{commits['r3-code-t1']}` |" in second
+

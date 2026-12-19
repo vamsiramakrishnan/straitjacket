@@ -24,8 +24,9 @@ throwaway ctx state directory.
 Not done: one run per case and no comparison. The code-profile run is not
 evidence that the profile beats grep; the pre-registered comparison is
 [`agy-code-profile-2026-12-18.md`](agy-code-profile-2026-12-18.md), and its
-criteria were not met. The fixes made after `7be3f50` (the native-tool
-allowlist, the q.pipe note, the ws path spellings) were not run live.
+criteria were not met. The fixes made after `7be3f50` were run live only as
+far as the second check below exercises them: it ran the launcher, both
+policies and the code profile, not each fix on its own.
 
 ## Runs
 
@@ -43,3 +44,31 @@ google-antigravity 0.1.24 refused the agent ("Write tools or MCP servers are
 enabled without a safety policy") before any model call.
 
 No output contained the API key: every saved file was checked for its prefix.
+
+## Second check, at the pull request's head
+
+Evidence: live, 2026-12-19, same SDK and model, same launcher path, from
+straitjacket `8d85758` (the integrated pull request) for r1, r2, r3a, r4 and
+r5, and `477edfc` (that commit plus the `--timeout` fix) for r3 and r6.
+Record: [`agy-code-profile-live-2026-12-19-second.json`](agy-code-profile-live-2026-12-19-second.json),
+which names each run's commit; `python evals/agy_code_profile.py --live`
+replays it with the first.
+
+| run | commit | flags | result | wall (s) |
+|---|---|---|---|--:|
+| r1 | `8d85758` | default profile | started; the model quoted the refusal; policy `confirm-commands` | 109 |
+| r2 | `8d85758` | `--approve-commands` | printed 42; policy `approve-commands` | 228 |
+| r3a | `8d85758` | `--tool-profile code --approve-commands --timeout 300`, task T1 | no answer: the runner's own 420 s limit killed it (exit 124), because `--timeout` bounded only the send, not the streamed turn | 420 |
+| r3 | `477edfc` | `--tool-profile code --approve-commands --timeout 900`, task T1 | `P=1.00 R=1.00 counts=ok`: all 14 call sites, none extra; 7 `ctx_code` scripts, 3 of them parsing with `ast` and 2 calling `ws.search`; 145,584 tokens; three HTTP 503 retries from the model provider | 823 |
+| r4 | `8d85758` | `--tool-profile code`, no approval | exit 2, "--tool-profile code needs --approve-commands" | 0 |
+| r5 | `8d85758` | `--tool-profile code --approve-commands --no-contain` | exit 2, "cannot be combined with --no-contain" | 0 |
+| r6 | `477edfc` | `--tool-profile code --approve-commands --timeout 40`, task T1 | stopped at the limit: `timed_out` true, exit 1, no answer | 41 |
+
+The wall times are several times the first check's (r3: 823 s against 47
+s); the model provider answered with HTTP 503 ("high demand") during r3, and
+scripts came 68 to 87 s apart, with one gap of 255 s. They measure that
+afternoon's provider, not ctx. No output contained the API key.
+
+Not done: the commits after `477edfc` (the hook's root walk and nested
+`ctx run`) change only how `run_command` lines are judged and were not run
+live.

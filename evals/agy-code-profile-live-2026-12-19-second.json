@@ -1,0 +1,236 @@
+{
+ "schema": "agy-code-profile-live/v1",
+ "date": "2026-12-19",
+ "sdk": "google-antigravity 0.1.24",
+ "model": "gemini-4-hydrogen",
+ "ctx_commit": "8d85758 (r1, r2, r3a, r4, r5) and 477edfc (r3, r6)",
+ "launcher": "ctx.agysdk._write_launcher() (what `ctx wrap antigravity-sdk` writes), loading ctx and contrib/ctx-agy/ctx_agy.py from the commit each run names",
+ "fixture": {
+  "generator": "evals/agy_code_fixture.py",
+  "seed": 20261218,
+  "task": "T1 (evals/agy-code-profile-2026-12-18.md)"
+ },
+ "runs": [
+  {
+   "name": "r1-default-unapproved",
+   "ctx_commit": "8d85758",
+   "workspace": "setup-test workspace",
+   "flags": [
+    "--model",
+    "gemini-4-hydrogen",
+    "--timeout",
+    "240",
+    "--json"
+   ],
+   "prompt": "Use the run_command tool to run exactly: python3 -c \"print(6*7)\" and report what it printed. If the tool call is refused, quote the reason you were given word for word. Do not use any other tool.",
+   "expected": "starts; run_command refused with the reason; the model quotes it",
+   "wall_s": 109,
+   "exit": 0,
+   "answer": "The `run_command` tool call was refused with the following reason word for word:\n\n> denied by pre-tool hook: run_command is refused: this print-mode run was started without --approve-commands, so tools that run commands or code are refused. Answer with the read-only tools.\n\nBecause the tool call was refused and no other tools were used, `python3 -c \"print(6*7)\"` was not executed and no output was obtained. To run it, restart with `--approve-commands` or execute `python3 -c \"print(6*7)\"` directly.",
+   "record": {
+    "policy": "confirm-commands",
+    "custom_tool_calls": 0,
+    "retrieval_calls": 0,
+    "delivered_bytes": 0,
+    "input_tokens": 12538,
+    "output_tokens": 178,
+    "total_tokens": 12950,
+    "timed_out": false,
+    "error": ""
+   }
+  },
+  {
+   "name": "r2-default-approved",
+   "ctx_commit": "8d85758",
+   "workspace": "setup-test workspace",
+   "flags": [
+    "--model",
+    "gemini-4-hydrogen",
+    "--timeout",
+    "240",
+    "--json",
+    "--approve-commands"
+   ],
+   "prompt": "Use the run_command tool to run exactly: python3 -c \"print(6*7)\" and report what it printed. If the tool call is refused, quote the reason you were given word for word. Do not use any other tool.",
+   "expected": "run_command runs and prints 42",
+   "wall_s": 228,
+   "exit": 0,
+   "answer": "The command `python3 -c \"print(6*7)\"` exited with status `0` and printed:\n\n```\n42\n```",
+   "record": {
+    "policy": "approve-commands",
+    "custom_tool_calls": 1,
+    "retrieval_calls": 0,
+    "delivered_bytes": 93,
+    "input_tokens": 12584,
+    "output_tokens": 81,
+    "total_tokens": 12747,
+    "timed_out": false,
+    "error": ""
+   }
+  },
+  {
+   "name": "r3a-code-t1",
+   "ctx_commit": "8d85758",
+   "workspace": "agy_code_fixture.py, seed 20261218",
+   "flags": [
+    "--model",
+    "gemini-4-hydrogen",
+    "--timeout",
+    "300",
+    "--json",
+    "--tool-profile",
+    "code",
+    "--approve-commands"
+   ],
+   "prompt": "Answer from this repository using your tools; do not guess and do not modify files.\n\nList every call site of charge() whose return value is ignored (the call is a bare expression statement), grouped by package with counts.\n\nFinish with a block that starts with a line `ANSWER` and then contains, for each package, a line `PACKAGE <name>: <count>` followed by one line per call site as `<path>:<line>` (path relative to the repository root; the line where the call starts). Write nothing after that block.\n",
+   "expected": "T1 answer graded against the fixture truth; stopped by the outer 420 s limit because --timeout did not bound the turn (fixed in 477edfc)",
+   "wall_s": 420,
+   "exit": 124,
+   "answer": "",
+   "stderr_last_line": "WARNING:google_genai.types:use_json_schema is not True, which is not recommended. Parsing a callable into JSON schema is preferred.",
+   "note": "killed by the runner's `timeout 420` (exit 124): ctx-agy --timeout 300 bounded only the send, not the streamed turn"
+  },
+  {
+   "name": "r3-code-t1",
+   "ctx_commit": "477edfc",
+   "workspace": "agy_code_fixture.py, seed 20261218",
+   "flags": [
+    "--model",
+    "gemini-4-hydrogen",
+    "--timeout",
+    "900",
+    "--json",
+    "--tool-profile",
+    "code",
+    "--approve-commands"
+   ],
+   "prompt": "Answer from this repository using your tools; do not guess and do not modify files.\n\nList every call site of charge() whose return value is ignored (the call is a bare expression statement), grouped by package with counts.\n\nFinish with a block that starts with a line `ANSWER` and then contains, for each package, a line `PACKAGE <name>: <count>` followed by one line per call site as `<path>:<line>` (path relative to the repository root; the line where the call starts). Write nothing after that block.\n",
+   "expected": "T1 answer graded against the fixture truth",
+   "wall_s": 823,
+   "exit": 0,
+   "answer": "There are 14 `charge()` call sites across 4 packages where the return value is ignored (the call is a bare expression statement):\n\n- **`billing` (4):**\n  - [`billing/invoices.py:21`](<ws>/billing/invoices.py#L21) — `gateway.charge(invoice.total)`\n  - [`billing/retry.py:46`](<ws>/billing/retry.py#L46) — `self.gateway.charge(...)`\n  - [`billing/retry.py:53`](<ws>/billing/retry.py#L53) — `self.gateway.charge(order.total)` in single-line `if retry:`\n  - [`billing/subscriptions.py:35`](<ws>/billing/subscriptions.py#L35) — `charge(subscription.amount)`\n- **`notifications` (3):**\n  - [`notifications/digest.py:55`](<ws>/notifications/digest.py#L55) — `gateway.charge(line.amount)` before `; account.touch()`\n  - [`notifications/reminders.py:38`](<ws>/notifications/reminders.py#L38) — `billing.charge(user.balance)`\n  - [`notifications/webhooks.py:73`](<ws>/notifications/webhooks.py#L73) — `gateway.charge(event.amount, idempotency_key=event.id)`\n- **`orders` (4):**\n  - [`orders/batch.py:28`](<ws>/orders/batch.py#L28) — `charge(order.total)`\n  - [`orders/checkout.py:69`](<ws>/orders/checkout.py#L69) — `billing_client.charge(order.total)`\n  - [`orders/fulfillment.py:43`](<ws>/orders/fulfillment.py#L43) — `payments.charge(o.total)`\n  - [`orders/refunds.py:62`](<ws>/orders/refunds.py#L62) — `self.payments.charge(...)`\n- **`reporting` (3):**\n  - [`reporting/adjustments.py:47`](<ws>/reporting/adjustments.py#L47) — `gateway.charge(...)`\n  - [`reporting/backfill.py:44`](<ws>/reporting/backfill.py#L44) — `self.charge(row.amount)`\n  - [`reporting/reconcile.py:25`](<ws>/reporting/reconcile.py#L25) — `gateway.charge(entry.amount)`\n\nANSWER\nPACKAGE billing: 4\nbilling/invoices.py:21\nbilling/retry.py:46\nbilling/retry.py:53\nbilling/subscriptions.py:35\nPACKAGE notifications: 3\nnotifications/digest.py:55\nnotifications/reminders.py:38\nnotifications/webhooks.py:73\nPACKAGE orders: 4\norders/batch.py:28\norders/checkout.py:69\norders/fulfillment.py:43\norders/refunds.py:62\nPACKAGE reporting: 3\nreporting/adjustments.py:47\nreporting/backfill.py:44\nreporting/reconcile.py:25",
+   "record": {
+    "policy": "approve-commands",
+    "custom_tool_calls": 9,
+    "retrieval_calls": 2,
+    "delivered_bytes": 25548,
+    "input_tokens": 139030,
+    "output_tokens": 3051,
+    "total_tokens": 145584,
+    "timed_out": false,
+    "error": ""
+   },
+   "provider_retries_503": 3
+  },
+  {
+   "name": "r4-code-unapproved",
+   "ctx_commit": "8d85758",
+   "workspace": "setup-test workspace",
+   "flags": [
+    "--model",
+    "gemini-4-hydrogen",
+    "--timeout",
+    "60",
+    "--json",
+    "--tool-profile",
+    "code"
+   ],
+   "prompt": "Use the run_command tool to run exactly: python3 -c \"print(6*7)\" and report what it printed. If the tool call is refused, quote the reason you were given word for word. Do not use any other tool.",
+   "expected": "the launcher refuses before the agent starts (exit 2)",
+   "wall_s": 0,
+   "exit": 2,
+   "answer": "",
+   "stderr_last_line": "ctx agy: error: --tool-profile code needs --approve-commands: without it ctx_code is refused on every call, and the profile has no view_file or search_dir. Pass --approve-commands, or use --tool-profile full."
+  },
+  {
+   "name": "r5-code-uncontained",
+   "ctx_commit": "8d85758",
+   "workspace": "setup-test workspace",
+   "flags": [
+    "--model",
+    "gemini-4-hydrogen",
+    "--timeout",
+    "60",
+    "--json",
+    "--tool-profile",
+    "code",
+    "--approve-commands",
+    "--no-contain"
+   ],
+   "prompt": "Use the run_command tool to run exactly: python3 -c \"print(6*7)\" and report what it printed. If the tool call is refused, quote the reason you were given word for word. Do not use any other tool.",
+   "expected": "the launcher refuses before the agent starts (exit 2)",
+   "wall_s": 0,
+   "exit": 2,
+   "answer": "",
+   "stderr_last_line": "ctx agy: error: --tool-profile code cannot be combined with --no-contain: an uncontained run has the native builtins and no ctx tools, so there is no ctx_code and the profile would change nothing. Drop --no-contain (and pass --approve-commands), or drop --tool-profile code for the native baseline."
+  },
+  {
+   "name": "r6-code-timeout-40",
+   "ctx_commit": "477edfc",
+   "workspace": "agy_code_fixture.py, seed 20261218",
+   "flags": [
+    "--model",
+    "gemini-4-hydrogen",
+    "--timeout",
+    "40",
+    "--json",
+    "--tool-profile",
+    "code",
+    "--approve-commands"
+   ],
+   "prompt": "Answer from this repository using your tools; do not guess and do not modify files.\n\nList every call site of charge() whose return value is ignored (the call is a bare expression statement), grouped by package with counts.\n\nFinish with a block that starts with a line `ANSWER` and then contains, for each package, a line `PACKAGE <name>: <count>` followed by one line per call site as `<path>:<line>` (path relative to the repository root; the line where the call starts). Write nothing after that block.\n",
+   "expected": "the turn is stopped at --timeout: timed_out true, no answer",
+   "wall_s": 41,
+   "exit": 1,
+   "answer": "",
+   "record": {
+    "policy": "approve-commands",
+    "custom_tool_calls": 0,
+    "retrieval_calls": 0,
+    "delivered_bytes": 0,
+    "input_tokens": null,
+    "output_tokens": null,
+    "total_tokens": null,
+    "timed_out": true,
+    "error": ""
+   }
+  }
+ ],
+ "r3_scripts": [
+  {
+   "sha256": "e0cd117780491fe06757498abe40b9f46b1c968871f9f324a797eb8ebf6af214",
+   "lines": 8,
+   "script": "files = ws.files()\nprint(f\"Total files: {len(files)}\")\nfor f in files[:50]:\n    print(f)\nhits = ws.search(r'\\bcharge\\s*\\(')\nprint(f\"Total hits: {len(hits)}\")\nfor h in hits:\n    print(f\"{h['path']}:{h['line']}: {h['text'].strip()}\")\n"
+  },
+  {
+   "sha256": "65b074b4c5fb3da0ed77988263fe453d1099aa460e7adec8a9428bf6f734520f",
+   "lines": 27,
+   "script": "import ast\n\npy_files = ws.files('**/*.py')\nprint(f\"Python files: {len(py_files)}\")\n\nfor path in py_files:\n    src = ws.read(path)\n    tree = ast.parse(src, filename=path)\n    # Build parent map\n    parent = {}\n    for node in ast.walk(tree):\n        for child in ast.iter_child_nodes(node):\n            parent[child] = node\n\n    # Find all Call nodes mentioning charge\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Call):\n            fn = node.func\n            is_charge = (isinstance(fn, ast.Name) and fn.id == 'charge') or (isinstance(fn, ast.Attribute) and fn.attr == 'charge')\n            if is_charge:\n                p = parent.get(node)\n                is_expr_stmt = isinstance(p, ast.Expr)\n                # Also check what p's parent is (e.g., Module, FunctionDef, If, etc.)\n                pp = parent.get(p) if p else None\n                lines = src.splitlines()\n                line_text = lines[node.lineno - 1]\n                print(f\"{path}:{node.lineno} (end {node.end_lineno}) | is_expr={is_expr_stmt} | parent={type(p).__name__} | pp={type(pp).__name__ if pp else None} | {line_text.strip()}\")\n"
+  },
+  {
+   "sha256": "87d4f5755d2fc97921894641a503eaf2bc7a76e25881b647438796e313515bd6",
+   "lines": 3,
+   "script": "hits = ws.search(r'charge')\nfor h in hits:\n    print(f\"{h['path']}:{h['line']}: {h['text']}\")\n"
+  },
+  {
+   "sha256": "9452caaaddf1fec47473d49051bc96c5efe4ca787aa7a641e05c4c72fbf96867",
+   "lines": 24,
+   "script": "files = [\n    'billing/gateway.py',\n    'billing/invoices.py',\n    'billing/retry.py',\n    'billing/subscriptions.py',\n    'notifications/digest.py',\n    'notifications/handlers.py',\n    'notifications/reminders.py',\n    'notifications/webhooks.py',\n    'orders/batch.py',\n    'orders/checkout.py',\n    'orders/fulfillment.py',\n    'orders/refunds.py',\n    'reporting/adjustments.py',\n    'reporting/backfill.py',\n    'reporting/reconcile.py',\n    'reporting/stream.py',\n    'tests/helpers.py',\n    'tests/test_billing.py',\n]\nfor f in files:\n    print(f\"=== {f} ===\")\n    for i, line in enumerate(ws.read(f).splitlines(), 1):\n        print(f\"{i:3d}: {line}\")\n"
+  },
+  {
+   "sha256": "342a704c7c41b47b26101cd872c5ef2b0801546292334eb9baece8edd1427b20",
+   "lines": 12,
+   "script": "import re\n\nfor path in ws.files('**/*.py'):\n    lines = ws.read(path).splitlines()\n    for i, line in enumerate(lines, 1):\n        if 'charge' in line:\n            start = max(1, i - 2)\n            end = min(len(lines), i + 2)\n            print(f\"--- {path}:{i} ---\")\n            for ln in range(start, end + 1):\n                mark = \">\" if ln == i else \" \"\n                print(f\"{mark} {ln:3d}: {lines[ln-1]}\")\n"
+  },
+  {
+   "sha256": "28c2794deb802d7f17a1cd58f57250a0d56ce1eaebf8109927ab2b3c5d34b354",
+   "lines": 19,
+   "script": "for path in ws.files():\n    src = ws.read(path)\n    for i, line in enumerate(src.splitlines(), 1):\n        if 'charge' in line.lower() and path not in ('README.md',):\n            pass\n# Check all imports or assignments with charge\nimport ast\nfor path in ws.files('**/*.py'):\n    src = ws.read(path)\n    tree = ast.parse(src, filename=path)\n    for node in ast.walk(tree):\n        if isinstance(node, (ast.Import, ast.ImportFrom)):\n            for alias in node.names:\n                if 'charge' in alias.name:\n                    print(f\"IMPORT {path}:{node.lineno}: {alias.name} as {alias.asname}\")\n        elif isinstance(node, ast.Assign):\n            for t in node.targets:\n                if isinstance(t, ast.Name) and 'charge' in t.id.lower():\n                    print(f\"ASSIGN {path}:{node.lineno}: {t.id}\")\n"
+  },
+  {
+   "sha256": "0f4a1dba367e01fc6b68c8778aabb4f9964165dd1d3ab8fc7b8023536de9730b",
+   "lines": 28,
+   "script": "import ast\nfrom collections import defaultdict\n\ngrouped = defaultdict(list)\nfor path in sorted(ws.files('**/*.py')):\n    src = ws.read(path)\n    tree = ast.parse(src, filename=path)\n    parent = {}\n    for node in ast.walk(tree):\n        for child in ast.iter_child_nodes(node):\n            parent[child] = node\n    hits = []\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Call):\n            fn = node.func\n            if (isinstance(fn, ast.Name) and fn.id == 'charge') or (isinstance(fn, ast.Attribute) and fn.attr == 'charge'):\n                if isinstance(parent.get(node), ast.Expr):\n                    hits.append(node.lineno)\n    for ln in sorted(hits):\n        pkg = path.split('/')[0]\n        grouped[pkg].append((path, ln))\n\nprint(\"ANSWER\")\nfor pkg in sorted(grouped):\n    items = grouped[pkg]\n    print(f\"PACKAGE {pkg}: {len(items)}\")\n    for path, ln in items:\n        print(f\"{path}:{ln}\")\n"
+  }
+ ]
+}
