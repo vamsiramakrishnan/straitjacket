@@ -332,11 +332,12 @@ class _Window:
     span, and ``addr`` spells a ``--lines`` value (anchored for ``repo:``).
     """
 
-    __slots__ = ("a", "addr", "b", "flag", "line_span", "n_notes", "next_item",
+    __slots__ = ("a", "addr", "b", "end_of", "flag", "line_span", "n_notes", "next_item",
                  "notes_at", "render", "sel_at", "total", "width")
 
     def __init__(self, flag, a, b, total, sel_at, render, next_item, *,
-                 line_span=None, addr=None, notes_at=None, n_notes=0, width=None):
+                 line_span=None, addr=None, notes_at=None, n_notes=0, width=None,
+                 end_of=None):
         self.flag, self.a, self.b, self.total = flag, a, b, total
         self.sel_at, self.render, self.next_item = sel_at, render, next_item
         self.line_span, self.addr = line_span, addr
@@ -345,6 +346,10 @@ class _Window:
         #: How wide the window after a narrowed page is: for ``--lines`` the
         #: width this page was asked at (None: as wide as the part shown).
         self.width = width
+        #: The last item a named window starting at ``x`` may reach: a capped
+        #: capture's head window stops at the head's end, short of the lines
+        #: that were not stored (None: ``total``).
+        self.end_of = end_of
 
     def value(self, x: int, y: int) -> str:
         return self.addr(x, y) if self.addr else f"{x}:{y}"
@@ -354,7 +359,8 @@ class _Window:
         x = self.next_item(b2)
         if x is None:
             return None
-        return f"ctx get {ref_text} {self.flag} {self.value(x, min(self.total, x + width - 1))}"
+        end = self.end_of(x) if self.end_of else self.total
+        return f"ctx get {ref_text} {self.flag} {self.value(x, min(end, x + width - 1))}"
 
 
 def _fit_emitted(ref_text, win: _Window, header: list[str], body: str, text_of, fits):
@@ -1063,12 +1069,14 @@ def _capped_lines(store, ws, ref_text, blob_hash, cm: CapMap, selector, budget, 
         a = cm.tail_first
     in_head = a <= cm.head_lines
     seg_end = cm.head_lines if in_head else cm.last_line
+    # The width the page was asked at, before the head's end clamps it: the
+    # window after the head is the tail's, as wide as the request.
+    asked = min(b, a + budget.max_inline_lines - 1) - a + 1
     if b > seg_end:
         if in_head and gap_b >= gap_a:
             header.append(f"note: lines {gap_a}:{min(b, gap_b)} were not stored")
         b = seg_end
     b = min(b, a + budget.max_inline_lines - 1)
-    asked = b - a + 1
     # The head's last line when the capture cut it and its end is stored at
     # the tail's start: a head page shows only its head part.
     cut = cm.head_lines if in_head and cm.tail_lines and cm.tail_first == cm.head_lines else None
@@ -1080,8 +1088,11 @@ def _capped_lines(store, ws, ref_text, blob_hash, cm: CapMap, selector, budget, 
         int(idx[blob_a - 1]), int(idx[blob_b]),
         int(idx[-1]) if len(idx) else 0, ws.config.redaction))
     rendered = anchors.render_window(all_lines, a, tagged=selector.hashlines)
+    # A window named inside the head stops at the head's end: past it the
+    # lines were not stored, and a window running into them carries the gap's
+    # note on every page.
     b, continuation = _fit_window(
-        "--lines", ref_text, a, b, total, rendered, budget, result_tokens=eff_rtok)
+        "--lines", ref_text, a, b, seg_end, rendered, budget, result_tokens=eff_rtok)
     rendered = rendered[: b - a + 1]
 
     def render(b2: int) -> tuple[str, list[str], str]:
@@ -1111,8 +1122,14 @@ def _capped_lines(store, ws, ref_text, blob_hash, cm: CapMap, selector, budget, 
     header.insert(1, sel)
     notes_at = len(header)
     header.extend(notes)
+    if in_head and b == cm.head_lines:
+        # A window named in the head stops at its end, so a page that ends
+        # there may have been asked narrower than it was first named: the
+        # tail's window after it is a whole page at least.
+        asked = max(asked, budget.max_inline_lines)
     win = _Window("--lines", a, b, total, 1, render, next_line, line_span=line_span,
-                  notes_at=notes_at, n_notes=len(notes), width=asked)
+                  notes_at=notes_at, n_notes=len(notes), width=asked,
+                  end_of=lambda x: cm.head_lines if x < cm.tail_first else cm.last_line)
     if continuation is None and b == cut:
         # A page that ends at the cut line has shown only its head part: it
         # names a read of all of that line, then the window after it, as a

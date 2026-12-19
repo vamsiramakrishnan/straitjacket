@@ -2626,6 +2626,52 @@ def test_get_lines_chain_keeps_its_width_after_a_long_line(state_home, workspace
         i: ln for i, ln in enumerate(text.splitlines(), start=1)}
 
 
+def test_get_lines_chain_on_a_capped_capture_keeps_the_head_and_tail_widths(
+        state_home, workspace_dir):
+    """The R2-3 width rule, on a capped capture. Sizing the next window from
+    the width left after the head's end clamped the page made the tail one
+    line a page when the head held one cut line (`ctx get` named `--lines
+    8:8`, then `9:9` ...: 293 CLI pages for 299 lines, 3 before), and a
+    narrowed head page named a window running past the head's end, so every
+    head page carried the `lines ... were not stored` note and held one line
+    where two fit (236 pages at MCP maxTokens 64, 120 before). The tail
+    window is as wide as the request, a head window stops at the head's end,
+    and the tail's window after the head's last line is a whole page at
+    least (`[budgets] max_inline_lines`), since a head window clamped at the
+    head's end lost its width: 81 pages at maxTokens 64."""
+    from ctx.execution import run_capture
+    from ctx.textutil import short_id
+
+    (workspace_dir / "ctx.toml").write_text(
+        "version = 1\n[store]\nmax_capture_bytes = 4096\n", encoding="utf-8")
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    scripts = {
+        # One 3,000-byte line, cut by the head, then 300 short ones.
+        "headcut": "print('A' * 3000); print('\\n'.join(f'row {i:03d}' for i in range(300)))",
+        "lines": "print('\\n'.join(f'line {i:05d} value' for i in range(1, 600)))",
+    }
+    for shape, script in scripts.items():
+        m = run_capture(ws, [sys.executable, "-c", script], store=store).manifest
+        block = m["streams"]["stdout"]["capture"]
+        assert block["capped"], block
+        handle = f"ctx get run:{short_id(m['id'])}#stdout"
+        for via, most in (({}, 3), ({"mcp": True, "tokens": 64}, 130)):
+            pages, command, seen = 0, handle, set()
+            while command:
+                assert command not in seen, (shape, via, command)
+                seen.add(command)
+                page = _get_page(command, workspace_dir, **via)
+                pages += 1
+                sel = re.search(r"^selector: --lines (\d+):(\d+) ", page, re.M)
+                if shape == "lines" and sel and int(sel.group(1)) > 1:
+                    # A head page after the first names no unstored line.
+                    assert "were not stored" not in page or int(sel.group(1)) > 400, page
+                nxt = re.findall(r"^next: (ctx get \S+ --lines \S+)$", page, re.M)
+                command = nxt[-1] if nxt else None
+            assert pages <= most, (shape, via, pages)
+
+
 @pytest.mark.parametrize("shape", ["oneline", "justover", "utf8_nonl", "akia_nonl"])
 def test_get_lines_reaches_the_stored_end_of_a_line_the_capture_cut(
         state_home, workspace_dir, shape):

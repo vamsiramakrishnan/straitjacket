@@ -162,7 +162,10 @@ is refused, a range that runs into it stops at the edge and says so, and
 `--records`, `--json-pointer`, spans and `ctx diff` refuse a capped stream.
 A `--lines` or `--bytes` page that ends at the head's last stored line or
 byte names the tail's first as `next:`, at any budget, so following `next:`
-reads the head and then the tail. When the head's last line goes on in the
+reads the head and then the tail. A `--lines` window named inside the head
+stops at its last stored line, so a head page carries no note about lines
+that were not stored, and the tail's window after it is at least
+`[budgets] max_inline_lines` (240) lines wide. When the head's last line goes on in the
 tail (a line longer than the cap), the page that shows its head part names
 a read of all of it, from its start in the head to its end in the tail
 (`next: ctx get run:<id>#stdout --bytes 1:20480 (all of L1)` for a one-line
