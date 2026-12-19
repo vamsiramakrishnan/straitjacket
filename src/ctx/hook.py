@@ -289,6 +289,17 @@ DIALECT_CAPS: dict[str, dict[str, bool]] = {
 }
 
 
+#: Dialects whose PreToolUse rewrite reaches the host as new arguments and
+#: nothing else: ``ctx.native_hooks.decision_for`` sends them ``{"action":
+#: "rewrite", "input": ...}``, and their plugins (``data/native-hooks/``
+#: ``opencode.mjs``, ``hermes.py``, ``omp.mjs``) apply only the input. A
+#: reason or context given with a rewrite never reaches the model there, so
+#: a rewrite that is honest only with its note (the grep cap, which cuts what
+#: grep prints) is not made on them. tests/test_native_hooks.py pins this set
+#: to what ``decision_for`` drops.
+_REWRITE_CARRIES_NO_NOTE = frozenset({"hermes", "omp", "opencode"})
+
+
 def can_substitute_output(flavor: str) -> bool:
     """True when this dialect's PostToolUse can replace a tool result."""
     return DIALECT_CAPS.get(flavor, {}).get("output_substitution", False)
@@ -1917,14 +1928,21 @@ def _grep_prefix_opaque(prefix: list[str]) -> bool:
     return False
 
 
-def _grep_single_file(argv: list[str], cwd: str | None,
-                      prefix: list[str]) -> tuple[set[str], str] | None:
+def _grep_single_file(command: str, words: list[str], argv: list[str],
+                      cwd: str | None) -> tuple[set[str], str] | None:
     """``(options, file)`` for a grep that reads exactly one existing regular
     file and does not recurse, as grep itself parses the line; None for
     anything else (no file or stdin, several files, a directory, recursion,
     a line grep rejects, no cwd to resolve a relative name against, words in
     front of grep that can make it read another file, a line grep reads two
-    ways). ``prefix`` is what :func:`_unwrap` stripped.
+    ways, a line the shell would not pass to grep as these words).
+    ``words`` is the ``shlex`` split of ``command``, ``argv`` what
+    :func:`_unwrap` left of it.
+
+    The words are the shell's only where :func:`_word_ends` says so: an
+    unquoted glob, ``~`` or ``#`` is expanded or dropped before grep runs.
+    With a file literally named ``*.log`` beside 500 others, the parse sees
+    one file, and ``grep -c worker *.log`` prints 501 counts.
 
     An option after an operand is read two ways: as an option by default,
     as a file under ``POSIXLY_CORRECT``, so ``grep PAT FILE -c`` is a count
@@ -1932,7 +1950,7 @@ def _grep_single_file(argv: list[str], cwd: str | None,
     line: an outer ``sh -c`` prefix, an earlier ``export`` in a terminal the
     host keeps, the host's own environment. So such a line is not vouched
     for either way; it is captured whole."""
-    if _grep_prefix_opaque(prefix):
+    if _grep_prefix_opaque(words[:len(words) - len(argv)]) or _word_ends(command, words) is None:
         return None
     parsed = _grep_parse(argv)
     if parsed is None or parsed != _grep_parse(argv, posix=True):
@@ -1996,7 +2014,7 @@ def _grep_single_file_rewrite(command: str, raw: list[str], argv: list[str],
     typed with ``-m 25`` inserted after the word grep, and with ``-c`` there
     instead (the line that counts every match the cap leaves out). ``raw``
     is the ``shlex`` split of ``command``, ``argv`` what :func:`_unwrap`
-    left of it, ``one`` :func:`_grep_single_file` for ``argv``. Anything
+    left of it, ``one`` :func:`_grep_single_file` for the line. Anything
     ambiguous returns None (generic path: captured whole, as typed).
 
     Never for a grep that prints at most one line per file (count, list,
@@ -2024,15 +2042,21 @@ def _grep_single_file_rewrite(command: str, raw: list[str], argv: list[str],
     return f"{head} -m {_GREP_MATCH_CAP}{tail}", f"{head} -c{tail}"
 
 
-def _grep_cap_note(command: str, count: str) -> str:
+def _grep_cap_note(command: str, count: str, inverted: bool = False) -> str:
     """What the cap leaves out, and how to get it: one line, so it is never
     shortened as a lesson already taught (:func:`_decay_taught_reason`). How
     many it leaves out is not known until grep runs; ``count`` prints it.
-    Worded by matching line, not output line: with ``-B`` or ``-o`` grep
-    prints more than 25 lines for 25 matching ones."""
+    Worded by selected line, not output line: with ``-B`` or ``-o`` grep
+    prints more than 25 lines for 25 selected ones. Grep selects the
+    matching lines, or with ``-v`` (``inverted``) the ones that do not
+    match, and ``-m`` and ``-c`` count those: the note names them so."""
+    if inverted:
+        lines, line, every = "lines that do not match", "line that does not match", "All of them"
+    else:
+        lines, line, every = "matching lines", "matching line", "Every match"
     return (f"CTX_CONTEXT_GUARD: with -m {_GREP_MATCH_CAP} grep stops after "
-            f"{_GREP_MATCH_CAP} matching lines, and any later ones are not shown. Count "
-            f"every matching line: `{count}`. Every match, with an address: "
+            f"{_GREP_MATCH_CAP} {lines}, and any later ones are not shown. Count "
+            f"every {line}: `{count}`. {every}, with an address: "
             f"`ctx run --shell -- {shlex.quote(command)}`")
 
 
@@ -2919,19 +2943,22 @@ def _classify_command_inner(
         # like `wc -l`, under every steering mode. It runs as typed: a match
         # cap would change the answer (`-m 25 -c` counts to 25), and a
         # capture would add a receipt to one line.
-        one = _grep_single_file(argv, cwd, raw_argv[:len(raw_argv) - len(argv)])
+        one = _grep_single_file(stripped, raw_argv, argv, cwd)
         if one is not None and one[0] & _GREP_ONE_LINE_PER_FILE:
             return dict(DECISION_ALLOW)
         # Any other single-file grep gets a match cap injected instead of a
         # reroute: the command as typed, with -m 25 after the word grep. The
         # note says what that leaves out and how to get it; it rides as
         # context too, because Claude Code shows the model no reason on a
-        # rewrite, and goes wherever the rewrite is withheld (_untouched).
+        # rewrite, and is dropped wherever the rewrite is withheld
+        # (_untouched). A host whose rewrite carries no note at all
+        # (_REWRITE_CARRIES_NO_NOTE) gets no cap: the line is captured whole.
         capped = (_grep_single_file_rewrite(stripped, raw_argv, argv, one)
-                  if _steering_allows(policy) else None)
-        if capped:
+                  if _steering_allows(policy)
+                  and policy.get("_flavor") not in _REWRITE_CARRIES_NO_NOTE else None)
+        if capped and one is not None:
             run, count = capped
-            note = _grep_cap_note(stripped, count)
+            note = _grep_cap_note(stripped, count, inverted="v" in one[0])
             decision = _deny(_remediation(argv))
             decision["_rewrite"] = {"command": run, "reason": note, "context": note}
             return decision

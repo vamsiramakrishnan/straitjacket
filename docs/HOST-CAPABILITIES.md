@@ -302,7 +302,10 @@ word `grep`, everything else runs as typed (`LC_ALL=C` or `timeout 5` in front, 
 quoting), and the reason says grep stops after 25 matching lines and names
 the `grep -c` line that counts them all and the `ctx run` line that returns them (on
 Claude Code under steering = "rewrite" the same text reaches the model as context).
-Plain means exactly two words that do not start with `-`: the pattern, or the value of
+With `-v` it says "lines that do not match": those are what `-m` and `-c` count. On
+opencode, hermes and omp the plugins apply a rewrite's arguments and show the model
+nothing with them, so there is no cap: such a grep is captured whole, as a grep over
+two files is. Plain means exactly two words that do not start with `-`: the pattern, or the value of
 `-e` or `-f`, and the file. So a value given as its own word (`-B 2`) is captured whole,
 and so are trailing context (`-A`, `-C`, `-NUM`: with `-m`, grep prints matching lines
 after the 25th as context, `-` where `:` belongs; `-B` keeps the cap), an `env` with an
@@ -310,7 +313,9 @@ option or `bwrap` in front (they can make grep read another file than the one th
 checks), and an unquoted glob, `~` or `#`, which the shell would expand or drop. A
 `grep` over one file whose options already print at most one line (`-c`, `-l`, `-L`,
 `-q`, their long forms and abbreviations, also inside a cluster such as `-nc`) runs as
-typed in every steering mode. Options are read as grep reads them: `-ec` is the pattern
+typed in every steering mode, unless the shell would expand or drop a word (an unquoted
+glob, `~` or `#`): beside a file named `*.log`, `grep -c worker *.log` prints a count
+for every file the glob names, so it is captured whole. Options are read as grep reads them: `-ec` is the pattern
 `c`, and `-C3` is context. An option after the file is captured whole either way: under
 `POSIXLY_CORRECT` grep reads it as a second file (`grep worker big.log -c` then prints
 every match), and the hook cannot see whether that is set (an outer `sh -c` prefix, an

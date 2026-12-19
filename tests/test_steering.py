@@ -321,15 +321,29 @@ def test_a_chain_of_bounded_parts_with_a_count_grep_runs_as_typed(tmp_path, comm
     # an abbreviation grep itself rejects as ambiguous is not read as either
     ("grep --files-with worker big.log",
      "ctx run --passthrough --shell -- 'grep --files-with worker big.log'"),
-    # several files: a count per file, captured as before
-    ("grep -c worker big.log big.log",
-     "ctx run --passthrough --shell -- 'grep -c worker big.log big.log'"),
 ])
 def test_a_value_option_an_ambiguous_one_or_two_files_is_not_a_count(tmp_path, command, runs):
     (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
     d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
     assert d["decision"] == "deny", d  # the canonical layer, as for any grep
     assert d["rewrite"]["updatedInput"]["CommandLine"] == runs
+
+
+def test_the_one_line_allow_reaches_one_file_and_not_two(tmp_path):
+    """The allow is for one file: `grep -c worker big.log` prints one count
+    and runs as typed (the cap made it `grep -m 25 -c ...`, which prints 25).
+    Over two files grep prints a count per file, and the line is captured
+    whole, as it always was: the two-file half alone passes on the code
+    before the allow, so it sits beside the half that does not."""
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    one, two = "grep -c worker big.log", "grep -c worker big.log big.log"
+    d = _classify("run_command", {"CommandLine": one, "Cwd": str(tmp_path)}, tmp_path)
+    assert d == {"decision": "allow"}, d
+    assert _sh(one, tmp_path) == (0, "20000\n")
+    d = _classify("run_command", {"CommandLine": two, "Cwd": str(tmp_path)}, tmp_path)
+    assert d["decision"] == "deny", d
+    assert d["rewrite"]["updatedInput"]["CommandLine"] == (
+        "ctx run --passthrough --shell -- 'grep -c worker big.log big.log'")
 
 
 # ------------------------------------------- the grep cap runs what was typed
@@ -444,6 +458,9 @@ def test_posixly_correct_grep_reads_an_option_after_the_file_as_a_file(
     assert _sh(command, tmp_path)[1].count("\n") == 20000
     d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
     assert _runs(d, command) == _captured(command), d
+    # Captured whole, so no word of a cap: the `sh -c` form used to keep the
+    # inner grep's "capped at -m 25" reason for a line that ran uncapped.
+    assert "-m 25" not in d["rewrite"]["reason"] and "context" not in d, d
 
 
 @pytest.mark.parametrize("posixly_correct", [None, "1"])
@@ -570,6 +587,106 @@ def test_grep_under_sh_c_is_captured_with_the_capture_reason(tmp_path):
     d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
     assert _runs(d, command) == _captured(command)
     assert "-m 25" not in d["rewrite"]["reason"] and "context" not in d, d
+
+
+def _model_reads(flavor: str, out: dict) -> str:
+    """The text of one PreToolUse answer that reaches the model: Claude Code
+    and Codex show `additionalContext`, and a deny's reason; Antigravity its
+    reason; the native plugins (data/native-hooks) a block's or ask's reason,
+    and nothing at all with a rewrite, whose `input` is all they apply."""
+    if flavor in ("claude-code", "codex"):
+        hso = out.get("hookSpecificOutput", {})
+        text = hso.get("additionalContext", "")
+        if hso.get("permissionDecision") == "deny":
+            text += "\n" + hso.get("permissionDecisionReason", "")
+        return text
+    if flavor in ("opencode", "hermes", "omp", "dsh"):
+        return out.get("reason", "") if out.get("action") in ("block", "ask") else ""
+    return out.get("reason", "")
+
+
+@pytest.mark.parametrize("flavor,tool,steering", [
+    ("opencode", "bash", None), ("opencode", "bash", "rewrite"),
+    ("hermes", "terminal", None), ("hermes", "terminal", "rewrite"),
+    ("omp", "bash", None), ("omp", "bash", "rewrite"),
+    ("dsh", "bash", None), ("dsh", "bash", "rewrite"),
+    ("antigravity", "run_command", None), ("claude-code", "Bash", "rewrite"),
+])
+def test_a_grep_cap_never_reaches_a_host_without_its_note(tmp_path, flavor, tool, steering):
+    """Wherever the hook hands back `-m 25`, the note that says what it cuts
+    reaches the model with it. opencode, hermes and omp apply a rewrite's
+    input and nothing else, so under the default steering they ran `grep -m
+    25 -n TODO n40.txt` and showed 25 of 40 matching lines with no sign of
+    the rest. There the line is captured whole, as a grep over two files is.
+    (Where the rewrite is withheld, Claude Code's default steering and Codex,
+    nothing is capped: test_grep_cap_says_what_it_left_out_where_it_is_applied.)"""
+    (tmp_path / "n40.txt").write_text(TODO_40, encoding="utf-8")
+    if steering:
+        _steering(tmp_path, steering)
+    command = "grep -n TODO n40.txt"
+    if flavor == "antigravity":
+        payload = _payload({"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    else:
+        payload = json.dumps({"tool_name": tool, "tool_input": {"command": command},
+                              "cwd": str(tmp_path), "session_id": "s1"})
+    out = _invoke_hook(payload, flavor=flavor, settings={})
+    if "-m 25" in json.dumps(out):  # dsh names it in a "Retry with" line
+        reads = _model_reads(flavor, out)
+        assert "grep stops after 25 matching lines" in reads, (flavor, out)
+        assert "`grep -c -n TODO n40.txt`" in reads, (flavor, out)
+    if flavor in ("opencode", "hermes", "omp"):
+        assert out == {"action": "rewrite", "input": {"command": _captured(command)}}, out
+
+
+@pytest.mark.parametrize("command,names,typed_lines", [
+    ("grep -c worker *.log", ("*.log", "a.log", "b.log"), 3),
+    ("grep -l worker *.log", ("*.log", "a.log", "b.log"), 3),
+    ("grep -c worker f?.log", ("f?.log", "f1.log", "f2.log"), 3),
+    ("grep -c worker [ab].log", ("[ab].log", "a.log", "b.log"), 2),
+    ("grep -q worker #x", ("#x",), None),
+])
+def test_a_one_line_grep_the_shell_would_expand_is_captured_whole(
+        tmp_path, command, names, typed_lines):
+    """Each operand is also the literal name of one existing file, so the
+    hook saw one file and allowed the line as typed. The shell expands the
+    glob and grep prints a line per file it names (beside 500 `fNNN.log`
+    files, `grep -c worker *.log` printed 501 lines, which nothing bounds on
+    Antigravity), or starts a comment at `#x` and reads stdin. The cap
+    already refused such a line (test_grep_cap_never_quotes_a_word_the_
+    shell_would_expand_or_drop); the one-line allow did not."""
+    for name in names:
+        (tmp_path / name).write_text("worker\n", encoding="utf-8")
+    if typed_lines is not None:
+        assert _sh(command, tmp_path)[1].count("\n") == typed_lines
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert _runs(d, command) == _captured(command), d
+
+
+#: 30 lines that match TODO and 100 that do not.
+TODO_30_OTHER_100 = ("".join(f"TODO {i}\n" for i in range(30))
+                     + "".join(f"other {i}\n" for i in range(100)))
+
+
+@pytest.mark.parametrize("flag", ["-v", "--invert-match", "-nv"])
+def test_grep_cap_note_with_v_names_the_lines_that_do_not_match(tmp_path, flag):
+    """With -v, -m counts the lines grep selects, the ones that do not match.
+    The note said grep stops after 25 matching lines and gave `grep -c -v`
+    as the count of matching lines: it prints 100 here, where 30 lines match.
+    The capped line prints 25 lines, none of them a match."""
+    (tmp_path / "f.txt").write_text(TODO_30_OTHER_100, encoding="utf-8")
+    command = f"grep {flag} TODO f.txt"
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    runs = _runs(d, command)
+    assert runs == f"grep -m 25 {flag} TODO f.txt", d
+    shown = _sh(runs, tmp_path)[1].splitlines()
+    assert len(shown) == 25 and not any("TODO" in line for line in shown), shown
+    note = d["context"]
+    assert d["rewrite"]["reason"].startswith(note), d
+    assert "matching line" not in note and "Every match" not in note, note
+    assert "grep stops after 25 lines that do not match" in note, note
+    count = f"grep -c {flag} TODO f.txt"
+    assert f"Count every line that does not match: `{count}`" in note, note
+    assert _sh(count, tmp_path) == (0, "100\n")
 
 
 # ------------------------------------------------- text tools (M-K5.3)
