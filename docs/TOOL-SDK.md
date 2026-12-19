@@ -337,10 +337,17 @@ has the same local mutation/command authority as `run_command`.
 
 The Antigravity shim uses compact delivery by default. Its `command-output`
 profile replaces command execution and adds `ctx_get`, `ctx_search`, `ctx_repair`,
-`ctx_navigate`, `ctx_query` and `ctx_investigate`; native file tools stay available.
-`--tool-profile full` also replaces file discovery and viewing.
+`ctx_navigate`, `ctx_query` and `ctx_investigate`; the native `view_file` stays.
+`--tool-profile full` also replaces file discovery and viewing. A contained run
+keeps only the native `create_file`, `edit_file` and `finish` (and `view_file` in
+`command-output`), passed to the SDK as `enabled_tools`: every other builtin is
+off, among them `search_web`, `read_url_content`, `invoke_subagent`,
+`run_workflow`, `schedule` and `generate_image` in google-antigravity 0.1.24, and
+any a later SDK adds. `--no-contain` keeps the SDK's default builtins as the
+native baseline.
 `--tool-profile code` (opt-in) drops `view_file` and `search_dir` from `full` and
-adds `ctx_code`, which runs a script through `eval_model`; the
+adds `ctx_code`, which runs a script through `eval_model`; the launcher refuses
+it without `--approve-commands` or with `--no-contain`. The
 [ctx-agy README](../contrib/ctx-agy/README.md#the-code-profile-opt-in) gives the
 evidence and what is unmeasured.
 `find_file` uses the corpus file-set operator so empty files are discoverable.

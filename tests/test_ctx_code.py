@@ -80,8 +80,8 @@ def test_code_profile_offers_ctx_code_and_denies_it_by_default(shim, fake_sdk, s
     assert "ctx_code" in [t.__name__ for t in fake_sdk["tools"]]
     allowed, message = sdk.decide(fake_sdk["policies"], "ctx_code")
     assert not allowed and message == shim.command_refusal("ctx_code")
-    assert [str(getattr(t, "value", t)) for t in fake_sdk["capabilities"].disabled_tools] == [
-        getattr(sdk.BuiltinTools, n).value for n in shim.FLOODING_BUILTINS]
+    flooding = {getattr(sdk.BuiltinTools, n).value for n in shim.FLOODING_BUILTINS}
+    assert not flooding & sdk.resolve_active_tools(fake_sdk["capabilities"])
 
 
 def test_system_instruction_is_identical_across_profiles(shim, fake_sdk, state_home, workspace_dir):
@@ -777,7 +777,7 @@ def test_launcher_refuses_the_code_profile_without_approve_commands(shim, fake_s
     assert launch("--tool-profile", "code") == 2
     err = " ".join(capsys.readouterr().err.split())
     assert shim.code_profile_refusal() in err and "policies" not in fake_sdk, "refused before the agent starts"
-    for argv in (("--tool-profile", "code", "--approve-commands"), ("--tool-profile", "code", "--no-contain")):
+    for argv in (("--tool-profile", "code", "--approve-commands"),):
         monkeypatch.setattr(sys, "argv", ["ctx-agy", "-p", "hi", "--add-dir", str(workspace_dir), *argv])
         with contextlib.redirect_stdout(io.StringIO()):
             assert shim.main() == 0, argv
@@ -905,3 +905,68 @@ def test_plan_validation_knows_the_fact_stages_in_a_fresh_process(state_home):
                           check=False, timeout=120)
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout) == []
+
+
+#: The native builtins a contained run keeps, as google-antigravity 0.1.24 names them.
+NATIVE_KEPT = {
+    "command-output": ["create_file", "edit_file", "finish", "view_file"],
+    "full": ["create_file", "edit_file", "finish"],
+    "code": ["create_file", "edit_file", "finish"],
+}
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_contained_run_keeps_only_the_native_builtins_it_names(shim, fake_sdk, state_home,
+                                                               workspace_dir, monkeypatch, profile):
+    """Switching off RUN_COMMAND (and the file views ctx replaces) left the
+    rest of 0.1.24's default set on, each allowed by the wildcard rule:
+    search_web and read_url_content (workspace content out to the network),
+    invoke_subagent, run_workflow and schedule (work outside ctx's tools) and
+    generate_image. The README listed ASK_QUESTION, which 0.1.24 never
+    enables. Contained, only the named builtins are on, also when a later SDK
+    adds one."""
+    for builtins in (sdk.BuiltinTools, sdk.later_builtins(TELEPORT="teleport")):
+        sdk.install(monkeypatch, fake_sdk, builtins=builtins)
+        assert run(shim.run("hi", workspace_dir, "m", 30.0, True, profile=profile))["error"] == ""
+        caps = fake_sdk["capabilities"]
+        assert sorted(sdk.resolve_active_tools(caps, builtins)) == NATIVE_KEPT[profile]
+        assert caps.enable_subagents is False
+        for tool in NATIVE_KEPT[profile]:
+            assert sdk.decide(fake_sdk["policies"], tool) == (True, "")
+    assert {p: sorted(getattr(sdk.BuiltinTools, n).value for n in names)
+            for p, names in shim.NATIVE_BUILTINS.items()} == NATIVE_KEPT
+    readme = _flat((ROOT / "contrib/ctx-agy/README.md").read_text())
+    assert ("A contained run keeps these native builtins and no others: `create_file`, `edit_file` "
+            "and `finish` in every profile, and `view_file` in `command-output`.") in readme
+    for off in ("search_web", "read_url_content", "invoke_subagent", "run_workflow", "schedule",
+                "generate_image", "ask_question"):
+        assert f"`{off}`" in readme
+    assert "ASK_QUESTION and FINISH remain native" not in readme
+    tool_sdk = _flat((ROOT / "docs/TOOL-SDK.md").read_text())
+    assert "keeps only the native `create_file`, `edit_file` and `finish`" in tool_sdk
+
+
+def test_uncontained_run_keeps_the_sdk_default_builtins(shim, fake_sdk, state_home, workspace_dir):
+    """--no-contain stays the native baseline: 0.1.24's default set."""
+    run(shim.run("hi", workspace_dir, "m", 30.0, False))
+    assert sorted(sdk.resolve_active_tools(fake_sdk["capabilities"])) == sorted(sdk.DEFAULT)
+    assert sdk.DEFAULT == ("view_file", "create_file", "edit_file", "run_command",
+                           "invoke_subagent", "run_workflow", "generate_image", "search_web",
+                           "read_url_content", "schedule", "finish")
+
+
+def test_launcher_refuses_the_code_profile_with_no_contain(shim, fake_sdk, state_home, workspace_dir,
+                                                           monkeypatch, capsys):
+    """`--tool-profile code --no-contain` passed the launcher's check and ran
+    the native baseline (no ctx_code) under the label `code`."""
+    for extra in ((), ("--approve-commands",)):
+        fake_sdk.clear()
+        monkeypatch.setattr(sys, "argv", ["ctx-agy", "-p", "hi", "--add-dir", str(workspace_dir),
+                                          "--tool-profile", "code", "--no-contain", *extra])
+        with pytest.raises(SystemExit) as exit_info:
+            shim.main()
+        assert exit_info.value.code == 2, extra
+        err = " ".join(capsys.readouterr().err.split())
+        assert shim.uncontained_code_refusal() in err and "policies" not in fake_sdk, extra
+    readme = _flat((ROOT / "contrib/ctx-agy/README.md").read_text())
+    assert "It also refuses `--tool-profile code` with `--no-contain` (exit 2)" in readme

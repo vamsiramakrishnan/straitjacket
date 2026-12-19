@@ -13,6 +13,13 @@ touches are reproduced from google-antigravity 0.1.24:
   list order) and :func:`containment_disabled` its one rule for switching
   off workspace containment (an unconditional APPROVE on ``*`` named
   exactly ``allow_all``).
+* Which builtins are active: :data:`DEFAULT` is 0.1.24's
+  ``BuiltinTools.default()`` (``types.py`` lines 670-681), and
+  :func:`resolve_active_tools` its ``connection.resolve_active_tools``
+  (``enabled_tools`` is the whole set; else the default less
+  ``disabled_tools``). ``CapabilitiesConfig`` refuses both lists at once, as
+  0.1.24's validator does. :func:`later_builtins` adds members, standing in
+  for a later SDK whose new builtins are on by default.
 """
 
 from __future__ import annotations
@@ -48,6 +55,39 @@ class BuiltinTools(str, enum.Enum):
 _DEPRECATED = {BuiltinTools.LIST_DIR, BuiltinTools.SEARCH_DIR, BuiltinTools.FIND_FILE}
 _READ_ONLY = {BuiltinTools.VIEW_FILE, BuiltinTools.READ_URL_CONTENT, BuiltinTools.SCHEDULE,
               BuiltinTools.FINISH}
+
+#: ``BuiltinTools.default()`` in google-antigravity 0.1.24, in enum order: every
+#: builtin but ASK_QUESTION and the deprecated LIST_DIR, SEARCH_DIR and FIND_FILE.
+DEFAULT = ("view_file", "create_file", "edit_file", "run_command", "invoke_subagent",
+           "run_workflow", "generate_image", "search_web", "read_url_content", "schedule",
+           "finish")
+
+
+def later_builtins(**extra: str):
+    """``BuiltinTools`` with ``extra`` members (NAME="value"), as a later SDK might add."""
+    return enum.Enum("BuiltinTools", [(t.name, t.value) for t in BuiltinTools] + list(extra.items()),
+                     type=str)
+
+
+def default_tools(builtins=BuiltinTools) -> list[str]:
+    """The default set for ``builtins``: :data:`DEFAULT`, plus any member 0.1.24
+    lacks (a later SDK's new builtin, assumed on by default)."""
+    known = {t.value for t in BuiltinTools}
+    return [*DEFAULT, *(t.value for t in builtins if t.value not in known)]
+
+
+def _tool_name(tool) -> str:
+    return str(getattr(tool, "value", tool))
+
+
+def resolve_active_tools(cfg, builtins=BuiltinTools) -> set[str]:
+    """0.1.24's ``connection.resolve_active_tools``, as tool names."""
+    if cfg is not None:
+        if cfg.enabled_tools is not None:
+            return {_tool_name(t) for t in cfg.enabled_tools}
+        if cfg.disabled_tools is not None:
+            return set(default_tools(builtins)) - {_tool_name(t) for t in cfg.disabled_tools}
+    return set(default_tools(builtins))
 
 
 class Decision(enum.Enum):
@@ -100,12 +140,20 @@ class _Resp:
         return "done"
 
 
-def install(monkeypatch, captured: dict) -> None:
-    """Put the fake SDK in ``sys.modules``; each config lands in ``captured``."""
+def install(monkeypatch, captured: dict, builtins=BuiltinTools) -> None:
+    """Put the fake SDK in ``sys.modules``; each config lands in ``captured``.
+    ``builtins`` replaces the ``BuiltinTools`` enum (see :func:`later_builtins`)."""
 
     class CapabilitiesConfig:
-        def __init__(self, disabled_tools=None, **kw):
-            self.disabled_tools = list(disabled_tools or [])
+        def __init__(self, enable_subagents=True, enabled_tools=None, disabled_tools=None, **kw):
+            if enabled_tools is not None and disabled_tools is not None:
+                raise ValueError("enabled_tools and disabled_tools should be mutually exclusive.")
+            self.enable_subagents = enable_subagents
+            # pydantic validates list[BuiltinTools]: an unknown name is an error.
+            self.enabled_tools = (None if enabled_tools is None
+                                  else [builtins(_tool_name(t)) for t in enabled_tools])
+            self.disabled_tools = (None if disabled_tools is None
+                                   else [builtins(_tool_name(t)) for t in disabled_tools])
 
     class LocalAgentConfig:
         def __init__(self, **kw):
@@ -121,9 +169,8 @@ def install(monkeypatch, captured: dict) -> None:
 
         async def __aenter__(self):
             kw = self.cfg.kw
-            disabled = {BuiltinTools(str(getattr(t, "value", t))) for t in kw["capabilities"].disabled_tools}
-            active = (set(BuiltinTools) - _DEPRECATED - {BuiltinTools.ASK_QUESTION}) - disabled
-            has_write_tools = bool(active - _READ_ONLY - _DEPRECATED)
+            active = resolve_active_tools(kw["capabilities"], builtins)
+            has_write_tools = bool(active - {t.value for t in _READ_ONLY | _DEPRECATED})
             has_mcp_servers = bool(kw.get("mcp_servers"))
             has_decide_hook = any(getattr(h, "decide", False) for h in kw.get("hooks") or ())
             if (has_write_tools or has_mcp_servers) and not list(kw.get("policies") or []) \
@@ -143,7 +190,7 @@ def install(monkeypatch, captured: dict) -> None:
     antigravity.CapabilitiesConfig = CapabilitiesConfig
     antigravity.LocalAgentConfig = LocalAgentConfig
     sdk_types = types.ModuleType("google.antigravity.types")
-    sdk_types.BuiltinTools = BuiltinTools
+    sdk_types.BuiltinTools = builtins
     hooks = types.ModuleType("google.antigravity.hooks")
     policy = types.ModuleType("google.antigravity.hooks.policy")
     for fn in (allow, deny, allow_all):

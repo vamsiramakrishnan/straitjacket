@@ -15,9 +15,9 @@ for Hydrogen, Neon, Carbon and Argon.
 
 ## What it replaces
 
-The default `command-output` profile disables only `RUN_COMMAND` and supplies
-three asynchronous tools: `run_command`, `ctx_get`, and `ctx_search`. Native file
-reading, discovery and editing remain available. A command result is one
+The default `command-output` profile replaces `RUN_COMMAND` with three
+asynchronous tools: `run_command`, `ctx_get`, and `ctx_search`. Native file
+reading (`view_file`) and editing remain available. A command result is one
 `ctx.command-result/v1` JSON object; small complete stdout/stderr stay separate,
 and large output remains retrievable by its full run address.
 
@@ -33,7 +33,9 @@ to run instead of running the suite, which would run the repository's own
 scripts, which the default policy refuses, and the profile has no `view_file`
 or `search_dir`, so without the flag the run would have fewer file views than
 `full` and a tool refused on every call. The launcher refuses that combination
-(exit 2) before it starts the agent. The profile is `full` without `view_file` and
+(exit 2) before it starts the agent. It also refuses `--tool-profile code` with
+`--no-contain` (exit 2): an uncontained run has no ctx tools, so the profile
+would change nothing. The profile is `full` without `view_file` and
 `search_dir`, plus `ctx_code(script, timeout_seconds)` (default 120 s, or the
 run's per-call limit if that is lower; the docstring states both numbers). The
 per-call limit is `ToolSession.call_timeout`: the run's timeout capped by the
@@ -44,8 +46,19 @@ creates). The same five builtins are disabled, and `run_command`, `ctx_get`,
 `list_dir` and `find_file` stay (`--no-navigation` and `--no-composition`
 remove theirs as before). See [The code profile](#the-code-profile-opt-in).
 
-`CREATE_FILE`, `EDIT_FILE`, `ASK_QUESTION` and `FINISH` remain native in every
-profile.
+A contained run keeps these native builtins and no others: `create_file`,
+`edit_file` and `finish` in every profile, and `view_file` in
+`command-output`. `ctx-agy` hands the SDK that list as `enabled_tools`, which
+switches every other builtin off, including any that a later SDK adds, and it
+turns subagents off. In google-antigravity 0.1.24 that leaves out
+`search_web` and `read_url_content` (which can send workspace content over the
+network), `invoke_subagent`, `run_workflow` and `schedule` (agents and
+scheduled work outside ctx's tools), and `generate_image`. A run that disables
+only the tools ctx replaces would have all six, each allowed by the wildcard
+rule below. 0.1.24 never enables `ask_question` for an autonomous agent, so
+no profile has it. Its native `list_directory`, `search_directory` and
+`find_file` are deprecated and off by default, so `command-output` has no
+native discovery tool.
 
 ## Commands and the safety policy
 
@@ -59,9 +72,10 @@ A print-mode run has nobody to confirm a command. So when the caller passes no
 (ctx's own and, with `--no-contain`, the native builtin of the same name),
 `ctx_repair` and `ctx_code`. The model sees the reason: the run was started
 without `--approve-commands`, so it should answer with the read-only tools.
-Every other tool is allowed by a wildcard rule that is not named `allow_all`;
-in the SDK that name alone switches off workspace containment, so containment
-stays on.
+Every other tool the run has (ctx's own tools and the native builtins
+[listed above](#what-it-replaces)) is allowed by a wildcard rule that is not
+named `allow_all`; in the SDK that name alone switches off workspace
+containment, so containment stays on.
 
 `--approve-commands` (`run(..., approve_commands=True)`) approves those tools by
 name, still without an `allow_all` rule. A library caller's own `policies=`
@@ -172,8 +186,12 @@ the system PyJWT — it is deliberately not imported by `ctx` itself. Release
 wheels also carry this shim as package data so the managed launcher does not
 depend on a source checkout.
 
-`--no-contain` runs the same agent with the native builtins instead, which is
-the A/B baseline. The safety policy above applies to it too.
+`--no-contain` runs the same agent with the SDK's default builtins instead,
+which is the A/B baseline: in 0.1.24 `view_file`, `create_file`, `edit_file`,
+`run_command`, `invoke_subagent`, `run_workflow`, `generate_image`,
+`search_web`, `read_url_content`, `schedule` and `finish`. The safety policy
+above applies to it too, so the wildcard rule allows all of them but
+`run_command`. The launcher refuses `--no-contain` with `--tool-profile code`.
 
 A build containing the public Tool SDK is required; the historical 0.39.0
 release cannot import it. The managed launcher loads only the parent ctx package,

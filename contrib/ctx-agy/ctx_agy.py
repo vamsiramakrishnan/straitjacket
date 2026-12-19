@@ -9,11 +9,16 @@ tools, and hook contract.
 What is replaced
 ----------------
 The command-output profile replaces RUN_COMMAND and exposes ctx_get/ctx_search.
-File reading, search and editing stay native. --tool-profile full also replaces
+File reading (view_file) and editing stay native. --tool-profile full also replaces
 VIEW_FILE, SEARCH_DIR, LIST_DIR and FIND_FILE through the same public ToolSession.
 --tool-profile code (opt-in) is full without view_file and search_dir, plus
 ctx_code, which runs one Python script through ToolSession.eval; the launcher
-refuses it without --approve-commands, which ctx_code needs.
+refuses it without --approve-commands, which ctx_code needs, and with
+--no-contain, which has no ctx tools.
+A contained run keeps only the native builtins NATIVE_BUILTINS names
+(create_file, edit_file and finish, plus view_file in command-output); every
+other builtin, a later SDK's new ones included, is off. --no-contain keeps the
+SDK's default set.
 All tools are async; command termination is typed and cancellation belongs to
 shared capture. No private manifest directory or printed-header parsing.
 
@@ -52,6 +57,19 @@ import sys
 FLOODING_BUILTINS = ("RUN_COMMAND", "VIEW_FILE", "SEARCH_DIR", "LIST_DIR", "FIND_FILE")
 TOOL_PROFILES = ("command-output", "full", "code")
 
+#: The native builtins a contained run keeps, by ``BuiltinTools`` member name.
+#: run() passes them as the SDK's ``enabled_tools``, which switches every other
+#: builtin off: run_command and the file views ctx replaces, and also
+#: search_web, read_url_content, invoke_subagent, run_workflow, schedule,
+#: generate_image and ask_question (0.1.24), and any builtin a later SDK adds.
+#: The command-output profile keeps the native view_file; full and code replace
+#: it. ``--no-contain`` keeps the SDK's own default set, the native baseline.
+NATIVE_BUILTINS = {
+    "command-output": ("VIEW_FILE", "CREATE_FILE", "EDIT_FILE", "FINISH"),
+    "full": ("CREATE_FILE", "EDIT_FILE", "FINISH"),
+    "code": ("CREATE_FILE", "EDIT_FILE", "FINISH"),
+}
+
 #: Tools that execute commands or code: ctx's run_command (and, under
 #: --no-contain, the native builtin of the same name), ctx_repair and ctx_code.
 COMMAND_TOOLS = ("run_command", "ctx_repair", "ctx_code")
@@ -71,6 +89,29 @@ def code_profile_refusal() -> str:
     return ("--tool-profile code needs --approve-commands: without it ctx_code is refused on "
             "every call, and the profile has no view_file or search_dir. Pass --approve-commands, "
             "or use --tool-profile full.")
+
+
+def uncontained_code_refusal() -> str:
+    """Why the launcher refuses --tool-profile code with --no-contain."""
+    return ("--tool-profile code cannot be combined with --no-contain: an uncontained run has "
+            "the native builtins and no ctx tools, so there is no ctx_code and the profile would "
+            "change nothing. Drop --no-contain (and pass --approve-commands), or drop "
+            "--tool-profile code for the native baseline.")
+
+
+def capabilities(capabilities_config, builtin_tools, profile="command-output", *, contain=True):
+    """The ``CapabilitiesConfig`` run() passes to the SDK.
+
+    ``capabilities_config`` and ``builtin_tools`` are the SDK's
+    ``CapabilitiesConfig`` and ``types.BuiltinTools``. Contained, only
+    :data:`NATIVE_BUILTINS` for the profile are enabled, and subagents are
+    off; any other builtin, including one a later SDK adds, stays off.
+    Uncontained, the SDK's default set applies (the native baseline).
+    """
+    if not contain:
+        return capabilities_config(disabled_tools=[])
+    enabled = [getattr(builtin_tools, name) for name in NATIVE_BUILTINS[profile]]
+    return capabilities_config(enabled_tools=enabled, enable_subagents=False)
 
 
 def default_policies(policy, *, approve_commands=False) -> list:
@@ -251,8 +292,6 @@ async def run(prompt: str, root: pathlib.Path, model: str, timeout: float,
         task_id=task_id, limits=None if task_id else limits, context_epoch=context_epoch) if contain else None
     tools = make_tools(root, timeout=timeout, profile=profile, session=session,
         result_format=result_format, navigation=navigation, composition=composition) if contain else []
-    names = FLOODING_BUILTINS if profile in {"full", "code"} else ("RUN_COMMAND",)
-    disabled = [getattr(BuiltinTools, name) for name in names] if contain else []
     if policies is not None:
         chosen, policy_label = list(policies), "caller"
     else:
@@ -263,7 +302,7 @@ async def run(prompt: str, root: pathlib.Path, model: str, timeout: float,
         api_key=os.environ["GEMINI_API_KEY"],
         workspaces=[str(root)],
         tools=tools,
-        capabilities=CapabilitiesConfig(disabled_tools=disabled),
+        capabilities=capabilities(CapabilitiesConfig, BuiltinTools, profile, contain=contain),
         # The SDK refuses write tools with no policy and no decide hook, so
         # default_policies() applies whenever the caller passes none.
         policies=chosen,
@@ -311,8 +350,9 @@ def main() -> int:
     ap.add_argument("--add-dir", default=".", help="workspace root")
     ap.add_argument("--timeout", type=float, default=900.0)
     ap.add_argument("--no-contain", action="store_true",
-                    help="run with the native builtins instead of the ctx-backed "
-                         "tools (the uncontained baseline, for A/B only)")
+                    help="run with the SDK's default native builtins instead of the ctx-backed "
+                         "tools (the uncontained baseline, for A/B only; not with "
+                         "--tool-profile code)")
     ap.add_argument("--tool-profile", choices=TOOL_PROFILES, default="command-output",
                     help="command-output (default), full, or code: full without view_file and "
                          "search_dir, plus ctx_code (opt-in; needs --approve-commands, because "
@@ -330,7 +370,9 @@ def main() -> int:
     ap.add_argument("--evidence-output", type=pathlib.Path, help="export observed evidence as a portable capsule")
     ap.add_argument("--json", action="store_true", help="print the usage record too")
     ns = ap.parse_args()
-    if ns.tool_profile == "code" and not ns.approve_commands and not ns.no_contain:
+    if ns.tool_profile == "code" and ns.no_contain:
+        ap.error(uncontained_code_refusal())
+    if ns.tool_profile == "code" and not ns.approve_commands:
         ap.error(code_profile_refusal())
 
     if not os.environ.get("GEMINI_API_KEY"):

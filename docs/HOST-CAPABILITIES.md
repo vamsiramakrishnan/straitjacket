@@ -412,8 +412,13 @@ ctx wrap antigravity-sdk   # ctx builds and owns the venv (~40s)
 It is headless (`GEMINI_API_KEY`) and it has **both gates**, because ctx owns the
 tool implementations: the flooding builtins (`RUN_COMMAND`, `VIEW_FILE`,
 `SEARCH_DIR`, `LIST_DIR`, `FIND_FILE`) are disabled and replaced with ctx-backed
-equivalents that return bounded output by construction. Nothing needs to be
-substituted afterwards because nothing was ever unbounded.
+equivalents that return bounded output by construction (the default
+`command-output` profile replaces `RUN_COMMAND` and keeps the native
+`VIEW_FILE`). Nothing needs to be substituted afterwards because nothing was
+ever unbounded. Of the SDK's other builtins it keeps only `CREATE_FILE`,
+`EDIT_FILE` and `FINISH`; web search, URL reads, subagents, workflows, schedules
+and image generation are off
+([what it replaces](../contrib/ctx-agy/README.md#what-it-replaces)).
 
 Unattended also means nobody confirms a command: unless it is launched with
 `--approve-commands`, the worker's SDK policy refuses `run_command`,
