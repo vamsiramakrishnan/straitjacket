@@ -317,12 +317,31 @@ nothing with them, so there is no cap there either: such a grep is captured whol
 and so are trailing context (`-A`, `-C`, `-NUM`: with `-m`, grep prints matching lines
 after the 25th as context, `-` where `:` belongs; `-B` keeps the cap), an `env` with an
 option or `bwrap` in front (they can make grep read another file than the one the hook
-checks), and an unquoted glob, `~` or `#`, which the shell would expand or drop. A
+checks), an operand `-` or `-` as the value of `-f` or `--exclude-from` (standard
+input, never a file named `-`), `--help`
+or `-V` (grep then prints its help or version and reads no file), and an unquoted glob,
+`~` or `#`, which the shell would expand or drop. The value of env's `-C DIR`,
+`-u NAME` and `-a ARG` (attached, as its own word, or as `--chdir`, `--unset`,
+`--argv0` and their abbreviations) goes with the option, so the program is the word
+after it: the whole line, env included, is captured, and under steering = "deny" the
+`ctx run --` line the refusal names keeps env and its options. With `env -S STRING`
+(`--split-string`) env takes the program from the string, so the line is judged as the
+program `env`, an unknown command (asked about under the default `unknown_command`),
+with a `ctx run --` line that runs it as typed; before, `env -S'cat big.log'` was
+allowed as a bare `env`. A
 `grep` over one file whose options already print at most one line (`-c`, `-l`, `-L`,
 `-q`, their long forms and abbreviations, also inside a cluster such as `-nc`) runs as
 typed in every steering mode, unless the shell would expand or drop a word (an unquoted
 glob, `~` or `#`): beside a file named `*.log`, `grep -c worker *.log` prints a count
-for every file the glob names, so it is captured whole. Options are read as grep reads them: `-ec` is the pattern
+for every file the glob names, so it is captured whole. It also reads no second file:
+with a pattern file (`-f FILE`, `--file`) or an `--exclude-from` list (any spelling,
+`--exclude-f=FILE` included) it is captured whole too, and that file gets the Read
+tool's decision like the one grep searches (a secret, an outside path, a FIFO or device
+is asked about; before, an `--exclude-from` FIFO was allowed as typed and never
+ended). A grep over one file that already carries its own `-m N` with N at most 25 and
+no trailing context runs as typed under steering = "auto" and "rewrite": it is the line
+the cap makes, so re-running the capped line a refusal names (agy before 1.5.4, dsh) is
+not refused a second time in favour of `ctx run`. Options are read as grep reads them: `-ec` is the pattern
 `c`, and `-C3` is context. An option after the file is captured whole either way: under
 `POSIXLY_CORRECT` grep reads it as a second file (`grep worker big.log -c` then prints
 every match), and the hook cannot see whether that is set (an outer `sh -c` prefix, an

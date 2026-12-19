@@ -95,6 +95,59 @@ _BWRAP_ONE_ARG_FLAGS = frozenset({
     "--perms", "--size", "--cap-add", "--cap-drop", "--args",
 })
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+#: GNU env's short options that take a value (coreutils 9.4 ``-u NAME``,
+#: ``-C DIR``, ``-S STRING``; ``-a ARG`` from 9.5): the rest of the word, or
+#: else the next word, is the value, as for any getopt cluster (``-iC sub``).
+_ENV_SHORT_VALUED = frozenset("uCSa")
+#: GNU env's long options: name -> whether it takes a value as the next word
+#: when none is attached with ``=`` (the signal options take one only so).
+_ENV_LONG: dict[str, bool] = {
+    "ignore-environment": False, "null": False, "unset": True, "chdir": True,
+    "split-string": True, "argv0": True, "block-signal": False,
+    "default-signal": False, "ignore-signal": False, "list-signal-handling": False,
+    "debug": False, "help": False, "version": False,
+}
+
+
+def _env_options_end(argv: list[str], i: int) -> int | None:
+    """Index of the first word after ``env``'s options and assignments,
+    ``argv[i]`` being the first word after ``env``; None when ``-S``/
+    ``--split-string`` is among them: env then splits that string into the
+    program and its first arguments, so no word of the line names the
+    program by itself."""
+    options = True
+    while i < len(argv):
+        word = argv[i]
+        if _ENV_ASSIGN_RE.match(word):
+            i += 1
+            continue
+        if not options or not word.startswith("-") or word == "-":
+            if word == "-" and options:
+                i += 1  # `env -`: the same as -i
+                continue
+            return i
+        i += 1
+        if word == "--":
+            options = False
+            continue
+        if word.startswith("--"):
+            name, eq, _value = word[2:].partition("=")
+            matches = [full for full in _ENV_LONG if full.startswith(name)] if name else []
+            full = name if name in _ENV_LONG else (matches[0] if len(matches) == 1 else None)
+            if full == "split-string":
+                return None
+            if full is not None and _ENV_LONG[full] and not eq:
+                i += 1
+            continue
+        for j in range(1, len(word)):
+            letter = word[j]
+            if letter == "S":
+                return None
+            if letter in _ENV_SHORT_VALUED:
+                if j == len(word) - 1:
+                    i += 1  # the value is the next word
+                break
+    return i
 
 
 class GateDecision:
@@ -185,10 +238,10 @@ def unwrap_argv(argv: list[str]) -> list[str]:
                 while i < len(argv) and argv[i].startswith("-"):
                     i += 2 if argv[i] in ("-n", "--adjustment", "-s", "-a") else 1
             elif prog == "env":
-                while i < len(argv) and (
-                    argv[i].startswith("-") or _ENV_ASSIGN_RE.match(argv[i])
-                ):
-                    i += 1
+                end = _env_options_end(argv, i)
+                if end is None:
+                    return argv[i - 1:]  # `env -S`: the program is env's to find
+                i = end
             continue
         break
     return argv[i:]

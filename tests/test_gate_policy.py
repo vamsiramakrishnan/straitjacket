@@ -316,3 +316,37 @@ def test_gate_telemetry_report_joins_fetches_and_reruns(tmp_path: Path) -> None:
     rendered = replay.render_gate_report(rep)
     assert "gate telemetry (1 events)" in rendered
     assert "standard" in rendered
+
+
+@pytest.mark.parametrize("command,program", [
+    ("env -C sub grep -n x f", ["grep", "-n", "x", "f"]),
+    ("env -Csub grep -n x f", ["grep", "-n", "x", "f"]),
+    ("env -iC sub grep x f", ["grep", "x", "f"]),
+    ("env -u FOO cat f", ["cat", "f"]),
+    ("env -uFOO cat f", ["cat", "f"]),
+    ("env --unset FOO cat f", ["cat", "f"]),
+    ("env --unset=FOO cat f", ["cat", "f"]),
+    ("env --chdir sub cat f", ["cat", "f"]),
+    ("env --ch sub cat f", ["cat", "f"]),
+    ("env -a name cat f", ["cat", "f"]),
+    ("env FOO=1 -u BAR BAZ=2 cat f", ["cat", "f"]),
+    ("env -i -0 cat f", ["cat", "f"]),
+    ("env - cat f", ["cat", "f"]),
+    ("env -- cat f", ["cat", "f"]),
+    ("env --block-signal cat f", ["cat", "f"]),
+    ("env -S 'cat f'", ["env", "-S", "cat f"]),
+    ("env -S'cat f'", ["env", "-Scat f"]),
+    ("env -iS 'cat f' g", ["env", "-iS", "cat f", "g"]),
+    ("env --split-string='cat f'", ["env", "--split-string=cat f"]),
+    ("env --sp 'cat f'", ["env", "--sp", "cat f"]),
+    ("timeout 5 env -C sub cat f", ["cat", "f"]),
+    ("env -C sub", []),
+])
+def test_unwrap_takes_the_value_of_env_options_with_them(command, program):
+    """grep-docs:F9. env's -C, -u and -a take a value (the rest of the word or
+    the next one, as getopt does): `env -C sub grep ...` was unwrapped to the
+    program `sub`. With -S env takes the program from a string, so no word
+    names it: unwrapping stops at env."""
+    import shlex
+
+    assert gate_policy.unwrap_argv(shlex.split(command)) == program

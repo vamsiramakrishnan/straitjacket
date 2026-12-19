@@ -1508,8 +1508,13 @@ def _deny_cmd(
 ) -> dict[str, Any]:
     """Command deny with remediation. Under rewrite steering, attach the
     substitution hint (layer 1): the agent's ORIGINAL command string, carried
-    verbatim to ``ctx run --shell`` (see :func:`_capture_command`)."""
-    decision: dict[str, Any] = _deny(_remediation(argv))
+    verbatim to ``ctx run --shell`` (see :func:`_capture_command`). The
+    remediation names the program and its arguments, without the wrappers in
+    front, unless one of them can change what the program reads
+    (:func:`_grep_prefix_opaque`: ``env`` with an option such as ``-C DIR``,
+    ``bwrap``): then it names the whole line, which ``ctx run --`` runs the
+    same way."""
+    decision: dict[str, Any] = _deny(_remediation(_remediation_words(argv, original)))
     if not _steering_allows(policy):
         return decision
     prog = os.path.basename(argv[0]) if argv else ""
@@ -1529,6 +1534,22 @@ def _deny_cmd(
         )
     decision["_rewrite"] = {"command": cmd, "reason": reason}
     return decision
+
+
+def _remediation_words(argv: list[str], original: str | None) -> list[str]:
+    """The words a deny's ``ctx run --`` line names for ``argv``: ``argv``,
+    or the whole of ``original`` when the words in front of ``argv`` there
+    can run it on other files (see :func:`_deny_cmd`)."""
+    if not original:
+        return argv
+    try:
+        words = shlex.split(original)
+    except ValueError:
+        return argv
+    cut = len(words) - len(argv)
+    if cut > 0 and words[cut:] == argv and _grep_prefix_opaque(words[:cut]):
+        return words
+    return argv
 
 
 def _safety_deny_cmd(
@@ -1868,19 +1889,28 @@ _GREP_ONE_LINE_PER_FILE = frozenset("clLq")
 #: ``-`` as if it did not match. Such a grep is captured whole, not capped.
 #: Leading context (``-B``) ends before the last match: it keeps the cap.
 _GREP_TRAILING_CONTEXT = frozenset("AC0123456789")
+#: Options whose value is a file grep reads besides its operands: patterns
+#: (``-f``/``--file``) and names to skip (``--exclude-from``, which no
+#: abbreviation of ``--file`` can reach: ``--fi``/``--fil`` are ambiguous).
+_GREP_READS_FILE = frozenset({"f", "exclude-from"})
+#: Options after which grep reads no file at all and prints fixed text.
+_GREP_FIXED_TEXT = frozenset({"help", "V"})
 
 
 def _grep_parse(argv: list[str], posix: bool = False
-                ) -> tuple[set[str], dict[str, str], list[str]] | None:
+                ) -> tuple[set[str], dict[str, str], list[str], list[str]] | None:
     """How GNU grep reads ``argv[1:]`` (getopt_long, options and operands in
     any order until ``--``; with ``posix``, as under ``POSIXLY_CORRECT``,
     options only until the first operand): the options it sets, by short
-    letter or long name; the value each valued one got last; and the
-    operands in order. None for a line grep itself rejects: an unknown or
-    ambiguous option, a missing value, a value on an option that takes none."""
+    letter or long name; the value each valued one got last; the operands
+    in order; and every file a valued option reads (:data:`_GREP_READS_FILE`,
+    each ``-f`` of several, ``-`` for standard input). None for a line grep
+    itself rejects: an unknown or ambiguous option, a missing value, a value
+    on an option that takes none."""
     opts: set[str] = set()
     values: dict[str, str] = {}
     operands: list[str] = []
+    reads: list[str] = []
     args = argv[1:]
     i = 0
     while i < len(args):
@@ -1907,6 +1937,8 @@ def _grep_parse(argv: list[str], posix: bool = False
             opts.add(key)
             if eq or takes == 1:
                 values[key] = value
+                if key in _GREP_READS_FILE:
+                    reads.append(value)
             continue
         if word.startswith("-") and word != "-":
             for j in range(1, len(word)):
@@ -1919,6 +1951,8 @@ def _grep_parse(argv: list[str], posix: bool = False
                         value, i = args[i], i + 1
                     opts.add(letter)
                     values[letter] = value
+                    if letter in _GREP_READS_FILE:
+                        reads.append(value)
                     break
                 if letter not in _GREP_SHORT_FLAGS:
                     return None
@@ -1928,17 +1962,38 @@ def _grep_parse(argv: list[str], posix: bool = False
         if posix:
             operands.extend(args[i:])  # `grep PAT FILE -c`: -c is a second file
             break
-    return opts, values, operands
+    return opts, values, operands, reads
+
+
+def _grep_reads(argv: list[str]) -> list[str]:
+    """The files a grep line reads, as grep itself parses it (abbreviations,
+    clusters, a value glued to its letter): the pattern and ``--exclude-from``
+    files and the file operands, either way an option after an operand may
+    be read (:func:`_grep_single_file`), standard input (``-``) left out.
+    Empty for a line grep rejects (the caller's own parse judges that)."""
+    out: list[str] = []
+    for posix in (False, True):
+        parsed = _grep_parse(argv, posix=posix)
+        if parsed is None:
+            return []
+        opts, _values, operands, reads = parsed
+        for name in reads + (operands if opts & {"e", "f"} else operands[1:]):
+            if name != "-" and name not in out:
+                out.append(name)
+    return out
 
 
 def _grep_prefix_opaque(prefix: list[str]) -> bool:
     """Whether the words in front of grep (what :func:`_unwrap` strips) can
     run it on a file other than the one the hook resolves: ``env`` with an
-    option (``--chdir=DIR``/``-CDIR`` moves it, ``-S`` re-splits its words;
-    the others, such as ``-i``, are not modelled and count the same) or
+    option (``--chdir=DIR``/``-C DIR`` moves it, ``-S`` re-splits its words;
+    the others, such as ``-i`` or ``-u NAME``, are not modelled and count the
+    same; :func:`_unwrap` takes the value of ``-C``, ``-u`` and ``-a`` with
+    them, in every spelling, so the program is the word after it) or
     ``bwrap`` (binds and ``--chdir`` remap what a path names). Assignments,
     ``timeout``, ``nice`` and the other wrappers leave the directory alone
-    and run as typed in front of the cap."""
+    and run as typed in front of the cap. Used for any program's deny
+    remediation too (:func:`_remediation_words`)."""
     env = False
     for word in prefix:
         base = os.path.basename(word)
@@ -1953,12 +2008,18 @@ def _grep_prefix_opaque(prefix: list[str]) -> bool:
 
 def _grep_single_file(command: str, words: list[str], argv: list[str],
                       cwd: str | None) -> tuple[set[str], str] | None:
-    """``(options, file)`` for a grep that reads exactly one existing regular
-    file and does not recurse, as grep itself parses the line; None for
-    anything else (no file or stdin, several files, a directory, recursion,
-    a line grep rejects, no cwd to resolve a relative name against, words in
-    front of grep that can make it read another file, a line grep reads two
-    ways, a line the shell would not pass to grep as these words).
+    """``(options, file)`` for a grep whose one operand is an existing regular
+    file and that does not recurse, as grep itself parses the line; None for
+    anything else (no file, standard input -- an operand ``-``, or ``-`` as
+    the value of ``-f``/``--exclude-from`` --, several files, a directory,
+    recursion, ``--help``/``-V`` (fixed text, no file read), a line grep
+    rejects, no cwd to resolve a relative name against, words in front of
+    grep that can make it read another file, a line grep reads two ways, a
+    line the shell would not pass to grep as these words). The options may
+    still name a pattern or ``--exclude-from`` file
+    (:data:`_GREP_READS_FILE`): the read rule judges that one
+    (:func:`_reader_operands`), and the one-line allow does not vouch for
+    such a line.
     ``words`` is the ``shlex`` split of ``command``, ``argv`` what
     :func:`_unwrap` left of it.
 
@@ -1978,13 +2039,15 @@ def _grep_single_file(command: str, words: list[str], argv: list[str],
     parsed = _grep_parse(argv)
     if parsed is None or parsed != _grep_parse(argv, posix=True):
         return None
-    opts, values, operands = parsed
-    if opts & {"r", "R"} or values.get("d", "read") not in ("read", "skip"):
+    opts, values, operands, reads = parsed
+    if opts & ({"r", "R"} | _GREP_FIXED_TEXT) or values.get("d", "read") not in ("read", "skip"):
         return None
     files = operands if opts & {"e", "f"} else operands[1:]
     if len(files) != 1:
         return None
     name = files[0]
+    if name == "-" or "-" in reads:
+        return None  # standard input, not a file named `-`: it may never end
     if os.path.isabs(name):
         probe = name
     elif cwd:
@@ -2063,6 +2126,15 @@ def _grep_single_file_rewrite(command: str, raw: list[str], argv: list[str],
     at = ends[len(raw) - len(argv)]  # just past the word grep
     head, tail = command[:at], command[at:]
     return f"{head} -m {_GREP_MATCH_CAP}{tail}", f"{head} -c{tail}"
+
+
+def _grep_self_capped(argv: list[str]) -> bool:
+    """Whether grep's own ``-m``/``--max-count`` (the last one given, as grep
+    takes it) stops it at :data:`_GREP_MATCH_CAP` selected lines or fewer: a
+    count in decimal digits (``-m -1`` is no limit at all)."""
+    parsed = _grep_parse(argv)
+    value = parsed[1].get("m") if parsed is not None else None
+    return bool(value) and value.isascii() and value.isdigit() and int(value) <= _GREP_MATCH_CAP
 
 
 def _grep_cap_note(command: str, count: str, inverted: bool = False) -> str:
@@ -2965,9 +3037,20 @@ def _classify_command_inner(
         # (a count, a file name, only a status): bounded by its own options,
         # like `wc -l`, under every steering mode. It runs as typed: a match
         # cap would change the answer (`-m 25 -c` counts to 25), and a
-        # capture would add a receipt to one line.
+        # capture would add a receipt to one line. Not when it also reads a
+        # pattern or --exclude-from file: that line reads two files.
         one = _grep_single_file(stripped, raw_argv, argv, cwd)
-        if one is not None and one[0] & _GREP_ONE_LINE_PER_FILE:
+        if (one is not None and one[0] & _GREP_ONE_LINE_PER_FILE
+                and not one[0] & _GREP_READS_FILE):
+            return dict(DECISION_ALLOW)
+        # A grep that prints lines but already stops itself at 25 selected
+        # lines or fewer (its own -m N, no trailing context, which -m does
+        # not stop): the line the cap below would make. It runs as typed, so
+        # where the capped line goes out as a refusal (agy before 1.5.4,
+        # dsh) re-running it as the refusal says is not refused again.
+        if (one is not None and _steering_allows(policy)
+                and not one[0] & (_GREP_ONE_LINE_PER_FILE | _GREP_TRAILING_CONTEXT)
+                and _grep_self_capped(argv)):
             return dict(DECISION_ALLOW)
         # Any other single-file grep gets a match cap injected instead of a
         # reroute: the command as typed, with -m 25 after the word grep. The
@@ -3425,6 +3508,7 @@ _READER_LONG_VALUES = frozenset({
     "--separator", "--format", "--glob", "--type", "--type-not", "--sleep-interval",
     "--pid", "--label", "--include", "--exclude", "--exclude-dir", "--indent",
     "--from-file", "--language", "--theme", "--line-range", "--highlight-line",
+    "--exclude-from",
 })
 #: jq options that take two values; the second of --slurpfile/--rawfile is a
 #: file it reads.
@@ -3434,7 +3518,10 @@ _JQ_TWO_VALUES = {"--arg": False, "--argjson": False, "--slurpfile": True,
 
 def _reader_operands(prog: str, argv: list[str]) -> list[str]:
     """The files a reader invocation opens: its file operands, plus the
-    script file of ``-f``/``--file`` for the pattern-first tools."""
+    script file of ``-f``/``--file`` for the pattern-first tools and grep's
+    ``--exclude-from`` list. For grep the line is also read as grep itself
+    parses it (:func:`_grep_reads`: ``--exclude-f=F``, ``-cfF``), and every
+    file either parse names is judged."""
     values = _READER_VALUE_OPTS.get(prog, "")
     pattern_first = prog in _PATTERN_FIRST
     files: list[str] = []
@@ -3460,7 +3547,7 @@ def _reader_operands(prog: str, argv: list[str]) -> list[str]:
             if not eq and name in _READER_LONG_VALUES and i + 1 < len(argv):
                 i += 1
                 val = argv[i]
-            if name in ("--file", "--from-file") and pattern_first and val:
+            if name in ("--file", "--from-file", "--exclude-from") and pattern_first and val:
                 files.append(val)
         else:
             for j, ch in enumerate(a[1:], start=1):
@@ -3484,7 +3571,10 @@ def _reader_operands(prog: str, argv: list[str]) -> list[str]:
         positional = positional[drop:]
     if prog in ("awk", "gawk", "mawk", "nawk"):
         positional = [a for a in positional if not _ENV_ASSIGN_RE.match(a)]
-    return files + [a for a in positional if a != "-"]
+    out = files + [a for a in positional if a != "-"]
+    if prog in ("grep", "egrep", "fgrep"):
+        out += [a for a in _grep_reads(argv) if a not in out]
+    return out
 
 
 def _gzip_prints(argv: list[str]) -> bool:

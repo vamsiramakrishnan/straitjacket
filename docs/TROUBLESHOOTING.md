@@ -243,7 +243,9 @@ not one of them, so it does not withdraw the ask).
 It is never captured. A compound command gets the strictest answer over all its parts.
 
 The paths judged: each operand of the reader (its pattern or program operand and option
-values skipped); a `-f`/`--file` script or pattern file; an input redirect (`< f`) and
+values skipped); a `-f`/`--file` script or pattern file and grep's `--exclude-from` list
+(grep's options read as grep reads them: abbreviations such as `--exclude-f=F`, clusters
+such as `-cfF`); an input redirect (`< f`) and
 `$(< f)` anywhere, also in quotes and here-strings; the reader's own literal operands in
 `find … -exec <reader> <operands> {} +`; each brace alternative; a glob's matches (a
 glob whose literal directory is outside the workspace is outside, whatever it matches;
@@ -264,7 +266,8 @@ time (`$(…)`, backticks, a variable set from a command or by `read`, any other
 environment variable such as `$TMPDIR`, a `cd` to one of those), positional
 parameters and `set --` (`cat $1`, `cat "$@"`), shell functions (their arguments, and a
 `cd` before the call), `xargs <reader>` and `find -files0-from` (their file names arrive
-on standard input or from a file), files opened by interpreters and scripts (`python`,
+on standard input or from a file), `env -S`/`--split-string` (env splits one string into
+the program and its arguments), files opened by interpreters and scripts (`python`,
 `node`, a shell script file), and the entries of a glob past the first 5,000. On
 Antigravity a reader whose path is produced at run time is captured, as before.
 

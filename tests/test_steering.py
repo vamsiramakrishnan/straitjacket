@@ -704,6 +704,210 @@ def test_grep_cap_note_with_v_names_the_lines_that_do_not_match(tmp_path, flag):
     assert _sh(count, tmp_path) == (0, "100\n")
 
 
+# ------------------------- what the one-line allow and the cap vouch for
+#: Spellings of an option whose value is a second file grep reads.
+SECOND_FILE = ["--exclude-from=X", "--exclude-from X", "--exclude-f=X", "--exclude-fro X",
+               "-f X", "-fX", "--file=X", "--file X"]
+
+
+def _second_file(spelling: str, name: str) -> str:
+    return spelling.replace("X", name)
+
+
+@pytest.mark.parametrize("letter", ["-c", "-l", "-q"])
+@pytest.mark.parametrize("spelling", SECOND_FILE)
+def test_the_one_line_allow_does_not_vouch_for_a_line_that_reads_a_second_file(
+        tmp_path, letter, spelling):
+    """grep-docs:F1. The allow is for a grep that reads one file. With
+    `--exclude-from` (or `-f`) it reads a second one, which the allow never
+    looked at: `grep -c --exclude-from=pipe worker big.log` with a FIFO
+    named pipe was allowed under every steering mode and blocked forever,
+    and `--exclude-from=/dev/zero` grew grep to gigabytes. Such a line is
+    captured whole, as typed, and denied under steering = "deny" as at
+    57ff133; the second file itself gets the Read rule
+    (test_a_grep_exclude_from_file_gets_the_read_rule)."""
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    (tmp_path / "names.txt").write_text("nothing.log\n", encoding="utf-8")
+    command = f"grep {letter} {_second_file(spelling, 'names.txt')} worker big.log"
+    if spelling.startswith(("-f", "--file")):
+        command = f"grep {letter} {_second_file(spelling, 'names.txt')} big.log"
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert d.get("decision") != "allow", (command, d)
+    assert _runs(d, command) == _captured(command), (command, d)
+    _steering(tmp_path, "deny")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert d["decision"] == "deny" and "ctx run -- grep" in d["reason"], (command, d)
+
+
+@pytest.mark.parametrize("spelling", [s for s in SECOND_FILE if "exclude" in s])
+@pytest.mark.parametrize("form", ["grep -c {opt} worker big.log", "grep -n {opt} worker big.log"])
+def test_a_grep_exclude_from_file_gets_the_read_rule(tmp_path, spelling, form):
+    """grep-docs:F1. The Read rule judged a `-f` pattern file and not an
+    `--exclude-from` list, in any spelling: a FIFO, a device, a secret or a
+    file outside the workspace named there was read with no question, on
+    the one-line allow and on the capture path alike. It is asked about
+    now, as `grep -c -f .env big.log` was, on every host."""
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    os.mkfifo(tmp_path / "pipe")
+    (tmp_path / ".env").write_text("API_KEY=x\n", encoding="utf-8")
+    for name, why in (("pipe", "not a regular file"), ("/dev/zero", "not a regular file"),
+                      (".env", "secret-bearing path"), ("../names.txt", "outside the active workspace")):
+        command = form.format(opt=_second_file(spelling, name))
+        for steering in ("auto", "deny"):
+            _steering(tmp_path, steering)
+            d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)},
+                          tmp_path)
+            assert d["decision"] == "force_ask" and why in d["reason"], (command, steering, d)
+        cc = _invoke_hook(_payload({"command": command, "Cwd": str(tmp_path)}, tmp_path,
+                                   tool_name="Bash"), flavor="claude-code", settings={})
+        assert cc["hookSpecificOutput"]["permissionDecision"] == "ask", (command, cc)
+
+
+@pytest.mark.parametrize("command", [
+    "grep -c worker -", "grep -c -- worker -", "grep -l worker -", "grep -q -e worker -",
+    "grep -c -f - big.log", "grep -c --exclude-from=- worker big.log",
+])
+def test_standard_input_is_not_vouched_for_as_a_file_named_dash(tmp_path, command):
+    """grep-docs:F7. An operand `-` (and `-` as the value of `-f` or
+    `--exclude-from`) is standard input to grep, never the file `./-`; with
+    such a file in the workspace the hook vouched for it and allowed the
+    line, which then read standard input (a live one never ends)."""
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    (tmp_path / "-").write_text("worker\nworker\n", encoding="utf-8")
+    for steering in ("auto", "deny"):
+        _steering(tmp_path, steering)
+        d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+        assert d.get("decision") != "allow", (command, steering, d)
+    _steering(tmp_path, "auto")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert _runs(d, command) == _captured(command), d
+
+
+@pytest.mark.parametrize("command", [
+    "grep --help -c worker big.log", "grep -c -V worker big.log",
+    "grep -c --version worker big.log", "grep --he -l worker big.log",
+    "grep --help -n worker big.log", "grep -n -V worker big.log",
+])
+def test_help_and_version_are_not_one_line_forms(tmp_path, command):
+    """grep-docs:F6. With --help or -V grep reads no file and prints fixed
+    text (74 and 10 lines with GNU grep 3.11), whatever else the line says:
+    neither the one-line allow nor the cap's note ("grep stops after 25
+    matching lines") describes it. Captured whole."""
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    assert _sh(command, tmp_path)[1].count("\n") > 1
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert _runs(d, command) == _captured(command), d
+    _steering(tmp_path, "deny")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert d["decision"] == "deny", d
+
+
+def _legacy_agy(command: str, ws: Path) -> dict:
+    return _invoke_hook(_payload({"CommandLine": command, "Cwd": str(ws)}, ws))
+
+
+def _dsh(command: str, ws: Path) -> dict:
+    return _invoke_hook(json.dumps({"tool_name": "bash", "tool_input": {"command": command},
+                                    "cwd": str(ws), "session_id": "s1"}),
+                        flavor="dsh", settings={})
+
+
+def test_the_capped_line_a_refusal_names_runs_when_it_is_retried(tmp_path):
+    """grep-docs:F8. Where the cap goes out as a refusal (an agy payload
+    from before 1.5.4, dsh), it ends with the capped line to run instead.
+    Running it was refused again, this time naming `ctx run`: two turns
+    for one grep. A single-file grep that already stops itself at 25
+    selected lines or fewer (its own -m, no trailing context) is the line
+    the cap makes, and runs as typed."""
+    (tmp_path / "n40.txt").write_text(TODO_40, encoding="utf-8")
+    command = "grep -n TODO n40.txt"
+    legacy = _legacy_agy(command, tmp_path)
+    assert legacy["decision"] == "deny", legacy
+    retry = legacy["reason"].rsplit("Re-run it as: ", 1)[1]
+    assert retry == "grep -m 25 -n TODO n40.txt", legacy
+    assert _legacy_agy(retry, tmp_path) == {"decision": "allow"}
+    assert _sh(retry, tmp_path)[1].count("\n") == 25
+    blocked = _dsh(command, tmp_path)
+    assert blocked["action"] == "block", blocked
+    retry = json.loads(blocked["reason"].rsplit("Retry with: ", 1)[1])["command"]
+    assert retry == "grep -m 25 -n TODO n40.txt", blocked
+    assert _dsh(retry, tmp_path)["action"] == "allow"
+
+
+@pytest.mark.parametrize("command,runs_as_typed", [
+    ("grep -m 25 -n TODO n40.txt", True), ("grep -m25 TODO n40.txt", True),
+    ("grep --max-count=10 TODO n40.txt", True), ("grep --max 3 -o TODO n40.txt", True),
+    ("grep -m 25 -B1 TODO n40.txt", True), ("grep -m 25 -f pats n40.txt", True),
+    ("grep -m 30 -m 5 TODO n40.txt", True),
+    ("grep -m 26 TODO n40.txt", False), ("grep -m -1 TODO n40.txt", False),
+    ("grep -m 5 -m 30 TODO n40.txt", False),
+    ("grep -m 25 -A1 TODO n40.txt", False), ("grep -m 25 -C2 TODO n40.txt", False),
+    ("grep -m 25 -2 TODO n40.txt", False),
+    ("grep -m 25 TODO n40.txt n40.txt", False), ("grep -m 25 -r TODO .", False),
+    ("grep -m 25 TODO -", False), ("grep TODO n40.txt -m 25", False),
+])
+def test_a_grep_with_its_own_small_cap_runs_as_typed(tmp_path, command, runs_as_typed):
+    """grep-docs:F8: bounded by its own -m N (N <= 25), like the one-line
+    forms by theirs. Not with trailing context (-m does not stop it), more
+    than one file, recursion, standard input, or an option after the file
+    (read two ways); not under steering = "deny", which never offers the
+    capped line (test_steering_deny_keeps_grep_deny)."""
+    (tmp_path / "n40.txt").write_text(TODO_40, encoding="utf-8")
+    (tmp_path / "pats").write_text("TODO\n", encoding="utf-8")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert (d == {"decision": "allow"}) is runs_as_typed, (command, d)
+    if runs_as_typed:
+        assert _sh(command, tmp_path)[1].count("\n") <= 25 * 2
+        _steering(tmp_path, "deny")
+        d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+        assert d["decision"] == "deny", (command, d)
+
+
+@pytest.mark.parametrize("command", [
+    "env -C sub grep -n worker big.log", "env -u FOO grep -c worker big.log",
+    "env -iC sub grep -n worker big.log", "env --chdir sub grep -n worker big.log",
+    "env --ch sub grep -c worker big.log", "env -u FOO -C sub grep -n worker big.log",
+])
+def test_env_options_with_a_value_keep_it(tmp_path, command):
+    """grep-docs:F9. `env -C sub grep -n worker big.log` was read as the
+    program `sub` and asked about with "run: ctx run -- sub grep ...",
+    which would run a program named sub. env's -C, -u (and -a), in every
+    spelling, take their value with them: the program is grep, which the
+    words in front can move to another file, so the line is captured whole
+    as typed, and under steering = "deny" the remediation names env too.
+    The line the hook names runs and reads sub/big.log."""
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    (tmp_path / "sub" / "big.log").write_text("worker in sub\n", encoding="utf-8")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert _runs(d, command) == _captured(command), d
+    assert "unknown output bound" not in json.dumps(d), d
+    _steering(tmp_path, "deny")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert d["decision"] == "deny", d
+    assert f"Run it as: ctx run -- {command}\n" in d["reason"], d
+    if "sub grep -n" in command:  # what the line reads, as typed: sub/big.log
+        assert _sh(command, tmp_path) == (0, "1:worker in sub\n")
+
+
+@pytest.mark.parametrize("command", [
+    "env -S 'cat big.log'", "env -S'cat big.log'", "env --split-string='cat big.log'",
+    "env --sp 'cat big.log'", "env -iS 'cat big.log'",
+])
+def test_env_split_string_is_judged_as_env(tmp_path, command):
+    """grep-docs:F9, -S: env splits the string into the program and its
+    first arguments, so no word names the program. `env -S'cat big.log'`
+    was unwrapped to nothing and allowed as a bare `env`; `env -S 'cat
+    big.log'` was asked about as the program `cat big.log`, with a line
+    that ran nothing. Now the program is env, asked about as an unknown
+    one, with a remediation that runs the same line."""
+    (tmp_path / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(tmp_path)}, tmp_path)
+    assert d["decision"] == "force_ask", d
+    assert "unknown output bound for 'env'" in d["reason"], d
+    assert d["reason"].endswith(f"run: ctx run -- {shlex.join(shlex.split(command))}"), d
+
+
 # ------------------------------------------------- text tools (M-K5.3)
 def test_sed_range_read_runs_as_itself_under_capture(tmp_path):
     """`sed -n 'A,Bp' <file>` is captured whole, not swapped for `ctx get`.
