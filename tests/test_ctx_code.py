@@ -797,8 +797,12 @@ def test_ws_quotes_the_root_as_ws_in_every_spelling_it_accepts(state_home, works
     '//' + the root, which the OS reads as '/', was refused as outside the
     workspace. Every spelling here names the root (or its alias) with 'repo:',
     extra leading slashes, '.', 'x/..' or a doubled slash on the way. The
-    rest are refused: a NUL byte or a lone surrogate with a PermissionError,
-    and a path that holds the root's spelling elsewhere quotes it as <ws>."""
+    rest are refused: a NUL byte or a surrogate that escapes no byte
+    ('\\ud800') with a PermissionError, and the root's spelling after '..'
+    parts that climb to '/' (or after a repeated 'repo:') quotes as <ws>.
+    Review round 6: where the root's spelling does not reach the root (after
+    a NUL, as a name prefix, at the start of a relative path), it is quoted
+    as given, host path included; the short-root test below says why."""
     (workspace_dir / "src").mkdir()
     (workspace_dir / "src" / "a.py").write_text("needle\n")
     link = tmp_path / "linked"
@@ -834,33 +838,46 @@ def test_ws_quotes_the_root_as_ws_in_every_spelling_it_accepts(state_home, works
                 (label, "search", spelled + "/src/../../elsewhere",
                  f"PermissionError ws.search('{q}/src/../../elsewhere'): outside the workspace"),
             ]
-    # Review round 5: a path no file can have (a NUL byte, a lone surrogate)
-    # before the root raised ValueError from os.path.realpath instead of the
-    # PermissionError; and a relative spelling that contains the root
-    # (os.getcwd() as the script reads it) quoted the host root whole.
+    # Review round 5: a path no file can have (a NUL byte, a surrogate that
+    # escapes no byte) before the root raised ValueError from
+    # os.path.realpath instead of the PermissionError; and a relative
+    # spelling that reaches the root (os.getcwd() as the script reads it,
+    # after a climb to '/') quoted the host root whole.
     real = os.path.realpath(workspace_dir)
     climb = "../" * real.count("/")
     cases += [
         ("nul in a part", "read", "/tm\x00p/x.py",
          "PermissionError ws.read('/tm\\x00p/x.py'): outside the workspace"),
         ("nul alone", "search", "/\x00", "PermissionError ws.search('/\\x00'): outside the workspace"),
-        ("nul, then the root", "read", "/\x00" + real + "/src/a.py",
-         "PermissionError ws.read('/\\x00<ws>/src/a.py'): outside the workspace"),
-        ("the root's name, then nul", "read", real + "\x00/src/a.py",
-         "PermissionError ws.read('<ws>\\x00/src/a.py'): outside the workspace"),
-        ("lone surrogate, then the root", "search", "/\ud800" + real,
-         "PermissionError ws.search('/\\ud800<ws>'): outside the workspace"),
         ("nul below the root", "read", real + "/src/a\x00.py",
          "PermissionError ws.read('<ws>/src/a\\x00.py'): not a visible workspace file"),
         ("climb to the root", "read", climb + real.lstrip("/") + "/src/a.py",
          f"PermissionError ws.read('{climb[:-1]}<ws>/src/a.py'): outside the workspace"),
-        ("src/.. then the root", "read", "src/../" + real + "/src/a.py",
-         "PermissionError ws.read('src/../<ws>/src/a.py'): not a visible workspace file"),
         ("repo:repo:", "read", "repo:repo:" + real + "/src/a.py",
          "PermissionError ws.read('repo:repo:<ws>/src/a.py'): not a visible workspace file"),
-        ("a sibling", "search", real + "-other",
-         "PermissionError ws.search('<ws>-other'): outside the workspace"),
     ]
+    # Review round 6: these hold the root's spelling where it does not reach
+    # the root, so <ws> there misquoted them; each is quoted as given (round
+    # 5 expected '/\x00<ws>/src/a.py', '<ws>\x00/src/a.py', '/\ud800<ws>',
+    # 'src/../<ws>/src/a.py' and '<ws>-other'). The NUL and surrogate ones
+    # are still refused with a PermissionError, not a ValueError.
+    given = [
+        ("nul, then the root", "read", "/\x00" + real + "/src/a.py", "outside the workspace"),
+        ("the root's name, then nul", "read", real + "\x00/src/a.py", "outside the workspace"),
+        ("lone surrogate, then the root", "search", "/\ud800" + real, "outside the workspace"),
+        ("src/.. then the root", "read", "src/../" + real + "/src/a.py", "not a visible workspace file"),
+        ("a sibling", "search", real + "-other", "outside the workspace"),
+        ("the root's text, relative", "read", real.lstrip("/") + "/src/a.py", "not a visible workspace file"),
+        ("one climb short", "read", climb[3:] + real.lstrip("/") + "/src/a.py", "outside the workspace"),
+        ("below a name", "read", "x" + real + "/y", "not a visible workspace file"),
+        ("a name prefix", "read", "lib" + real + "util.py", "not a visible workspace file"),
+        ("in the tail", "read", real + "/" + real.lstrip("/") + "/missing.py", "not a visible workspace file"),
+    ]
+    given = [(label, verb, path, "PermissionError ws." + verb + "("
+              + (repr(path) if label != "in the tail" else repr("<ws>" + path[len(real):]))
+              + "): " + reason) for label, verb, path, reason in given]
+    named = {path for _label, _verb, path, _expected in cases}
+    cases += given
 
     def script(batch):
         return ("import json\n"
@@ -883,8 +900,73 @@ def test_ws_quotes_the_root_as_ws_in_every_spelling_it_accepts(state_home, works
             assert len(lines) == len(batch), result.stdout
             for (label, verb, path, expected), line in zip(batch, lines):
                 assert line.startswith(expected), (root == link, label, verb, line)
+                # A spelling that reaches the root never shows the host path.
+                if path in named:
+                    assert not any(host.lstrip("/") in line for host in hosts), (label, line)
             for host in hosts:
-                assert host not in result.stdout + result.stderr
+                assert host not in result.stderr
+
+
+def test_ws_quotes_a_short_root_only_where_the_path_reaches_it(tmp_path):
+    """Review round 6: with the root at a short path (/srv, /app: a container's
+    WORKDIR), the root's text is also an ordinary directory name or name
+    prefix, and round 5 quoted it as <ws> wherever it started a path part:
+    'srv/missing.py' read '<ws>/missing.py' (the root's own file),
+    'lib/srvutil.py' 'lib<ws>util.py', '../srvdata' '..<ws>data'. <ws> now
+    stands only where the path reaches the root: the leading run of an
+    absolute path, or the root's spelling after '..' parts that climb to '/'.
+
+    The session root is the spec's (a short path that need not exist); the
+    refusals quoted here read no file."""
+    import subprocess
+    from ctx import codeeval, pathglob
+    from ctx.textutil import index_lines
+    name = next((n for n in ("srv", "app", "src", "work") if os.path.realpath("/" + n) == "/" + n), None)
+    assert name, "no short root here that is not a symlink"
+    elsewhere = str(tmp_path / "elsewhere")
+    reaches = [  # (verb, path, the quote, the reason)
+        ("read", f"../{name}/missing.py", "..<ws>/missing.py", "outside the workspace"),
+        ("read", f"../../{name}/x", "../..<ws>/x", "outside the workspace"),
+        ("search", f"src/../../{name}", "src/../..<ws>", "outside the workspace"),
+        ("read", f"repo:repo:/{name}/x", "repo:repo:<ws>/x", "not a visible workspace file"),
+        ("read", f"/{name}/../{name}/x", "<ws>/..<ws>/x", "not a visible workspace file"),
+        ("read", f"//{name}/missing.py", "<ws>/missing.py", "not a visible workspace file"),
+    ]
+    given = [  # quoted as given: here the root's text names another path
+        ("read", f"{name}/missing.py", "not a visible workspace file"),
+        ("read", f"repo:{name}/missing.py", "not a visible workspace file"),
+        ("read", f"x/{name}/y", "not a visible workspace file"),
+        ("read", f"lib/{name}util.py", "not a visible workspace file"),
+        ("read", f"docs/{name}-guide.md", "not a visible workspace file"),
+        ("search", f"../{name}data", "outside the workspace"),
+        ("search", f"/{name}-old", "outside the workspace"),
+        ("search", f"{elsewhere}/{name}/y", "outside the workspace"),
+        ("read", f"/{name}x/{name}/y", "outside the workspace"),
+    ]
+    tails = [  # the leading root run reads <ws>; the rest, workspace-relative, as given
+        ("read", f"/{name}/{name}/missing.py", f"<ws>/{name}/missing.py", "not a visible workspace file"),
+        ("read", f"/{name}/lib/{name}util.py", f"<ws>/lib/{name}util.py", "not a visible workspace file"),
+    ]
+    cases = ([(verb, path, f"ws.{verb}({quote!r}): {why}") for verb, path, quote, why in reaches + tails]
+             + [(verb, path, f"ws.{verb}({path!r}): {why}") for verb, path, why in given])
+    spec = tmp_path / "spec.json"
+    # The spec file as codeeval.prepare() writes it, with the short root.
+    spec.write_text(json.dumps({"root": "/" + name, "files": ["x.py"],
+                                "pathglob": inspect.getsource(pathglob),
+                                "index_lines": inspect.getsource(index_lines)}), encoding="utf-8")
+    script = ("import json\n"
+              f"for verb, path in json.loads({json.dumps(json.dumps([c[:2] for c in cases]))}):\n"
+              "    try:\n"
+              "        print(repr(ws.read(path) if verb == 'read' else ws.search('x', path)))\n"
+              "    except PermissionError as exc:\n"
+              "        print(exc)\n")
+    proc = subprocess.run([sys.executable, "-I", "-c", codeeval.WS_BOOTSTRAP, str(spec)],
+                          input=script.encode(), capture_output=True, cwd=tmp_path, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.decode().splitlines()
+    assert len(lines) == len(cases), lines
+    for (verb, path, expected), line in zip(cases, lines):
+        assert line.startswith(expected), (verb, path, line)
 
 
 @pytest.mark.parametrize("query", ["fails last", "fails last | top 3"])
