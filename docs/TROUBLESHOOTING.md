@@ -250,7 +250,10 @@ values skipped); a `-f`/`--file` script or pattern file, grep's `--exclude-from`
 such as `-cfF`) and rg's `--ignore-file`; diff's `--exclude-from`/`-X` list and its
 `--from-file`/`--to-file`, in every spelling diff takes (`--exclude-f=F`, `-XF`, `--fr F`,
 `--to F`; `--context` and `--unified` take a value only as `=NUM`, so the word after
-them is a file diff compares); an input redirect (`< f`) and
+them is a file diff compares); an input redirect (`< f`), whatever the program, since the
+shell opens the file (`tr -d z < ../outside.txt`, `read x < ../outside.txt` and `while
+read l; do …; done < ../outside.txt` are asked about; 1.9.0 judged only a reader's and
+captured these on Antigravity), and
 `$(< f)` anywhere, also in quotes and here-strings; the reader's own literal operands in
 `find … -exec <reader> <operands> {} +`; each brace alternative; a glob's matches (a
 glob whose literal directory is outside the workspace is outside, whatever it matches;
@@ -293,8 +296,9 @@ such as a carriage return), or runs `eval`, `source`, `.`, `alias`, `trap`, `ena
 at run time, also behind redirections in any spelling the shell takes, in front of the
 word or written onto it (`>/dev/null eval "$X"`, `<& 0 source s.sh`, `{fd}<f . ./s.sh`,
 `source<f s.sh`, `< <(echo x) source s.sh`; before, the hook took `0`, `{fd}<f` or
-`source<f` for the word, and such a line was captured on Antigravity), loses it for the
-whole line, and so does a `bash -c` or `sh -c` script that starts behind a wrapper option or
+`source<f` for the word, and such a line was captured on Antigravity), or behind `time
+-p` (`time -p source s.sh`, which 1.9.0 asked about only on Antigravity and dsh), loses
+it for the whole line, and so does a `bash -c` or `sh -c` script that starts behind a wrapper option or
 `BASH_ENV` (the script bash runs first), in a restricted shell (`bash -r`) or in a lost
 directory. Where the
 directory is lost, every relative path, and one named through `$PWD`, is asked about
@@ -326,7 +330,9 @@ can split it into its commands; one behind options it does not read (`bash -o pi
 -c`, `bash --norc -c`; the reason says the script runs behind shell options ctx does
 not read: put the options inside the script, `bash -c 'set -o pipefail; …'`) or one it
 cannot split (`bash -ec 'case x in x) cat ../outside.txt;; esac'`; "cannot be split")
-puts the whole line to you as written on Antigravity and dsh, as `bash -c` with such a
+puts the whole line to you as written on Antigravity and dsh, with or without a
+redirection on it (`2>/dev/null bash -o pipefail -c …`, which 1.9.0 captured on
+Antigravity), as `bash -c` with such a
 script already did, and leaves it to Claude Code and Codex. Not yet inside `( )` or `{
 }` (still captured on Antigravity) or behind `ctx run --` (still run as typed), where
 the shell behind options keeps its earlier decision. Before, Antigravity
@@ -338,7 +344,27 @@ for, wherever they stand and however they are spelled (`<& 0 cat ../outside.txt`
 ../outside.txt'`, and a here-document behind them, `<<EOF bash`, is read as that shell's
 script); a quoted `'>'` or `\>` is a word, not a redirect (`head -n 3 '>' ../outside.txt`
 reads `../outside.txt`). Before, each of these was captured on Antigravity and got no
-decision on Claude Code and Codex. The target of an output redirect
+decision on Claude Code and Codex. A here-document is the script of a shell that reads
+it, and the hook finds that shell past assignments, whatever their values hold
+(`X=$(echo a b) bash <<EOF`, `X='a b' bash <<EOF`), past redirections and the wrappers
+it unwraps (`env bash`, `env -S bash`, `command`, `exec`, `nice -n 5`, `nohup`,
+`timeout 5`, `time -p`, `sudo -u root`; a long option that may be an abbreviation, such
+as `nice --adj 5`, is read both ways), under quotes (`"bash"`, `b\ash`) and as `$SHELL`,
+`"$SHELL"` or `${SHELL}`; `source` or `.` of `/dev/stdin`, `/dev/fd/0` or
+`/proc/self/fd/0` reads it as a script too. Its delimiter is the word after quote
+removal (`<<\EOF`, `<<E"O"F`, `<<'E O F'`, `<<E\ O` end at `EOF`, `EOF`, `E O F` and
+`E O`). A here-string whose word is literal is read the same way when a shell reads it
+(`bash <<< 'cat ../outside.txt'`). In a body under an unquoted delimiter, each `$(…)` and
+backtick runs before the program reads the body, so ctx judges what it reads and checks
+it against the safety rules (`cat <<EOF` with `$(cat ../outside.txt)` or `$(cat .env)` in
+it is asked about); under any quoted delimiter the body is data and nothing in it is
+judged. What such a substitution prints does not change the line's decision: `cat >
+notes.md <<EOF` with `$(date)` in the body, or `git commit -F - <<EOF` with `$(git log
+-1)`, is captured on Antigravity as before. 1.9.0 asked about `X=$(echo a b) bash <<EOF`
+on every host, but captured the other lines above that read `../outside.txt` on
+Antigravity, with no decision on Claude Code and Codex (a here-string, and a delimiter
+written with a backslash or quotes: asked about on Antigravity and dsh only); each is
+now asked about on every host and refused on Codex. The target of an output redirect
 (`> f`, `2> f`, `&> f`, `>& f`) is never a read. `sudo`, `doas`, `run0`, `exec`,
 `builtin`, `!`, `nice`, `ionice`, `env`, `time`, `timeout`, `stdbuf` and `ctx run` (with
 or without `--` before the command: ctx run hands the command every word from the first
@@ -400,14 +426,23 @@ parameters and `set --` (`cat $1`, `cat "$@"`), shell functions (their arguments
 -files0-from LIST -exec <reader>` is asked about, see below), `env -S`/`--split-string` (env splits one string into
 the program and its arguments), files opened by interpreters and scripts (`python`,
 `node`, a shell script file), the entries of a glob past the first 5,000, a
-here-document fed to a shell ctx does not find as the program (behind a wrapper, `env
-bash <<EOF`, `command bash`, `exec bash`, `nice bash`; under a quoted name, `"bash"
-<<EOF`; after an assignment whose value holds a blank, `X='a b' bash <<EOF`), whose body
-is read as data (captured on Antigravity, refused with a capture on dsh, no decision on
-Claude Code and Codex), and a here-string fed to a shell (`bash <<< 'cat
-../outside.txt'`), which ctx cannot split (asked about on Antigravity and dsh, no
-decision on Claude Code and Codex). A here-string fed to anything else is taken out and
-the rest of the line judged (`<<< x cat ../outside.txt` is asked about). A read
+script a shell reads on its standard input when the shell is not the program of the
+command that holds the redirection: a group or subshell that takes the here-document
+(`{ bash; } <<EOF`, `( bash ) <<EOF`) or `eval` of a string that holds one (both captured
+on Antigravity, refused with a capture on dsh, no decision on Claude Code and Codex), a
+shell named by a substitution (`$(echo bash) <<EOF`) or reading a pipe (`cat <<EOF |
+bash`, `echo 'cat ../outside.txt' | bash`; both asked about on Antigravity and dsh as a
+part ctx cannot vouch for, no decision on Claude Code and Codex), and a here-string whose
+word is not literal (`bash <<< "$X"`, `bash <<< "$(…)"`, `bash <<< $'…'`), stands in a
+substitution (`echo $(bash <<< '…')`) or shares its line with a here-document, which
+leaves the line unsplit (asked about on Antigravity and dsh, no decision on Claude Code
+and Codex); a here-document body that a program other than a shell reads (`python3 -
+<<EOF`); what a body's substitution runs, beyond what it reads and the safety rules
+(`cat <<EOF` with `$(sh c.sh)` in the body is captured on Antigravity, though `sh c.sh`
+alone is asked about there); and a substitution inside arithmetic, in a body or anywhere
+(`echo $(( $(wc -c < ../outside.txt) ))` is captured on Antigravity, no decision on
+Claude Code and Codex), all as in 1.9.0. A here-string fed to anything else is taken out
+and the rest of the line judged (`<<< x cat ../outside.txt` is asked about). A read
 path produced at run time is not asked about. On Antigravity and dsh a bounded reader
 of a command substitution (`head -n 3 $(echo ../outside.txt)`, quoted or in backticks)
 runs as typed, and `cat $X`, `head -n 3 "$X"` and `cat "$1"` are captured, as in 1.9.0;
@@ -441,6 +476,8 @@ the prompt. Common lines:
 | `source .venv/bin/activate && cat a.txt` | `source` runs a script ctx does not read | `cat a.txt` as its own command |
 | `(cd sub && make) && cat a.txt` | a `cd` in a subshell | `env -C sub make && cat a.txt` |
 | `cd sub && cat a.txt # show it` | a comment on a line with a `cd` | `cd sub && cat a.txt` |
+| `cd sub && {fd}<a.txt cat a.txt` | a brace (a `{fd}` descriptor) on a line with a `cd` | `cd sub && 3<a.txt cat a.txt` |
+| `cd sub && cat a.txt &>/dev/null` | a `&` read as a background job on a line with a `cd` | `cd sub && cat a.txt >/dev/null 2>&1` |
 | `cd "$(git rev-parse --show-toplevel)" && cat a.txt` | a directory made at run time | `cd /path/to/ws && cat a.txt`, or `cat /path/to/ws/a.txt` |
 | `make && cd sub; cat a.txt` | a `cd` after `&&`, which may not have run | `make && env -C sub cat a.txt` |
 | `env -C sub sh -c 'head -n 3 a.txt'` | a script that starts behind a wrapper option | `env -C sub head -n 3 a.txt` |

@@ -2555,21 +2555,71 @@ def classify_command(
     if decision.pop("_compound", None):
         return decision
     text = command
+    found: list[dict[str, Any]] = []
     if _SHELL_META_RE.search(command):
         # One part under shell syntax (`for f in a b; do cat "$f"; done`
         # splits to the loop body): judge that part, with the command's own
-        # literal `for` lists.
+        # literal `for` lists. The substitutions in the body of its
+        # here-document are judged after it (_body_part_asks).
         from ctx.shsplit import split_spans
 
-        spans = split_spans(command.strip(_SH_BLANKS))
-        if spans and len(spans) == 1:
-            text = spans[0][0]
+        stripped = command.strip(_SH_BLANKS)
+        body: list[bool] = []
+        spans = split_spans(stripped, body)
+        main = [k for k, in_body in enumerate(body) if not in_body]
+        if spans and len(main) < len(spans):
+            found = _body_part_asks(stripped, spans, body, policy, _depth, cwd, shctx)
+        if spans and len(main) == 1:
+            text = spans[main[0]][0]
             if shctx is None:
-                shctx = _shell_context_start(command.strip(_SH_BLANKS), cwd, None, spans)
-                shctx = _shell_context_at(shctx, 0, spans[0][1])
+                start = _shell_context_start(stripped, cwd, None, spans)
+                shctx = _shell_context_at(start, main[0], spans[main[0]][1])
     out = _apply_read_rule(decision, text, policy, cwd, shctx)
     out.pop("_user_allow", None)
+    return _with_body_asks(out, found) if found else out
+
+
+def _body_part_asks(stripped: str, spans: list[tuple[str, int, int]], body: list[bool],
+                    policy: dict[str, Any], _depth: int, cwd: str | None,
+                    shctx: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The answers of the substitutions in the bodies of ``stripped``'s
+    here-documents (``cat <<EOF`` with ``$(cat ../f)`` in the body) that
+    count for the line: a Read-rule ask (outside, lost directory) and a
+    safety answer (a secret, a device, a rule the repo committed). The shell
+    runs each before the program reads the body. Whether the line is
+    captured, and whether ctx vouches for it, stays its command's answer: a
+    body that only prints (``$(date)``, ``$(git log -1)``) changes nothing."""
+    ctx = _shell_context_start(stripped, cwd, shctx, spans)
+    out: list[dict[str, Any]] = []
+    for index, (seg, start, _end) in enumerate(spans):
+        ctx = _shell_context_at(ctx, index, start)
+        if body[index]:
+            d = classify_command(seg, policy, _depth + 1, cwd=cwd, part=True, shctx=ctx)
+            if d.get("_read_rule") or _is_safety_ask(d):
+                out.append(d)
+        ctx = _shell_context_step(ctx, seg, index, stripped)
     return out
+
+
+def _with_body_asks(out: dict[str, Any], found: list[dict[str, Any]]) -> dict[str, Any]:
+    """The command's own answer ``out`` with the answers of the
+    substitutions in its here-document bodies (:func:`_body_part_asks`):
+    a safety answer stands (the command's own first), and Read-rule asks
+    are joined as a compound's are (:func:`_merge_read_asks`)."""
+    if out.get("_safety") or "CTX_CONTEXT_GUARD: in-place" in str(out.get("reason") or ""):
+        return out
+    safety = [d for d in found if not d.get("_read_rule")]
+    if safety:
+        return safety[0]
+    if _is_safety_ask(out) and not out.get("_read_rule"):
+        return out
+    reads = list(found)
+    base = out
+    if out.get("_read_rule"):
+        reads.append(out)
+        base = out.get("_base") or dict(DECISION_ALLOW)
+    merged = _merge_read_asks(base, reads)
+    return out if merged is None else merged
 
 
 def _lesson_key(reason: str) -> str:
@@ -2844,13 +2894,52 @@ def _plain_base64_part(segment: str) -> bool:
 
 
 def _part_program(segment: str) -> tuple[str, list[str]] | None:
+    """The program a part runs and its words, unwrapped, with its
+    redirections taken off where the shell takes them (``2>/dev/null
+    mkdir -p out`` runs mkdir); None when the part does not split."""
     try:
         argv = _unwrap(shlex.split(segment))
     except ValueError:
         return None
+    argv = _program_words(segment, argv)
     if not argv:
         return "", []
     return os.path.basename(argv[0]), argv
+
+
+def _program_words(text: str, argv: list[str]) -> list[str]:
+    """``argv`` (``text`` split and unwrapped), or, when ``text`` holds a
+    redirection the shell reads, its words with every redirection and its
+    target taken off, wherever it stands, and unwrapped: ``2>/dev/null
+    bash -o pipefail -c …`` runs bash, as the Read rule reads it."""
+    words = _shell_words(text)
+    if words is None or not any(isinstance(w, _Redirect) for w in words):
+        return argv
+    return _unwrap(_split_redirects(words)[0])
+
+
+def _plain_part_decision(seg: str, d: dict[str, Any], part: tuple[str, list[str]] | None,
+                         policy: dict[str, Any], _depth: int, cwd: str | None,
+                         shctx: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The decision for a part ctx does not vouch for, taken without its
+    redirections, when they alone made it a capture: ``mkdir -p out
+    2>/dev/null`` is captured for its ``>``, while ``mkdir -p out`` is
+    left for the host to judge (allowed as typed). None otherwise: ctx
+    vouches for the part, or the part without them is not allowed either
+    (``rm -f x 2>/dev/null`` stays captured, as in 1.9.0)."""
+    if (part is None or not part[0] or d.get("decision") == "allow"
+            or not isinstance(d.get("_rewrite"), dict) or d.get("_safety")):
+        return None
+    words = _shell_words(seg)
+    if words is None or not any(isinstance(w, _Redirect) for w in words):
+        return None
+    if _vouched(*part):
+        return None
+    plain = classify_command(shlex.join(_split_redirects(words)[0]), policy, _depth + 1,
+                             cwd=cwd, part=True, shctx=shctx)
+    if plain.get("decision") != "allow" or plain.get("_rewrite"):
+        return None
+    return plain
 
 
 class _RedactionPolicy:
@@ -2894,6 +2983,14 @@ def _compound_verdict(
     read_asks: list[dict[str, Any]] = []
     result = _compound_verdict_parts(stripped, policy, _depth, cwd=cwd, shctx=shctx,
                                      read_asks=read_asks)
+    return _merge_read_asks(result, read_asks)
+
+
+def _merge_read_asks(result: dict[str, Any] | None, read_asks: list[dict[str, Any]],
+                     ) -> dict[str, Any] | None:
+    """``result``, the base decision of a line, with the strongest of its
+    parts' Read-rule asks laid over it (the base kept for a host allow rule
+    to restore), unless ``result`` is a safety answer or an in-place ask."""
     if result is None or not read_asks:
         return result
     if (result.get("_safety") or _is_safety_ask(result)
@@ -2916,13 +3013,14 @@ def _here_string_read_ask(stripped: str, policy: dict[str, Any], _depth: int,
     a here-string, judged on the line with the here-strings taken out (each
     is data on a command's input): ``<<< x . ./s.sh; head -n 3 outside.txt``
     still sources s.sh before the read, and ``<<< x cat ../f`` still reads
-    ../f. None when that line says nothing the Read rule asks about, or
-    does not split either (a here-string a shell reads stays unsplit)."""
-    from ctx.shsplit import drop_here_strings, split_spans
+    ../f. A literal here-string a shell reads as its script is judged as
+    that script (``bash <<< 'cat ../f'``). None when that line says nothing
+    the Read rule asks about, or does not split either."""
+    from ctx.shsplit import here_strings_as_documents, split_spans
 
     if "<<<" not in stripped:
         return None
-    rest = drop_here_strings(stripped)
+    rest = here_strings_as_documents(stripped)
     if rest is None or not rest.strip(_SH_BLANKS) or split_spans(rest) is None:
         return None
     got: dict[str, Any] = dict(classify_command(rest, policy, _depth + 1, cwd=cwd,
@@ -2955,7 +3053,8 @@ def _compound_verdict_parts(
     from ctx.shsplit import split_spans
 
     whole = shlex.quote(stripped)
-    spans = split_spans(stripped)
+    body: list[bool] = []
+    spans = split_spans(stripped, body)
     if spans is None:
         # Unsplittable (a here-string, ...): a `$(< f)` in it still reads f.
         reads = _SUBST_INPUT_RE.findall(stripped)
@@ -2968,26 +3067,41 @@ def _compound_verdict_parts(
             _unsplit_force_ask(whole)
     if not spans:
         return dict(DECISION_ALLOW)
-    if len(spans) == 1:
-        return None  # one simple command (a here-document, a comment, a group)
+    if body.count(False) <= 1:
+        # One simple command (a here-document, a comment, a group); the
+        # substitutions in its here-document's body are judged with it
+        # (classify_command).
+        return None
     hard: list[tuple[str, dict[str, Any]]] = []
     unvouched: list[str] = []
     decisions = []
     # Each distinct part is classified and parsed once (a long compound
     # repeats its parts: `cat f | grep x && echo stepN` sixty times).
-    seen: dict[Any, tuple[dict[str, Any], Any]] = {}
+    seen: dict[Any, tuple[dict[str, Any], Any, Any]] = {}
     ctx = _shell_context_start(stripped, cwd, shctx, spans)
     for index, (seg, start, _end) in enumerate(spans):
         ctx = _shell_context_at(ctx, index, start)
         key = (seg, ctx["key"])
         hit = seen.get(key)
         if hit is None:
-            hit = (classify_command(seg, policy, _depth + 1, cwd=cwd, part=True,
-                                    shctx=ctx),
-                   _part_program(seg))
+            got = classify_command(seg, policy, _depth + 1, cwd=cwd, part=True, shctx=ctx)
+            part_words = _part_program(seg)
+            hit = (got, part_words,
+                   _plain_part_decision(seg, got, part_words, policy, _depth, cwd, ctx))
             seen[key] = hit
         ctx = _shell_context_step(ctx, seg, index, stripped)
-        d, part = hit
+        d, part, plain = hit
+        if body[index]:
+            # A substitution in a here-document's body: what it reads and the
+            # safety rules count (_body_part_asks); capture and vouching are
+            # the line's other parts' own.
+            if d.get("_safety"):
+                return d
+            if d.get("_read_rule") and read_asks is not None:
+                read_asks.append(d)
+            elif _is_safety_ask(d):
+                hard.append((seg, d))
+            continue
         if d.get("_read_rule") and read_asks is not None:
             # Judged at the end over all parts (_compound_verdict); the walk
             # goes on with this part's own base decision.
@@ -3005,6 +3119,12 @@ def _compound_verdict_parts(
         elif _find_acts(argv):
             unvouched.append(seg)
         elif d.get("decision") == "allow" and prog and not _vouched(prog, argv):
+            unvouched.append(seg)
+        elif plain is not None:
+            # Only its redirection made this part a capture: it is judged
+            # as the part without it (`mkdir -p out 2>/dev/null; cat f`
+            # as `mkdir -p out; cat f`).
+            decisions[-1] = plain
             unvouched.append(seg)
     if unvouched and not hard and any(d.get("decision") != "allow" for d in decisions):
         # A part ctx cannot vouch for, and another whose output has no
@@ -3043,7 +3163,7 @@ def _compound_verdict_parts(
         f"Prefer: ctx run --shell -- {whole}")
     if _steering_allows(policy):
         forever = any(part and part[1] and _follows_forever(part[1])
-                      for _d, part in seen.values())
+                      for _d, part, _plain in seen.values())
         fa["_rewrite"] = {"command": _capture_command(stripped, " --bg" if forever else ""),
                           "reason": _REWRITE_REASON}
     return fa
@@ -3232,7 +3352,10 @@ def _classify_command_inner(
             rw["command"] = _capture_command(command, bg)
         return inner
 
-    if prog in _SHELLS and _shell_runs_string(argv):
+    # Behind redirections, wherever they stand, as the Read rule reads them
+    # (`2>/dev/null bash -o pipefail -c ...`, `<& 0 bash -ec ...`).
+    sh_argv = _program_words(stripped, argv) if has_meta else argv
+    if sh_argv and os.path.basename(sh_argv[0]) in _SHELLS and _shell_runs_string(sh_argv):
         # A shell that runs a command string behind other options (`bash
         # -ec`, `bash -r -c`, `bash -o pipefail -c`, `ksh -c`): its script is
         # judged by the Read rule only where ctx can find it and split it.
@@ -3241,7 +3364,7 @@ def _classify_command_inner(
         # with such a script is.
         from ctx.shsplit import split_spans
 
-        script = _shell_script(argv)
+        script = _shell_script(sh_argv)
         if script is None:
             return _force_ask(
                 "CTX_CONTEXT_GUARD: this shell runs a script behind shell options ctx "
@@ -4447,7 +4570,9 @@ def _command_word(text: str) -> str | None:
     ...``, ``2> f cd ..``, ``<& 0 source s.sh``, ``{fd}<f . s.sh``,
     ``source<f s.sh``), ``!``, and ``command``, ``builtin`` or ``time``
     with their options; None when it is made at run time (``$X``, a
-    substitution) or the part does not split."""
+    substitution), starts with ``-`` (no program the line names: an
+    option of something the hook took off, such as ``time -p``), or the
+    part does not split."""
     words = _shell_words(text)
     if words is None:
         return None
@@ -4466,7 +4591,7 @@ def _command_word(text: str) -> str | None:
         else:
             break
     word = words[i] if i < len(words) else ""
-    return None if "$" in word or "`" in word else word
+    return None if "$" in word or "`" in word or word.startswith("-") else word
 
 
 def _sets_restricted(seg: str) -> bool:
@@ -5191,9 +5316,11 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
     follow), each one a ``bash -c`` script reads when it starts there, and
     each path named through a directory the hook cannot name
     (:data:`_UNPLACED`: ``$PWD`` or ``~+`` there or where the line may
-    change PWD, ``$OLDPWD``, ``~-``, ``${PWD%/*}``). Every other path is
-    joined to the directory it is read from and judged where the kernel
-    opens it (:func:`_physical_path`)."""
+    change PWD, ``$OLDPWD``, ``~-``, ``${PWD%/*}``). A file redirected in
+    (``tr a b < f``, ``read x < f``) and a ``$(< f)`` are judged whatever
+    the program is: the shell opens them. Every other path is joined to
+    the directory it is read from and judged where the kernel opens it
+    (:func:`_physical_path`)."""
     if _depth > 3:
         return None
     words = _shell_words(command)
@@ -5246,7 +5373,11 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
     lost = shell_lost or where is None
     moved_at = where is not None and where != base
     at = where if where is not None else base
-    extra = _SUBST_INPUT_RE.findall(command)  # `$(< f)` reads f, wherever it stands
+    # `$(< f)` reads f, wherever it stands. A file redirected in is opened
+    # by the shell, from its directory, whatever the program does with it
+    # (`read x < f`, `tr a b < f`, `done < f`, `bash -c '...' < f`).
+    operands = _SUBST_INPUT_RE.findall(command) + inputs
+    script_cls: str | None = None
     if argv and os.path.basename(argv[0]) in _SHELLS:
         script = _shell_script(argv)
         if script is not None:
@@ -5260,16 +5391,16 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
                      "cwd_lost": lost or _shell_restricted(argv)
                      or any(_DIR_NAME_RE.match(w) for w in typed if w != script),
                      "pwd_outer": _pwd_value(ctx)}
-            return _script_read_verdict(script, policy, cwd, start, _depth + 1)
+            script_cls = _script_read_verdict(script, policy, cwd, start, _depth + 1)
+            if script_cls == "secret" or not operands:
+                return script_cls
+            argv = []  # the rest of the shell's words name no file it reads
     prog = os.path.basename(argv[0]) if argv else ""
-    operands = list(extra)
     own: list[str] = []  # read by the program, from where it runs
     execs: list[str] = []  # read by what find -exec runs, from where that runs
     exec_at, exec_lost = at, lost
     unnamed_root = False
-    if not argv:
-        operands += inputs  # a part that is only `< f`: the inside of `$(< f)`
-    elif prog == "find":
+    if prog == "find":
         found = _find_exec_roots(argv)
         if found is not None:
             own += found[0]
@@ -5281,11 +5412,10 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
             # under a directory ctx cannot name, so they are `lost`.
             unnamed_root = any(_expand_word(r, ctx) is None for r in found[0])
     elif prog in _FILE_READERS and not (prog == "gzip" and not _gzip_prints(argv)):
-        operands += inputs
         own += _reader_operands(prog, argv)
     if not operands and not own and not execs:
         return None
-    worst: str | None = None
+    worst: str | None = script_cls
 
     def note(cls: str | None) -> None:
         nonlocal worst
