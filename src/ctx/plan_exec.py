@@ -277,8 +277,10 @@ def execute_plan(
 
     generation = facts.current_generation(ws)
     ws_fingerprint = _workspace_fingerprint(ws)
+    # runs_tests: the plan may hold execute-class nodes (every tier but the
+    # observe-only mcp), which only changes how a q.pipe teaches a missing run.
     pc = plan_ops.PlanContext(ws=ws, store=store, generation=generation, runtime=runtime,
-                              evidence=evidence, worker=worker)
+                              evidence=evidence, worker=worker, runs_tests=tier != "mcp")
 
     _wall_seconds = plan.budget.get("wall_seconds", ws.config.plan.wall_seconds)  # fix: an explicit null must fall back too, not crash float(None)
     wall_budget = float(_wall_seconds if _wall_seconds is not None else ws.config.plan.wall_seconds)
@@ -960,9 +962,20 @@ def _render_investigation(
         if len(ranked) > _CANDIDATE_CAP:
             lines.append(f"  … +{fmt_int(len(ranked) - _CANDIDATE_CAP)} more candidates (addressed below)")
         if not ranked:
-            lines.append(
-                "  none — no failing test locates in a changed symbol this generation"
+            # A fails source with no captured run to read makes "no failing
+            # test" vacuous: name that node and its teaching note instead.
+            no_run = next(
+                ((step.id, str(note)) for step in plan.steps
+                 if (node_meta.get(step.id) or {}).get("status") == "ok"
+                 and (note := ((results.get(step.id) or {}).get("meta") or {}).get("no_run"))),
+                None,
             )
+            if no_run is not None:
+                lines.append(f"  none — {no_run[0]}: {no_run[1]}")
+            else:
+                lines.append(
+                    "  none — no failing test locates in a changed symbol this generation"
+                )
 
     if "counterevidence" in sections:
         lines.append("counterevidence:")

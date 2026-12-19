@@ -892,7 +892,11 @@ def test_plan_q_pipe_says_why_fails_last_is_empty(state_home, workspace_dir, que
     """`ctx q` and ToolSession.query say that no test run was captured, that
     the surface runs no tests, and the command to run; a plan's q.pipe over
     the same stage returned a bare "0 rows" to ctx_investigate, the MCP
-    investigate op and `ctx plan`."""
+    investigate op and `ctx plan`. Review round 5: `ctx plan` (tier cli) can
+    run a test.run node, so it no longer calls itself a read-only surface
+    (test_cli_plan_q_pipe_names_a_test_run_node); and the conclusion line
+    printed "none — no failing test locates in a changed symbol", which read
+    as "no failing tests" when there was no run to read."""
     from ctx.mcp import dispatch_bounded
     from ctx.plan_exec import execute_plan
 
@@ -912,9 +916,67 @@ def test_plan_q_pipe_says_why_fails_last_is_empty(state_home, workspace_dir, que
     finally:
         store.close()
     for surface, out in outs.items():
-        assert ("  f · q.pipe · engine q · 0 rows after stage 1 (fails): no captured test run "
-                "(this read-only surface does not run tests) — run: ctx run -- python -m pytest "
-                "tests -q") in out, (surface, out)
+        note = (READ_ONLY_NO_RUN if surface != "ctx plan" else CLI_PLAN_NO_RUN)
+        assert f"  f · q.pipe · engine q · 0 rows after stage 1 (fails): {note}\n" in out, (surface, out)
+        assert f"conclusion candidates (census): 0\n  none — f: {note}\n" in out, (surface, out)
+        assert "no failing test locates" not in out, (surface, out)
+
+
+#: What a q.pipe `fails last` with no captured run says on an observe-only
+#: surface (MCP investigate, ToolSession.investigate, ctx_investigate) ...
+READ_ONLY_NO_RUN = ("no captured test run (this read-only surface does not run tests) — run: "
+                    "ctx run -- python -m pytest tests -q, then re-run this query")
+#: ... and in a plan that may run commands (`ctx plan run`, tier cli).
+CLI_PLAN_NO_RUN = ("no captured test run (a q.pipe node does not run tests) — add a test.run "
+                   "node before it (command: python -m pytest tests -q), or run: ctx run -- "
+                   "python -m pytest tests -q, then re-run this plan")
+
+
+def test_cli_plan_q_pipe_names_a_test_run_node_not_a_read_only_surface(state_home, workspace_dir,
+                                                                       tmp_path, monkeypatch):
+    """Under `ctx plan run` the q.pipe note said "this read-only surface does
+    not run tests" beside a test.run node of the same plan that ran the
+    suite. A plan at tier cli now says the q.pipe node runs no tests and
+    names a test.run node before it; both remedies it names work. A run that
+    exists and has no failures keeps the plain conclusion line."""
+    from _cli_harness import run_ctx_inproc
+
+    (workspace_dir / "tests").mkdir()
+    (workspace_dir / "tests" / "test_a.py").write_text("def test_a():\n    assert False\n")
+    pytest_argv = [sys.executable, "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider"]
+    q_node = {"id": "f", "op": "q.pipe", "args": {"query": "fails last"}}
+    t_node = {"id": "t", "op": "test.run", "args": {"command": " ".join(pytest_argv)}}
+
+    def ctx(state, *argv):
+        monkeypatch.setenv("CTX_STATE_HOME", str(tmp_path / state))
+        return run_ctx_inproc(list(argv), cwd=workspace_dir)
+
+    def plan_run(state, *steps):
+        (workspace_dir / ".plan.json").write_text(json.dumps(
+            {"version": "ctx.plan/v1", "objective": {"kind": "survey", "question": "q"},
+             "budget": {"wall_seconds": 120}, "steps": list(steps)}))
+        done = ctx(state, "plan", "run", ".plan.json")
+        assert done.returncode == 0, done.stdout + done.stderr
+        return done.stdout
+
+    out = plan_run("first", q_node, t_node)
+    assert f"  f · q.pipe · engine q · 0 rows after stage 1 (fails): {CLI_PLAN_NO_RUN}\n" in out
+    assert f"  none — f: {CLI_PLAN_NO_RUN}\n" in out
+    assert "read-only surface" not in out
+    assert re.search(r"\n  t · test\.run · engine run-capture · 1 rows · run:\w+ · outcome fail", out)
+    # The remedy it names first: a test.run node before the q.pipe.
+    out = plan_run("second", t_node, q_node)
+    assert "  f · q.pipe · engine q · 1 rows\n" in out and "no captured test run" not in out, out
+    # The other: `ctx run -- <the suite>`, then the same plan again.
+    assert ctx("third", "run", "--", *pytest_argv).returncode != 0
+    out = plan_run("third", q_node, t_node)
+    assert "  f · q.pipe · engine q · 1 rows\n" in out and "no captured test run" not in out, out
+    # A captured run with no failures is real evidence: the plain line stays.
+    (workspace_dir / "tests" / "test_a.py").write_text("def test_a():\n    assert True\n")
+    out = plan_run("fourth", t_node, q_node)
+    assert ("  f · q.pipe · engine q · 0 rows after stage 1 (fails): no failing tests in the "
+            "latest captured pytest run\n") in out, out
+    assert "  none — no failing test locates in a changed symbol this generation\n" in out
 
 
 def test_plan_validation_knows_the_fact_stages_in_a_fresh_process(state_home):

@@ -252,6 +252,11 @@ class _Ctx:
     #: surfaces, so the default is no: a stage reads it with
     #: ``getattr(qc, "may_execute", False)``.
     may_execute: bool = False
+    #: Is this a plan node whose plan may run commands (``ctx plan run``)?
+    #: The node still runs none, but ``fails last`` with no captured run
+    #: then names a ``test.run`` node to put before it rather than calling
+    #: the surface read-only.
+    plan_runs_tests: bool = False
 
 
 # ------------------------------------------------------------- teaching aid

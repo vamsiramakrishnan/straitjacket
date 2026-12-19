@@ -61,7 +61,9 @@ the repository's own code (``conftest.py``, the tests, and with ``-m`` a
 ``pytest.py`` in the workspace shadows the installed one), so the
 observe-only surfaces (the MCP ``q`` op, ``ToolSession.query``, plan
 nodes) teach the command instead (:func:`teach_no_run` with
-``read_only=True``).
+``read_only=True``). A ``q.pipe`` node in a plan that may run commands
+(``ctx plan run``) still runs nothing, and its line names the
+``test.run`` node to put before it (``plan=True``).
 """
 
 from __future__ import annotations
@@ -1154,16 +1156,28 @@ def render_census(
 
 
 # ---------------------------------------------- self-healing fails (auto-capture)
-def teach_no_run(path: str = "<path>", *, read_only: bool = False) -> str:
+#: How :func:`teach_no_run` opens: a consumer (the plan's conclusion line)
+#: tells "no run to read" from "a run with no failures" by it.
+NO_RUN = "no captured test run"
+
+
+def teach_no_run(path: str = "<path>", *, read_only: bool = False, plan: bool = False) -> str:
     """The teaching line for irreducible emptiness: names the missing
     precondition (no captured test run) and the exact next command. With a
     detected pytest layout ``path`` is the concrete target (``tests`` or
     ``.``); undetectable layouts keep the honest ``<path>`` placeholder.
-    ``read_only`` says why nothing ran: the surface may not run commands."""
-    lead = "no captured test run" + (
-        " (this read-only surface does not run tests)" if read_only else ""
-    )
-    return f"{lead} — run: ctx run -- python -m pytest {path} -q, then re-run this query"
+    ``read_only`` says why nothing ran: the surface may not run commands.
+    ``plan`` is a plan that may run commands (``ctx plan run``): its
+    ``q.pipe`` node runs no tests, but a ``test.run`` node before it can, so
+    the line names that node as well as ``ctx run``."""
+    command = f"python -m pytest {path} -q"
+    if plan:
+        return (
+            f"{NO_RUN} (a q.pipe node does not run tests) — add a test.run node before "
+            f"it (command: {command}), or run: ctx run -- {command}, then re-run this plan"
+        )
+    lead = NO_RUN + (" (this read-only surface does not run tests)" if read_only else "")
+    return f"{lead} — run: ctx run -- {command}, then re-run this query"
 
 
 def _pytest_layout(ws: Workspace) -> list[str] | None:
@@ -1274,25 +1288,27 @@ def _auto_capture_fails(store: Store, ws: Workspace) -> tuple[list[dict[str, Any
 
 
 def _self_heal_empty_fails(
-    store: Store, ws: Workspace, *, may_execute: bool = False
+    store: Store, ws: Workspace, *, may_execute: bool = False, plan: bool = False
 ) -> tuple[list[dict[str, Any]], str | None]:
     """``fails last`` came back empty: decide truthful-empty vs missing
     precondition. A pytest-family run already exists → the emptiness is
     real evidence (no failing tests) — declare it, capture NOTHING. No
     derivable pytest run anywhere → auto-capture once when ``may_execute``
     (or teach when the workspace is not pytest-shaped / the capture fails);
-    without ``may_execute`` teach the command and run nothing. Never
-    raises."""
+    without ``may_execute`` teach the command and run nothing. ``plan``
+    (a ``q.pipe`` node in a plan that may run a ``test.run`` node) picks
+    :func:`teach_no_run`'s plan wording. Never raises."""
     try:
         if _pytest_family_run_exists(store):
             return [], "no failing tests in the latest captured pytest run"
         if not may_execute:
             cmd = _pytest_layout(ws)
-            return [], teach_no_run(cmd[3] if cmd else "<path>", read_only=True)
+            return [], teach_no_run(cmd[3] if cmd else "<path>", read_only=not plan, plan=plan)
         return _auto_capture_fails(store, ws)
     except Exception as e:
         _note_error("facts._self_heal_empty_fails", e)
-        return [], teach_no_run(read_only=not may_execute)
+        return [], teach_no_run(read_only=not may_execute and not plan,
+                                plan=plan and not may_execute)
 
 
 # ------------------------------------------------------------- q stages (M-H)
@@ -1323,9 +1339,12 @@ def _stage_fails(qc, stream, args: list[str]):
     if run is not None or rows:
         return Stream("sites", rows)
     # Only a context that says so may run the suite (the CLI's ``ctx q``);
-    # anything else, a duck-typed context included, is observe-only.
+    # anything else, a duck-typed context included, is observe-only. A plan
+    # node whose plan may run a test.run node is told so (``plan_runs_tests``)
+    # and names that node instead of calling itself a read-only surface.
     may_execute = getattr(qc, "may_execute", False) is True
-    rows, note = _self_heal_empty_fails(qc.store, qc.ws, may_execute=may_execute)
+    plan = getattr(qc, "plan_runs_tests", False) is True
+    rows, note = _self_heal_empty_fails(qc.store, qc.ws, may_execute=may_execute, plan=plan)
     last_stage_note = note
     out = Stream("sites", rows)
     if note is not None:
@@ -1447,6 +1466,7 @@ __all__ = [
     "symbol_neighbors",
     "fails_sites",
     "teach_no_run",
+    "NO_RUN",
     "last_stage_note",
     "sites_in_changed",
     "decls_rows",

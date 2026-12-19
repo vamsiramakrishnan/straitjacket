@@ -225,10 +225,18 @@ Notes binding the table:
   says in its coverage row where the stream went empty and why, in the line
   `ctx q` prints (the stored node keeps it as `meta.empty`). `q.pipe` never
   runs the test suite (the execute-class `test.run` does), so `fails last`
-  with no captured run reads
+  with no captured run reads, on the observe-only MCP tier
+  (`ctx_investigate`, the MCP `investigate` op, `ToolSession.investigate`),
   `f · q.pipe · engine q · 0 rows after stage 1 (fails): no captured test
   run (this read-only surface does not run tests) — run: ctx run -- python
-  -m pytest tests -q, then re-run this query`.
+  -m pytest tests -q, then re-run this query`. Under `ctx plan run`, where
+  the plan itself may run tests, it reads `… no captured test run (a q.pipe
+  node does not run tests) — add a test.run node before it (command: python
+  -m pytest tests -q), or run: ctx run -- python -m pytest tests -q, then
+  re-run this plan`. When no candidate comes out, the conclusion line then
+  names that node and repeats the note (`none — f: no captured test run …`)
+  instead of `none — no failing test locates in a changed symbol this
+  generation`, which would read as "no failing tests" with no run to read.
 
 ## The ast-grep tier
 

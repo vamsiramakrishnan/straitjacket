@@ -126,6 +126,11 @@ class PlanContext:
     runtime: Any = None
     evidence: Any = None
     worker: Any = None
+    #: The plan may run execute-class nodes (validated at a tier other than
+    #: ``mcp``, i.e. ``ctx plan run``). Only the wording of a teaching note
+    #: reads it: a ``q.pipe`` that finds no captured test run names a
+    #: ``test.run`` node to put before it. No op runs anything because of it.
+    runs_tests: bool = False
 
 
 def payload(
@@ -150,7 +155,7 @@ def _q_ctx(pc: PlanContext):
     from ctx import query
 
     query._load_registered_extensions()
-    return query._Ctx(pc.ws, pc.store)
+    return query._Ctx(pc.ws, pc.store, plan_runs_tests=pc.runs_tests)
 
 
 def _run_q_stage(pc: PlanContext, stage: str, argv: list[str], in_stream=None):
@@ -343,7 +348,7 @@ def _check_join_args(args: dict) -> str | None:
 
 
 def _op_q_pipe(pc: PlanContext, args: dict, _inp) -> dict[str, Any]:
-    from ctx import query
+    from ctx import facts, query
 
     query._load_registered_extensions()
     parsed = query.parse_query(str(args.get("query") or ""))
@@ -364,11 +369,17 @@ def _op_q_pipe(pc: PlanContext, args: dict, _inp) -> dict[str, Any]:
     meta: dict[str, Any] = {"engine": engine, "stages": len(parsed)}
     # A 0-row answer says where the stream went empty and why, in the line
     # `ctx q` prints: the note a stage attached (`fails last` with no captured
-    # run names the command, and that this surface runs no tests), else the
+    # run names the command, and that this node runs no tests), else the
     # stage's own hint. Without it the plan reader saw a bare "0 rows".
     diagnosis = query._empty_diagnosis(stage_stats) if not stream.rows else None
     if diagnosis:
         meta["empty"] = diagnosis[0]
+        # The first stage that went empty was a `fails` source with no run to
+        # read: the plan's conclusion line says so instead of reading as "no
+        # failing test" (meta.no_run is that teaching note).
+        first_empty = next((name for name, _n_in, n_out, _note in stage_stats if n_out == 0), None)
+        if first_empty == "fails" and diagnosis[1].startswith(facts.NO_RUN):
+            meta["no_run"] = diagnosis[1]
     return payload(stream.kind, public, omitted=stream.omitted, meta=meta)
 
 
