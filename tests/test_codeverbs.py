@@ -3124,8 +3124,10 @@ def test_a_capped_bytes_page_too_small_for_its_blanked_note_goes_without_it(
     tail's first page of a read across the dropped middle, pages the same
     budgets served before the note. Such a page goes without the note now,
     as it was before, and the head's last names the tail's whole window; a
-    budget that holds the note still carries it."""
+    budget that holds the note still carries it. A page that does not fit
+    even so names what it needs without the note."""
     from ctx.execution import run_capture
+    from ctx.retrieval import RetrievalError
     from ctx.textutil import short_id
 
     (workspace_dir / "ctx.toml").write_text(
@@ -3151,6 +3153,12 @@ def test_a_capped_bytes_page_too_small_for_its_blanked_note_goes_without_it(
         assert body == "*" * (int(shown.group(2)) - ts + 1), (tokens, page)
         noted = f"note: bytes {ts}:{total - 1} redacted (*)\n" in page
         assert noted == (tokens >= 100), (tokens, page)
+    # At 64 tokens not even that page fits, and the error names what it needs
+    # without the note: the smallest budget past it serves the page.
+    with pytest.raises(RetrievalError) as failed:
+        _get_page(f"ctx get {ref} --bytes {head + 1}:{ts + 10}", workspace_dir, mcp=True, tokens=64)
+    need = int(re.search(r"\((\d+) bytes before any\)", str(failed.value)).group(1))
+    assert need + 1 > 64 * 4 and need + 1 <= 65 * 4, str(failed.value)
 
 def test_get_bytes_names_a_head_window_that_stops_at_the_heads_end(
         state_home, workspace_dir):

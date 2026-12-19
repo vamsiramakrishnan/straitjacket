@@ -411,7 +411,7 @@ def _fit_emitted(ref_text, win: _Window, header: list[str], body: str, text_of, 
                 hi = mid
         hdr, body = page(lo, render)
         return hdr, body, win.after(ref_text, lo, win.width or (lo - win.a + 1))
-    hdr, body = page(win.a)
+    hdr, body = page(win.a, win.bare or win.render)  # the least it needs, for the error
     if win.line_span is None:
         need = len(encode_exact(text_of(hdr, "")))
         raise RetrievalError(
