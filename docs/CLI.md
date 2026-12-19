@@ -795,12 +795,13 @@ number higher than `ctx get` shows, by one for each bare `\r` above it. The
 textual floor (`ast (textual)`) already matches every spelling of the name and
 is unchanged. When the engine already returned every access, nothing is added
 and the output is the same, byte for byte, as before. Cost: one parse per Python file that spells
-the name, per call, with no cache across calls. Measured on 2026-12-19 on a
-clean clone of this repository, 844 Python files as the pass walks them (4
-cores, CPython 3.13), best of 3 calls of the scan alone: 0.52 s for
-`refs put_blob` (130 accesses on 128 lines in 63 files) and 2.38 s for a common
-name, `get` (7,420 accesses on 6,479 lines in 482 files); the common names
-`get`, `append`, `name`, `path` and `run` took 1.80 to 2.38 s. The counts are
+the name, per call, with no cache across calls. Measured on 2026-12-19 on
+fresh clones of the pull request that added the pass, 844 Python files as the
+pass walks them (4 cores, CPython 3.13), best of 3 calls of the scan alone, in
+six series: 0.46 to 0.49 s for `refs put_blob` (130 accesses on 128 lines in
+63 files) and 1.9 to 2.3 s for a common name, `get` (7,422 accesses on 6,481
+lines in 482 files; 7,420 on 6,479 lines in the two earliest series); the
+common names `get`, `append`, `name`, `path` and `run` took 1.6 to 2.3 s. The counts are
 that tree's, tests included, and move as its code and tests do. End to end, warm
 (runs 2 to 6 of 6, pyright-langserver 1.1.414 on `PATH` answering each run),
 `ctx q 'refs append'` took 3.1 to 4.3 s, against 1.5 to 3.1 s for the code

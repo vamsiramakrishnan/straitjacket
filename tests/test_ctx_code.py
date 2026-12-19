@@ -1527,21 +1527,34 @@ def test_cli_plan_q_pipe_names_a_test_run_node_not_a_read_only_surface(state_hom
 def test_plan_validation_knows_the_fact_stages_in_a_fresh_process(state_home):
     """A plan was checked against the q stages loaded so far: in a fresh
     process `fails last` was rejected as an unknown stage, and once any query
-    had imported ctx.facts the same plan was accepted."""
+    had imported ctx.facts the same plan was accepted. ctx.facts registers
+    four stages; each is checked in a process of its own, so a stage whose
+    registration is lost is rejected here as unknown."""
     child = ("import json, sys\n"
              "from ctx.plan_ir import parse_plan, validate_plan\n"
              "assert 'ctx.facts' not in sys.modules\n"
              "doc = {'version': 'ctx.plan/v1', 'objective': {'kind': 'survey', 'question': 'q'},\n"
              "       'budget': {'wall_seconds': 60},\n"
-             "       'steps': [{'id': 'f', 'op': 'q.pipe', 'args': {'query': 'fails last | in-changed'}}]}\n"
+             "       'steps': [{'id': 'f', 'op': 'q.pipe', 'args': {'query': sys.argv[1]}}]}\n"
              "print(json.dumps([r.render() for r in validate_plan(parse_plan(doc))]))\n")
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src") + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     import subprocess
-    proc = subprocess.run([sys.executable, "-c", child], env=env, capture_output=True, text=True,
-                          check=False, timeout=120)
-    assert proc.returncode == 0, proc.stderr
-    assert json.loads(proc.stdout) == []
+
+    def fresh(query: str) -> list[str]:
+        proc = subprocess.run([sys.executable, "-c", child, query], env=env, capture_output=True,
+                              text=True, check=False, timeout=120)
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    stages = {"fails": "fails last",
+              "in-changed": "fails last | in-changed",
+              "decls": "decls --kind class",
+              "shared-cause": "fails last | shared-cause"}
+    assert {stage: fresh(query) for stage, query in stages.items()} == {stage: [] for stage in stages}
+    # The check is real: a stage no module registers is still rejected.
+    [rejection] = fresh("fails last | no-such-stage")
+    assert rejection.startswith("bad_args [f]: ctx q: unknown stage 'no-such-stage' (stage 2)")
 
 
 #: The native builtins a contained run keeps, as google-antigravity 0.1.24 names them.
