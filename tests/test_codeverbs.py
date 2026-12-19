@@ -480,11 +480,41 @@ def test_refs_adds_member_accesses_the_semantic_rung_did_not_return(
     assert codeverbs.resolve_refs(store, ws, "Gateway.charge")[1] == ADDED_LABEL
 
 
+#: What `ctx refs`/the MCP `refs` op and `ctx q` printed for the complete
+#: answer on the code before the member pass existed (57ff133), captured with
+#: this fixture. Snapshot ids name the workspace's path, so they are masked.
+_COMPLETE_REFS = (
+    "[ctx refs charge · engine lsp (fake-ls)]\n"
+    "repo:billing/gateway.py:L10:     def charge(self, amount):\n"
+    "repo:billing/gateway.py:L15:         return self.charge(amount)\n"
+    "repo:billing/settle.py:L7:     return gateway.charge(amount), note\n"
+    "repo:billing/settle.py:L12:             .charge(1))\n"
+    "repo:billing/settle.py:L16:     return gw_mod.Gateway.charge(obj, 2)\n"
+    "coverage:\n"
+    "  sites: 5 · shown: 5\n"
+    "snapshots:\n"
+    "  billing/gateway.py → snapshot:…\n"
+    "  billing/settle.py → snapshot:…"
+)
+_COMPLETE_Q_GROUPED = (
+    "[ctx q · 2 stages · sites · blob:5696f0106b70]\n"
+    "rows (census): 5 · shown: 5\n"
+    "groups (census): billing/settle.py:3 · billing/gateway.py:2\n"
+    "repo:billing/settle.py:L7: return gateway.charge(amount), note\n"
+    "repo:billing/settle.py:L12: .charge(1))\n"
+    "repo:billing/settle.py:L16: return gw_mod.Gateway.charge(obj, 2)\n"
+    "repo:billing/gateway.py:L10: def charge(self, amount):\n"
+    "repo:billing/gateway.py:L15: return self.charge(amount)"
+)
+
+
 def test_refs_member_pass_changes_nothing_when_the_rung_found_every_site(
     state_home, workspace_dir, monkeypatch
 ):
-    """The pass runs, finds the four accesses already answered, and leaves the
-    answer -- and every renderer's bytes -- exactly as the rung gave them."""
+    """The pass adds the one access a rung leaves out; given every site, it
+    runs, finds all four already answered, and every renderer prints the
+    bytes it printed before the pass existed (pinned from that code, not
+    from this code with the pass stubbed out)."""
     from ctx import codeverbs
     from ctx.mcp import _dispatch
     from ctx.query import run_query
@@ -492,37 +522,35 @@ def test_refs_member_pass_changes_nothing_when_the_rung_found_every_site(
     ws = make_ws(workspace_dir)
     store = make_store(ws)
     _seed_receivers(workspace_dir)
+    _fake_semantic_rung(monkeypatch, [DEF_SITE, *MEMBER_SITES[:-1]])
+    sites, label = codeverbs.resolve_refs(store, ws, "charge")
+    assert sites == [DEF_SITE, *MEMBER_SITES]
+    assert isinstance(sites[-1], codeverbs.UnresolvedSite)
+    assert label.startswith("lsp (fake-ls) · 1 .charge member access not returned")
+
     complete = [DEF_SITE, *MEMBER_SITES]
     _fake_semantic_rung(monkeypatch, complete)
-
     scans = []
-    real_scan = codeverbs._python_member_scan
+    real_scan = getattr(codeverbs, "_python_member_scan", None)
 
     def spy(store_, ws_, name):
         scans.append(real_scan(store_, ws_, name))
         return scans[-1]
 
-    monkeypatch.setattr(codeverbs, "_python_member_scan", spy)
+    monkeypatch.setattr(codeverbs, "_python_member_scan", spy, raising=False)
     sites, label = codeverbs.resolve_refs(store, ws, "charge")
     assert len(scans) == 1 and len(scans[0].accesses) == 4 and scans[0].defined
     assert (sites, label) == (complete, "lsp (fake-ls)")
     assert not any(isinstance(s, codeverbs.UnresolvedSite) for s in sites)
 
-    def outputs():
-        return (
-            codeverbs.cmd_refs(store, ws, "charge", None),
-            run_query(ws, store, "refs charge | group file")[0],
-            _dispatch({"op": "refs", "workspace": str(workspace_dir),
-                       "options": {"symbol": "charge"}}),
-        )
+    def masked(text):
+        return re.sub(r"snapshot:[0-9a-f]{12}", "snapshot:…", text)
 
-    with_pass = outputs()
-    monkeypatch.setattr(
-        codeverbs, "_add_unresolved_members", lambda _s, _w, _sym, st, lb: (st, lb)
-    )
-    assert outputs() == with_pass  # byte-identical to the ladder without the pass
-    assert with_pass[0].splitlines()[0] == "[ctx refs charge · engine lsp (fake-ls)]"
-    assert "via" not in with_pass[0] and "via" not in with_pass[1]
+    assert masked(codeverbs.cmd_refs(store, ws, "charge", None)) == _COMPLETE_REFS
+    assert run_query(ws, store, "refs charge | group file")[0] == _COMPLETE_Q_GROUPED
+    mcp = _dispatch({"op": "refs", "workspace": str(workspace_dir),
+                     "options": {"symbol": "charge"}})
+    assert masked(mcp) == _COMPLETE_REFS
 
 
 def test_cmd_refs_marks_added_rows_and_counts_them(state_home, workspace_dir, monkeypatch):
@@ -576,7 +604,8 @@ def test_refs_member_pass_leaves_non_python_symbols_alone(
     """Dynamic receivers are Python's gap. A server for a statically typed
     language types the receiver itself, so an answer that cites no Python
     file is kept as given, even when a Python file spells `.Settle`; the
-    scan does not even run."""
+    scan does not even run. An answer citing a Python file, in the same
+    tree, is the one that gets the scan and the other access."""
     from ctx import codeverbs
 
     ws = make_ws(workspace_dir)
@@ -588,29 +617,41 @@ def test_refs_member_pass_leaves_non_python_symbols_alone(
         encoding="utf-8",
     )
     (workspace_dir / "call.py").write_text("def run(c):\n    return c.Settle(1)\n", encoding="utf-8")
+    (workspace_dir / "jobs.py").write_text("def go(c):\n    return c.Settle(2)\n", encoding="utf-8")
     go_site = ("pay/client.go", 5, "func (c *Client) Settle(amount int) int { return amount }")
-    _fake_semantic_rung(monkeypatch, [go_site], server="gopls")
+    py_site = ("call.py", 2, "    return c.Settle(1)")
 
     scans = []
-    real_scan = codeverbs._python_member_scan
+    real_scan = getattr(codeverbs, "_python_member_scan", None)
     monkeypatch.setattr(
         codeverbs, "_python_member_scan",
         lambda s, w, n: scans.append(real_scan(s, w, n)) or scans[-1],
+        raising=False,
     )
+    _fake_semantic_rung(monkeypatch, [py_site], server="pyright-langserver")
+    sites, _ = codeverbs.resolve_refs(store, ws, "Settle")
+    assert sites == [py_site, ("jobs.py", 2, "    return c.Settle(2)")]
+    assert len(scans) == 1
+
+    _fake_semantic_rung(monkeypatch, [go_site], server="gopls")
     assert codeverbs.resolve_refs(store, ws, "Settle") == ([go_site], "lsp (gopls)")
-    assert scans == []
+    assert len(scans) == 1  # the Go answer never started one
 
 
 def test_refs_textual_floor_is_not_augmented(state_home, workspace_dir, monkeypatch):
     """The floor already matches every spelling of the name (decoys included,
-    and labelled textual); the pass is for semantic answers only."""
+    and labelled textual); the pass is for semantic answers only. The same
+    tree answered by a semantic rung does get it."""
     from ctx import codeverbs
 
-    monkeypatch.setenv("CTX_LSP", "off")
     monkeypatch.setenv("CTX_CODE_ENGINE", "ast")
     ws = make_ws(workspace_dir)
     store = make_store(ws)
     _seed_receivers(workspace_dir)
+    _fake_semantic_rung(monkeypatch, [DEF_SITE])
+    assert codeverbs.resolve_refs(store, ws, "charge")[1] == ADDED_LABEL
+
+    monkeypatch.setenv("CTX_LSP", "off")
 
     def never(*_a):
         raise AssertionError("member-access pass ran on the textual floor")
@@ -1042,6 +1083,12 @@ def test_refs_member_pass_keeps_another_languages_answer_when_python_shares_the_
     _fake_semantic_rung(monkeypatch, [go_site], server="gopls")
 
     assert codeverbs.resolve_refs(store, ws, "Client.Settle") == ([go_site], "lsp (gopls)")
+    # The Python method of that name, answered by a Python server, does get
+    # the access its server could not type.
+    ledger_def = ("legacy.py", 2, "    def Settle(self):")
+    _fake_semantic_rung(monkeypatch, [ledger_def], server="pyright-langserver")
+    sites, _ = codeverbs.resolve_refs(store, ws, "Ledger.Settle")
+    assert sites == [ledger_def, ("legacy.py", 7, "    return l.Settle()")]
 
 
 def test_refs_member_pass_names_searches_that_work_for_what_it_leaves_out(
@@ -1081,3 +1128,206 @@ def test_refs_member_pass_names_searches_that_work_for_what_it_leaves_out(
     member = run(codeverbs.member_search_command("charge"))
     assert "L7:     return gateway.charge(amount), note" in member
     assert "renew.py" not in member
+
+
+# ----------------------------- refs: the member pass after review (round 2)
+# Each test below failed on the previous head (1054b4b) and on the code
+# before the pass (57ff133).
+_SOURCE_CAP_REASON = (
+    "all via ast candidates, after every row the engine returned; the source "
+    "cap is 200 rows; ctx refs Store.get --path <subtree> narrows them"
+)
+
+
+@pytest.mark.parametrize(
+    "pipeline, census",
+    [
+        # `top` cut one of pyright's own rows; the source's "all via ast
+        # candidates" described all 54 omitted rows.
+        ("refs Store.get | where via!=ast | top 2",
+         f"rows (census): 2 · shown: 2 · capped: 54 rows omitted upstream (53 at refs: "
+         f"{_SOURCE_CAP_REASON} + 1 at top: 1 engine row past top 2; raise N to keep them)"),
+        ("refs Store.get | top 2",
+         f"rows (census): 2 · shown: 2 · capped: 251 rows omitted upstream (53 at refs: "
+         f"{_SOURCE_CAP_REASON} + 198 at top: 1 engine row and 197 via ast candidates "
+         "past top 2; raise N to keep them)"),
+        # A cut of candidates alone keeps the default remedy for its share.
+        ("refs Store.get | group file | top 2",
+         f"rows (census): 3 · shown: 3 · capped: 250 rows omitted upstream (53 at refs: "
+         f"{_SOURCE_CAP_REASON} + 197 at top: declared; narrow with where/top)"),
+        # A stage that drops nothing keeps the source's reason as it reads.
+        ("refs Store.get | where via!=ast",
+         f"rows (census): 3 · shown: 3 · capped: 53 rows omitted upstream ({_SOURCE_CAP_REASON})"),
+    ],
+)
+def test_q_refs_declares_each_drop_with_its_own_count(
+    state_home, workspace_dir, monkeypatch, pipeline, census
+):
+    """The executor kept one reason for the running total, and `top` handed
+    the source's reason on while adding drops of its own: `refs Store.get |
+    group file | top 1` showed 197 candidate rows and called all 56 omitted
+    rows candidates, pyright's 3 sites among them."""
+    from ctx.query import run_query
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    _seed_typed_store(workspace_dir)
+    _fake_semantic_rung(monkeypatch, _TYPED_ENGINE, server="pyright-langserver")
+
+    out, code = run_query(ws, store, pipeline)
+    assert code == 0
+    assert out.splitlines()[1] == census
+
+
+def test_q_refs_group_ranks_the_engines_files_first(state_home, workspace_dir, monkeypatch):
+    """`group` ranked by size: the file of 197 `d.get` candidates led, the
+    100-row render cap and the token budget ended inside it, and `refs
+    Store.get | group file` -- the composition the hook's symbol hint and the
+    CLI's examples advertise -- printed none of pyright's 3 sites; `| top 1`
+    dropped them outright."""
+    from ctx.query import run_query
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    _seed_typed_store(workspace_dir)
+    _fake_semantic_rung(monkeypatch, _TYPED_ENGINE, server="pyright-langserver")
+
+    out, _ = run_query(ws, store, "refs Store.get | group file")
+    lines = out.splitlines()
+    assert lines[3] == "groups (census, engine rows first): z_use.py:2 · store.py:1 · a_utils.py:197"
+    assert lines[4:8] == [
+        "repo:z_use.py:L5: return s.get(1) + s.get(2) + s.get(3)",
+        "repo:z_use.py:L9: return s.get(4)",
+        "repo:store.py:L2: def get(self, key: int) -> int:",
+        "repo:a_utils.py:L3: out.append(d.get('k0', '')) · via ast",
+    ]
+    top, _ = run_query(ws, store, "refs Store.get | group file | top 1")
+    assert top.splitlines()[3:] == [
+        "groups (census): z_use.py:2",
+        "repo:z_use.py:L5: return s.get(1) + s.get(2) + s.get(3)",
+        "repo:z_use.py:L9: return s.get(4)",
+    ]
+    # The MCP schema's example composition reads the engine's sites.
+    got, _ = run_query(ws, store, "refs Store.get | group file | top 3 | get --context 0")
+    body = got.splitlines()[3:]
+    assert any("L5" in ln and "s.get(1)" in ln for ln in body)
+    assert any("L2" in ln and "def get(self" in ln for ln in body)
+
+
+def test_refs_member_pass_gates_on_the_exact_rows_of_a_stale_scip_answer(
+    state_home, workspace_dir, monkeypatch
+):
+    """With a stale index, SCIP answers the unchanged files and the textual
+    rung the changed ones. The language gate read both, so one changed
+    Python file naming a Go method in a comment made gopls's question a
+    Python one, and an unrelated `l.Settle()` joined the Go answer."""
+    from ctx import codeverbs, scip_ingest
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    (workspace_dir / "pay").mkdir()
+    (workspace_dir / "pay" / "client.go").write_text(
+        "package pay\n\ntype Client struct{}\n\n"
+        "func (c *Client) Settle(amount int) int { return amount }\n",
+        encoding="utf-8",
+    )
+    (workspace_dir / "scripts").mkdir()
+    (workspace_dir / "scripts" / "notes.py").write_text(
+        "# TODO: mirror Client.Settle from the Go service\nX = 1\n", encoding="utf-8"
+    )
+    (workspace_dir / "legacy").mkdir()
+    (workspace_dir / "legacy" / "ledger.py").write_text(
+        "class Ledger:\n    def Settle(self):\n        return 0\n\n\ndef close(l):\n    return l.Settle()\n",
+        encoding="utf-8",
+    )
+    go_site = ("pay/client.go", 5, "func (c *Client) Settle(amount int) int { return amount }")
+    note_site = ("scripts/notes.py", 1, "# TODO: mirror Client.Settle from the Go service")
+    exact = {"Client.Settle": [go_site], "Ledger.Settle": [("legacy/ledger.py", 2, "    def Settle(self):")]}
+    monkeypatch.setattr(scip_ingest, "refs", lambda _ws, _sym, store=None: None)
+    monkeypatch.setattr(
+        scip_ingest, "refs_partial",
+        lambda _ws, sym, store=None: (list(exact[sym]), ["scripts/notes.py"]),
+    )
+    stale = "scip (exact) · 1 changed file via ast (textual)"
+
+    assert codeverbs.resolve_refs(store, ws, "Client.Settle") == ([go_site, note_site], stale)
+    # The Python method answered the same way does get its untyped access.
+    sites, label = codeverbs.resolve_refs(store, ws, "Ledger.Settle")
+    assert ("legacy/ledger.py", 7, "    return l.Settle()") in sites
+    assert label.startswith(f"{stale} · 1 .Settle member access not returned")
+
+
+def test_refs_member_pass_counts_lines_as_the_parser_does(
+    state_home, workspace_dir, monkeypatch
+):
+    """The walk was pruned by `\\n`-only line numbers while the parser also
+    ends a line at a bare `\\r`: after a docstring holding one, and in a file
+    saved with CR-only line ends, every access was pruned away -- nothing
+    added, nothing counted, a plain `lsp (fake-ls)` census of 1. Lines are
+    now the parser's, which are the language server's too."""
+    from ctx import codeverbs
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    (workspace_dir / "billing").mkdir()
+    (workspace_dir / "billing" / "gateway.py").write_text(
+        "class Gateway:\n    def charge(self, amount):\n        return amount\n", encoding="utf-8"
+    )
+    body = "def a(gw):\n    return gw.charge(1)\n\n\ndef b(gw):\n    return gw.charge(2)\n"
+    (workspace_dir / "stray.py").write_bytes(
+        b'"""Pasted from a tool\rthat left a bare CR."""\n' + body.encode()
+    )
+    (workspace_dir / "cr.py").write_bytes(body.replace("\n", "\r").encode())
+    (workspace_dir / "crlf.py").write_bytes(body.replace("\n", "\r\n").encode())
+    def_site = ("billing/gateway.py", 2, "    def charge(self, amount):")
+    _fake_semantic_rung(monkeypatch, [def_site])
+
+    sites, label = codeverbs.resolve_refs(store, ws, "charge")
+    assert sites == [
+        def_site,
+        ("cr.py", 2, "    return gw.charge(1)"),
+        ("cr.py", 6, "    return gw.charge(2)"),
+        ("crlf.py", 2, "    return gw.charge(1)"),
+        ("crlf.py", 6, "    return gw.charge(2)"),
+        ("stray.py", 4, "    return gw.charge(1)"),
+        ("stray.py", 8, "    return gw.charge(2)"),
+    ]
+    assert label.startswith("lsp (fake-ls) · 6 .charge member accesses not returned")
+    # The geometry is the one the engine's rows use: a site the server did
+    # return after the bare CR is recognised, not added a second time.
+    _fake_semantic_rung(monkeypatch, [def_site, ("stray.py", 8, "    return gw.charge(2)")])
+    sites, _ = codeverbs.resolve_refs(store, ws, "charge")
+    assert [(f, ln) for f, ln, _ in sites if f == "stray.py"] == [("stray.py", 8), ("stray.py", 4)]
+
+
+def test_refs_member_pass_reads_a_file_saved_with_a_byte_order_mark(
+    state_home, workspace_dir, monkeypatch
+):
+    """A UTF-8 BOM decoded to U+FEFF, which `ast.parse` rejects, so a valid
+    file was counted as "did not parse" and its access left out; the note's
+    remedy, `ctx diag`, then repeated the false error. Python skips the mark."""
+    from ctx import codeverbs
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    (workspace_dir / "billing").mkdir()
+    (workspace_dir / "billing" / "gateway.py").write_text(
+        "class Gateway:\n    def charge(self, amount):\n        return amount\n", encoding="utf-8"
+    )
+    (workspace_dir / "bom.py").write_bytes(b"\xef\xbb\xbfdef a(gw):\n    return gw.charge(1)\n")
+    def_site = ("billing/gateway.py", 2, "    def charge(self, amount):")
+    _fake_semantic_rung(monkeypatch, [def_site])
+
+    sites, label = codeverbs.resolve_refs(store, ws, "charge")
+    assert sites == [def_site, ("bom.py", 2, "    return gw.charge(1)")]
+    assert "did not parse" not in label
+
+    monkeypatch.setattr(codeverbs, "_pyflakes_available", lambda: False)
+    out = codeverbs.cmd_diag(store, ws, None)
+    assert "checker py_compile" in out.splitlines()[0]
+    assert "diagnostics (exact): none" in out
+    # A real syntax error in a BOM file is reported where it is.
+    (workspace_dir / "bom.py").write_bytes(b"\xef\xbb\xbfdef a(gw):\n    return gw.charge(\n")
+    out = codeverbs.cmd_diag(store, ws, None)
+    assert "U+FEFF" not in out
+    assert re.search(r"repo:bom\.py:L[23]: ", out), out

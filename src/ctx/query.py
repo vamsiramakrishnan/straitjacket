@@ -132,6 +132,10 @@ class Stream:
     # wrong for everything else: callers/callees/impact drop UNSCOPED edges,
     # which no narrowing recovers. A drop declared with the wrong remedy is
     # only half-declared.
+    #
+    # A stage sets it for the rows IT dropped; the executor (``_advance``)
+    # keeps a ledger and rewrites it to cover all of ``omitted``, each drop
+    # with its own count once there are several.
     omitted_reason: str | None = None
     # A statement about how the SOURCE produced these rows that the reader
     # must see whatever stages follow (appended last, like omitted_reason).
@@ -1001,15 +1005,45 @@ def _stage_get(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
 
 # ------------------------------------------------------------- combinators
 def _stage_group(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
+    """Order rows by group size and mint the group census.
+
+    Under a source's disclosure with ``via`` rows (refs' candidates), the
+    engine's answer leads instead: groups holding engine rows rank first, by
+    how many they hold (then by key, which is the order they had before any
+    candidate existed), candidate-only groups follow by size, and every
+    engine row precedes every candidate, each class in group order. Ranked
+    by size, the 197 `d.get` candidates of one file outranked the 3 sites
+    pyright returned for `Store.get`, so `refs Store.get | group file`
+    printed 68 candidate lines and none of the engine's, and `| top 3`
+    dropped the engine's files outright. A `records` field named `via` is
+    data: without a disclosure the order is size, as it always was.
+    """
     fld = _need_arg(args, "group", "a <field>")
+    marked = stream.disclosure is not None and any(r.get("via") for r in stream.rows)
     sizes: dict[str, int] = {}
+    engine: dict[str, int] = {}
     for r in stream.rows:
         k = str(r.get(fld, ""))
         sizes[k] = sizes.get(k, 0) + 1
-    order = sorted(sizes.items(), key=lambda kv: (-kv[1], kv[0]))
+        if not r.get("via"):
+            engine[k] = engine.get(k, 0) + 1
+
+    def group_key(kv: tuple[str, int]) -> tuple:
+        k, n = kv
+        if not marked:
+            return (-n, k)
+        e = engine.get(k, 0)
+        return (0, -e, k) if e else (1, -n, k)
+
+    order = sorted(sizes.items(), key=group_key)
     rank = {k: i for i, (k, _) in enumerate(order)}
     rows = sorted(
-        enumerate(stream.rows), key=lambda ir: (rank[str(ir[1].get(fld, ""))], ir[0])
+        enumerate(stream.rows),
+        key=lambda ir: (
+            1 if marked and ir[1].get("via") else 0,
+            rank[str(ir[1].get(fld, ""))],
+            ir[0],
+        ),
     )
     out = Stream(stream.kind, [r for _, r in rows], omitted=stream.omitted, omitted_reason=stream.omitted_reason)  # was dropping the specific omission remedy
     out.groups = order
@@ -1027,20 +1061,48 @@ def _stage_top(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
         n = bounds.count(int(raw))
     except ValueError as e:
         raise QueryError(f"ctx q: top needs an integer, got {raw!r}") from e
+    # The reason set here is for top's OWN drops; the executor keeps the
+    # upstream declaration for the rows dropped upstream (``_advance``).
+    # Carrying the upstream reason over both put `refs`' "all via ast
+    # candidates" on the engine rows `top` cut.
     if stream.groups is not None:
         keep = {k for k, _ in stream.groups[:n]}
         rows = [r for r in stream.rows if r.get("_group") in keep]
+        dropped = [r for r in stream.rows if r.get("_group") not in keep]
         out = Stream(
-            stream.kind, rows, omitted=stream.omitted + (len(stream.rows) - len(rows)),
-            omitted_reason=stream.omitted_reason,  # was dropping the specific omission remedy
+            stream.kind, rows, omitted=stream.omitted + len(dropped),
+            omitted_reason=_top_drop_reason(stream, dropped, n, grouped=True),
         )
         out.groups = stream.groups[:n]
         return out
     rows = stream.rows[:n]
     return Stream(
         stream.kind, rows, omitted=stream.omitted + (len(stream.rows) - len(rows)),
-        omitted_reason=stream.omitted_reason,  # was dropping the specific omission remedy
+        omitted_reason=_top_drop_reason(stream, stream.rows[n:], n, grouped=False),
     )
+
+
+def _top_drop_reason(stream: Stream, dropped: list[dict], n: int, *, grouped: bool) -> str | None:
+    """What `top` cut, when it cut rows a source's engine returned.
+
+    Under a source's disclosure, a row without ``via`` is the engine's own
+    answer; when `top` drops any, the declaration counts them, so a result
+    showing only candidates cannot read as an engine that returned nothing.
+    Otherwise None: the default ("narrow with where/top") is right for a cut
+    of candidates or of any other stream, and keeps those outputs as they
+    were."""
+    if stream.disclosure is None:
+        return None
+    n_engine = sum(1 for r in dropped if not r.get("via"))
+    if not n_engine:
+        return None
+    what = f"{fmt_int(n_engine)} engine row{'s' if n_engine != 1 else ''}"
+    n_cand = len(dropped) - n_engine
+    if n_cand:
+        vias = "/".join(sorted({str(r["via"]) for r in dropped if r.get("via")}))
+        what += f" and {fmt_int(n_cand)} via {vias} candidate{'s' if n_cand != 1 else ''}"
+    unit = f" group{'s' if n != 1 else ''}" if grouped else ""
+    return f"{what} past top {fmt_int(n)}{unit}; raise N to keep them"
 
 
 _WHERE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(!=|=|~)(.*)$")
@@ -1200,7 +1262,8 @@ register_stage("outline", _stage_outline, input_kinds=("files",), output_kind="t
 register_stage("get", _stage_get, input_kinds=("sites",), output_kind="text",
                doc=f"get [--context N] — bounded slice per site (cap {GET_SITE_CAP})")
 register_stage("group", _stage_group, input_kinds=KINDS, output_kind=SAME,
-               doc="group <field> — order rows by group size, mint group census")
+               doc="group <field> — order rows by group size (an engine's rows "
+                   "first after refs), mint group census")
 register_stage("top", _stage_top, input_kinds=KINDS, output_kind=SAME,
                doc="top <N> — keep top N groups (after group) or first N rows")
 register_stage("where", _stage_where, input_kinds=KINDS, output_kind=SAME,
@@ -1397,7 +1460,7 @@ def _render(
     shown_rows = out.rows[:RENDER_CAP]
     census = f"rows (census): {fmt_int(total)} · shown: {fmt_int(len(shown_rows))}"
     if out.omitted:
-        why = out.omitted_reason or "declared; narrow with where/top"
+        why = out.omitted_reason or _DEFAULT_OMISSION
         census += f" · capped: {fmt_int(out.omitted)} rows omitted upstream ({why})"
     # A census of mixed provenance says so on the census line itself: rows a
     # source added outside its engine's own answer carry ``via`` (refs'
@@ -1439,7 +1502,11 @@ def _render(
         lines.append(dry_banner)
     if out.groups is not None:
         head = out.groups[:10]
-        gline = "groups (census): " + " · ".join(f"{k or '∅'}:{n}" for k, n in head)
+        # `group` ranks the engine's groups first under a disclosure with
+        # candidates; say so, or a 2-row group above a 197-row one reads
+        # as a mis-sort.
+        ranked = ", engine rows first" if vias else ""
+        gline = f"groups (census{ranked}): " + " · ".join(f"{k or '∅'}:{n}" for k, n in head)
         if len(out.groups) > len(head):
             gline += f" · … +{fmt_int(len(out.groups) - len(head))} more groups"
         lines.append(gline)
@@ -1459,6 +1526,88 @@ def _render(
         lines.append("trace:")
         lines.extend(f"  {t}" for t in trace)
     return "\n".join(lines)
+
+
+#: The declaration of a drop that names no reason: right for a row cap, whose
+#: rows a narrower stream brings back.
+_DEFAULT_OMISSION = "declared; narrow with where/top"
+
+
+def _advance(
+    qc: _Ctx,
+    name: str,
+    args: list[str],
+    stream: Stream,
+    drops: list[tuple[str, int, str | None]],
+) -> Stream:
+    """Run one stage and carry what the executor owns across it.
+
+    The selection receipt (``coverage``) and the source caveat
+    (``disclosure``) survive any stage that sets none of its own. The
+    stage's row cap is applied. And ``drops``, the pipeline's omission
+    ledger ``[(stage, rows, reason)]``, gains an entry for every row this
+    stage dropped, so ``omitted_reason`` always accounts for ``omitted``
+    as a whole: a stage's reason covers only the rows that stage dropped.
+    A reason used to describe the running total, and a later stage that
+    carried it while adding drops of its own put the source's statement on
+    rows it never made: `refs Store.get | top 2` declared 251 rows "all
+    via ast candidates" when one was an engine row `top` cut. One reason
+    stays as it reads; several are listed with their counts
+    (:func:`_omission_reason`). `run_query` and the ``q.pipe`` plan op
+    both execute through here."""
+    st = STAGES[name]
+    prev_coverage, prev_disclosure = stream.coverage, stream.disclosure
+    prev_omitted, prev_reason = stream.omitted, stream.omitted_reason
+    out = st.fn(qc, stream, args)
+    if out.coverage is None and prev_coverage is not None:
+        out.coverage = prev_coverage  # selection receipt survives
+    if out.disclosure is None and prev_disclosure is not None:
+        out.disclosure = prev_disclosure  # and so does a source caveat
+    added = out.omitted - prev_omitted
+    if added > 0:
+        # A stage that handed the upstream reason back declared nothing of
+        # its own for the rows it added.
+        own = out.omitted_reason if out.omitted_reason != prev_reason else None
+        _note_drop(drops, name, added, own)
+    elif added < 0:  # a stage that restarted the count (none in tree does)
+        drops.clear()
+        if out.omitted:
+            _note_drop(drops, name, out.omitted, out.omitted_reason)
+    if len(out.rows) > st.row_cap:
+        _note_drop(drops, name, len(out.rows) - st.row_cap, None)
+        out.omitted += len(out.rows) - st.row_cap
+        out.rows = out.rows[: st.row_cap]
+    if drops:
+        # Also for a stage that dropped nothing (where, files, count…): it
+        # cannot change why rows were dropped upstream, and without this the
+        # census after `refs X | where via!=ast` named the generic "narrow
+        # with where/top" for rows no `where` can recover.
+        out.omitted_reason = _omission_reason(drops)
+    return out
+
+
+def _note_drop(
+    drops: list[tuple[str, int, str | None]], stage: str, n: int, reason: str | None
+) -> None:
+    if drops and drops[-1][0] == stage and drops[-1][2] == reason:
+        drops[-1] = (stage, drops[-1][1] + n, reason)
+    else:
+        drops.append((stage, n, reason))
+
+
+def _omission_reason(drops: list[tuple[str, int, str | None]]) -> str | None:
+    """One declaration for every drop in the ledger. None when no drop named
+    a reason (the renderer's default then covers them all, as before); a
+    single drop's reason as it reads; otherwise each drop with its count and
+    stage: ``53 at refs: all via ast candidates… + 1 at top: 1 engine row
+    past top 2; raise N to keep them``."""
+    if all(reason is None for _, _, reason in drops):
+        return None
+    if len(drops) == 1:
+        return drops[0][2]
+    return " + ".join(
+        f"{fmt_int(n)} at {stage}: {reason or _DEFAULT_OMISSION}" for stage, n, reason in drops
+    )
 
 
 def run_query(
@@ -1486,31 +1635,10 @@ def run_query(
     # the empty-result diagnosis walks this unconditionally.
     stage_stats: list[tuple[str, int, int, str | None]] = []
     try:
+        drops: list[tuple[str, int, str | None]] = []
         for i, (name, args) in enumerate(parsed, start=1):
-            st = STAGES[name]
             n_in = len(stream.rows)
-            prev_coverage = stream.coverage
-            prev_disclosure = stream.disclosure
-            prev_omitted, prev_reason = stream.omitted, stream.omitted_reason
-            stream = st.fn(qc, stream, args)
-            if stream.coverage is None and prev_coverage is not None:
-                stream.coverage = prev_coverage  # selection receipt survives
-            if stream.disclosure is None and prev_disclosure is not None:
-                stream.disclosure = prev_disclosure  # and so does a source caveat
-            if (
-                stream.omitted_reason is None
-                and prev_reason is not None
-                and stream.omitted == prev_omitted
-            ):
-                # A stage that declared no omission of its own (where,
-                # files, count…) cannot change why rows were dropped
-                # upstream; without this the census after `refs X | where
-                # via!=ast` named the generic "narrow with where/top" for
-                # rows no `where` can recover.
-                stream.omitted_reason = prev_reason
-            if len(stream.rows) > st.row_cap:
-                stream.omitted += len(stream.rows) - st.row_cap
-                stream.rows = stream.rows[: st.row_cap]
+            stream = _advance(qc, name, args, stream, drops)
             stage_stats.append((name, n_in, len(stream.rows), stream.note))
             qc.trace.append(
                 f"{i} {' '.join([name, *args])} · in {n_in} → out {len(stream.rows)}"

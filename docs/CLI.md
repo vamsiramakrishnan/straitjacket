@@ -566,13 +566,25 @@ line says how many were shown (`via ast (receiver unchecked): 250, 65 shown`)
 and the `next:` line says the omitted sites are candidates. In `ctx q` the
 added rows carry `via: ast` and follow the engine's rows, the census line counts
 them, and the engine label is printed under the census whatever stages follow,
-including `count` and `files`, which drop the rows themselves. The `refs`
-source keeps every engine row inside its 200-row cap and drops candidates
-first, declaring them (`capped: 53 rows omitted upstream (all via ast
-candidates, after every row the engine returned; …)`), so `where via!=ast`
+including `count` and `files`, which drop the rows themselves. `group` keeps
+that order: groups holding engine rows rank first, by how many (then by name,
+the order they had before candidates existed), candidate-only groups follow by
+size, and every engine row comes before every candidate, so `refs Store.get |
+group file | top 3 | get --context 5` reads pyright's sites, not the file of
+197 `d.get` calls (the census then says `groups (census, engine rows first)`).
+`files` is a count per file and still orders by it, candidates included; `where
+via!=ast` before it counts the engine's sites alone.
+The `refs` source keeps every engine row inside its 200-row cap and drops
+candidates first, declaring them (`capped: 53 rows omitted upstream (all via
+ast candidates, after every row the engine returned; …)`), so `where via!=ast`
 returns the engine's whole answer. A stage that declares no omission of its
 own (`where`, `files`, `count`) keeps that declaration rather than the generic
-"narrow with where/top", which no later stage can act on.
+"narrow with where/top", which no later stage can act on. Each declaration
+covers only the rows its stage dropped: once a later stage drops more, the
+census lists every drop with its count, and `top` counts the engine rows it
+cut (`capped: 251 rows omitted upstream (53 at refs: all via ast candidates, …
++ 198 at top: 1 engine row and 197 via ast candidates past top 2; raise N to
+keep them)`).
 
 Which symbols: the engine's answer decides. When it cites a Python file the
 pass runs, for a method or class and also for an attribute (a class attribute
@@ -581,11 +593,15 @@ only files in other languages, a server for that language answered (gopls for
 a Go method), typed the receiver from its declaration, and its answer is left
 as the server gave it, even when an unrelated Python class has a member of the
 same name. When the engine names no site at all, the pass runs if a Python file
-defines or assigns the name as a member, or if it could not rule that out.
+defines or assigns the name as a member, or if it could not rule that out. With
+a stale SCIP index the answer is what SCIP returned for the unchanged files; the
+textual matches added for changed files do not count, since one may be a Python
+comment that names a Go method.
 
 Nothing is skipped silently. A Python file that names the symbol but does not
 parse (syntax newer than the running interpreter, such as a t-string under
-3.13, or a broken file) is skipped and counted, `ctx diag` lists it; a scan
+3.13, or a broken file) is skipped and counted, `ctx diag` lists it (a file
+saved with a UTF-8 byte-order mark parses, as it does for Python); a scan
 that stopped at its 5,000-file cap says how many Python files it read of how
 many, with `ctx search repo: '\.charge\b' lang:python` for the rest; a scan
 that failed says so with the same search. Each note appears whether or not
@@ -597,10 +613,14 @@ used bare is not searched: `charge(subscription.amount)` through a parameter
 bound to the method is a call of the method that neither the engine nor the
 pass returns, and the experiment's fixture has two (12 of its 14 call sites
 come back). The label names the search that lists every spelling of the name,
-`ctx search repo: '\bcharge\b' lang:python`. The textual floor (`ast
-(textual)`) already matches every spelling of the name and is unchanged. When
-the engine already returned every access, nothing is added and the output is
-the same, byte for byte, as before. Cost: one parse per Python file that spells
+`ctx search repo: '\bcharge\b' lang:python`. Lines are counted as Python's
+parser and the language servers count them, where a bare carriage return also
+ends a line, so an added row and the engine's row for the same access agree;
+`ctx get` counts `\n` only, so in a file with a bare `\r` both cite a line
+number higher than `ctx get` shows, by one for each bare `\r` above it. The
+textual floor (`ast (textual)`) already matches every spelling of the name and
+is unchanged. When the engine already returned every access, nothing is added
+and the output is the same, byte for byte, as before. Cost: one parse per Python file that spells
 the name, per call, with no cache across calls. On this repository (836 Python
 files, 4 cores) the pass measured 0.18 s for `refs resolve_refs` (13 accesses
 in 4 files) and 0.5 s for `refs put_blob` (122 in 60 files), and about 2 s for
@@ -740,9 +760,11 @@ and `history` annotates sites or files with their last commit (docs/CODE-SEARCH.
 to worktree generations, never mtime); `records` opens a stored JSON/JSONL artifact as a
 record stream; `distinct` and `histogram` summarize any field.
 `refs` marks the Python member accesses its engine did not resolve with `via: ast`,
-puts them after the engine's own rows (so its row cap drops them first), and
-prints the engine label under the census for the rest of the pipeline
-(see "Python receivers no engine can type" above).
+puts them after the engine's own rows (so its row cap drops them first, and
+`group` ranks the engine's groups first), and prints the engine label under the
+census for the rest of the pipeline (see "Python receivers no engine can type"
+above). When several stages drop rows, the census declares each drop with its
+own count and reason.
 The algebra is deliberately total: bounded stages, no loops, no recursion. This makes
 costs statically boundable and every stage’s result addressable.
 

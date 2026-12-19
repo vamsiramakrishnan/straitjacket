@@ -633,14 +633,24 @@ _MIXED_LABEL = (
 )
 
 
+def _candidate(rel: str, line: int, text: str) -> tuple:
+    """A site the ladder added outside its engine's answer. On code without
+    `UnresolvedSite` (before the member pass) it is a plain site, so a test
+    built on it fails there on what it asserts, not on a missing name."""
+    from ctx import codeverbs
+
+    cls = getattr(codeverbs, "UnresolvedSite", None)
+    return cls(rel, line, text) if cls is not None else (rel, line, text)
+
+
 @pytest.fixture()
 def mixed_refs(ws_store, monkeypatch):
     from ctx import codeverbs
 
     sites = [
         ("mod/helper.py", 1, "def fold(xs):"),
-        codeverbs.UnresolvedSite("tests/test_02.py", 5, "    assert acc.fold([1, 2, 3]) == 6"),
-        codeverbs.UnresolvedSite("tests/test_05.py", 5, "    assert acc.fold([1, 2, 3]) == 10"),
+        _candidate("tests/test_02.py", 5, "    assert acc.fold([1, 2, 3]) == 6"),
+        _candidate("tests/test_05.py", 5, "    assert acc.fold([1, 2, 3]) == 10"),
     ]
     monkeypatch.setattr(codeverbs, "resolve_refs", lambda _s, _w, _sym: (list(sites), _MIXED_LABEL))
     return ws_store
@@ -722,15 +732,84 @@ def test_refs_without_added_rows_renders_as_before(ws_store, monkeypatch):
     assert out2.splitlines()[1:3] == ["rows (census): 1 · shown: 1", f"refs engine: {noted}"]
 
 
-def test_a_records_field_named_via_is_not_a_refs_disclosure(ws_store):
-    """The census counts `via` rows only under a source's disclosure: a
-    stored artifact with its own `via` field is data, not provenance.
-
-    A guard, not a regression test: it passes on the code before the
-    `via` census segment existed too, and is here so that segment can
-    never fire on a `records` stream's own field."""
-    ws, store = ws_store
-    blob = store.put_blob(b'{"via": "proxy", "n": 1}\n{"via": "direct", "n": 2}\n')
-    out, code = run_q(ws_store, f"records blob:{blob[:12]} --jsonl")
+def test_a_records_field_named_via_is_not_a_refs_disclosure(mixed_refs):
+    """The census counts `via` rows, and `group` ranks the engine's rows
+    first, only under a source's disclosure: refs' candidates are counted
+    and ranked last, while a stored artifact with its own `via` field is
+    data, not provenance, and keeps the plain census and size order."""
+    out, _ = run_q(mixed_refs, "refs fold")
+    assert out.splitlines()[1].endswith(" · 2 of them via ast: candidates the engine did "
+                                         "not resolve (where via!=ast drops them)")
+    ws, store = mixed_refs
+    blob = store.put_blob(
+        b'{"via": "proxy", "k": "a"}\n{"via": "proxy", "k": "a"}\n{"k": "b"}\n'
+    )
+    out, code = run_q(mixed_refs, f"records blob:{blob[:12]} --jsonl")
     assert code == 0
-    assert out.splitlines()[1] == "rows (census): 2 · shown: 2"
+    assert out.splitlines()[1] == "rows (census): 3 · shown: 3"
+    grouped, _ = run_q(mixed_refs, f"records blob:{blob[:12]} --jsonl | group k")
+    assert grouped.splitlines()[1:4] == [
+        "rows (census): 3 · shown: 3", "groups (census): a:2 · b:1", "k=a · via=proxy",
+    ]
+
+
+def test_group_puts_every_engine_row_before_any_candidate(ws_store, monkeypatch):
+    """Ranked by size, a file of candidates led a grouped refs stream, and a
+    file holding an engine row and candidates kept them together: the
+    engine's rows of later groups sat past rows a render cap or `get`'s site
+    cap cuts. Groups holding engine rows rank first, by how many (then by
+    key, the order they had before candidates existed); every engine row
+    precedes every candidate; `top` keeps whole groups."""
+    from ctx import codeverbs
+
+    U = _candidate
+    sites = [
+        ("a.py", 1, "def get(self):"),
+        ("b.py", 3, "s.get()"),
+        U("a.py", 5, "d.get(1)"), U("a.py", 6, "d.get(2)"), U("a.py", 7, "d.get(3)"),
+        *(U("c.py", i, f"m.get({i})") for i in range(1, 6)),
+    ]
+    monkeypatch.setattr(codeverbs, "resolve_refs", lambda _s, _w, _sym: (list(sites), "lsp (fake) · …"))
+    out, _ = run_q(ws_store, "refs get | group file")
+    body = out.splitlines()[3:]
+    assert body[0] == "groups (census, engine rows first): a.py:4 · b.py:1 · c.py:5"
+    assert [ln.split(": ", 1)[0] for ln in body[1:]] == [
+        "repo:a.py:L1", "repo:b.py:L3",
+        "repo:a.py:L5", "repo:a.py:L6", "repo:a.py:L7",
+        "repo:c.py:L1", "repo:c.py:L2", "repo:c.py:L3", "repo:c.py:L4", "repo:c.py:L5",
+    ]
+    top, _ = run_q(ws_store, "refs get | group file | top 1")
+    assert [ln.split(": ", 1)[0] for ln in top.splitlines()[4:]] == [
+        "repo:a.py:L1", "repo:a.py:L5", "repo:a.py:L6", "repo:a.py:L7",
+    ]
+    assert top.splitlines()[1].startswith(
+        "rows (census): 4 · shown: 4 · capped: 6 rows omitted upstream (1 engine row and "
+        "5 via ast candidates past top 1 group; raise N to keep them)"
+    )
+
+
+def test_each_stage_declares_only_the_rows_it_dropped(state_home, tmp_path):
+    """`callers` declares the unscoped edges it hides; a `top` after it
+    dropped rows of its own and the census called them all unscoped, with a
+    remedy (`--unscoped`) that does not bring back a row `top` cut."""
+    from conftest import make_store, make_ws
+    from ctx.query import run_query
+
+    (tmp_path / "ctx.toml").write_text("version = 1\n", encoding="utf-8")
+    (tmp_path / "a.py").write_text(
+        "def shared():\n    return 1\n\n\ndef c1():\n    return shared()\n\n\n"
+        "def c2():\n    return shared()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "b.py").write_text("def caller():\n    return shared()\n", encoding="utf-8")
+    ws = make_ws(tmp_path)
+    store = make_store(ws)
+
+    alone, _ = run_query(ws, store, "callers shared")
+    unscoped = alone.splitlines()[1].split("upstream (", 1)[1][:-1]
+    assert unscoped.startswith("unscoped:") and unscoped.endswith("resolve with --unscoped")
+    out, _ = run_query(ws, store, "callers shared | top 1")
+    assert out.splitlines()[1] == (
+        "rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream "
+        f"(1 at callers: {unscoped} + 1 at top: declared; narrow with where/top)"
+    )

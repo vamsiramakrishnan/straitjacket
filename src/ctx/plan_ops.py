@@ -346,15 +346,11 @@ def _op_q_pipe(pc: PlanContext, args: dict, _inp) -> dict[str, Any]:
     parsed = query.parse_query(str(args.get("query") or ""))
     stream = query.Stream("start", [])
     qc = _q_ctx(pc)
+    drops: list = []
     for name, argv in parsed:
-        st = query.STAGES[name]
-        prev_disclosure = stream.disclosure
-        stream = st.fn(qc, stream, argv)
-        if stream.disclosure is None and prev_disclosure is not None:
-            stream.disclosure = prev_disclosure  # as run_query carries it
-        if len(stream.rows) > st.row_cap:
-            stream.omitted += len(stream.rows) - st.row_cap
-            stream.rows = stream.rows[: st.row_cap]
+        # The executor `run_query` uses: row caps, and the source caveat
+        # (refs' unresolved-receiver candidates) carried through every stage.
+        stream = query._advance(qc, name, argv, stream, drops)
     public = [{k: v for k, v in r.items() if not k.startswith("_")} for r in stream.rows]
     # The plan's coverage section prints each node's engine; a source caveat
     # (refs' unresolved-receiver candidates) rides it there.

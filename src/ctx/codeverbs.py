@@ -573,6 +573,15 @@ def _python_member_scan(store: Store, ws: Workspace, name: str) -> _MemberScan:
     not ``Attribute`` nodes. The line cited is the attribute's END line,
     where the name token sits — the line a language server reports — so a
     site the engine did return is recognised as already present.
+
+    Lines are counted as the parser and the language servers count them:
+    ``\\r\\n``, ``\\r`` and ``\\n`` each end one (LSP 3.17 §3.16.1, which
+    :func:`ctx.lsp.lsp_splitlines` implements and the engine's own rows
+    use). The store's ``\\n``-only index disagrees after a bare ``\\r``; the
+    walk pruned by that index's line numbers dropped every access after a
+    docstring holding one, and all of a file saved with CR-only line ends,
+    with nothing counted. A leading byte-order mark is not source either:
+    Python skips it, and parsing it made a valid file "did not parse".
     """
     from ctx.refs import parse_ref
     from ctx.secretpaths import is_credential_file
@@ -596,18 +605,27 @@ def _python_member_scan(store: Store, ws: Workspace, name: str) -> _MemberScan:
         # on what survives: the regex over the whole corpus was half the cost.
         if name not in t.text or not rx.search(t.text):
             continue
+        # A UTF-8 byte-order mark decodes to U+FEFF, which `ast.parse` of a
+        # str rejects; Python skips it when it reads the file. No line moves.
+        src = t.text[1:] if t.text.startswith("\ufeff") else t.text
         try:
             # The parser warns (to stderr) about an invalid escape in any
             # string it reads; that is the file's business, not this answer's.
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
                 warnings.simplefilter("ignore", DeprecationWarning)
-                tree = ast.parse(t.text)
+                tree = ast.parse(src)
         except (SyntaxError, ValueError, RecursionError):
             scan.unparsed += 1
             continue
-        # `\n`-split, as the store's line index and the parser count lines.
-        lines = index_lines(t.text)
+        # The parser's line geometry, in which node positions, the pruning
+        # below and the engine's own rows all count (see the docstring).
+        if "\r" in src:
+            from ctx.lsp import lsp_splitlines
+
+            lines = lsp_splitlines(src, keepends=False)
+        else:
+            lines = index_lines(src)  # the same lines, split faster
         want = [i for i, ln in enumerate(lines, start=1) if name in ln]
         for node in _nodes_on_lines(tree, want):
             if isinstance(node, ast.Attribute) and node.attr == name:
@@ -668,6 +686,7 @@ def _add_unresolved_members(
     symbol: str,
     sites: list[tuple[str, int, str]],
     label: str,
+    exact: list[tuple[str, int, str]] | None = None,
 ) -> tuple[list[tuple[str, int, str]], str]:
     """Add the Python member accesses a semantic rung did not return.
 
@@ -701,7 +720,10 @@ def _add_unresolved_members(
     unrelated Python class shares the name. When it cites nothing at all,
     the pass runs if a Python file defines or assigns the name, or if the
     pass could not rule that out (a file that did not parse, a capped
-    scan).
+    scan). "The engine's answer" is ``exact`` when the rung passes it: the
+    stale-SCIP rung's ``sites`` also hold textual matches from changed files,
+    comments included, and one changed Python file mentioning a Go method's
+    name in a comment must not turn gopls's answer into a Python one.
 
     Nothing is ever skipped silently: a Python file that names the symbol
     and does not parse (syntax newer than this interpreter's ``ast``, or
@@ -715,7 +737,8 @@ def _add_unresolved_members(
     name = symbol.split(".")[-1]
     if not name.isidentifier():
         return sites, label  # no member access can spell it
-    if sites and not any(language_for(str(s[0])) == "python" for s in sites):
+    answer = sites if exact is None else exact
+    if answer and not any(language_for(str(s[0])) == "python" for s in answer):
         return sites, label
     try:
         scan = _python_member_scan(store, ws, name)
@@ -725,7 +748,7 @@ def _add_unresolved_members(
             f"{member_search_command(name)} finds the accesses)"
         )
     capped = scan.considered > scan.read
-    if not sites and not (scan.defined or scan.unparsed or capped):
+    if not answer and not (scan.defined or scan.unparsed or capped):
         return sites, label
     have = {(s[0], int(s[1])) for s in sites}
     added = [
@@ -781,16 +804,19 @@ def resolve_refs(
     :class:`UnresolvedSite` rows and the label counts them
     (:func:`_add_unresolved_members`). The textual floor already matches
     every occurrence of the name, so it is left as it was."""
-    sites, label, semantic = _refs_ladder(store, ws, symbol)
-    if semantic:
-        return _add_unresolved_members(store, ws, symbol, sites, label)
+    sites, label, exact = _refs_ladder(store, ws, symbol)
+    if exact is not None:
+        return _add_unresolved_members(store, ws, symbol, sites, label, exact)
     return sites, label
 
 
 def _refs_ladder(
     store: Store, ws: Workspace, symbol: str
-) -> tuple[list[tuple[str, int, str]], str, bool]:
-    """The rungs themselves: ``(sites, label, answered_semantically)``."""
+) -> tuple[list[tuple[str, int, str]], str, list[tuple[str, int, str]] | None]:
+    """The rungs themselves: ``(sites, label, exact)``, where ``exact`` is the
+    part of ``sites`` a semantic engine returned (all of it, except on the
+    stale-SCIP rung, which adds textual matches from changed files), or None
+    when the textual floor answered."""
     try:
         from ctx import scip_ingest
 
@@ -801,7 +827,7 @@ def _refs_ladder(
         # matches in comments and strings as references — replacing an exact
         # answer with a wrong one, the failure this ladder exists to avoid.
         if scip_sites is not None:
-            return scip_sites, "scip (exact)", True
+            return scip_sites, "scip (exact)", scip_sites
         # Per-file currency: an index built by `ctx index` knows which files
         # it described. The unchanged ones are still answered exactly; the
         # changed ones by the textual rung, restricted to those files, and
@@ -818,7 +844,7 @@ def _refs_ladder(
             sites = sorted((f, ln, t) for (f, ln), t in merged.items())
             n = len(stale)
             label = f"scip (exact) · {n} changed file{'s' if n != 1 else ''} via ast (textual)"
-            return sites, label, True
+            return sites, label, list(exact_sites)
     except Exception:
         pass
     # Whichever lower rung answers, say if the exact one was skipped because
@@ -832,17 +858,17 @@ def _refs_ladder(
             hit = _lsp_refs(store, ws, symbol)
             if hit is not None:
                 sites, server = hit
-                return sites, f"lsp ({server}){note}", True
+                return sites, f"lsp ({server}){note}", sites
         except Exception:
             pass
     if _select_engine() == _ENGINE_JEDI:
         try:
             sites, _ = _jedi_refs(ws, symbol)
-            return sites, f"{_ENGINE_JEDI}{note}", True
+            return sites, f"{_ENGINE_JEDI}{note}", sites
         except Exception:
             pass
     sites, _ = _ast_refs(store, ws, symbol, None)
-    return sites, f"ast (textual){note}", False
+    return sites, f"ast (textual){note}", None
 
 
 def _lsp_refs(
@@ -1070,11 +1096,16 @@ def _pyflakes_diags(
 
 def _py_compile_diags(ws: Workspace, rels: list[str]) -> list[tuple[str, int, str, str]]:
     """Syntax-only fallback: the same check ``py_compile`` performs, run
-    in-process so no ``.pyc`` files land in the worktree."""
+    in-process so no ``.pyc`` files land in the worktree.
+
+    The file's bytes are compiled, as ``py_compile`` compiles them, so the
+    source encoding is Python's own decision (a byte-order mark, a coding
+    cookie). Compiling a UTF-8 decode of them reported a valid file saved
+    with a BOM as ``invalid non-printable character U+FEFF``."""
     diags: list[tuple[str, int, str, str]] = []
     for rel in rels:
         try:
-            source = (ws.root / rel).read_bytes().decode("utf-8", "replace")
+            source = (ws.root / rel).read_bytes()
         except OSError:
             continue
         try:
