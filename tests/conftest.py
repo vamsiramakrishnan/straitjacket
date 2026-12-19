@@ -11,9 +11,12 @@ sys.path.insert(0, str(SRC))
 
 @pytest.fixture(autouse=True)
 def isolated_host_home(tmp_path_factory, monkeypatch):
-    """Installers may write global host settings: never use a developer's home."""
+    """Installers may write global host settings: never use a developer's home.
+    Nor the developer's CDPATH: the hook reads it to tell where `cd NAME`
+    lands, and a shell a test starts would follow it."""
     home = tmp_path_factory.mktemp("host-home")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CDPATH", raising=False)
 
 
 @pytest.fixture()

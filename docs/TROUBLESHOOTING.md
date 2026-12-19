@@ -258,11 +258,25 @@ bound still counts); literal variables and `for` lists assigned earlier in the s
 command (a `for` list may use such variables), `${v:-d}`, `${v:=d}`, `${v:+d}` with the
 shell's own rules when `v` is literal, and otherwise every literal path inside the
 expansion, nested ones too (`${a:-${b:-/etc/x}}`), `$HOME`/`${HOME}`/`~` (the account's home from the system, never a changed
-`$HOME`) and `$PWD`; relative paths after a literal `cd` or `pushd DIR` in the same
-command, also behind `!`, assignments, `command` or `builtin` (`command cd .. && head -n
-3 outside.txt` and `FOO=1 cd .. && cat outside.txt` read the parent's `outside.txt` and
-are asked about; before, those forms were read as no change of directory and allowed;
-a `cd` inside `( … )`, `$( … )`, a pipeline or a background job `cd x &` ends there). The target of an output redirect
+`$HOME`) and `$PWD`; relative paths after a literal `cd`, `pushd DIR` or `popd` in the
+same command, also behind `!`, assignments, `command`, `builtin` or `eval` (`command cd ..
+&& head -n 3 outside.txt` and `FOO=1 cd .. && cat outside.txt` read the parent's
+`outside.txt` and are asked about; before, those forms were read as no change of
+directory and allowed), judged from every directory the shell may be in at that point,
+the strictest decision winning: a `cd` that may fail or not run leaves the shell where
+it was too (`cd nosuchdir; head -n 3 ../outside.txt` and a failing `cd -@ sub; ...` read
+the file beside the workspace), `CDPATH` may send a `cd` elsewhere (`CDPATH=/ cd etc &&
+head -n 3 hosts` reads `/etc/hosts`), `cd -` and `popd` go back where the command's own
+`cd` or `pushd` left, and a `cd` that ends a pipeline runs in the shell under zsh and
+bash's `lastpipe` (`true | cd ..; head -n 3 outside.txt`); before, these lines were
+allowed. A part after `&&` runs only where the `cd` before it succeeded. Where the hook
+cannot name the directory (`cd ~` with `HOME` set in the command, `popd` past what the
+command pushed, a relative `cd` in a loop, a `cd` after a function definition, a wrapper
+that moves the program on from a `cd "$X"`: `cd "$X" && env -C .. head -n 3
+outside.txt`), relative paths are asked about as outside. A `cd` inside `( … )`, `$( … )`
+(wherever it stands, inside double quotes too: `echo "$(cd sub)"; head -n 3
+../outside.txt` is judged from the workspace), a pipeline it does not end, or a
+background job `cd x &` ends there. The target of an output redirect
 (`> f`, `2> f`, `&> f`, `>& f`) is never a read. `sudo`, `doas`, `run0`, `exec`,
 `builtin`, `!`, `nice`, `ionice`, `env`, `time`, `timeout`, `stdbuf` and `ctx run` (with
 or without `--` before the command: ctx run hands the command every word from the first
@@ -328,9 +342,13 @@ program `SUDO_ASKPASS` names to read the password), `-R`/`--chroot DIR` (the pro
 found inside DIR), `-b`, `-l`, `-v`, `-k`, `-K`, `-h`, `-V`, `-U`, `-a` and `--host`;
 doas's `-s`, `-a`, `-C` and `-L`; time's `-o FILE`/`--output` and `-a`/`--append`, in
 every spelling (`-oFILE`, `-ao FILE`, `--output=FILE`, `--o FILE`), which write the
-timing to a file no rule here judges as written (`time -o .env true` overwrites `.env`,
-and a secret path such as `time -o ~/.ssh/authorized_keys true` is asked about as one;
-before, these lines were allowed as the bare program after them); time's `-V` and
+timing to a file no rule here judges as written (`time -o .env true` overwrites `.env`).
+Such a line gets the unknown-command decision: asked about on Antigravity and dsh, and
+no decision from the hook on Claude Code and Codex, whose own permission rules apply. A
+secret path given as its own word (`time -o .env true`, `time -ao ~/.ssh/authorized_keys
+true`) gets the secret decision instead (asked about; refused on Codex); an attached
+one (`time -o.env true`, `time --output=.env true`) is not judged as a path and keeps
+the unknown-command decision; time's `-V` and
 `--help`; and BSD env's `-P ALTPATH` (env looks for the program in ALTPATH, so `env -P
 ./bin head` runs `./bin/head`), as `env -S` already was. So are options with no program
 after them (`sudo -n`, `sudo -n env`, `time -p`, `time -o x`). sudo's `-h`/`--help` and

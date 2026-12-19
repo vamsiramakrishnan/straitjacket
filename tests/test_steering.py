@@ -1512,23 +1512,39 @@ def test_a_grep_after_a_cd_the_hook_follows_keeps_its_own_cap(tmp_path, monkeypa
         assert (kind, runs) == ("allow", command), host
 
 
-def test_popd_and_pushd_along_the_stack_leave_the_directory_unproven(tmp_path):
-    """B. `popd` and `pushd` with no directory (or `+N`) move along the
-    directory stack, which the hook does not keep: `pushd sub; popd; grep
-    -m 1 foo f.js` greps the root's f.js, and the hook measured sub's. They
-    leave the directory where grep runs unproven, and a later cd to an
-    absolute directory proves it again. (Both are programs the hook asks
-    about on their own, so this is what the grep part sees.)"""
+def test_pushd_and_popd_follow_the_stack_the_command_builds(tmp_path):
+    """B, V4-3. `popd` and `pushd` with no directory move along the
+    directory stack. 2e169e6 kept no stack and left the directory unproven
+    after either, and the Read rule judged paths where the shell was before
+    them. The hook now keeps the stack the command builds: `pushd sub;
+    popd` is back at the root, and `pushd sub; pushd` swaps back to it. A
+    `popd` past what the command pushed, or a rotation (`pushd +1`), lands
+    in the stack the shell had before the command, which the hook does not
+    know: the shell may be anywhere (asked about as an outside read), until
+    a cd to an absolute directory. A script (`bash -c`) starts with an empty
+    stack, where such a popd fails and stays."""
     from ctx import hook
 
     ws = _cd_world(tmp_path, huge_at_root=True)
-    for parts, unsure in ((["pushd sub", "popd"], True), (["pushd sub", "pushd"], True),
-                          (["pushd sub", "pushd +1"], True), (["cd sub", "popd", f"cd {ws}"], False),
-                          (["pushd sub"], False), (["pushd -- sub"], False)):
+    sub = str(ws / "sub")
+    for parts, lost, at in ((["pushd sub", "popd"], False, str(ws)),
+                            (["pushd sub", "pushd"], False, str(ws)),
+                            (["pushd sub", "pushd", "pushd"], False, sub),
+                            (["pushd sub", "pushd +1"], True, None),
+                            (["cd sub", "popd"], True, None),
+                            (["cd sub", "popd", f"cd {ws}"], False, str(ws)),
+                            (["pushd sub"], False, sub), (["pushd -- sub"], False, sub),
+                            (["cd sub", "cd ..", "cd -"], False, sub)):
         ctx = hook._shell_context_start("; ".join(parts), str(ws), None)
         for part in parts:
             ctx = hook._shell_context_step(ctx, part)
-        assert bool(ctx.get("cwd_unsure")) is unsure, (parts, ctx)
+        assert bool(ctx.get("cwd_lost")) is lost, (parts, ctx)
+        assert not ctx.get("cwd_alts"), (parts, ctx)
+        if at is not None:
+            assert (ctx["cwd"], ctx["cwd_dynamic"]) == (at, False), (parts, ctx)
+    inner = hook._shell_context_start("popd", str(ws), {"cwd": sub})
+    inner = hook._shell_context_step(inner, "popd")
+    assert (inner["cwd"], inner["cwd_lost"]) == (sub, False), inner
 
 
 @pytest.mark.parametrize("command", ["time cd sub; grep -m 1 foo f.js",
@@ -1570,6 +1586,135 @@ def test_an_inherited_cdpath_leaves_the_directory_unproven(tmp_path, monkeypatch
     for host, (kind, _reason, runs) in _hosts(command, ws, monkeypatch,
                                               hosts=("agy", "agy-legacy", "dsh")).items():
         assert (kind, runs) == ("allow", command), host
+
+
+#: A cd that ends a pipeline: bash runs it in a subshell, zsh (and bash
+#: with lastpipe) in the shell. A huge f.js in sub/, a small one at the root.
+CD_PIPE_TAIL_FORMS = [
+    "true | cd sub; grep -m 1 foo f.js", "echo | cd sub && grep -m 1 foo f.js",
+    "true | cd sub; grep -m 25 foo f.js", "true |& cd sub; grep -m 1 foo f.js",
+    "bash -c 'true | cd sub; grep -m 1 foo f.js'",
+    "zsh -c 'true | cd sub; grep -m 1 foo f.js'",
+]
+
+
+def _assert_captured_or_asked(command: str, ws: Path, monkeypatch) -> None:
+    got = _hosts(command, ws, monkeypatch, hosts=("agy", "agy-legacy", "dsh"))
+    for host, (kind, reason, runs) in got.items():
+        assert runs != command, (host, got)
+        if kind == "allow":
+            assert runs == _captured(command), (host, got)
+        elif kind == "deny":
+            assert _named_line(reason) == _captured(command), (host, got)
+
+
+@pytest.mark.parametrize("command", CD_PIPE_TAIL_FORMS)
+def test_a_grep_after_a_cd_that_ends_a_pipeline_is_captured(tmp_path, monkeypatch, command):
+    """V4-4 (introduced by 9b03c24). A cd in a pipeline was taken to run in
+    a subshell and change nothing. Last in its pipeline it runs in the
+    shell under zsh, and under bash with lastpipe: `env BASHOPTS=lastpipe
+    bash -c 'true | cd sub; grep -m 1 foo f.js'` printed the 2 MB line
+    while the hook measured the small f.js beside the shell and let the
+    line run as typed on Antigravity (both payload shapes) and dsh. Such a
+    cd leaves the shell in either directory, and grep's bound is not proven
+    in two: the line is captured whole (asked about where a part is)."""
+    ws = _cd_world(tmp_path, huge_at_root=False)
+    if not command.startswith("zsh"):
+        lastpipe = command if command.startswith("bash") else f"bash -c {shlex.quote(command)}"
+        assert len(_bash(lastpipe, ws, BASHOPTS="lastpipe")) > 2_000_000, command
+    _assert_captured_or_asked(command, ws, monkeypatch)
+
+
+#: A cd that may fail where the line goes on (`;`): bash 5 on Linux
+#: rejects `-@`, dash rejects `-e`. A huge f.js at the root, a small one in sub/.
+CD_MAY_FAIL_FORMS = [
+    ("cd -@ sub; grep -m 1 foo f.js", "bash"), ("cd -@ sub; grep -m 25 foo f.js", "bash"),
+    ("cd -e sub; grep -m 1 foo f.js", "sh"), ("cd -q sub; grep -m 1 foo f.js", "bash"),
+    ("cd sub <missing.txt; grep -m 1 foo f.js", "bash"),
+]
+
+
+@pytest.mark.parametrize("command,shell", CD_MAY_FAIL_FORMS)
+def test_a_grep_after_a_cd_that_may_fail_is_captured(tmp_path, monkeypatch, command, shell):
+    """V4-5 (introduced by 9b03c24). `cd -@ sub; grep -m 1 foo f.js` was
+    followed into sub/, where the hook measured a small f.js; bash 5 says
+    `cd: -@: invalid option`, stays, and greps the 2 MB f.js beside the
+    shell, as typed on Antigravity (both payload shapes) and dsh. A cd the
+    hook cannot show succeeds (an option bash, zsh or dash rejects, a
+    redirection that may fail, a directory that is not there) leaves the
+    parts after its `&&` list in either directory: the line is captured."""
+    ws = _cd_world(tmp_path, huge_at_root=True)
+    ran = subprocess.run([shell, "-c", command], cwd=ws, capture_output=True, timeout=60,
+                         check=False).stdout
+    if command.startswith("cd -e") and len(ran) < 100:
+        pytest.skip("this sh takes cd -e")
+    assert len(ran) > 2_000_000, command
+    _assert_captured_or_asked(command, ws, monkeypatch)
+
+
+@pytest.mark.parametrize("command", [
+    "cd -@ sub && grep -m 1 foo f.js", "test -d sub && cd sub && grep -m 1 foo f.js",
+    "cd sub && cd .. && cd sub && grep -m 1 foo f.js", "cd sub; cd ..; cd -; grep -m 1 foo f.js",
+    "true | cd ..; cd sub && grep -m 1 foo f.js", "true | cd ..; cd ABS; grep -m 1 foo f.js",
+])
+def test_a_grep_a_cd_guards_keeps_its_own_cap(tmp_path, monkeypatch, command):
+    """V4-5 guard: a part after `&&` runs only where the cd before it
+    succeeded, so the cd is followed there even where it may fail or be
+    skipped; `cd -` goes back where the command's last cd left; a cd to an
+    absolute directory, or one that cannot fail, ends the doubt. Over a
+    small f.js in sub/ (a huge one at the root) the line keeps its own cap
+    on Antigravity and dsh."""
+    ws = _cd_world(tmp_path, huge_at_root=True)
+    command = command.replace("ABS", shlex.quote(str(ws / "sub")))
+    for host, (kind, _reason, runs) in _hosts(command, ws, monkeypatch,
+                                              hosts=("agy", "agy-legacy", "dsh")).items():
+        assert (kind, runs) == ("allow", command), (host, kind, _reason)
+
+
+#: One-line greps after a cd that may not run: they print one line
+#: wherever they run.
+ONE_LINE_AFTER_MAYBE_CD = [
+    "test -d sub && cd sub && grep -c foo f.js", "true && cd sub; grep -l foo f.js",
+    "if true; then cd sub; fi; grep -q foo f.js", "cd sub && cd .. && grep -c foo f.js",
+    "make && cd sub && grep -l foo f.js", "true | cd sub; grep -c foo f.js",
+    "cd -@ sub; grep -c foo f.js",
+]
+
+
+@pytest.mark.parametrize("steering", ["auto", "deny", "rewrite"])
+@pytest.mark.parametrize("command", ONE_LINE_AFTER_MAYBE_CD)
+def test_a_one_line_grep_after_a_cd_that_may_not_run_runs_as_typed(tmp_path, monkeypatch,
+                                                                    command, steering):
+    """V4-6 (introduced by 2e169e6). A grep that prints one line (-c, -l,
+    -q) over one regular file runs as typed in every steering mode
+    (A-HOOK-8). 2e169e6 stopped vouching for its file after any cd it was
+    not sure of, so `test -d sub && cd sub && grep -c foo f.js` was
+    captured on Antigravity and refused with a retry on legacy Antigravity
+    and dsh under auto, asked about under deny, and rewritten on Claude
+    Code under rewrite. Its file is vouched for where it is a regular file
+    in every directory the shell may be in (or absent there: grep prints
+    one error line), and the line runs as typed on every host. (`make`
+    stands for a program the hook does not know: allowed here by a rule.)"""
+    ws = _cd_world(tmp_path, huge_at_root=True)
+    (ws / "ctx.toml").write_text(
+        f'version = 1\n[guard]\nsteering = "{steering}"\nallow_commands = ["make"]\n',
+        encoding="utf-8")
+    for host, (kind, _reason, runs) in _hosts(command, ws, monkeypatch).items():
+        want = "none" if host in ("claude-code", "codex") else "allow"
+        assert (kind, runs) == (want, command), (host, kind, _reason)
+
+
+def test_a_one_line_grep_is_not_vouched_where_another_directory_holds_a_fifo(tmp_path,
+                                                                            monkeypatch):
+    """V4-6 guard. A one-line grep reads its file to the end: where the
+    shell may be in a directory whose f.js is a FIFO, the line may never
+    end, and it is not vouched for (captured, or refused with the capture
+    named). 9b03c24 vouched for sub/f.js alone."""
+    ws = _cd_world(tmp_path, huge_at_root=True)
+    (ws / "f.js").unlink()
+    os.mkfifo(ws / "f.js")
+    command = "true && cd sub; grep -c foo f.js"
+    _assert_captured_or_asked(command, ws, monkeypatch)
 
 
 #: 100 groups of 15 filler lines and a match, each line 36 bytes: -B14
@@ -1630,6 +1775,44 @@ def test_a_deny_line_keeps_the_time_keyword_in_front(tmp_path, monkeypatch, comm
     assert ran.returncode == 0, (ran.stdout, ran.stderr)
     assert "real" in ran.stderr, ran.stderr
     assert "[ctx run:" in ran.stdout and "command: env -C sub cat big.log" in ran.stdout, ran.stdout
+
+
+@pytest.mark.parametrize("command,advice", [
+    ("time -p FOO=1 env -C sub cat big.log", "time -p ctx run -- env FOO=1 env -C sub cat big.log"),
+    ("! FOO=1 env -C sub cat big.log", "! ctx run -- env FOO=1 env -C sub cat big.log"),
+    ("! time -p env -C sub cat big.log", "! time -p ctx run -- env -C sub cat big.log"),
+    ("! cat sub/big.log", "! ctx run -- cat sub/big.log"),
+])
+def test_the_advised_line_keeps_bang_and_puts_assignments_behind_env(tmp_path, command,
+                                                                       advice):
+    """V4-10 (pre-existing). The advice for `time -p FOO=1 env -C sub cat
+    big.log` was `ctx run -- time -p FOO=1 env ...` (9b03c24; after E,
+    `time -p ctx run -- FOO=1 env ...`), and for `! cat sub/big.log` it was
+    `ctx run -- '!' cat sub/big.log`: ctx run runs its words with no shell,
+    and each failed with "command not found". The shell's `!` and `time`
+    stay in front, NAME=VALUE words go behind an env, and the advised line
+    runs under bash and captures sub/big.log."""
+    ws = tmp_path / "ws"
+    (ws / "sub").mkdir(parents=True)
+    (ws / "sub" / "big.log").write_text(WORKER_LOG, encoding="utf-8")
+    _steering(ws, "deny")
+    d = _classify("run_command", {"CommandLine": command, "Cwd": str(ws)}, ws)
+    named = [line.split(": ", 1)[1] for line in d["reason"].splitlines()
+             if line.startswith("Run it as: ") or "If output may be large, run: " in line]
+    named = [n.split("run: ", 1)[1] if "large, run: " in n else n for n in named]
+    assert named == [advice], d
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    shim = bin_dir / "ctx"
+    shim.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -m ctx \"$@\"\n",
+                    encoding="utf-8")
+    shim.chmod(0o755)
+    ran = subprocess.run(["bash", "-c", advice], cwd=ws, capture_output=True, text=True,
+                         timeout=60, check=False,
+                         env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                              "PYTHONPATH": str(SRC), "CTX_STATE_HOME": str(tmp_path / "state")})
+    assert ran.returncode == (1 if advice.startswith("!") else 0), (ran.stdout, ran.stderr)
+    assert "[ctx run:" in ran.stdout and "not found" not in ran.stdout + ran.stderr, ran
 
 
 # ------------------------------------------------- text tools (M-K5.3)

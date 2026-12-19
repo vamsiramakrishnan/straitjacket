@@ -517,6 +517,96 @@ def test_a_read_after_a_cd_behind_a_prefix_is_judged_where_it_runs(world, comman
         assert kind == want and "path resolves outside" in text, (host, command, text)
 
 
+#: A cd the hook followed where the shell may not go: it may fail (a
+#: missing directory, an option bash rejects), CDPATH may send it elsewhere,
+#: `cd -` goes back, a cd that ends a pipeline runs in the shell under zsh
+#: and bash's lastpipe, and a `$(cd ...)` runs in a subshell wherever it
+#: stands. Each line reads the file beside the workspace.
+CD_LANDS_ELSEWHERE = (
+    "cd nosuchdir; head -n 3 ../outside.log", "cd -@ sub; head -n 3 ../outside.log",
+    "cd .. && cd ws && cd - && head -n 3 outside.log", "true | cd ..; head -n 3 outside.log",
+    "cd ..; head -n 3 $(cd ws) outside.log", 'echo "$(cd sub)"; head -n 3 ../outside.log',
+)
+
+
+@pytest.mark.parametrize("command", [*CD_LANDS_ELSEWHERE, "CDPATH=/ cd etc && head -n 3 hosts",
+                                     'cd "$X" && env -C .. head -n 3 outside.log'])
+def test_a_read_after_a_cd_that_may_land_elsewhere_is_judged_everywhere_it_may_run(world,
+                                                                                   command):
+    """V4-3 (pre-existing in the Read rule). The Read rule judged a part's
+    relative paths in the directory the hook followed. `cd nosuchdir; head
+    -n 3 ../outside.log` was judged from ws/nosuchdir, where the name is in
+    the workspace, while bash stays in ws and prints the file beside it;
+    so did a failing `cd -@ sub`, `CDPATH=/ cd etc` (judged as ws/etc,
+    lands in /etc), `cd -` back out of the workspace, a cd that ends a
+    pipeline, and `$(cd ...)` (the substitution's cd was taken for the
+    outer shell's: one inside double quotes left every later part judged
+    as if in the substitution). Each ran with no question on Antigravity
+    (both payload shapes), dsh, Claude Code and Codex. A part is judged
+    now from every directory the shell may be in, and asked about as
+    outside on every host. V4-9: `cd "$X" && env -C .. head -n 3
+    outside.log` moves the program from a directory the hook cannot name,
+    and is asked about as outside too (it was captured whole)."""
+    for host in READ_HOSTS:
+        kind, text = _ask_kind(host, world, command)
+        want = "deny" if host == "codex" else "ask"
+        assert kind == want and "path resolves outside" in text, (host, command, text)
+
+
+@pytest.mark.parametrize("command", CD_LANDS_ELSEWHERE)
+def test_the_lines_the_read_rule_judges_everywhere_read_outside(world, command):
+    """V4-3: each of those lines reads the file beside the workspace in bash
+    (with lastpipe, which zsh does by default, for the piped cd)."""
+    import subprocess
+
+    env = {k: v for k, v in os.environ.items() if k not in ("CDPATH", "BASH_ENV", "ENV")}
+    ran = subprocess.run(["bash", "-c", command], cwd=world["ws"], capture_output=True,
+                         text=True, timeout=60, check=False, env={**env, "BASHOPTS": "lastpipe"})
+    assert "outside\n" in ran.stdout, (command, ran.stdout, ran.stderr)
+
+
+@pytest.mark.parametrize("command", [
+    "cd sub; head -n 3 ../a.txt", "cd sub && cd .. && head -n 3 a.txt",
+    "cd nosuchdir && head -n 3 ../outside.log", "cd .. && cd ws; head -n 3 a.txt",
+    "true | cd sub; head -n 3 a.txt", "cd -@ sub && head -n 3 ../a.txt",
+])
+def test_a_read_after_a_cd_that_lands_in_the_workspace_keeps_base(world, command):
+    """V4-3 guard: wherever the shell may be, a workspace file read keeps
+    base's decision; a part `&&` guards runs only where its cd succeeded
+    (`cd nosuchdir && ...` never runs the read)."""
+    for host in READ_HOSTS:
+        assert _ask_kind(host, world, command)[0] == "pass", (host, command)
+
+
+@pytest.mark.parametrize("command", [
+    "typeset; cat .env", "export -p; cat .env", "declare -p; head -n 3 .env",
+    "readonly; cat .env", "local; cat .env", "export; head -n 3 .env",
+    "bash -c 'typeset; cat .env'", "declare; cat link_secret.txt",
+])
+def test_a_declaration_with_no_names_keeps_the_rules_after_it(world, command):
+    """V4-1/V4-2. `typeset`, `export -p`, `declare -p`, `readonly`, `local`
+    or `export` with no names raised IndexError in the shell walk, and the
+    hook let the line through: `export -p; cat .env` printed the secret file
+    with no question on every host (`typeset` from 2e169e6 on; the others
+    since the walk read assignments). They list variables and change
+    nothing: the secret read after them is asked about on every host."""
+    for host in READ_HOSTS:
+        kind, text = _ask_kind(host, world, command)
+        want = "deny" if host == "codex" else "ask"
+        assert kind == want and "secret-bearing path" in text, (host, command, text)
+
+
+@pytest.mark.parametrize("command", ["typeset -p | grep -i token", "export -p | grep -i token",
+                                     "declare -p | head -n 3"])
+def test_a_variable_listing_is_not_run_as_typed_where_ctx_captures(world, command):
+    """V4-2 guard: the listing of every variable is unbounded output; on
+    Antigravity and dsh it is not run as typed (captured or refused with
+    the capture named)."""
+    for host in ("agy", "agy-legacy", "dsh"):
+        kind, text = _ask_kind(host, world, command)
+        assert kind != "pass" or "ctx run" in text, (host, command, text)
+
+
 #: Wrappers that move the program twice, one of the moves to a directory
 #: the hook cannot resolve: where the program reads is not known.
 NESTED_DYNAMIC = (

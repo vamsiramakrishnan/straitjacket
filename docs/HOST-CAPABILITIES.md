@@ -337,8 +337,11 @@ after it: the whole line, env included, is captured, and under steering = "deny"
 line as typed would run a program named `FOO=1`). A `time` in front with no option
 but `-p` stays in front of `ctx run` there (`time -p env -C sub cat big.log` is refused
 with `time -p ctx run -- env -C sub cat big.log`): bash's `time` is a keyword, not a
-program `ctx run` can start, and before, the line named `ctx run -- time -p ...`, which
-failed with "command not found: time" where GNU time is not installed. With `env -S STRING`
+program `ctx run` can start, and `ctx run -- time -p ...` fails with "command not found:
+time" where GNU time is not installed. The shell's `!` stays in front the same way
+(`! ctx run -- cat big.log`), and an assignment after `time` goes behind an `env`
+(`time -p FOO=1 env -C sub cat big.log` is refused with `time -p ctx run -- env FOO=1
+env -C sub cat big.log`). With `env -S STRING`
 (`--split-string`) env takes the program from the string, so the line is judged as the
 program `env`, an unknown command (asked about under the default `unknown_command`),
 with a `ctx run --` line that runs it as typed; before, `env -S'cat big.log'` was
@@ -347,7 +350,11 @@ allowed as a bare `env`. A
 `-q`, their long forms and abbreviations, also inside a cluster such as `-nc`) runs as
 typed in every steering mode, unless the shell would expand or drop a word (an unquoted
 glob, `~` or `#`): beside a file named `*.log`, `grep -c worker *.log` prints a count
-for every file the glob names, so it is captured whole. It also reads no second file:
+for every file the glob names, so it is captured whole. After a `cd` it runs as typed
+where its file is a regular file in every directory the shell may be in at that point
+(see below), or absent from some of them (grep prints one error line there): `test -d
+sub && cd sub && grep -c foo f.js` runs as typed, and where one of those directories
+holds a FIFO, a directory or a device by that name, the line is captured whole. It also reads no second file:
 with a pattern file (`-f FILE`, `--file`) or an `--exclude-from` list (any spelling,
 `--exclude-f=FILE` included) it is captured whole too, and that file gets the Read
 tool's decision like the one grep searches (a secret, an outside path, a FIFO or device
@@ -373,28 +380,35 @@ longer than its share (655 bytes for 25 plain lines). A larger file, a longer li
 other than `never` (escape sequences around every match) is not proven: the line is
 captured whole on every host, and the refusal on agy before 1.5.4 and dsh names the
 `ctx run` line. So `grep foo big.log` over a 50 MB log is captured whole, where Claude
-Code under steering = "rewrite" used to cap it. The file measured is the one grep opens. Every directory change earlier
-in the same command is followed, or leaves a relative name unmeasured. A literal `cd` or
-`pushd DIR` (with `-P`, `-L` or `--`), also behind `!`, assignments, `command` or
-`builtin` (`command cd sub`, `FOO=1 cd sub`), moves it:
+Code under steering = "rewrite" used to cap it. The file measured is the one grep opens, from every directory the
+shell may be in at that point. A literal `cd`, `pushd DIR` or `popd` earlier in the same
+command (with `-P`, `-L` or `--`; also behind `!`, assignments, `command` or `builtin`:
+`command cd sub`, `FOO=1 cd sub`) moves it:
 `cd packages/web && grep -m 3 foo index.js` measures `packages/web/index.js`, not an
 `index.js` beside the shell, and the script of a `bash -c` or `sh -c` there is measured
 from that directory too (behind a wrapper with an option, such as `env -C sub bash -c
-'…'` or `sudo -D sub sh -c '…'`, it is not measured). A relative name is not measured,
-and the line is captured whole,
-after a `cd` the hook cannot follow (`cd "$X"`, `cd -`), one that may not run (after
-`&&` or `||`, inside `if`, `while`, `for` or `case`, or in a function body: `false && cd
-sub; grep -m 1 foo f.js` greps the `f.js` beside the shell), `popd` and a `pushd` along
-the stack (`pushd`, `pushd +1`), a `cd` with an option or a `command`/`builtin` option
-the hook does not read, a `cd` behind `time` (bash's keyword moves the shell, sh's
-`time` program does not), a `cd ~` with `HOME` set in the command, a
-`cd ..` that a symbolic link sends elsewhere, and a `cd` to a name that `CDPATH` can
-redirect while `CDPATH` is set: in the hook's own environment, assigned or exported
-earlier in the command, or in front of the `cd` (`CDPATH=lib cd sub`; an absolute name
-and one that starts with `.` or `..` ignore `CDPATH`). Before, `command cd sub`,
-`FOO=1 cd sub`, `CDPATH= cd sub` and `env -C sub bash -c '…'` were read as no change of directory, a `cd` that
-may not run as one that did, and `popd` as none, so a `grep -m 1` over a 2 MB one-line
-`f.js` the hook had not measured ran as typed. Options are read as grep reads them: `-ec` is the pattern
+'…'` or `sudo -D sub sh -c '…'`, it is not measured). `popd` and a bare `pushd` go where
+the command's own `pushd` left, `cd -` where its own last `cd` left; a `cd` to a name
+`CDPATH` can redirect lands in each place bash or zsh may take it (`CDPATH` set in the
+hook's own environment, assigned or exported earlier in the command, or in front of the
+`cd`: `CDPATH=lib cd sub`; an absolute name and one that starts with `.` or `..` ignore
+it), and a `cd ..` through a symbolic link in the logical and the physical parent. Where
+a `cd` may not run or may fail, the shell may also still be where it was: after `&&` or
+`||`, inside `if`, `while`, `for` or `case` (`false && cd sub; grep -m 1 foo f.js` greps
+the `f.js` beside the shell), with an option bash, zsh or dash rejects or the hook does
+not read (`cd -@ sub` fails in bash 5 on Linux, `cd -e sub` in dash), behind a
+redirection that may fail, into a name that is not a directory, last in a pipeline (zsh,
+and bash with `lastpipe`, run it in the shell: `true | cd sub; grep ...`), behind `!` or
+`time` (bash's keyword moves the shell, sh's `time` program does not), or inside `{ … }`.
+A part after `&&` runs only where the `cd` before it succeeded, so `test -d sub && cd sub
+&& grep -m 1 foo f.js` measures `sub/f.js` alone, and a `cd` that cannot fail to an
+absolute directory ends the doubt. The cap and a grep's own `-m` are trusted only in one
+certain directory: where the shell may be in two, the line is captured whole. Where the
+hook cannot name the directory (`cd "$X"`, `cd ~` with `HOME` set in the command, `popd`
+or `pushd` past what the command pushed, `pushd +1`, `cd a b`, a relative `cd` in a
+loop, any `cd` after a function definition), a relative name is not measured and the
+line is captured whole. A `cd` inside `( … )`, `$( … )`, or a pipeline it does not end
+moves nothing outside it. Options are read as grep reads them: `-ec` is the pattern
 `c`, and `-C3` is context. An option after the file is captured whole either way: under
 `POSIXLY_CORRECT` grep reads it as a second file (`grep worker big.log -c` then prints
 every match), and the hook cannot see whether that is set (an outer `sh -c` prefix, an
