@@ -344,7 +344,10 @@ run:<id>#stdout --lines 109:216` of a 300-line output names `--lines
 217:300`; past the stored head of a capped capture, the next page is its
 tail). A page is sized by the bytes it prints, after redaction (an AKIA
 key's marker is longer than the key), so its `next:` starts after the last
-line or byte it showed and never names the page itself. When not even one
+line or byte it showed and never names the page itself. A `--bytes` window
+is fitted the same way at a small budget, not cut to a fixed header reserve:
+at MCP `maxTokens` 65 a 7,920-byte read takes 76 pages, not 1,980 pages of
+4 bytes. When not even one
 line of a `--lines` window fits, the page shows that line cut by the budget
 and names a `--bytes` read of all of it, then the window after it:
 `next: ctx get run:<id>#stdout --bytes 1:10001 (all of L1), then ctx get run:<id>#stdout --lines 2:241`.

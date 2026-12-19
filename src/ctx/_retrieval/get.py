@@ -210,9 +210,13 @@ def _byte_window(ref_text, a: int, b: int, total: int, budget, result_tokens: in
         result_tokens if result_tokens is not None else getattr(budget, "result_tokens", 0)
     )
     room = bounds.budget_bytes(rtok) - _HEADER_RESERVE
+    # A reserve that leaves the body less room than itself sizes nothing
+    # useful: MCP maxTokens 65 left 4 bytes, and a 7,920-byte read took
+    # 1,980 pages. Under that the window is the request, and the caller fits it
+    # to what its page emits (`_fit_emitted`), as it does every window.
     cap = min(
         bounds.count(getattr(budget, "max_inline_bytes", 0)) or (b - a + 1),
-        room if room > 0 else (b - a + 1),
+        room if room >= _HEADER_RESERVE else (b - a + 1),
     )
     slack = min(2400, int(cap * 0.40)) if rtok >= _DEFAULT_RESULT_TOKENS else 0
     if b - a + 1 <= cap + slack:

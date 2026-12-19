@@ -2383,7 +2383,9 @@ def test_get_bytes_never_names_its_own_window_as_next(state_home, workspace_dir)
     `next:` named the same selector: following it was a loop. The page is
     sized as emitted now, so each `next:` starts after the last byte the
     page showed, and following it reads every byte once, with no key
-    shown."""
+    shown. Under 128 tokens the window is fitted from the request, not cut
+    to what a fixed 256-byte header reserve leaves: at maxTokens 65 that
+    was 4 bytes, and this read took 1,980 pages."""
     from ctx.textutil import short_id
 
     ws = make_ws(workspace_dir)
@@ -2392,8 +2394,10 @@ def test_get_bytes_never_names_its_own_window_as_next(state_home, workspace_dir)
     ref = f"blob:{short_id(store.put_blob(data))}"
     for via in ({}, {"mcp": True}, {"mcp": True, "tokens": 64}, {"mcp": True, "tokens": 65}):
         sel: str | None = f"1:{len(data)}"
-        upto = 0
+        upto = pages = 0
         while sel:
+            pages += 1
+            assert pages <= len(data) // 50, (via, "pages of under 50 bytes")
             command = f"ctx get {ref} --bytes {sel}"
             page = _get_page(command, workspace_dir, **via)
             assert "AKIA" not in page, (via, command)
