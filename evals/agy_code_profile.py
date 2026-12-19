@@ -20,7 +20,11 @@ re-derives what the receipt states from the committed record:
   (15 searches), 22 using ``ast``;
 * the run counts the receipt's table and the ctx-agy README cite.
 
-usage: python evals/agy_code_profile.py [--record PATH]
+With ``--live`` it replays evals/agy-code-profile-live-2026-12-19.json instead:
+the four runs of the shipped launcher, re-grading the code-profile answer
+against the regenerated fixture.
+
+usage: python evals/agy_code_profile.py [--live] [--record PATH]
 
 Prints a JSON summary; exits 1 and names each mismatch if anything differs.
 """
@@ -122,11 +126,59 @@ def replay(record_path: Path = RECORD) -> tuple[dict, list[str]]:
     return summary, problems
 
 
+LIVE_RECORD = HERE / "agy-code-profile-live-2026-12-19.json"
+
+#: What evals/agy-code-profile-live-2026-12-19.md states, checked against its record.
+LIVE_EXPECT = {
+    "policies": {"r1-default-unapproved": "confirm-commands", "r2-default-approved": "approve-commands",
+                 "r3-code-t1": "approve-commands"},
+    "exits": {"r1-default-unapproved": 0, "r2-default-approved": 0, "r3-code-t1": 0, "r4-code-unapproved": 2},
+    "r3_score": "P=1.00 R=1.00 counts=ok",
+    "r3_scripts": 7,
+    "r3_scripts_parsing_with_ast": 2,
+    "r3_scripts_calling_ws_search": 2,
+}
+
+
+def replay_live(record_path: Path = LIVE_RECORD) -> tuple[dict, list[str]]:
+    """(summary, mismatches) for the live check of the shipped launcher."""
+    record = json.loads(record_path.read_text())
+    graders = _load("agy_code_graders")
+    runs = {r["name"]: r for r in record["runs"]}
+    problems: list[str] = []
+    truth = _truth(record["fixture"]["seed"])
+    grade = graders.grade("t1", runs["r3-code-t1"]["answer"], truth)
+    scripts = [s["script"] for s in record["r3_scripts"]]
+    summary = {
+        "policies": {n: r["record"]["policy"] for n, r in runs.items() if "record" in r},
+        "exits": {n: r["exit"] for n, r in runs.items()},
+        "r3_score": grade["score"] if grade["pass"] else f"fail: {grade['score']}",
+        "r3_scripts": len(scripts),
+        "r3_scripts_parsing_with_ast": sum(bool(re.search(r"\bast\.parse\b", s)) for s in scripts),
+        "r3_scripts_calling_ws_search": sum("ws.search" in s for s in scripts),
+    }
+    for key, want in LIVE_EXPECT.items():
+        if summary[key] != want:
+            problems.append(f"{key}: replayed {summary[key]!r}, the page states {want!r}")
+    if "started without --approve-commands" not in runs["r1-default-unapproved"]["answer"]:
+        problems.append("r1: the answer does not quote the refusal")
+    if "42" not in runs["r2-default-approved"]["answer"]:
+        problems.append("r2: the answer does not report 42")
+    if "needs --approve-commands" not in runs["r4-code-unapproved"].get("stderr_last_line", ""):
+        problems.append("r4: the launcher's refusal is not recorded")
+    if record["model"] != "gemini-4-hydrogen" or record["sdk"] != "google-antigravity 0.1.24":
+        problems.append(f"model/sdk: {record['model']!r}, {record['sdk']!r}")
+    return summary, problems
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--record", type=Path, default=RECORD)
+    ap.add_argument("--live", action="store_true",
+                    help="replay the live check of the shipped launcher (agy-code-profile-live-2026-12-19)")
     ns = ap.parse_args()
-    summary, problems = replay(ns.record)
+    summary, problems = (replay_live(LIVE_RECORD if ns.record == RECORD else ns.record) if ns.live
+                         else replay(ns.record))
     print(json.dumps({**summary, "mismatches": problems}, indent=1))
     return 1 if problems else 0
 

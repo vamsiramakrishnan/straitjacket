@@ -13,14 +13,19 @@ and are replayed, model-free, from the committed record:
 - Replay: `python evals/agy_code_profile.py`. It regenerates the fixture with
   [`agy_code_fixture.py`](agy_code_fixture.py), re-grades every recorded answer
   with [`agy_code_graders.py`](agy_code_graders.py), recounts the scripts and
-  exits 1 on any difference from the numbers on this page.
-  `tests/test_agy_code_profile_receipt.py` runs it.
+  exits 1 if any count it checks differs: the fixture's size and truth, the
+  number of runs and model requests, every answer's grade, the timeouts and
+  the script census. It does not compare the table's tokens, cost and wall
+  time, the byte ranges or the criterion means with the record; those were
+  copied from it. `tests/test_agy_code_profile_receipt.py` runs it.
 
 Not done: the arm runner is not committed. It ran the model's script with
 `exec` inside the SDK worker, which is the defect the shipped `ctx_code`
 removes by running scripts through `ToolSession.eval`; the transcripts and run
-workspaces were not committed either. The shipped `code` profile was not run
-with a model. One model, two tasks, n = 2 per cell.
+workspaces were not committed either, so the two statements read only from
+them (what made the runs time out, and how long scripts ran) cannot be
+replayed. The shipped `code` profile was not part of this comparison. One
+model, two tasks, n = 2 per cell.
 
 ## Question and criteria
 
@@ -39,12 +44,14 @@ If criterion 1 or 4 fails, do not land the tool.
 ## Fixture and arms
 
 `agy_code_fixture.py` with seed 20261218 builds 42 Python files. Every run got
-a freshly generated, byte-identical copy, and no run changed a file.
+a freshly generated, byte-identical copy. The prompts forbid changing files;
+the run workspaces were not kept, so whether a run changed one is not recorded.
 
 - T1: the bare-statement call sites of `charge()`, grouped by package. Truth:
-  14 sites (billing 4, orders 4, notifications 3, reporting 3). A grep for
-  `charge(` finds 36 lines; 22 are decoys (definitions, docstrings, a comment,
-  strings, assignments, a return, conditions, yields, test uses).
+  14 sites (billing 4, orders 4, notifications 3, reporting 3).
+  `grep -rnE '\bcharge\(' --include='*.py' .` finds 36 lines; 22 are decoys
+  (definitions, docstrings, a comment, strings, assignments, a return,
+  conditions, yields, test uses).
 - T2: the environment variables the code reads, their defaults, and which
   ones disagree. Truth: 10 variables, 4 of them with disagreeing defaults.
 
@@ -83,8 +90,9 @@ ack, `git grep` or find; the record's `definitions` give every column.
 ## Result
 
 - 10 of 10 finished answers were exactly right, in every arm. 2 of the 12
-  runs timed out with no answer: default-t2-r2 and codemode-t2-r2. Both
-  timeouts came from model latency; every script ran in 0.2 s or less.
+  runs timed out with no answer: default-t2-r2 and codemode-t2-r2. The
+  transcripts showed both timeouts spent waiting on the model, and no script
+  running longer than 0.2 s; the record holds neither number (see Not done).
 - The codemode arm searched only through scripts in 4 of 4 runs: it made no
   grep-like call. That is partly relabelling. 5 of its 31 scripts called
   `ws.search`, a per-line regex search (15 searches in all), and 22 of the 31

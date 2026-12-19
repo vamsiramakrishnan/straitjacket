@@ -55,7 +55,7 @@ tests that enforce it, or to a stated reason in `gaps` when no test does, and
 - [A-HOOK-4] MUST allow a command already routed through `ctx`.
 - [A-HOOK-5] MUST use `force_ask` for configured outside-root and secret-path cases.
 - [A-HOOK-6] MUST not depend on current working directory for locating the runtime.
-- [A-HOOK-8] MUST run as typed, in every steering mode, a `grep` over one existing workspace file whose own options print at most one line for it (`-c`, `-l`, `-L`, `-q`, in any spelling GNU grep accepts); an outside, secret or device path still gets the Read tool's decision.
+- [A-HOOK-8] MUST run as typed, in every steering mode, a `grep` over one existing workspace file whose own options print at most one line for it (`-c`, `-l`, `-L`, `-q`, their long forms, abbreviations and clusters, given before the first operand; an option after an operand is captured whole); an outside, secret or device path still gets the Read tool's decision.
 - [A-HOOK-9] MUST NOT hand a host a rewrite that cuts what the command prints (the single-file `grep -m 25` cap) unless the note saying what it cut reaches the model on that host; elsewhere the line is captured whole.
 
 ## Skill and plugin

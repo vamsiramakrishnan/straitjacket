@@ -24,3 +24,19 @@ def test_receipt_replays_without_a_mismatch():
     for claim in ("10 of 10 finished answers", "4 of 4 runs", "5 of its 31 scripts", "22 of the 31",
                   "builds 42 Python files", "14 sites", "10 variables, 4 of them", "all 110 model requests"):
         assert claim in receipt, claim
+
+
+def test_live_check_replays_without_a_mismatch():
+    """evals/agy-code-profile-live-2026-12-19.md: the four runs of the shipped
+    launcher. The code-profile answer is re-graded against the regenerated
+    fixture, and the page's numbers are checked against the record."""
+    spec = importlib.util.spec_from_file_location("agy_code_profile", ROOT / "evals/agy_code_profile.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    summary, problems = module.replay_live()
+    assert problems == []
+    page = " ".join((ROOT / "evals/agy-code-profile-live-2026-12-19.md").read_text().split())
+    for claim in ("`P=1.00 R=1.00 counts=ok`", "7 `ctx_code` scripts, 2 of them parsing with `ast` and 2 calling `ws.search`",
+                  "policy `confirm-commands`", "policy `approve-commands`", "exit 2", "all 14 call sites"):
+        assert claim in page, claim
+    assert summary["exits"]["r4-code-unapproved"] == 2
