@@ -203,7 +203,8 @@
       "tests/test_shell_directory_rule.py::test_ctx_run_cwd_inside_the_workspace_keeps_its_decision",
       "tests/test_shell_directory_rule.py::test_ctx_run_cwd_runs_where_the_hook_now_judges_it",
       "tests/test_shell_directory_rule.py::test_find_exec_under_a_start_point_ctx_cannot_expand_is_asked_about",
-      "tests/test_shell_directory_rule.py::test_find_exec_under_a_named_start_point_keeps_its_decision"
+      "tests/test_shell_directory_rule.py::test_find_exec_under_a_named_start_point_keeps_its_decision",
+      "tests/test_shell_directory_rule.py::test_find_start_points_behind_its_options_are_judged"
     ],
     "A-HOOK-13": [
       "tests/test_gate_policy.py::test_unwrap_takes_the_value_of_env_options_with_them",
