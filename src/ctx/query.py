@@ -234,6 +234,12 @@ class _Ctx:
     ws: Workspace
     store: Store
     trace: list[str] = field(default_factory=list)
+    #: May a stage run a command? Only the CLI's ``ctx q`` says yes (the
+    #: ``fails`` stage's auto-capture runs the repository's test suite). The
+    #: MCP ``q`` op, ``ToolSession.query`` and plan nodes are observe-only
+    #: surfaces, so the default is no: a stage reads it with
+    #: ``getattr(qc, "may_execute", False)``.
+    may_execute: bool = False
 
 
 # ------------------------------------------------------------- teaching aid
@@ -1378,17 +1384,25 @@ def _render(
 
 
 def run_query(
-    ws: Workspace, store: Store, text: str, *, trace: bool = False
+    ws: Workspace, store: Store, text: str, *, trace: bool = False,
+    may_execute: bool = False,
 ) -> tuple[str, int]:
     """Execute one total pipeline. Returns (rendered, exit_code): 0 on
-    success, 2 on a query error (the rendered text IS the teaching line)."""
+    success, 2 on a query error (the rendered text IS the teaching line).
+
+    ``may_execute`` lets a stage run a command: today only ``fails last``,
+    which runs the test suite when no captured run exists. Only the CLI
+    (``ctx q``) passes True; on the observe-only surfaces (the MCP ``q`` op,
+    ``ToolSession.query``) the stage teaches the command instead, because
+    running the suite runs the repository's own code (``conftest.py``, the
+    tests, a ``pytest.py`` next to them)."""
     _load_registered_extensions()
     try:
         parsed = parse_query(text)
     except QueryError as e:
         return str(e), 2
 
-    qc = _Ctx(ws, store)
+    qc = _Ctx(ws, store, may_execute=may_execute)
     stream = Stream("start", [])
     # Per-stage trace, ALWAYS recorded (the --trace flag only prints it):
     # the empty-result diagnosis walks this unconditionally.

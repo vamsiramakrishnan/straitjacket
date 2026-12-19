@@ -98,11 +98,13 @@ view = await session.query("refs Foo | group file | top 3 | get --context 5")
 `retrieve(op, ref=..., selector=..., patterns=..., options=...)` exposes the typed
 observe operations used by MCP. It cannot run commands, edit files, send messages
 or change the workspace. `query` uses the existing finite query grammar; a quoted
-pattern remains one pattern. Large reads and searches declare omissions and
-continuations. Each worker owns its SQLite connection; concurrent calls never
-mutate process-wide cwd, environment or another call's budgets. Use `env={...}`
-for child-only environment overlays. Values are not recorded in manifests or
-telemetry.
+pattern remains one pattern. `fails last` with no captured test run returns the
+command to run instead of running it: only the CLI's `ctx q` runs the suite
+itself, because that runs the repository's own `conftest.py` and tests. Large
+reads and searches declare omissions and continuations. Each worker owns its
+SQLite connection; concurrent calls never mutate process-wide cwd, environment
+or another call's budgets. Use `env={...}` for child-only environment overlays.
+Values are not recorded in manifests or telemetry.
 
 ## Cancel and move evidence
 
@@ -179,8 +181,12 @@ files (`.gitignore` in a git workspace, `.ctxignore`, the built-in deny list),
 without credential files and without `.ctx-session-reads/` or `.agdata/`. The
 child never imports ctx; it receives the list in a temporary file outside the
 workspace, which is deleted after the run. `ws.read` and `ws.search` refuse a
-path outside that set with a `PermissionError`. A traceback shows only the
-script's own `<stdin>` frames, and quotes the source line the compiler
+path outside that set with a `PermissionError`. A path is repository-relative,
+or absolute inside the workspace (`os.getcwd()` is the root, so
+`ws.search(p, os.getcwd())` searches every file); an error quotes the root as
+`<ws>`, never the host path. On POSIX a backslash is part of a file name, not a
+separator, so every name `ws.files()` lists can be read. A traceback shows only
+the script's own `<stdin>` frames, and quotes the source line the compiler
 numbered. A file name that is not UTF-8 (`caf\xe9.py` on disk) is listed the
 way `os.walk` returns it, with surrogate escapes (`'caf\udce9.py'`), and that
 string reads the file; the stored file list keeps the bytes on disk. That

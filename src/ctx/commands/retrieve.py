@@ -499,7 +499,9 @@ def cmd_q(ws, ns) -> int:
 
     store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     try:
-        text, code = run_query(ws, store, ns.query, trace=ns.trace)
+        # The CLI is the one surface where `fails last` may run the test
+        # suite itself (the caller already has a shell); MCP and the SDK may not.
+        text, code = run_query(ws, store, ns.query, trace=ns.trace, may_execute=True)
         if code != 0:
             print(text, file=sys.stderr)
             return code

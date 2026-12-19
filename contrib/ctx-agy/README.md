@@ -24,9 +24,16 @@ and large output remains retrievable by its full run address.
 Use `--tool-profile full` to disable all five flooding builtins and add bounded
 file viewing, directory search, directory statistics, corpus file discovery and
 finite `ctx_query` composition. Empty files are discoverable. `ctx_query` accepts
-the observation pipeline grammar, not arbitrary CLI commands.
+the observation pipeline grammar, not arbitrary CLI commands, and runs none of
+the repository's code: `fails last` with no captured test run names the command
+to run instead of running the suite, which would run the repository's own
+`conftest.py` and tests (only the CLI's `ctx q` runs it).
 
-`--tool-profile code` is opt-in. It is `full` without `view_file` and
+`--tool-profile code` is opt-in and needs `--approve-commands`: `ctx_code` runs
+scripts, which the default policy refuses, and the profile has no `view_file`
+or `search_dir`, so without the flag the run would have fewer file views than
+`full` and a tool refused on every call. The launcher refuses that combination
+(exit 2) before it starts the agent. The profile is `full` without `view_file` and
 `search_dir`, plus `ctx_code(script, timeout_seconds)` (default 120 s, or the
 run's per-call limit if that is lower; the docstring states both numbers). The
 per-call limit is `ToolSession.call_timeout`: the run's timeout capped by the
@@ -92,6 +99,11 @@ and a `line` from `ws.search` is the line `ctx_get` returns.
 
 `ws` opens only regular files and never waits on a FIFO or a device. An error
 from `ws.read` names the repository-relative path, not the host path.
+
+A path is repository-relative, or absolute inside the workspace: `ws.search(p,
+os.getcwd())` searches everything. An error quotes the workspace root as
+`<ws>`. A backslash is part of a file name on POSIX, not a separator, so every
+name `ws.files()` returns can be passed to `ws.read` and `ws.search`.
 
 `ws` sees the files ctx's corpus sees: `.gitignore`, `.ctxignore` and the
 built-in deny list apply, credential files are excluded, and so are

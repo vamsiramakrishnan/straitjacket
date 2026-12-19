@@ -12,7 +12,8 @@ The command-output profile replaces RUN_COMMAND and exposes ctx_get/ctx_search.
 File reading, search and editing stay native. --tool-profile full also replaces
 VIEW_FILE, SEARCH_DIR, LIST_DIR and FIND_FILE through the same public ToolSession.
 --tool-profile code (opt-in) is full without view_file and search_dir, plus
-ctx_code, which runs one Python script through ToolSession.eval.
+ctx_code, which runs one Python script through ToolSession.eval; the launcher
+refuses it without --approve-commands, which ctx_code needs.
 All tools are async; command termination is typed and cancellation belongs to
 shared capture. No private manifest directory or printed-header parsing.
 
@@ -63,6 +64,13 @@ def command_refusal(tool: str) -> str:
     """The deny reason the model sees for a command tool without approval."""
     return (f"{tool} is refused: this print-mode run was started without --approve-commands, "
             "so tools that run commands or code are refused. Answer with the read-only tools.")
+
+
+def code_profile_refusal() -> str:
+    """Why the launcher refuses --tool-profile code without --approve-commands."""
+    return ("--tool-profile code needs --approve-commands: without it ctx_code is refused on "
+            "every call, and the profile has no view_file or search_dir. Pass --approve-commands, "
+            "or use --tool-profile full.")
 
 
 def default_policies(policy, *, approve_commands=False) -> list:
@@ -222,6 +230,13 @@ async def run(prompt: str, root: pathlib.Path, model: str, timeout: float,
               contain: bool, profile="command-output", usage_semantics="unknown", evidence_output=None,
               result_format="compact", navigation=True, composition=True, task_id=None, context_epoch=None,
               policies=None, approve_commands=False) -> dict:
+    """Run one prompt; returns the text and the usage record.
+
+    With ``profile="code"`` and neither ``approve_commands`` nor a caller
+    policy that allows ``ctx_code``, the SDK refuses ``ctx_code`` on every
+    call and the run has fewer file views than ``full``; ``main()`` refuses
+    that combination (:func:`code_profile_refusal`).
+    """
     if policies is not None and approve_commands:
         raise ValueError("pass policies= or approve_commands=True, not both")
     from google.antigravity import Agent, CapabilitiesConfig, LocalAgentConfig
@@ -300,7 +315,8 @@ def main() -> int:
                          "tools (the uncontained baseline, for A/B only)")
     ap.add_argument("--tool-profile", choices=TOOL_PROFILES, default="command-output",
                     help="command-output (default), full, or code: full without view_file and "
-                         "search_dir, plus ctx_code (opt-in)")
+                         "search_dir, plus ctx_code (opt-in; needs --approve-commands, because "
+                         "ctx_code runs scripts)")
     ap.add_argument("--approve-commands", action="store_true",
                     help="let run_command, ctx_repair and ctx_code (and, with --no-contain, the "
                          "native run_command) run without confirmation. Without it those tools "
@@ -314,6 +330,8 @@ def main() -> int:
     ap.add_argument("--evidence-output", type=pathlib.Path, help="export observed evidence as a portable capsule")
     ap.add_argument("--json", action="store_true", help="print the usage record too")
     ns = ap.parse_args()
+    if ns.tool_profile == "code" and not ns.approve_commands and not ns.no_contain:
+        ap.error(code_profile_refusal())
 
     if not os.environ.get("GEMINI_API_KEY"):
         print("error: GEMINI_API_KEY not set", file=sys.stderr)

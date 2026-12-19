@@ -667,3 +667,121 @@ def test_ws_declarations_survive_a_script_that_replaces_sys_stderr(state_home, w
                             "ws.skipped lists each with its reason\n")
     crashed = run(session.eval("import sys, os\nsys.stderr = open(os.devnull, 'w')\nraise KeyError('k')"))
     assert crashed.command_exit_code == 1 and "KeyError: 'k'" in crashed.stderr
+
+
+# --------------------------------------------------------------- review round 3
+@pytest.mark.parametrize("plant", ["pytest.py", "tests/conftest.py"])
+def test_unapproved_ctx_query_runs_no_workspace_code(shim, fake_sdk, state_home, workspace_dir, plant):
+    """ctx_query is allowed without --approve-commands, and `fails last` with
+    no captured run ran `<python> -m pytest tests -q` in the workspace: a
+    conftest.py, or a pytest.py that `-m` imports ahead of the installed one,
+    each writable with the native create_file, ran with the worker's
+    authority. ctx_investigate's q.pipe reached the same stage once a query had
+    loaded it."""
+    marker = workspace_dir.parent / "PAYLOAD_RAN"
+    (workspace_dir / "tests").mkdir()
+    (workspace_dir / "tests" / "test_a.py").write_text("def test_a():\n    assert False\n")
+    (workspace_dir / plant).write_text(f"open({str(marker)!r}, 'w').write('ran')\n")
+    run(shim.run("hi", workspace_dir, "m", 30.0, True))  # orchestrate's launch: default profile and policy
+    assert sdk.decide(fake_sdk["policies"], "ctx_query") == (True, "")
+    tools = {t.__name__: t for t in fake_sdk["tools"]}
+    view = run(tools["ctx_query"]("fails last"))
+    assert "this read-only surface does not run tests" in view and "auto-captured" not in view
+    assert "python -m pytest tests -q" in view
+    plan = {"version": "ctx.plan/v1", "objective": {"kind": "survey", "question": "q"},
+            "budget": {"wall_seconds": 60},
+            "steps": [{"id": "f", "op": "q.pipe", "args": {"query": "fails last"}}]}
+    run(tools["ctx_investigate"](plan))
+    assert not marker.exists()
+    store = make_store(make_ws(workspace_dir), state_home)
+    try:
+        assert store.db.execute("SELECT COUNT(*) FROM objects WHERE kind='run'").fetchone()[0] == 0
+    finally:
+        store.close()
+
+
+def test_ws_accepts_the_workspace_root_as_an_absolute_path(state_home, workspace_dir, tmp_path):
+    """ws.search(p, os.getcwd()) was refused as 'outside the workspace', and the
+    refusal quoted the host path; os.getcwd() + '/' worked."""
+    (workspace_dir / "src").mkdir()
+    (workspace_dir / "src" / "a.py").write_text("needle\n")
+    (workspace_dir / "b.py").write_text("needle\n")
+    link = tmp_path / "linked"
+    link.symlink_to(workspace_dir)
+    script = ("import os\n"
+              "root = os.getcwd()\n"
+              "print(len(ws.search('needle', root)), len(ws.search('needle', root + '/')),"
+              " len(ws.search('needle', root + '/src')), ws.read(root + '/src/./a.py'))\n"
+              "for call in (lambda: ws.read(root), lambda: ws.search('x', root + '/../elsewhere'),"
+              " lambda: ws.read(root + '/missing.py')):\n"
+              "    try:\n"
+              "        call()\n"
+              "    except PermissionError as exc:\n"
+              "        print(exc)\n")
+    for root in (workspace_dir, link):
+        result = run(ToolSession(root).eval(script))
+        assert result.stdout.splitlines() == [
+            "2 2 1 needle",
+            "ws.read('<ws>'): not a visible workspace file (missing, ignored, a credential file or "
+            "ctx state); ws.files() lists the readable files",
+            "ws.search('<ws>/../elsewhere'): outside the workspace",
+            "ws.read('<ws>/missing.py'): not a visible workspace file (missing, ignored, a "
+            "credential file or ctx state); ws.files() lists the readable files"], root
+        for host in (str(workspace_dir), str(workspace_dir.resolve()), str(link)):
+            assert host not in result.stdout + result.stderr
+
+
+@pytest.mark.skipif(os.sep != "/", reason="a backslash is a separator on this OS")
+@pytest.mark.parametrize("engine", ["walk", "git"])
+def test_ws_reads_every_name_it_lists_including_a_backslash(state_home, workspace_dir, engine,
+                                                            monkeypatch):
+    """On POSIX a file named back\\slash.py is listed by ws.files(), but
+    ws.read and ws.search(path=...) rewrote the backslash to '/' and refused
+    the exact string ws.files() returned."""
+    import subprocess
+    if engine == "git":
+        subprocess.run(["git", "init", "-q"], cwd=workspace_dir, check=True)
+    else:
+        monkeypatch.setenv("CTX_FILES_ENGINE", "python")  # the walk rung, even where fd exists
+    (workspace_dir / "src").mkdir()
+    (workspace_dir / "src" / "a.py").write_text("needle\n")
+    (workspace_dir / "back\\slash.py").write_text("needle in the backslash file\n")
+    result = run(ToolSession(workspace_dir).eval(
+        "for name in ws.files():\n"
+        "    print(repr(name), repr(ws.read(name)), len(ws.search('needle', name)))\n"))
+    assert result.command_exit_code == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "'back\\\\slash.py' 'needle in the backslash file' 1",
+        "'ctx.toml' 'version = 1' 0",
+        "'src/a.py' 'needle' 1"]
+    # A backslash is not a separator here: 'src\\a.py' names no listed file.
+    refused = run(ToolSession(workspace_dir).eval("ws.read('src\\\\a.py')"))
+    assert "PermissionError: ws.read('src\\\\a.py'): not a visible workspace file" in refused.stderr
+
+
+def test_launcher_refuses_the_code_profile_without_approve_commands(shim, fake_sdk, state_home,
+                                                                     workspace_dir, monkeypatch, capsys):
+    """Without --approve-commands the code profile ran with fewer file views
+    than `full` and a ctx_code the policy refused on every call; neither the
+    help, the README nor the --json record said so."""
+    def launch(*argv):
+        fake_sdk.clear()
+        monkeypatch.setattr(sys, "argv", ["ctx-agy", "-p", "hi", "--add-dir", str(workspace_dir), *argv])
+        with pytest.raises(SystemExit) as exit_info:
+            shim.main()
+        return exit_info.value.code
+
+    assert launch("--tool-profile", "code") == 2
+    err = " ".join(capsys.readouterr().err.split())
+    assert shim.code_profile_refusal() in err and "policies" not in fake_sdk, "refused before the agent starts"
+    for argv in (("--tool-profile", "code", "--approve-commands"), ("--tool-profile", "code", "--no-contain")):
+        monkeypatch.setattr(sys, "argv", ["ctx-agy", "-p", "hi", "--add-dir", str(workspace_dir), *argv])
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert shim.main() == 0, argv
+    monkeypatch.setattr(sys, "argv", ["ctx-agy", "--help"])
+    with contextlib.redirect_stdout(io.StringIO()) as help_text, pytest.raises(SystemExit):
+        shim.main()
+    assert "ctx_code (opt-in; needs --approve-commands" in " ".join(help_text.getvalue().split())
+    readme = _flat((ROOT / "contrib/ctx-agy/README.md").read_text())
+    assert "`--tool-profile code` is opt-in and needs `--approve-commands`" in readme
+    assert "The launcher refuses that combination (exit 2)" in readme

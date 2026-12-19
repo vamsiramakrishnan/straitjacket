@@ -659,6 +659,13 @@ record stream; `distinct` and `histogram` summarize any field.
 The algebra is deliberately total: bounded stages, no loops, no recursion. This makes
 costs statically boundable and every stage’s result addressable.
 
+`fails last` reads the newest captured test run. When there is none in a
+pytest-shaped workspace, `ctx q` runs `python -m pytest tests -q` (or `.`) under
+the birth gate first and says so in the result. The MCP `q` op and
+`ToolSession.query` never run it: running the suite runs the repository's own
+`conftest.py` and tests, and those surfaces are observe-only, so they name the
+command instead.
+
 Use `ctx py` when the control flow is genuinely computational. Use `ctx q` when the
 intent is a bounded composition of repository and evidence facts.
 

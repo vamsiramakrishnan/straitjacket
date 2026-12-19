@@ -34,7 +34,10 @@ environment the child gets.
   device in the tree cannot stall a script; an ``OSError`` from ``ws.read``
   names the repo-relative path only. ``ws.search`` decodes as ``ws.read``
   does and skips binary or unreadable files, declaring each one
-  (``ws.skipped``, and one stderr line when the script ends). The bootstrap
+  (``ws.skipped``, and one stderr line when the script ends). A path is
+  repo-relative or absolute inside the root (``os.getcwd()`` itself
+  included), a refusal quotes the root as ``<ws>``, and on POSIX a
+  backslash is a name character, so every listed name reads. The bootstrap
   writes that line and the traceback to the stderr it saved before the
   script ran, so a script that reassigns ``sys.stderr`` does not hide them.
 * **Credential-like environment variables are dropped** by name
@@ -108,26 +111,46 @@ def _ctx_boot(spec_path):
         except ValueError:  # the script closed it
             os.write(2, text.encode("utf-8", "backslashreplace"))
 
+    # The root as the spec names it and as os.getcwd() does (resolved), each
+    # with one trailing slash: an absolute path is inside when it is a root
+    # or starts with one.
+    roots = sorted({r.rstrip("/") + "/" for r in (root, os.path.realpath(root))},
+                   key=len, reverse=True)
+
+    def shown(path):
+        """The path as an error quotes it: the workspace root reads <ws>."""
+        for prefix in roots:
+            if path.startswith(prefix):
+                return repr("<ws>/" + path[len(prefix):])
+            if path == prefix.rstrip("/"):
+                return repr("<ws>")
+        return repr(path)
+
     def norm(path, who):
         if not isinstance(path, str):
             raise TypeError(who + ": path must be a str")
         rel = path[5:] if path.startswith("repo:") else path
-        rel = rel.replace("\\", "/")
+        # A backslash separates path parts only where the OS says so; on
+        # POSIX it is a name character, and ws.files() lists such names.
+        if os.sep != "/":
+            rel = rel.replace(os.sep, "/")
         if rel.startswith("/"):
-            prefix = root.rstrip("/") + "/"
-            if not rel.startswith(prefix):
-                raise PermissionError(who + "(" + repr(path) + "): outside the workspace")
-            rel = rel[len(prefix):]
+            absolute = posixpath.normpath(rel)
+            inside = [absolute[len(prefix):] for prefix in roots
+                      if absolute + "/" == prefix or absolute.startswith(prefix)]
+            if not inside:
+                raise PermissionError(who + "(" + shown(path) + "): outside the workspace")
+            return inside[0]
         rel = posixpath.normpath(rel) if rel else ""
         if rel == ".":
             rel = ""
         if rel == ".." or rel.startswith("../"):
-            raise PermissionError(who + "(" + repr(path) + "): outside the workspace")
+            raise PermissionError(who + "(" + shown(path) + "): outside the workspace")
         return rel
 
     def refused(who, path):
         return PermissionError(
-            who + "(" + repr(path) + "): not a visible workspace file (missing, ignored, "
+            who + "(" + shown(path) + "): not a visible workspace file (missing, ignored, "
             "a credential file or ctx state); ws.files() lists the readable files")
 
     NOT_REGULAR = "not a regular file"
