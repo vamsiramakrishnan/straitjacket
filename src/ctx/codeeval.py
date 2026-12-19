@@ -41,9 +41,16 @@ environment the child gets.
   before it, with each prefix resolved, so a symlink to the root counts):
   its leading run, or any spelling of the root after parts that lead to
   ``/`` (``..`` parts that climb there, or a symlink to ``/``), and the rest
-  as given. A path no file can have (a NUL byte, or a surrogate that escapes
-  no byte, such as ``\\ud800``, in a part that a later ``..`` does not
-  cancel) is refused like any other outside the set, while a surrogate
+  as given. The kernel's own limits bound the work one path can cost: a
+  path longer than 4096 bytes (PATH_MAX) is refused, and so is an absolute
+  path whose reading follows more than 40 symbolic links (the ELOOP count;
+  a link that a later ``..`` cancels still counts);
+  a refusal that crosses either limit, also in its quote, quotes the path by
+  its length only (``<a path of 5000 bytes>``), never its text. Within them
+  a path is read and quoted in one pass over its parts. A path no file can
+  have (a NUL byte, or a surrogate that escapes no byte, such as
+  ``\\ud800``, in a part that a later ``..`` does not cancel) is refused
+  like any other outside the set, while a surrogate
   escape that names a non-UTF-8 file (``caf\\udce9.py``) reads it, and on
   POSIX a backslash is a name character, so every listed name reads. The
   bootstrap writes that line and the traceback to the stderr it
@@ -126,12 +133,25 @@ def _ctx_boot(spec_path):
     roots = sorted({r.rstrip("/") + "/" for r in (root, os.path.realpath(root))},
                    key=len, reverse=True)
     real_root = os.path.realpath(root)
-    # The same spellings, and the resolved root, as tuples of path parts:
-    # what scrub()'s Walk compares a path read so far with.
+    # The same spellings as tuples of path parts: what a Walk compares the
+    # names it has read with.
     root_names = frozenset(tuple(p for p in r.split("/") if p) for r in roots)
     root_lens = frozenset(len(n) for n in root_names)
-    real_names = tuple(p for p in real_root.split("/") if p)
-    real_list = list(real_names)
+    # The kernel's own limits (PATH_MAX, and the symbolic links one lookup
+    # may follow before ELOOP). A path past either is refused, and quoted by
+    # its length only; below them a path costs one pass over its parts.
+    MAX_BYTES, MAX_LINKS = 4096, 40
+
+    class Unbounded(Exception):
+        """A Walk would follow more than MAX_LINKS symbolic links."""
+
+    def size(path):
+        """The path's length in bytes, as the OS would be handed it (a lone
+        surrogate, which no file name holds, counted as its UTF-8 bytes)."""
+        try:
+            return len(os.fsencode(path))
+        except ValueError:
+            return len(path.encode("utf-8", "surrogatepass"))
 
     def unrepo(path):
         """('repo:' or '', the path without it, with '/' as the separator)."""
@@ -142,25 +162,6 @@ def _ctx_boot(spec_path):
         if os.sep != "/":
             rest = rest.replace(os.sep, "/")
         return tag, rest
-
-    def resolves_to_root(head):
-        try:
-            return os.path.realpath(head) == real_root
-        except ValueError:
-            # A NUL byte, or a surrogate that escapes no byte ('\ud800'; the
-            # escapes '\udc80'-'\udcff' are the bytes of a non-UTF-8 name and
-            # encode): no file has that name.
-            return False
-
-    def root_run(parts):
-        """How many leading parts of an absolute path name the workspace root,
-        the shortest such run: spelled as a root (after '.', '..', doubled or
-        extra leading slashes), or a symlink to it (/tmp/link). None if none."""
-        for i in range(1, len(parts) + 1):
-            head = posixpath.normpath("/" + "/".join(parts[:i]).lstrip("/"))
-            if head.rstrip("/") + "/" in roots or resolves_to_root(head):
-                return i
-        return None
 
     def nameable(name):
         """Can a file have this name? Not with a NUL byte, nor with a
@@ -177,21 +178,20 @@ def _ctx_boot(spec_path):
     class Walk:
         """Where the parts of a path lead, read one at a time as norm() reads
         an absolute path: lexically ('.', '//' and 'x/..' on the way), each
-        lexical prefix resolved as root_run() resolves it (os.path.realpath,
-        so a symlink counts). The state is linear in the path: one list of
-        names per reading, changed in place, and per lexical name only what
-        '..' needs to restore it (the resolved names are copied only where a
-        symlink replaced them). Each name costs at most one lstat while the
-        path exists, and a realpath per symlink; nothing below a missing name
-        is probed, and a name no file can have ends the resolved reading until
-        '..' removes it, as os.path.realpath raises on it."""
+        lexical prefix resolved as os.path.realpath resolves it, so a symlink
+        counts. One pass: a name costs one lstat while the path exists (none
+        below a missing name, or a name no file can have), and a symlink costs
+        its target's names; '..' restores the state saved before the name it
+        undoes, a reference, never a copy. Past MAX_LINKS symlinks followed in
+        all it raises Unbounded, so a loop ends there too."""
 
         def __init__(self, start):
             self.lex = []  # the names, read lexically
-            self.res = []  # where they lead, resolved
-            self.known = 0  # how many leading names of res exist
+            self.res = "/"  # where they lead, resolved (while known)
+            self.known = True  # does every name of res exist
             self.alive = True  # False below a name no file can have
-            self.undo = []  # per lexical name: (known, alive, res or None) before it
+            self.undo = []  # per lexical name: (res, known, alive) before it
+            self.links = 0  # symlinks followed so far, cancelled ones included
             for part in start.split("/"):
                 self.step(part)
 
@@ -201,36 +201,51 @@ def _ctx_boot(spec_path):
             if part == "..":
                 if self.lex:
                     self.lex.pop()
-                    self.known, self.alive, saved = self.undo.pop()
-                    if saved is None:
-                        self.res.pop()
-                    else:
-                        self.res[:] = saved
+                    self.res, self.known, self.alive = self.undo.pop()
                 return
             self.lex.append(part)
-            self.undo.append((self.known, self.alive, None))
-            if self.alive and not nameable(part):
+            self.undo.append((self.res, self.known, self.alive))
+            if not nameable(part):
                 self.alive = False
-            if not self.alive or self.known < len(self.res):
-                self.res.append(part)
-                return
-            path = "/" + "/".join([*self.res, part])
+            elif self.alive and self.known:
+                self.res, self.known = self.follow(self.res, part)
+
+        def follow(self, base, name):
+            """Where name leads from base, an existing resolved directory, as
+            os.path.realpath reads it: (that path, True) where it exists, else
+            (a directory on the way, False). A symlink's target is read on from
+            base (from '/' if absolute), its '..' physically, each name by
+            this same rule; nothing below a missing name is probed."""
+            path = ("" if base == "/" else base) + "/" + name
             try:
                 if not stat.S_ISLNK(os.lstat(path).st_mode):
-                    self.res.append(part)
-                    self.known += 1
-                    return
-                target = [p for p in os.path.realpath(path).split("/") if p]
-            except ValueError:
-                self.alive = False
-                self.res.append(part)
-                return
-            except OSError:
-                self.res.append(part)
-                return
-            self.undo[-1] = (self.known, self.alive, self.res[:])
-            self.res[:] = target
-            self.known = len(target)
+                    return path, True
+                target = os.readlink(path)
+            except (OSError, ValueError):
+                return base, False
+            self.links += 1
+            if self.links > MAX_LINKS:
+                raise Unbounded()
+            at, missing = ("/" if target.startswith("/") else base), 0
+            for part in target.split("/"):
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    if missing:
+                        missing -= 1
+                    else:
+                        at = at[:at.rindex("/")] or "/"
+                elif missing:
+                    missing += 1
+                else:
+                    at, found = self.follow(at, part)
+                    missing = 0 if found else 1
+            return at, not missing
+
+        def is_root(self):
+            """Do the names read so far spell the root or resolve to it?"""
+            return self.alive and ((len(self.lex) in root_lens and tuple(self.lex) in root_names)
+                                   or (self.known and self.res == real_root))
 
         def at(self):
             """'top' where the names read so far lead to '/' (none left, or a
@@ -238,14 +253,21 @@ def _ctx_boot(spec_path):
             it, else None."""
             if not self.lex:
                 return "top"
-            if not self.alive:
-                return None
-            if not self.res:
+            if self.alive and self.known and self.res == "/":
                 return "top"
-            if (len(self.lex) in root_lens and tuple(self.lex) in root_names) or (
-                    len(self.res) == len(real_names) and self.res == real_list):
-                return "root"
-            return None
+            return "root" if self.is_root() else None
+
+    def root_run(parts):
+        """How many leading parts of an absolute path name the workspace root,
+        the shortest such run: spelled as a root (after '.', '..', doubled or
+        extra leading slashes), or a symlink to it (/tmp/link). None if none.
+        One Walk; Unbounded past MAX_LINKS symlinks."""
+        walk = Walk("/")
+        for i, part in enumerate(parts, 1):
+            walk.step(part)
+            if walk.is_root():
+                return i
+        return None
 
     def scrub(parts, start):
         """The parts joined by '/'. A run of whole parts reads <ws>, the '/'
@@ -263,7 +285,7 @@ def _ctx_boot(spec_path):
         '../../w/r-old', and '../../s/../r/x' with /s a symlink to /w/q:
         the OS reaches /w/r through it, but ws reads it as /r/x. Linear in
         the number of parts."""
-        if not real_names:  # the root is '/': no host path to hide
+        if real_root == "/":  # no host path to hide
             return "/".join(parts)
         pieces, begin = [], 0
         walk = Walk(start)
@@ -290,15 +312,30 @@ def _ctx_boot(spec_path):
             pieces.append("/".join(parts[begin:]))
         return "/".join(pieces)
 
+    def measured(path):
+        """How a refusal quotes a path past the bounds: by its length."""
+        return "<a path of " + str(size(path)) + " bytes>"
+
     def shown(path):
         """The path as an error quotes it: <ws> stands for each run of it that
         reaches the workspace root, that is the leading run of an absolute
         path that names the root, however spelled (root_run()), and the
         root's spelling, in any of those ways, after parts that lead to '/'
         (scrub()). A repeated 'repo:' tag is quoted as given and the path
-        after it like any other. The rest is as given."""
+        after it like any other. The rest is as given. A path longer than
+        MAX_BYTES, or whose reading follows more than MAX_LINKS symlinks, is
+        quoted by its length only (measured()), never its text."""
         if not isinstance(path, str):
             return repr(path)
+        if size(path) > MAX_BYTES:
+            return measured(path)
+        try:
+            return scrubbed(path)
+        except Unbounded:
+            return measured(path)
+
+    def scrubbed(path):
+        """shown() for a path within the bounds."""
         tag, rest = unrepo(path)
         extra = re.match("(?:repo:)*", rest).group()
         tag, rest = tag + extra, rest[len(extra):]
@@ -315,6 +352,9 @@ def _ctx_boot(spec_path):
     def norm(path, who):
         if not isinstance(path, str):
             raise TypeError(who + ": path must be a str")
+        if size(path) > MAX_BYTES:
+            raise PermissionError(who + "(" + measured(path) + "): longer than "
+                                  + str(MAX_BYTES) + " bytes, the OS limit")
         _tag, rel = unrepo(path)
         if rel.startswith("/"):
             # posixpath keeps exactly two leading slashes ('//x' is not '/x'
@@ -326,7 +366,11 @@ def _ctx_boot(spec_path):
                 # The root reached through a symlink (/tmp/link -> the
                 # workspace): the rest is read below it as for the root.
                 parts = rel.split("/")
-                i = root_run(parts)
+                try:
+                    i = root_run(parts)
+                except Unbounded:
+                    raise PermissionError(who + "(" + measured(path) + "): follows more than "
+                                          + str(MAX_LINKS) + " symbolic links, the OS limit") from None
                 below = (posixpath.normpath("/".join(parts[i:]).lstrip("/") or ".")
                          if i is not None else "..")
                 if below != ".." and not below.startswith("../"):

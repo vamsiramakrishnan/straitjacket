@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import importlib.util
 import inspect
 import io
@@ -1068,46 +1069,99 @@ def test_ws_quotes_the_root_as_the_session_reads_the_path(tmp_path):
             assert line.startswith(expected), (root == link, path, line)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="resource is POSIX only")
+@pytest.mark.skipif(sys.platform == "win32", reason="resource and symlinks are POSIX only")
 def test_ws_refusal_of_a_long_path_stays_linear(tmp_path):
     """Review round 8: scrub() kept, per lexical prefix of a refused path, a
     fresh tuple of every name so far, so its memory grew with the square of
     the number of parts: a refused 'a/' * 20000 + 'x' (40 KB, as a script
-    passing file text as a path might) took 3 GB and 2.7 s. Each reading now
-    keeps one list, changed in place. The child's peak RSS may not grow by
-    more than 64 MiB over a batch of 20000-part refusals; the quote of the
-    climbing one still reads <ws>."""
+    passing file text as a path might) took 3 GB and 2.7 s.
+
+    Review round 9: root_run() still resolved every prefix of an absolute
+    path anew ('/' + 'x/' * 4000 took 17 s; 20000 parts, minutes), and a
+    self symlink repeated under a deep directory cost a copy of the resolved
+    names and a realpath of the whole path per repeat (8 s and 100 MB at
+    5000 repeats). The kernel's own limits now bound both: a path longer
+    than 4096 bytes is refused, and so is an absolute path whose reading
+    follows more than 40 symbolic links (a chain of 40 reads, as the OS
+    opens it; 41 does not; a link a later '..' cancels still counts, as it
+    does for the kernel). Such a refusal, or one whose quote would follow
+    more than 40, quotes the path by its length only. Round 8 asserted the
+    20000-part paths quoted in full ('a/a/a/...', '<ws>/a/a/...'); none of
+    their text is echoed now. Each refusal takes well under a second, and
+    the child's peak RSS grows by less than 16 MiB over all of them."""
     real = tmp_path.resolve() / "ws"
     (real / "src").mkdir(parents=True)
     (real / "src" / "a.py").write_text("needle\n")
     link = tmp_path.resolve() / "linked"
     link.symlink_to(real)
+    chain = "chain" + "/cccccccccc" * 300
+    (real / chain).mkdir(parents=True)
+    (real / chain / "L").symlink_to(".")
+    for k in range(41):  # z0 -> z1 -> ... -> z40 -> the root: 41 links from z0
+        (tmp_path / f"z{k}").symlink_to(real if k == 40 else tmp_path / f"z{k + 1}")
+    (tmp_path / "elsewhere").mkdir()
+    for k in range(40):  # y0 -> ... -> y39 -> elsewhere: 40 links, not to the root
+        (tmp_path / f"y{k}").symlink_to(tmp_path / ("elsewhere" if k == 39 else f"y{k + 1}"))
+    z0, z1, y0 = (str(tmp_path.resolve() / name) for name in ("z0", "z1", "y0"))
+    if sys.platform.startswith("linux"):  # the kernel's own count
+        assert os.path.isfile(z1 + "/src/a.py")
+        for over in (z0 + "/src/a.py", y0 + "/../z1/src/a.py", z1 + "/../z1/src/a.py"):  # 41; 40 + 40
+            with pytest.raises(OSError) as loop:
+                os.stat(over)
+            assert loop.value.errno == errno.ELOOP, over
     n = 20000
     climb = "../" * str(real).count("/")
-    script = ("import json, resource, sys\n"
+    repeats = (4096 - len(str(link) + "/" + chain + "/x")) // 2  # within 4096 bytes
+    assert repeats > 40
+    long_text, too_many = "longer than 4096 bytes, the OS limit", "follows more than 40 symbolic links, the OS limit"
+    nv = "not a visible workspace file"
+    cases = [  # (verb, path, the reason, quoted by its length)
+        ("read", "a/" * n + "x", long_text, True),
+        ("search", "a/" * n + "x", long_text, True),
+        ("read", "src/" * n + "x", long_text, True),
+        ("read", "src/../" * n + "src/a.py", long_text, True),
+        ("read", climb + str(link).lstrip("/") + "/" + "a/" * n + "x", long_text, True),
+        ("read", "/" + "x/" * n, long_text, True),
+        ("search", "/" + "x/" * n, long_text, True),
+        ("read", chain + "/L" * n + "/x", long_text, True),
+        ("read", chain + "/L" * repeats + "/x", nv, True),
+        ("read", str(link) + "/" + chain + "/L" * repeats + "/x", nv, True),
+        ("search", str(real) + "/" + chain + "/L" * repeats, nv, True),
+        ("read", z0 + "/src/a.py", too_many, True),
+        ("read", y0 + "/../z1/src/a.py", too_many, True),  # a cancelled link counts
+        ("read", z1 + "/../z1/src/a.py", "outside the workspace", True),  # in the quote too
+        ("read", z1 + "/src/a.py", None, False),
+        ("read", z1 + "/missing.py", nv, False),
+    ]
+    script = ("import json, resource, sys, time\n"
               "def peak():\n"
               "    r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
               "    return r // 1024 if sys.platform == 'darwin' else r\n"
               "before = peak()\n"
-              f"tail = 'a/' * {n} + 'x'\n"
-              f"for verb, path in (('read', tail), ('search', tail), ('read', 'src/' * {n} + 'x'),\n"
-              f"                   ('read', 'src/../' * {n} + 'x'),\n"
-              f"                   ('read', {climb + str(link).lstrip('/') + '/'!r} + tail)):\n"
+              f"for verb, path in json.loads({json.dumps(json.dumps([c[:2] for c in cases]))}):\n"
+              "    start = time.monotonic()\n"
               "    try:\n"
-              "        ws.read(path) if verb == 'read' else ws.search('needle', path)\n"
+              "        out = repr(ws.read(path) if verb == 'read' else ws.search('needle', path))\n"
               "    except PermissionError as exc:\n"
-              "        print(str(exc)[:120], '|', str(exc).rsplit('): ', 1)[1].split(' (')[0])\n"
+              "        out = str(exc)\n"
+              "    print(round(time.monotonic() - start, 3), out, flush=True)\n"
               "print('grew', peak() - before)\n")
     proc = _ws_child(tmp_path, real, ["src/a.py"], script)
     assert proc.returncode == 0, proc.stderr
     lines = proc.stdout.decode().splitlines()
-    assert len(lines) == 6, lines
-    assert lines[0].startswith("ws.read('a/a/a/") and lines[0].endswith("| not a visible workspace file"), lines
-    assert lines[1].startswith("ws.search('a/a/a/") and lines[1].endswith("| not a visible workspace file"), lines
-    assert lines[2].startswith("ws.read('src/src/") and lines[3].startswith("ws.read('src/../src/"), lines
-    assert lines[4].startswith(f"ws.read('{climb[:-1]}<ws>/a/a/") and lines[4].endswith("| outside the workspace"), lines
-    grew_kib = int(lines[5].split()[1])
-    assert grew_kib < 64 * 1024, lines
+    assert len(lines) == len(cases) + 1, lines
+    for (verb, path, why, by_length), line in zip(cases, lines):
+        seconds, out = line.split(" ", 1)
+        assert float(seconds) < 0.5, (verb, len(path), line[:200])
+        if why is None:
+            assert out == "'needle'", line[:200]
+            continue
+        quote = f"<a path of {len(path.encode())} bytes>" if by_length else repr(
+            "<ws>" + path[len(z1):] if path.startswith(z1) else path)
+        assert out.startswith(f"ws.{verb}({quote}): {why}"), (verb, len(path), line[:200])
+        assert str(tmp_path.resolve()).lstrip("/") not in out, line[:200]
+    grew_kib = int(lines[-1].split()[1])
+    assert grew_kib < 16 * 1024, lines[-1]
 
 
 @pytest.mark.parametrize("query", ["fails last", "fails last | top 3"])

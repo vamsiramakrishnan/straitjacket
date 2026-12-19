@@ -129,7 +129,12 @@ there, or a symlink to `/`: `../..<ws>/x`) or a repeated `repo:` tag
 lexically: `..` undoes the name before it even where that name is a symlink,
 and a climb after the root counts from the root as it was spelled. Anywhere
 else it names another path and is quoted as given: with the root at `/srv`,
-`srv/x.py` and `lib/srvutil.py` stay as typed. A path no file can have (a NUL
+`srv/x.py` and `lib/srvutil.py` stay as typed. A path longer than 4096 bytes,
+or an absolute one whose reading follows more than 40 symbolic links (the
+kernel's own limits; a link that a later `..` cancels still counts), is
+refused; such a refusal, or any other whose quote would follow more than 40
+symbolic links, quotes the path by its length only
+(`<a path of 5000 bytes>`), never its text. A path no file can have (a NUL
 byte, or a surrogate that escapes no byte, such as `\ud800`, in a part that a
 later `..` does not cancel) is refused with the same `PermissionError`; a
 surrogate escape that names a non-UTF-8 file (`caf\udce9.py`, as `ws.files()`
