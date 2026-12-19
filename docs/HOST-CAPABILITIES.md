@@ -351,11 +351,11 @@ allowed as a bare `env`. A
 typed in every steering mode, unless the shell would expand or drop a word (an unquoted
 glob, `~` or `#`): beside a file named `*.log`, `grep -c worker *.log` prints a count
 for every file the glob names, so it is captured whole. After a `cd` the hook follows
-(see below) it runs as typed where its file is a regular file there, or absent (grep
-prints one error line): `test -d sub && cd sub && grep -c foo f.js` runs as typed. A
-FIFO or device by that name gets the Read tool's device decision, and a relative file
-where the hook has lost the directory its outside decision (both asked about; refused on
-Codex); only a directory by that name is captured whole. It also reads no second file:
+(see below) it runs as typed where its file is a regular file there: `test -d sub && cd
+sub && grep -c foo f.js` runs as typed. A FIFO or device by that name gets the Read
+tool's device decision, and a relative file where the hook has lost the directory its
+outside decision (both asked about; refused on Codex); a directory by that name, or no
+file at all, is captured whole. It also reads no second file:
 with a pattern file (`-f FILE`, `--file`) or an `--exclude-from` list (any spelling,
 `--exclude-f=FILE` included) it is captured whole too, and that file gets the Read
 tool's decision like the one grep searches (a secret, an outside path, a FIFO or device
@@ -384,32 +384,52 @@ captured whole on every host, and the refusal on agy before 1.5.4 and dsh names 
 Code under steering = "rewrite" used to cap it. The cap and a grep's own `-m` are
 trusted only for a grep that is the whole command line (one simple command, also behind
 the `sudo`, `doas` and `time` options read through above), and its file is measured
-where the command starts. A grep that would need them anywhere else (a part of a compound
-line, after a `cd`, in a `bash -c` script) is captured whole: `cd packages/web && grep
--m 3 foo index.js` prints the 3 MB one-line bundle in `packages/web` whatever sits beside
-the shell. Where a part of a line runs is followed only through a flat list of simple
-commands joined by `;`, `&&`, `||`, `|` or a newline, where a `cd` to one literal
-directory that exists moves it (also behind `NAME=VALUE`, `command`, `builtin` or
-`--`); after `&&` the `cd` may not have run, so where that `&&` list ends the directory
-is lost. `cd -`, `cd` alone, `cd ~`, a `cd` with an option, a second operand or a name
-made at run time, `pushd`, `popd`, a `cd` behind `!`, `time`, `||`, in a pipeline or
-behind an assignment to `CDPATH`, `OLDPWD` or `HOME` (an empty `CDPATH=` aside), a name
-a `CDPATH` set in the hook's own environment may redirect, a `..` through a symbolic
-link, and any other part that names one of those words lose it from there, until a `cd`
-to an absolute directory. A line that names one of those words and holds anything else
-(a backtick, `$(`, a parenthesis or brace, `<<`, a lone `&` or `&>`, a comment, `$'…'`,
-`if`, `while`, `for`, `case`, their closing words and the other compound words, `[[`,
-`exec`), or that runs `eval`, `source`, `.`, `alias`, `trap`, `enable` or a word made at
-run time, loses it for the whole line. A `bash -c` or `sh -c` script starts where its
-shell is, and lost where that is lost or behind a wrapper option or such an assignment
-(`env -C sub sh -c '…'`). Where the directory is lost, a relative file is asked about as
-outside the workspace (refused on Codex), even one that would be inside: `if false; then
-cd sub; fi; grep -c foo f.js` and `pushd sub; popd; grep -c foo f.js` are asked about.
-Options are read as grep reads them: `-ec` is the pattern `c`, and `-C3` is context. An option after the file is captured whole either way: under
+where the command starts. A grep that would need them anywhere else (a part of a
+compound line, after a `cd`, in a `bash -c` script: `cd packages/web && grep -m 3 foo
+index.js`) is captured whole, or asked about where another part of the line is one ctx
+cannot vouch for (a `sh -c` script, `mkdir`), because a capture would run that part
+under the `ctx run` approval; Claude Code and Codex get no decision there, and their
+output gate bounds what it prints. The same holds for any part whose output has no
+proven bound: `mkdir -p out; cat big.log` is asked about on Antigravity and dsh, where
+it ran as typed. Options are read as grep reads them: `-ec` is the pattern `c`, and
+`-C3` is context. An option after the file is captured whole either way: under
 `POSIXLY_CORRECT` grep reads it as a second file (`grep worker big.log -c` then prints
 every match), and the hook cannot see whether that is set (an outer `sh -c` prefix, an
 earlier `export`, the host's environment). The cap used to reach the one-line forms
-too, and `grep -c worker big.log` on a 20,000-line file printed 25. A result from a tool that
+too, and `grep -c worker big.log` on a 20,000-line file printed 25.
+
+Where each part of a line runs is followed only through a flat list of simple commands
+joined by `;`, `&&`, `||`, `|` or a newline. There a `cd` to one literal directory that
+exists moves it (also behind `NAME=VALUE`, `command` or `--`), and a `cd` that follows
+`&&` may not have run, so the directory is lost where that `&&` list ends. Every other
+change of directory loses it from there, until a `cd` to an absolute directory: `cd -`,
+`cd` alone, `cd ~`, `builtin cd` (dash has no `builtin`), a `cd` with an option, a second
+operand, a name made at run time or a redirection that may fail (to a file, or onto a
+descriptor above 2: `cd sub >&5`), `pushd`, `popd`, a `cd` behind `!`, `time`, `||`, in a
+pipeline or behind an assignment to `CDPATH`, `OLDPWD`, `HOME` or `PWD` (an empty
+`CDPATH=` aside), a name a `CDPATH` set in the hook's own environment may redirect, a
+`..` through a symbolic link, and any other part that names one of those words. A line
+that names one of them and holds anything else (a backtick, `$(`, a parenthesis, a brace
+other than a plain `${NAME}`, `<<`, a lone `&` or `&>`, a comment, `$'…'`, a compound
+word such as `if`, `fi`, `while`, `for`, `case` or `done`, `[[`, `exec`, `set -r`, or
+whitespace the shell does not split on, such as a carriage return or a vertical tab), or
+that runs `eval`, `source`, `.`, `alias`, `trap`, `enable` or a word made at run time,
+loses it for the whole line. A `bash -c` or `sh -c` script starts where its shell is,
+and lost where that is lost, in a restricted shell (`bash -r`), or behind a wrapper
+option or such an assignment (`env -C sub sh -c '…'`). Where the directory is lost, a
+relative file and one named through `$PWD` or `~+` are asked about as outside the
+workspace (refused on Codex), even one that would be inside: `if false; then cd sub;
+fi; grep -c foo f.js` and `pushd sub; popd; grep -c foo f.js` are asked about. So is a
+file named through `$OLDPWD`, `~-` or an expansion of `PWD` the hook does not compute
+(`${PWD%/*}`) anywhere, and through `$PWD` in a `bash -c` script once the script or a
+wrapper in front of it has moved (inside double quotes the outer shell expands it).
+Whitespace the shell does not split on at either end of the line is read both ways (a
+host may trim it first). A shell's script is read only where ctx finds it among the
+shell's options and can split it: behind other options (`bash -o pipefail -c`) or with
+a script it cannot split (`bash -ec 'case …'`), the line is asked about as written on
+Antigravity and dsh and left to Claude Code and Codex, where Antigravity captured it.
+
+A result from a tool that
 is not rewritten (an MCP tool, `search_web`, a sub-agent) reaches the transcript
 whole; a connector that returns a large payload is the gap. If a `PostToolUse` payload
 does carry a result, ctx stores it so it keeps an address; it still cannot change

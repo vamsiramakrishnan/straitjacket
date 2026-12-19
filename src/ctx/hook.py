@@ -2555,11 +2555,11 @@ def classify_command(
         # literal `for` lists.
         from ctx.shsplit import split_spans
 
-        spans = split_spans(command.strip())
+        spans = split_spans(command.strip(_SH_BLANKS))
         if spans and len(spans) == 1:
             text = spans[0][0]
             if shctx is None:
-                shctx = _shell_context_start(command.strip(), cwd, None, spans)
+                shctx = _shell_context_start(command.strip(_SH_BLANKS), cwd, None, spans)
                 shctx = _shell_context_at(shctx, 0, spans[0][1])
     out = _apply_read_rule(decision, text, policy, cwd, shctx)
     out.pop("_user_allow", None)
@@ -2902,6 +2902,15 @@ def _compound_verdict(
     return out
 
 
+def _unsplit_force_ask(whole: str) -> dict[str, Any]:
+    """The ask for a shell expression ctx cannot split into its commands
+    (``whole`` is the quoted expression): put to the user as written."""
+    return _force_ask(
+        "CTX_CONTEXT_GUARD: this shell expression cannot be split into its "
+        "commands with confidence, so it is put to you as written. To run "
+        f"it with bounded output: ctx run --shell -- {whole}")
+
+
 def _compound_verdict_parts(
     stripped: str, policy: dict[str, Any], _depth: int, *, cwd: str | None,
     shctx: dict[str, Any] | None = None, read_asks: list | None = None,
@@ -2920,10 +2929,7 @@ def _compound_verdict_parts(
                                          policy, cwd, shctx)
             if verdict:
                 return _reader_force_ask(verdict)
-        return _force_ask(
-            "CTX_CONTEXT_GUARD: this shell expression cannot be split into its "
-            "commands with confidence, so it is put to you as written. To run "
-            f"it with bounded output: ctx run --shell -- {whole}")
+        return _unsplit_force_ask(whole)
     if not spans:
         return dict(DECISION_ALLOW)
     if len(spans) == 1:
@@ -2964,6 +2970,12 @@ def _compound_verdict_parts(
             unvouched.append(seg)
         elif d.get("decision") == "allow" and prog and not _vouched(prog, argv):
             unvouched.append(seg)
+    if unvouched and not hard and any(d.get("decision") != "allow" for d in decisions):
+        # A part ctx cannot vouch for, and another whose output has no
+        # proven bound (`sh -c 'x'; grep -m 1 foo big.js`): capture would
+        # run the first under the wrapper's approval, and as typed the
+        # second prints what it prints. The whole is put to you.
+        hard.append((unvouched[0], {}))
     if hard:
         seg, d = hard[0]
         reason = str(d.get("reason") or "")
@@ -2979,9 +2991,9 @@ def _compound_verdict_parts(
             f"vouch for ({quoted!r}), so the whole is put to you "
             f"as written. To run all of it with bounded output: ctx run --shell -- {whole}")
     if unvouched:
-        # Capture would run these parts under the wrapper's approval: leave
-        # the command untouched for the host to judge; the output gate
-        # bounds what it prints.
+        # Capture would run these parts under the wrapper's approval, and
+        # every other part is allowed as it is: leave the command untouched
+        # for the host to judge.
         return dict(DECISION_ALLOW)
     if all(d.get("decision") == "allow" for d in decisions):
         return dict(DECISION_ALLOW)
@@ -3007,7 +3019,7 @@ def _classify_command_inner(
 ) -> dict[str, str]:
     """Classify a shell command string. Conservative and config-driven; not a
     shell-security parser (SPEC §11)."""
-    stripped = command.strip()
+    stripped = command.strip(_SH_BLANKS)  # a leading `\v` is part of the first word
     if not stripped or _depth > 3:
         return dict(DECISION_ALLOW) if not stripped else _force_ask(
             "CTX_CONTEXT_GUARD: deeply nested shell invocation; use ctx run --shell"
@@ -3161,7 +3173,8 @@ def _classify_command_inner(
         # sub bash -c ...`, `sudo -D sub`), and an OLDPWD, CDPATH or HOME
         # assigned in front changes where its cds go: there it starts lost.
         lead = raw_argv[: len(raw_argv) - len(argv)]
-        inner_ctx = _shell_context_start("", cwd, shctx or {"cwd": cwd})
+        outer = shctx or {"cwd": cwd}
+        inner_ctx = _shell_context_start("", cwd, {**outer, "pwd_outer": _pwd_value(outer)})
         inner_ctx["vars"], inner_ctx["fors"] = {}, {}
         if any((w.startswith("-") and w != "--") or _DIR_NAME_RE.match(w) for w in lead):
             inner_ctx["cwd_lost"] = True
@@ -3182,6 +3195,19 @@ def _classify_command_inner(
                 rw.pop("context", None)
             rw["command"] = _capture_command(command, bg)
         return inner
+
+    if prog in _SHELLS and _shell_runs_string(argv):
+        # A shell that runs a command string behind other options (`bash
+        # -ec`, `bash -r -c`, `bash -o pipefail -c`, `ksh -c`): its script is
+        # judged by the Read rule only where ctx can find it and split it.
+        # Elsewhere the capture ran it unread (`bash -ec 'case x in x) cat
+        # ../f;; esac'`): it is put to the user as written, as `bash -c`
+        # with such a script is.
+        from ctx.shsplit import split_spans
+
+        script = _shell_script(argv)
+        if script is None or split_spans(script.strip(_SH_BLANKS)) is None:
+            return _unsplit_force_ask(shlex.quote(stripped))
 
     if prog == "xargs":
         return _deny_cmd(
@@ -4035,6 +4061,8 @@ def _split_redirects(argv: list[str]) -> tuple[list[str], list[str]]:
 _FOR_RE = _LazyRe(r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]*?)\s*(?:;|\n)\s*do\b")
 _VAR_REF_RE = _LazyRe(
     r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-=+?])([^}$`]*))?\}|([A-Za-z_][A-Za-z0-9_]*))")
+#: A reference to ``PWD`` or ``OLDPWD`` (``$PWD``, ``${PWD%/*}``, ``${#PWD}``).
+_PWD_REF_RE = _LazyRe(r"\$\{?#?(?:OLD)?PWD(?!\w)")
 #: A literal path inside any ${v<op>word} expansion, nested ones included.
 _EXPANSION_LITERAL_RE = _LazyRe(r"(?<=[-=+?])((?:/|~/|\.\./|\./)[^}$`\s\"']*)")
 
@@ -4064,6 +4092,8 @@ def _shell_context_start(stripped: str, cwd: str | None, outer: dict[str, Any] |
         "pending": False,
         "subst": bool(o.get("subst")) or "$(" in stripped or "`" in stripped,
         "parts": ()}
+    if "pwd_outer" in o:
+        ctx["pwd_outer"] = o["pwd_outer"]  # a script: _pwd_value
     if spans:
         layout = _dir_layout(stripped, spans)
         if layout is None:
@@ -4085,23 +4115,49 @@ def _shell_context_start(stripped: str, cwd: str | None, outer: dict[str, Any] |
 def _ctx_key(ctx: dict[str, Any]) -> str:
     return repr((sorted(ctx["vars"].items()), sorted((k, tuple(v) if v else v)
                                                      for k, v in ctx["fors"].items()),
-                 ctx.get("cwd"), ctx.get("cwd_lost")))
+                 ctx.get("cwd"), ctx.get("cwd_lost"), ctx.get("pwd_outer")))
+
+
+#: What ``$PWD`` and ``$OLDPWD`` stand for where the hook cannot name the
+#: directory: a path that holds it is read from a place the hook does not
+#: know, and the Read rule asks about it as outside (:func:`_pwd_value`).
+_UNPLACED = "\0unplaced"
+
+
+def _pwd_value(ctx: dict[str, Any]) -> str:
+    """What ``$PWD`` holds where ``ctx`` stands: the directory the hook
+    followed (logical, as the shell keeps it), or :data:`_UNPLACED` where
+    the directory is lost or not known, and in a ``bash -c`` script whose
+    ``$PWD`` the shell that runs it may expand instead (inside double
+    quotes) in another directory (``env -C sub bash -c "cat $PWD/x"``, or a
+    cd earlier in the script)."""
+    here = None if ctx.get("cwd_lost") else (ctx.get("cwd_log") or ctx.get("cwd"))
+    if not here or ("pwd_outer" in ctx and ctx["pwd_outer"] != here):
+        return _UNPLACED
+    return here
 
 
 #: What the flat model of the directory does not follow (A-HOOK-10): a
 #: backtick, any parenthesis or brace (subshells, substitutions, groups,
-#: ``${...}``, process substitution), a here-document or here-string, an
+#: ``${...}`` with an operator, process substitution; a plain ``${NAME}``
+#: is taken out first), a here-document or here-string, an
 #: ANSI-C or locale string (``$'...'`` can spell any word), a lone ``&`` (a
-#: background job; also ``&>``, which dash reads as one), a comment, and the
-#: words that open or close a compound command. Searched in the raw text,
-#: quotes included.
+#: background job; also ``&>``, which dash reads as one), a comment, the
+#: words that open or close a compound command, and whitespace other than
+#: space, tab and newline (the shell does not split on a carriage return, a
+#: vertical tab, a form feed or a no-break space, where the hook's splitter
+#: does: ``\vcd sub`` runs no cd). Searched in the raw text, quotes included.
 _NOT_FLAT_RE = _LazyRe(
-    r"[`(){}]|<<|\$['\"]|(?<![&|<>])&(?!&)|(?:^|(?<=[\s;&|<>]))#"
+    r"[`(){}]|<<|\$['\"]|(?<![&|<>])&(?!&)|(?:^|(?<=[\s;&|<>]))#|[^\S \t\n]"
     r"|(?<![\w./-])(?:if|fi|while|until|for|case|esac|select|function|coproc|done)(?![\w./-])"
     r"|(?<![^\s;&|])\[\[")
-#: A word that changes the shell's directory, or a name ``cd`` reads.
+#: ``${NAME}``: a plain expansion, which moves nothing (not :data:`_NOT_FLAT_RE`).
+_PLAIN_BRACE_VAR_RE = _LazyRe(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+#: A word that changes the shell's directory, or a name ``cd`` reads
+#: (a shell started with ``PWD`` naming its directory through a link takes
+#: it: ``PWD=/x/link bash -c 'cd ..'`` goes to /x). ``$PWD`` only reads it.
 _DIR_WORD_RE = _LazyRe(r"(?<![\w./-])(?:cd|pushd|popd)(?![\w./-])")
-_DIR_NAME_RE = _LazyRe(r"(?<![\w$])(?:OLDPWD|CDPATH|HOME)(?!\w)")
+_DIR_NAME_RE = _LazyRe(r"(?<![\w$])(?:OLDPWD|CDPATH|HOME)(?!\w)|(?<![\w${])PWD(?!\w)")
 #: Programs that run text the hook does not see as parts (a script, a
 #: string, a trap), or change what a later word runs (an alias, ``enable -n
 #: cd``): at command position, the directory is lost for the whole line.
@@ -4110,6 +4166,10 @@ _DIR_LOST_PROGS = frozenset({"eval", "source", ".", "alias", "trap", "enable"})
 _JOINER_RE = _LazyRe(r"&&|\|\||\|&|\||;|\n")
 #: ``!`` or bash's ``time`` before a part (the splitter takes them off it).
 _BANG_TIME_RE = _LazyRe(r"(?<![\w./-])(?:!|time)(?![\w./-])")
+
+
+#: The only characters the shell splits words on (str.strip takes more).
+_SH_BLANKS = " \t\n"
 
 
 def _shell_text(text: str) -> str:
@@ -4150,6 +4210,21 @@ def _command_word(text: str) -> str | None:
     return None if "$" in word or "`" in word else word
 
 
+def _sets_restricted(seg: str) -> bool:
+    """Whether a ``set`` part may turn on bash's restricted mode (``set
+    -r``, also in a cluster such as ``-er``), where every later cd fails."""
+    try:
+        words = shlex.split(_shell_text(seg))
+    except ValueError:
+        return True
+    for w in words[words.index("set") + 1:] if "set" in words else ():
+        if w == "--" or not w.startswith("-"):
+            return False
+        if "r" in w[1:]:
+            return True
+    return False
+
+
 def _dir_layout(stripped: str, spans: list[tuple[str, int, int]]
                 ) -> tuple[tuple[str, int, int, str | None, bool, bool], ...] | None:
     """How each part of ``stripped`` runs, for the directory: ``(text,
@@ -4161,7 +4236,8 @@ def _dir_layout(stripped: str, spans: list[tuple[str, int, int]]
     The whole line is lost when a part runs a word made at run time or one
     of :data:`_DIR_LOST_PROGS`, and when the line names a directory word
     (:func:`_mentions_dir`) and holds anything the flat list does not
-    (:data:`_NOT_FLAT_RE`, or ``exec`` at command position). ``joiner`` is the one before the part (None for
+    (:data:`_NOT_FLAT_RE`, ``exec`` at command position, or a ``set -r``
+    that makes every later cd fail). ``joiner`` is the one before the part (None for
     the first), read from the text between the part and the one before it,
     where the parts' offsets put them; ``unsure`` says ``!`` or ``time``
     stands in front of it; ``piped`` that a pipe joins it to a neighbour.
@@ -4170,7 +4246,8 @@ def _dir_layout(stripped: str, spans: list[tuple[str, int, int]]
     words = [_command_word(stripped[start:end]) for _seg, start, end in spans]
     if any(w is None or w in _DIR_LOST_PROGS for w in words):
         return None
-    if _NOT_FLAT_RE.search(stripped) or "exec" in words:
+    if (_NOT_FLAT_RE.search(_PLAIN_BRACE_VAR_RE.sub("$v", stripped)) or "exec" in words
+            or any(w == "set" and _sets_restricted(seg) for w, (seg, _s, _e) in zip(words, spans))):
         return None if _mentions_dir(stripped) else ()
     out: list[tuple[str, int, int, str | None, bool, bool]] = []
     prev_end = 0
@@ -4232,7 +4309,9 @@ def _cdpath_free(dest: str) -> bool:
 
 def _redirect_may_fail(words: list[str]) -> bool:
     """Whether a redirection on the part may fail, so the command does not
-    run: any but one to ``/dev/null`` or onto another descriptor."""
+    run: any but one to ``/dev/null``, onto standard input, output or error
+    (``2>&1``), or closing one (``>&-``). A descriptor above 2 may not be
+    open (``cd sub >&5`` fails and stays where it was)."""
     i = 0
     while i < len(words):
         m = _REDIR_TOKEN_RE.match(words[i])
@@ -4246,7 +4325,7 @@ def _redirect_may_fail(words: list[str]) -> bool:
         else:
             target = rest
             i += 1
-        if target == "/dev/null" or (op in (">&", "<&") and (target.isdigit() or target == "-")):
+        if target == "/dev/null" or (op in (">&", "<&") and target in ("0", "1", "2", "-")):
             continue
         return True
     return False
@@ -4254,17 +4333,18 @@ def _redirect_may_fail(words: list[str]) -> bool:
 
 def _cd_target(words: list[str]) -> str | None:
     """The one literal operand of a part that is ``cd [--] DIR``, also
-    behind ``NAME=VALUE`` words, ``command`` and ``builtin`` (none with an
-    option); None for any other part: ``cd -``, ``cd`` alone, ``cd ~...``,
-    an option, a second operand, a name made at run time or holding a glob,
-    ``pushd``, ``popd``, a redirection that may fail, and a cd behind an
-    assignment to OLDPWD, CDPATH or HOME (``CDPATH=/x cd sub`` goes to
-    /x/sub) but an empty ``CDPATH=``."""
+    behind ``NAME=VALUE`` words and ``command`` (none with an option); None
+    for any other part: ``cd -``, ``cd`` alone, ``cd ~...``, an option, a
+    second operand, a name made at run time or holding a glob, ``pushd``,
+    ``popd``, ``builtin cd`` (dash has no ``builtin``: the cd does not
+    run), a redirection that may fail, and a cd behind an assignment to
+    OLDPWD, CDPATH, HOME or PWD (``CDPATH=/x cd sub`` goes to /x/sub) but
+    an empty ``CDPATH=``."""
     plain, _inputs = _split_redirects(words)
     if _redirect_may_fail(words):
         return None
     i = 0
-    while i < len(plain) and (_ENV_ASSIGN_RE.match(plain[i]) or plain[i] in ("command", "builtin")):
+    while i < len(plain) and (_ENV_ASSIGN_RE.match(plain[i]) or plain[i] == "command"):
         if _DIR_NAME_RE.match(plain[i]) and plain[i] != "CDPATH=":
             return None
         i += 1
@@ -4352,6 +4432,21 @@ def _dir_step(new: dict[str, Any], words: list[str] | None,
     new["pending"] = bool(new.get("pending")) or joiner == "&&"
 
 
+_TILDE_DIR_RE = _LazyRe(r"~([+-]?)(\d*)(?=/|$)")
+
+
+def _tilde_dir(word: str, ctx: dict[str, Any]) -> str:
+    """``word`` with bash's directory tildes taken out: ``~+`` is ``$PWD``
+    (:func:`_pwd_value`), and ``~-`` (``$OLDPWD``) and the directory stack's
+    ``~N``, ``~+N``, ``~-N`` are :data:`_UNPLACED`. ``~`` and ``~user`` are
+    left to :func:`_home_expand`."""
+    m = _TILDE_DIR_RE.match(word)
+    if not m or not (m.group(1) or m.group(2)):
+        return word
+    here = _pwd_value(ctx) if m.group(1) == "+" and not m.group(2) else _UNPLACED
+    return here + word[m.end():]
+
+
 def _home_expand(word: str) -> str:
     """``~`` and ``~/x`` against the account's home (never ``$HOME``);
     ``~user`` through the account database."""
@@ -4367,8 +4462,10 @@ def _expand_word(word: str, ctx: dict[str, Any] | None) -> list[str] | None:
     """The literal words ``word`` stands for: the command's own literal
     assignments and ``for`` lists, ``${v:-default}``/``${v:=default}``
     defaults, ``$HOME`` (the account's home) and ``$PWD`` (the directory at
-    that point). None when anything in it is produced at run time (an
-    unassigned or environment variable, a substitution or its ``_``)."""
+    that point, :func:`_pwd_value`; :data:`_UNPLACED` where the hook cannot
+    name it, and for ``$OLDPWD``). None when anything in it is produced at
+    run time (an unassigned or environment variable, a substitution or its
+    ``_``)."""
     if "$" not in word and "`" not in word:
         if ctx is not None and ctx.get("subst") and "_" in word.split("/"):
             return None  # where a substitution's result stands
@@ -4384,7 +4481,11 @@ def _expand_word(word: str, ctx: dict[str, Any] | None) -> list[str] | None:
         if "$" in lit:
             return None
         op, word_ = m.group(2), m.group(3)
-        if name in ctx["vars"]:
+        if name in ("PWD", "OLDPWD"):
+            # Set by every cd, so never from an assignment the hook saw. PWD
+            # is always set: an operator leaves it as it is.
+            choices = [_pwd_value(ctx) if name == "PWD" and op not in (":+", "+") else _UNPLACED]
+        elif name in ctx["vars"]:
             value = ctx["vars"][name]
             if value is None:
                 return None
@@ -4407,8 +4508,6 @@ def _expand_word(word: str, ctx: dict[str, Any] | None) -> list[str] | None:
             if not home:
                 return None
             choices = [home]
-        elif name == "PWD" and (ctx.get("cwd_log") or ctx.get("cwd")) and not ctx.get("cwd_lost"):
-            choices = [ctx.get("cwd_log") or ctx["cwd"]]
         else:
             return None
         outs = [o + lit + c for o in outs for c in choices]
@@ -4506,6 +4605,26 @@ _FIND_EXEC = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 _SUBST_INPUT_RE = _LazyRe(r"\$\(\s*<\s*([^()\s;|&<>]+)\s*\)")
 
 
+def _shell_restricted(argv: list[str]) -> bool:
+    """Whether a shell's options before its script turn on restricted mode
+    (``bash -r -c``, ``bash -rc``), where every cd fails."""
+    for a in argv[1:]:
+        if a == "--" or not a.startswith("-") or a.startswith("--"):
+            return False
+        if "r" in a[1:]:
+            return True
+    return False
+
+
+_SHORT_C_CLUSTER_RE = _LazyRe(r"-[A-Za-z]*c[A-Za-z]*")
+
+
+def _shell_runs_string(argv: list[str]) -> bool:
+    """Whether a shell's words hold a short-option cluster with ``c`` (it
+    runs a command string), wherever it stands among them."""
+    return any(_SHORT_C_CLUSTER_RE.fullmatch(a) for a in argv[1:])
+
+
 def _shell_script(argv: list[str]) -> str | None:
     """The script of ``bash -c``/``sh -ec``/``bash -lc`` (any short-option
     cluster holding ``c``), or None."""
@@ -4562,8 +4681,8 @@ def _follow_dirs(start: str, dirs: list[str], ctx: dict[str, Any]) -> str | None
     at = start
     for d in dirs:
         alts = _expand_word(d, ctx) if d else None
-        dest = _home_expand(alts[0]) if alts and len(alts) == 1 else None
-        if dest is None:
+        dest = _home_expand(_tilde_dir(alts[0], ctx)) if alts and len(alts) == 1 else None
+        if dest is None or _UNPLACED in dest:
             return None
         at = os.path.normpath(dest if os.path.isabs(dest) else os.path.join(at, dest))
     return at
@@ -4659,7 +4778,8 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
     """The strictest Read-rule class over the files this command visibly
     reads, or None. Not judged (base's decision stands): a path produced at
     run time (a substitution, a variable set from a command or ``read``, an
-    environment variable other than ``$HOME``/``$PWD``), ``xargs`` (its names
+    environment variable other than ``$HOME``, ``$PWD`` and ``$OLDPWD``,
+    which :func:`_expand_word` gives), ``xargs`` (its names
     arrive on stdin), files interpreters and scripts open, a glob over more
     than _GLOB_ENTRIES_MAX entries. A wrapper's directory (``env -C``/``sudo
     -D``, ``ctx run --cwd``) that cannot be followed leaves the paths judged
@@ -4670,7 +4790,10 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
     each one read where the shell's directory is lost (``cwd_lost``,
     :func:`_dir_layout`: ``cd "$X"``, ``cd -``, ``popd``, a cd in a
     subshell, a loop or a substitution, and the rest the flat list does not
-    follow), and each one a ``bash -c`` script reads when it starts there."""
+    follow), each one a ``bash -c`` script reads when it starts there, and
+    each path named through a directory the hook cannot name
+    (:data:`_UNPLACED`: ``$PWD`` or ``~+`` there, ``$OLDPWD``, ``~-``,
+    ``${PWD%/*}``)."""
     if _depth > 3:
         return None
     try:
@@ -4718,8 +4841,13 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
             # The script starts where the program runs, lost where that is
             # lost, and lost where an OLDPWD, CDPATH or HOME assigned in
             # front changes where its cds go (`CDPATH=/ bash -c 'cd etc'`).
+            # It starts lost too in a restricted shell (`bash -r`), where
+            # every cd fails. A `$PWD` in it may be expanded by this shell
+            # (inside double quotes) where this shell is: pwd_outer.
             start = {**ctx, "cwd": at, "cwd_log": at if moved_at else ctx.get("cwd_log") or at,
-                     "cwd_lost": lost or any(_DIR_NAME_RE.match(w) for w in typed if w != script)}
+                     "cwd_lost": lost or _shell_restricted(argv)
+                     or any(_DIR_NAME_RE.match(w) for w in typed if w != script),
+                     "pwd_outer": _pwd_value(ctx)}
             return _script_read_verdict(script, policy, cwd, start, _depth + 1)
     argv, inputs = _split_redirects(argv)
     prog = os.path.basename(argv[0]) if argv else ""
@@ -4751,6 +4879,9 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
                                 + [(o, at, lost) for o in own]
                                 + [(o, exec_at, lost) for o in execs]):
         words = _expand_word(op, ctx)
+        if words is None and _PWD_REF_RE.search(op):
+            note("outside")  # `${PWD%/*}/x`: made from a directory, not judged exactly
+            continue
         if words is None and "${" in op:
             # Not resolved exactly (nested `${a:-${b:-/etc/x}}`, an alternate
             # `${a:+/etc/x}` of an unknown a): every literal path inside the
@@ -4760,7 +4891,10 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
             continue
         for w in words:
             for alt in (_brace_alternatives(w) if "{" in w else [w]) or ():
-                p = _home_expand(alt)
+                p = _home_expand(_tilde_dir(alt, ctx))
+                if _UNPLACED in p:
+                    note("outside")  # `$PWD` where the hook cannot name the directory
+                    continue
                 if not os.path.isabs(p):
                     if here_lost:
                         note("outside")  # read where the hook cannot say
@@ -4795,7 +4929,7 @@ def _script_read_verdict(script: str, policy: dict[str, Any], cwd: str | None,
     where it stands."""
     from ctx.shsplit import split_spans
 
-    stripped = script.strip()
+    stripped = script.strip(_SH_BLANKS)
     spans = (split_spans(stripped) if _SHELL_META_RE.search(stripped)
              else [(stripped, 0, len(stripped))])
     if not spans:
@@ -4826,7 +4960,16 @@ def _apply_read_rule(decision: dict[str, Any], command: str, policy: dict[str, A
         return decision
     if "CTX_CONTEXT_GUARD: in-place" in str(decision.get("reason") or ""):
         return decision
-    verdict = _read_rule_verdict(command.strip(), policy, cwd, shctx)
+    text = command.strip(_SH_BLANKS)
+    verdict = _read_rule_verdict(text, policy, cwd, shctx)
+    if command.strip() != text and verdict != "secret":
+        # Whitespace the shell does not split on at an end of the line: the
+        # shell runs it as part of a word (`\vsudo` is not found), but a host
+        # that trims the line first (JavaScript's trim takes a vertical tab
+        # or a no-break space) runs the other reading. Judge both.
+        other = _read_rule_verdict(command.strip(), policy, cwd, shctx)
+        if other and _READ_CLASS_RANK[other] > _READ_CLASS_RANK.get(verdict or "", 0):
+            verdict = other
     if not verdict:
         return decision
     if decision.get("_safety") or _is_safety_ask(decision):

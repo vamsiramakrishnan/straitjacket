@@ -258,26 +258,40 @@ bound still counts); literal variables and `for` lists assigned earlier in the s
 command (a `for` list may use such variables), `${v:-d}`, `${v:=d}`, `${v:+d}` with the
 shell's own rules when `v` is literal, and otherwise every literal path inside the
 expansion, nested ones too (`${a:-${b:-/etc/x}}`), `$HOME`/`${HOME}`/`~` (the account's home from the system, never a changed
-`$HOME`) and `$PWD`; relative paths from the directory the shell is in at that point.
-The hook follows that directory only through a flat list of simple commands joined by
-`;`, `&&`, `||`, `|` or a newline: there a `cd` to one literal directory that exists
-moves it, also behind `NAME=VALUE`, `command`, `builtin` or `--` (`command cd .. && head
--n 3 outside.txt` reads the parent's `outside.txt` and is asked about), and a part after
+`$HOME`) and `$PWD` (`~+`); relative paths from the directory the shell is in at that
+point. The hook follows that directory only through a flat list of simple commands
+joined by `;`, `&&`, `||`, `|` or a newline: there a `cd` to one literal directory that
+exists moves it, also behind `NAME=VALUE`, `command` or `--` (`command cd .. && head -n
+3 outside.txt` reads the parent's `outside.txt` and is asked about), and a part after
 `&&` runs only where that `cd` succeeded. Every other change of directory loses it from
-there until a `cd` to an absolute directory: `cd -`, `cd` alone, `cd ~`, a `cd` with an
-option or a name made at run time, `pushd`, `popd`, a `cd` behind `!`, `time`, `||` or in
-a pipeline, behind an assignment to `CDPATH`, `OLDPWD` or `HOME`, or to a name an
-inherited `CDPATH` may redirect, and the end of an `&&` list a `cd` was part of. A line
-that names `cd`, `pushd`, `popd`, `OLDPWD`, `CDPATH` or `HOME` and holds anything else (a
-subshell, a substitution, backticks, a group, a here-document, a background `&`, a
-comment, `if`, `while`, `for` or `case`, `exec`), or runs `eval`, `source`, `.`,
-`alias`, `trap`, `enable` or a word made at run time, loses it for the whole line, and so
-does a `bash -c` or `sh -c` script that starts behind a wrapper option or in a lost
-directory. Where the directory is lost, every relative path is asked about as outside
-(refused on Codex), even one that would be inside: `if false; then cd sub; fi; head -n
-3 ../outside.txt`, ``echo `cd sub`; head -n 3 ../outside.txt`` and `cd "$X" && sh -c
-'head -n 3 ../outside.txt'` read the file beside the workspace and are asked about;
-before, these lines were allowed. The target of an output redirect
+there until a `cd` to an absolute directory: `cd -`, `cd` alone, `cd ~`, `builtin cd`, a
+`cd` with an option, a name made at run time or a redirection that may fail (`cd sub
+>&5`), `pushd`, `popd`, a `cd` behind `!`, `time`, `||` or in a pipeline, behind an
+assignment to `CDPATH`, `OLDPWD`, `HOME` or `PWD`, or to a name an inherited `CDPATH` may
+redirect; and after a `cd` that follows `&&`, the end of that `&&` list. A line that
+names `cd`, `pushd`, `popd`, `OLDPWD`, `CDPATH`, `HOME` or `PWD` and holds anything else
+(a subshell, a substitution, backticks, a group or a brace expansion other than a plain
+`${NAME}`, a here-document, a background `&`, a comment, `if`, `while`, `for` or `case`,
+`exec`, `set -r`, or whitespace the shell does not split on, such as a carriage return),
+or runs `eval`, `source`, `.`, `alias`, `trap`, `enable` or a word made at run time, loses
+it for the whole line, and so does a `bash -c` or `sh -c` script that starts behind a
+wrapper option, in a restricted shell (`bash -r`) or in a lost directory. Where the
+directory is lost, every relative path, and one named through `$PWD`, is asked about as
+outside (refused on Codex), even one that would be inside; so is a path named through
+`$OLDPWD`, `~-` or an expansion of `PWD` the hook does not compute (`${PWD%/*}`), and
+through `$PWD` in a `bash -c` script once it, or a wrapper in front of it, has moved.
+`if false; then cd sub; fi; head -n 3 ../outside.txt`, ``echo `cd sub`; head -n 3
+../outside.txt``, `cd sub >&5; head -n 3 ../outside.txt` (descriptor 5 is not open, so
+the `cd` fails) and `head -n 3 ~+/../outside.txt` read the file beside the workspace and
+are asked about; before, these lines were allowed or captured. Such whitespace at
+either end of the line is read both ways, because a host may trim it before its shell
+runs the line: `\vcat ../outside.txt` is asked about although bash runs `\vcat` (not
+found). A shell's script is judged only where ctx finds it among the shell's options and
+can split it into its commands; one behind options it does not read (`bash -o pipefail
+-c`, `bash --norc -c`) or one it cannot split (`bash -ec 'case x in x) cat
+../outside.txt;; esac'`) puts the whole line to you as written on Antigravity and dsh, as
+`bash -c` with such a script already did, and leaves it to Claude Code and Codex; before,
+Antigravity captured it, which ran the script unread. The target of an output redirect
 (`> f`, `2> f`, `&> f`, `>& f`) is never a read. `sudo`, `doas`, `run0`, `exec`,
 `builtin`, `!`, `nice`, `ionice`, `env`, `time`, `timeout`, `stdbuf` and `ctx run` (with
 or without `--` before the command: ctx run hands the command every word from the first

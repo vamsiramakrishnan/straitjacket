@@ -246,15 +246,18 @@ def test_a_cd_the_differential_fuzz_found_unfollowed_is_asked_about(tmp_path, mo
 @pytest.mark.parametrize("command", [
     "cd sub && head -n 3 ../a.txt", "cd sub; head -n 3 ../a.txt",
     "cd sub && cd .. && head -n 3 a.txt", "FOO=1 cd sub && head -n 3 a.txt",
-    "command cd sub; builtin cd ..; head -n 3 sub/a.txt", "echo $(date); head -n 3 a.txt",
+    "command cd sub; command cd ..; head -n 3 sub/a.txt", "echo $(date); head -n 3 a.txt",
     "(ls); head -n 3 a.txt", "head -n 3 a.txt", "cd ./sub && cd sub && head -n 3 ../../a.txt",
     "CDPATH= cd sub; head -n 3 ../a.txt", "cd sub\\\n && head -n 3 ../a.txt",
 ])
 def test_a_read_after_a_cd_the_flat_rule_follows_keeps_base(tmp_path, monkeypatch, command):
     """Guard: in a flat list a cd to a literal directory is followed, also
-    behind `NAME=VALUE`, `command` or `builtin`, and a line with a
-    subshell or substitution but no directory change keeps its directory;
-    a workspace read keeps base's decision (no Read rule question)."""
+    behind `NAME=VALUE` or `command`, and a line with a subshell or
+    substitution but no directory change keeps its directory; a workspace
+    read keeps base's decision (no Read rule question). Round 6 moved
+    `builtin cd ..` out of this list on purpose: dash has no `builtin`, so
+    the cd may not run, and the directory is lost there now
+    (test_builtin_cd_loses_the_directory)."""
     ws = _world(tmp_path)
     for host, (_kind, reason, _runs) in _decide(command, ws, monkeypatch).items():
         assert "resolves outside" not in reason, (host, command, reason)
@@ -376,3 +379,333 @@ def test_a_repeated_part_gets_the_span_where_it_stands(line):
     assert starts == sorted(starts) and all(e <= s for e, s in zip(ends, starts[1:])), spans
     for seg, start, end in spans:
         assert split_spans(line[start:end]) == [(seg, 0, end - start)], (line, seg, start)
+
+
+# ------------------------------------------------------------------ round 6
+def _run(shell: str, command: str, ws: Path, **env_extra: str) -> bytes:
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("CDPATH", "BASH_ENV", "ENV", "X", "Y", "OLDPWD", "EDITOR")}
+    env.update(env_extra)
+    return subprocess.run([shell, "-c", command], cwd=ws, capture_output=True, timeout=60,
+                          env=env, check=False).stdout
+
+
+#: (line, the shells that read the file beside the workspace). NEW5-1: each
+#: names its file through `$PWD` where the directory is lost.
+PWD_LOST_LINES = [
+    ('echo HOME; head -n 3 "$PWD/../outside.txt"', ("bash", "sh")),
+    ('(cd sub); head -n 3 "$PWD/../outside.txt"', ("bash", "sh")),
+    ('cd ~; head -n 3 "$PWD/f.js"', ("bash", "sh")),
+    ('pushd .. >/dev/null; cat "$PWD/outside.txt"', ("bash",)),
+    ('"$EDITOR" --version; cat "$PWD"/../outside.txt', ("bash", "sh")),
+    ('echo HOME; grep -m 1 outside "$PWD/../outside.txt"', ("bash", "sh")),
+    ("bash -c 'echo cd; head -n 3 \"$PWD/../outside.txt\"'", ("bash", "sh")),
+    ("cd \"$X\" && sh -c 'head -n 3 \"$PWD/../outside.txt\"'", ("bash", "sh")),
+    ('mkdir -p sub; echo cd; head -n 3 "$PWD/../outside.txt"', ("bash", "sh")),
+    ('mkdir -p sub && cd sub && cd - && cat "${PWD}/../outside.txt"', ("bash", "sh")),
+]
+
+
+def _pwd_world(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
+    ws = _world(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    (home / "f.js").write_text("outside home\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    other = tmp_path / "else"
+    other.mkdir(exist_ok=True)
+    (other / "deep" / "ws").mkdir(parents=True, exist_ok=True)
+    (other / "deep" / "ws" / "f.js").write_text("outside deep\n", encoding="utf-8")
+    link = other / "deep" / "link"
+    if not link.is_symlink():
+        link.symlink_to(ws)
+    return ws, other
+
+
+@pytest.mark.parametrize("command,shells", PWD_LOST_LINES)
+def test_a_pwd_path_where_the_directory_is_lost_is_asked_about(tmp_path, monkeypatch,
+                                                               command, shells):
+    """NEW5-1 (blocker, introduced by 7bc16e5). Where the directory is
+    lost, `$PWD` expanded to nothing the hook could name, which counted as
+    a path made at run time, and the Read rule skipped the operand: each
+    line read the file beside the workspace (or one in HOME) and was
+    captured on Antigravity, refused only to be re-run through ctx run on
+    legacy Antigravity and dsh, and given no decision on Claude Code and
+    Codex; the two `mkdir -p sub` lines ran as typed. ae50cd6 asked about
+    all but the `cd "$X" && sh -c` line, which it captured too. `$PWD`
+    there stands for a directory the hook does not know now, and the read
+    is asked about as outside on every host (refused on Codex)."""
+    ws, other = _pwd_world(tmp_path, monkeypatch)
+    for shell in shells:
+        assert b"outside" in _run(shell, command, ws, X=str(other)), (shell, command)
+    _assert_asked_as_outside(_decide(command, ws, monkeypatch), command)
+
+
+#: Lines that name a directory through `$PWD`, `$OLDPWD` or bash's
+#: directory tildes in ways the hook did not judge at ae50cd6 or 7bc16e5.
+PWD_FORM_LINES = [
+    # `~-` is $OLDPWD and `~+` is $PWD (bash): read as plain relative names.
+    ("cd sub; cat ~-/../outside.txt", ("bash",)),
+    ("head -n 3 ~+/../outside.txt", ("bash",)),
+    ("cd sub; head -n 3 ~+/../../outside.txt", ("bash",)),
+    # `$OLDPWD` is set by every cd: an environment variable the hook skipped.
+    ('cd sub; cat "$OLDPWD/../outside.txt"', ("bash", "sh")),
+    ('cd sub && head -n 3 "$OLDPWD/../outside.txt"', ("bash", "sh")),
+    # An expansion of PWD the hook does not compute.
+    ('cat "${PWD%/*}/outside.txt"', ("bash", "sh")),
+    ('head -n 3 "${PWD%/*}/outside.txt"', ("bash", "sh")),
+    # Inside double quotes the shell that runs `bash -c` expands `$PWD`
+    # where it is, before the script's own cd (or env -C) moves.
+    ('bash -c "cd sub; head -n 3 $PWD/../outside.txt"', ("bash", "sh")),
+    ('env -C sub bash -c "head -n 3 $PWD/../outside.txt"', ("bash", "sh")),
+    # A shell started with PWD naming its directory through a link takes
+    # it, and its `cd ..` goes to the link's parent.
+    ("PWD={LINK} bash -c 'cd ..; head -n 3 ws/f.js'", ("bash", "sh")),
+    ("export PWD={LINK}; sh -c 'cd ..; head -n 3 ws/f.js'", ("bash", "sh")),
+]
+
+
+@pytest.mark.parametrize("command,shells", PWD_FORM_LINES)
+def test_pwd_oldpwd_and_directory_tildes_are_judged(tmp_path, monkeypatch, command, shells):
+    """Found by the round 6 differential fuzz and probes (pre-existing at
+    7be3f50 and ae50cd6, except the `env -C sub bash -c "..."` line,
+    which ae50cd6 asked about). Each line read a file outside the
+    workspace under bash (and sh where listed) and was captured or run as
+    typed. `~+` is judged as `$PWD`; `~-`, `$OLDPWD` and an expansion of
+    PWD the hook does not compute stand for a directory it does not know;
+    a `bash -c` script's `$PWD` is unknown once the script, or a wrapper
+    in front of it, has moved; and a part that assigns PWD loses the
+    directory (a shell started with it takes it where it names the
+    current directory through a link). Asked about as outside on every
+    host (refused on Codex)."""
+    ws, other = _pwd_world(tmp_path, monkeypatch)
+    command = command.replace("{LINK}", shlex.quote(str(other / "deep" / "link")))
+    for shell in shells:
+        assert b"outside" in _run(shell, command, ws), (shell, command)
+    _assert_asked_as_outside(_decide(command, ws, monkeypatch), command)
+
+
+@pytest.mark.parametrize("command", [
+    'cat "$PWD/a.txt"', 'cd sub && cat "$PWD/a.txt"', 'head -n 3 "$PWD/sub/a.txt"',
+    'X=$PWD; cd sub; head -n 3 "$X/a.txt"', "bash -c 'cd sub && cat a.txt'",
+    'cd sub; head -n 3 "${PWD}/a.txt"',
+])
+def test_a_pwd_path_where_the_directory_is_followed_keeps_base(tmp_path, monkeypatch, command):
+    """Guard: where the hook follows the directory, `$PWD` is that
+    directory and a workspace read keeps base's decision."""
+    ws = _world(tmp_path)
+    for host, (_kind, reason, _runs) in _decide(command, ws, monkeypatch).items():
+        assert "resolves outside" not in reason, (host, command, reason)
+
+
+#: Whitespace the shell does not split words on. NEW5-4 (pre-existing).
+ODD_WHITESPACE_LINES = [
+    "cd sub\r; head -n 3 ../outside.txt", "\x0bcd sub; head -n 3 ../outside.txt",
+    "\x0ccd sub; head -n 3 ../outside.txt", "\xa0cd sub; head -n 3 ../outside.txt",
+    "true; \x0bcd sub; head -n 3 ../outside.txt", "cd sub\r\nhead -n 3 ../outside.txt",
+    "cd sub\r || head -n 3 ../outside.txt", "\u2003cd sub; head -n 3 ../outside.txt",
+    "\x1ccd sub; head -n 3 ../outside.txt", "\x85cd sub; head -n 3 ../outside.txt",
+]
+
+
+@pytest.mark.parametrize("command", ODD_WHITESPACE_LINES)
+def test_a_cd_next_to_whitespace_the_shell_does_not_split_on_is_asked_about(
+        tmp_path, monkeypatch, command):
+    """NEW5-4 (pre-existing at 7be3f50 and ae50cd6). bash and dash split
+    words only on space, tab and newline; the hook's splitter (and
+    str.strip, which took a leading vertical tab off the line) also split
+    on a carriage return, a vertical tab, a form feed, a no-break space and
+    the other characters str.isspace takes. So the hook followed a `cd sub`
+    that the shell ran as `\\vcd` (not found) or as a cd to `sub\\r` (no
+    such directory), and the read was judged from sub while bash read the
+    file beside the workspace: each line ran as typed on Antigravity and
+    dsh. Such a character now makes the line not a flat list, so a line
+    that names a cd loses its directory: asked about as outside on every
+    host (refused on Codex)."""
+    ws = _world(tmp_path)
+    assert b"outside" in _run("bash", command, ws), command
+    _assert_asked_as_outside(_decide(command, ws, monkeypatch), command)
+
+
+#: A cd that fails when the shell runs it. NEW5-5 (pre-existing).
+FAILING_CD_LINES = [
+    ("cd sub >&5; head -n 3 ../outside.txt", ("bash", "sh")),
+    ("cd sub 2>&7; head -n 3 ../outside.txt", ("bash", "sh")),
+    ("cd sub <&6; head -n 3 ../outside.txt", ("bash", "sh")),
+    ("cd sub 2>&7; grep -m 1 outside ../outside.txt", ("bash", "sh")),
+    ("set -r; cd sub; head -n 3 ../outside.txt", ("bash",)),
+    ("bash -r -c 'cd sub; head -n 3 ../outside.txt'", ("bash", "sh")),
+    # NEW5-8: dash has no `builtin`, so the cd does not run there.
+    ("builtin cd sub; head -n 3 ../outside.txt", ("sh",)),
+    ("builtin cd sub || head -n 3 ../outside.txt", ("sh",)),
+]
+
+
+@pytest.mark.parametrize("command,shells", FAILING_CD_LINES)
+def test_a_cd_that_may_fail_when_it_runs_loses_the_directory(tmp_path, monkeypatch,
+                                                            command, shells):
+    """NEW5-5 (pre-existing at 7be3f50 and ae50cd6) and NEW5-8. A
+    redirection onto a descriptor above 2 fails when that descriptor is
+    not open, and the cd does not run; bash's restricted mode (`set -r`,
+    `bash -r`) refuses every cd; dash has no `builtin`. The hook followed
+    each cd into sub and judged `../outside.txt` from there (inside), while
+    the shell stayed in the workspace and read the file beside it:
+    captured on Antigravity (no decision on Claude Code and Codex, which
+    7be3f50 asked about for `builtin cd`). The directory is lost there now:
+    asked about as outside on every host (refused on Codex)."""
+    ws = _world(tmp_path)
+    for shell in shells:
+        assert b"outside" in _run(shell, command, ws), (shell, command)
+    _assert_asked_as_outside(_decide(command, ws, monkeypatch), command)
+
+
+def test_builtin_cd_loses_the_directory(tmp_path, monkeypatch):
+    """NEW5-8, the deliberate change to the followed-cd guard above: under
+    dash `builtin cd ..` is not found and the shell stays in sub, so the
+    line reads sub/sub/a.txt there and sub/a.txt under bash. The hook
+    cannot tell which: the read is asked about (it is inside either way,
+    and was allowed before)."""
+    ws = _world(tmp_path)
+    command = "command cd sub; builtin cd ..; head -n 3 sub/a.txt"
+    assert _run("bash", command, ws) == b"a\n"
+    assert _run("sh", command, ws) == b""
+    _assert_asked_as_outside(_decide(command, ws, monkeypatch), command)
+
+
+@pytest.mark.parametrize("command", [
+    "cd sub 2>&1; head -n 3 ../a.txt", "cd sub >&-; head -n 3 ../a.txt",
+    "cd sub 1>&2 && head -n 3 ../a.txt", "set -e; cd sub; head -n 3 ../a.txt",
+    "set -euo pipefail; cd sub && head -n 3 a.txt",
+])
+def test_a_cd_with_a_redirect_onto_a_standard_stream_is_still_followed(tmp_path, monkeypatch,
+                                                                         command):
+    """Guard for NEW5-5: a redirection onto descriptor 0, 1 or 2, closing
+    one, and `set` without -r keep the cd followed."""
+    ws = _world(tmp_path)
+    for host, (_kind, reason, _runs) in _decide(command, ws, monkeypatch).items():
+        assert "resolves outside" not in reason, (host, command, reason)
+
+
+#: (line, what it prints more than 2 MB of): a part ctx cannot vouch for
+#: beside a part whose output has no proven bound.
+UNVOUCHED_BOUND_LINES = [
+    # NEW5-2 (introduced: ae50cd6 started reading env -C, which 7be3f50
+    # did not unwrap and asked about).
+    "env -C sub sh -c 'echo fi'; grep -m 1 foo f.js",
+    "env -C sub sh -c 'echo fi'; cat f.js",
+    # The same with no wrapper (pre-existing at 7be3f50 and ae50cd6).
+    "sh -c 'true'; grep -m 1 foo f.js", "mkdir -p sub; grep -m 1 foo f.js",
+    "bash -c 'true' && grep -m 1 foo f.js", "nice -n 5 sh -c true; grep -m 1 foo f.js",
+    "mkdir -p sub; cat f.js",
+]
+
+
+@pytest.mark.parametrize("command", UNVOUCHED_BOUND_LINES)
+def test_an_unvouched_part_beside_an_unbounded_one_is_asked_about(tmp_path, monkeypatch,
+                                                                   command):
+    """NEW5-2. A compound with an allowed part ctx does not vouch for (a
+    `sh -c` script, `mkdir`) was left to the host as typed whatever the
+    other parts were, so the 2 MB f.js printed whole on Antigravity and
+    dsh, which have no output gate. Capturing the line would run the
+    unvouched part under the wrapper's approval, and running it as typed
+    prints what it prints: the whole is put to the user on Antigravity
+    (both payload shapes) and dsh. Claude Code and Codex still get no
+    decision: their output gate bounds what the command prints."""
+    ws = _world(tmp_path, ".")
+    for shell in ("bash", "sh"):
+        assert len(_run(shell, command, ws)) > 2_000_000, (shell, command)
+    got = _decide(command, ws, monkeypatch)
+    for host in ("agy", "agy-legacy", "dsh"):
+        kind, reason, _runs = got[host]
+        assert kind == "ask" and "cannot vouch for" in reason, (host, command, got)
+    for host in ("claude-code", "codex"):
+        assert got[host][0] == "none", (host, command, got)
+
+
+@pytest.mark.parametrize("command", [
+    "mkdir -p out && echo done", "sh -c 'true'; echo ok", "mkdir -p sub; true",
+])
+def test_an_unvouched_part_beside_allowed_parts_still_runs_as_typed(tmp_path, monkeypatch,
+                                                                    command):
+    """Guard for NEW5-2: where every other part is allowed as it is, the
+    line is still left to the host as typed."""
+    ws = _world(tmp_path)
+    for host, (kind, _reason, runs) in _decide(command, ws, monkeypatch).items():
+        want = "none" if host in ("claude-code", "codex") else "allow"
+        assert (kind, runs) == (want, command), (host, command)
+
+
+#: A shell that runs a command string behind options other than a plain
+#: leading `-c`, with a script ctx cannot find or cannot split. Found by the
+#: round 6 differential fuzz (`bash -r -c 'case x in x) cat ~-/f;; esac'`);
+#: pre-existing at 57ff133, 7be3f50, ae50cd6 and 7bc16e5.
+UNREAD_SCRIPT_LINES = [
+    "bash -r -c 'case x in x) cat ../outside.txt;; esac'",
+    "bash -ec 'case x in x) cat ../outside.txt;; esac'",
+    "sh -e -c 'case x in x) cat ../outside.txt;; esac'",
+    "bash --norc -c 'cat ../outside.txt; true'",
+    "bash -o pipefail -c 'cat ../outside.txt | head -n 1'",
+    "env -C sub bash -ec 'case x in x) cat ../../outside.txt;; esac'",
+    "bash -ec 'case x in x) cat ../outside.txt;; esac' > o.txt",
+]
+
+
+@pytest.mark.parametrize("command", UNREAD_SCRIPT_LINES)
+def test_a_shell_script_ctx_cannot_find_or_split_is_put_as_written(tmp_path, monkeypatch,
+                                                                    command):
+    """The Read rule judges a `bash -ec` or `bash -r -c` script only where
+    ctx can find it among the shell's options and split it into its
+    commands. Elsewhere the line was classified as a program with shell
+    characters in its words and captured on Antigravity (the refusal on
+    legacy Antigravity and dsh named the `ctx run` line), so the capture
+    read the file beside the workspace. It is put to the user as written
+    now, as `bash -c` with such a script was already: asked on Antigravity
+    and dsh ("cannot be split"), no decision on Claude Code and Codex,
+    whose output gate bounds what it prints."""
+    ws = _world(tmp_path)
+    for shell in ("bash", "sh"):
+        out = _run(shell, command, ws)
+        if "> o.txt" in command:
+            out = (ws / "o.txt").read_bytes()
+        assert b"outside" in out, (shell, command)
+    got = _decide(command, ws, monkeypatch)
+    for host in ("agy", "agy-legacy", "dsh"):
+        kind, reason, _runs = got[host]
+        assert kind == "ask" and "cannot be split" in reason, (host, command, got)
+    for host in ("claude-code", "codex"):
+        assert got[host][0] == "none", (host, command, got)
+
+
+@pytest.mark.parametrize("command,want", [
+    ("bash -ec 'cat ../outside.txt'", "outside"),
+    ("bash -x -c 'cat ../outside.txt; true'", "outside"),
+    ("bash -lc 'grep -c foo f.js; echo done'", "captured"),
+])
+def test_a_shell_script_ctx_can_find_and_split_keeps_its_decision(tmp_path, monkeypatch,
+                                                                   command, want):
+    """Guard: where ctx finds the script behind the options and splits it,
+    the Read rule judges it as before: an outside read is asked about as
+    outside, a workspace read is captured on Antigravity."""
+    ws = _world(tmp_path)
+    got = _decide(command, ws, monkeypatch)
+    if want == "outside":
+        _assert_asked_as_outside(got, command)
+    else:
+        kind, _reason, runs = got["agy"]
+        assert kind == "allow" and runs.startswith("ctx run"), (command, got)
+
+
+@pytest.mark.parametrize("command", [
+    "\x0bsudo -n grep -m 1 outside ../outside.txt", "\xa0time grep -m 1 outside ../outside.txt",
+    "\x0bcat ../outside.txt", "\u2003head -n 3 ../outside.txt", "cat ../outside.txt\x0c",
+])
+def test_a_read_behind_whitespace_a_host_may_trim_is_still_judged(tmp_path, monkeypatch,
+                                                                  command):
+    """Guard for NEW5-4. bash and dash run `\\vsudo` as one word (not
+    found), but a host that trims the line before its shell sees it (as
+    JavaScript's trim does) runs `sudo -n grep ... ../outside.txt`. The Read
+    rule judges both readings, and the read is asked about as outside, as
+    it was before the line kept that whitespace."""
+    ws = _world(tmp_path)
+    assert b"outside" in _run("bash", command.strip(), ws), command
+    _assert_asked_as_outside(_decide(command, ws, monkeypatch), command)
