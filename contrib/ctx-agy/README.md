@@ -123,12 +123,14 @@ os.getcwd())` searches everything. The root may be spelled as `os.getcwd()`
 gives it, as the session was opened, or through a symlink to it, with `repo:`,
 extra leading slashes (`//` reads as `/`, as the OS reads it), `.` or `x/..`
 on the way. An error quotes the workspace root as `<ws>` in every such
-spelling, and where the root's spelling follows `..` parts that climb to `/`
-(`../..<ws>/x`) or a repeated `repo:` tag (`repo:repo:<ws>/x`). Anywhere else
-it names another path and is quoted as given: with the root at `/srv`,
-`srv/x.py` and `lib/srvutil.py` stay as typed. A path no file can have (a NUL
-byte, or a surrogate that escapes no byte, such as `\ud800`) is refused with
-the same `PermissionError`; a surrogate escape that names a non-UTF-8 file
+spelling, also where one follows parts that lead to `/` (`..` parts that climb
+there, or a symlink to `/`: `../..<ws>/x`) or a repeated `repo:` tag
+(`repo:repo:<ws>/x`), and where the OS resolves the path as written to the
+root (a symlink, then `..`). Anywhere else it names another path and is
+quoted as given: with the root at `/srv`, `srv/x.py` and `lib/srvutil.py`
+stay as typed. A path no file can have (a NUL byte, or a surrogate that
+escapes no byte, such as `\ud800`) is refused with the same
+`PermissionError`; a surrogate escape that names a non-UTF-8 file
 (`caf\udce9.py`, as `ws.files()` lists it) reads that file. A backslash is
 part of a file name on POSIX, not a separator, so every name `ws.files()`
 returns can be passed to `ws.read` and `ws.search`.

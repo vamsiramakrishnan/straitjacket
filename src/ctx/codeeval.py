@@ -37,14 +37,16 @@ environment the child gets.
   (``ws.skipped``, and one stderr line when the script ends). A path is
   repo-relative or absolute inside the root (``os.getcwd()`` itself
   included), a refusal quotes the root as ``<ws>`` where the path reaches
-  it (its leading run, or the root's spelling after ``..`` parts that climb
-  to ``/``) and the rest as given, a path no file can have (a NUL byte, or
-  a surrogate that escapes no byte, such as ``\\ud800``) is refused like
-  any other outside the set, while a surrogate escape that names a
-  non-UTF-8 file (``caf\\udce9.py``) reads it, and on POSIX a backslash is
-  a name character, so every listed name reads. The bootstrap
-  writes that line and the traceback to the stderr it saved before the
-  script ran, so a script that reassigns ``sys.stderr`` does not hide them.
+  it (its leading run, or any spelling of the root after parts that lead to
+  ``/``, such as ``..`` parts that climb there, read as ``ws`` reads an
+  absolute path or as the OS resolves it as written) and the rest as given,
+  a path no file can have (a NUL byte, or a surrogate that escapes no byte,
+  such as ``\\ud800``) is refused like any other outside the set, while a
+  surrogate escape that names a non-UTF-8 file (``caf\\udce9.py``) reads
+  it, and on POSIX a backslash is a name character, so every listed name
+  reads. The bootstrap writes that line and the traceback to the stderr it
+  saved before the script ran, so a script that reassigns ``sys.stderr``
+  does not hide them.
 * **Credential-like environment variables are dropped** by name
   (:func:`child_environment`), with ctx's existing secret-name rule
   (:func:`ctx.surface.secret_like_env_names`: ``*API_KEY*``, ``*TOKEN*``,
@@ -122,10 +124,11 @@ def _ctx_boot(spec_path):
     roots = sorted({r.rstrip("/") + "/" for r in (root, os.path.realpath(root))},
                    key=len, reverse=True)
     real_root = os.path.realpath(root)
-    # The same spellings as runs of whole path parts, longest first: an error
-    # quotes such a run as <ws> where the path reaches it from '/' (scrub()).
-    root_parts = sorted({tuple(r.strip("/").split("/")) for r in roots if r.strip("/")},
-                        key=len, reverse=True)
+    # The same spellings, and the resolved root, as tuples of path parts:
+    # what scrub()'s Walk compares a path read so far with.
+    root_names = frozenset(tuple(p for p in r.split("/") if p) for r in roots)
+    root_lens = frozenset(len(n) for n in root_names)
+    real_names = tuple(p for p in real_root.split("/") if p)
 
     def unrepo(path):
         """('repo:' or '', the path without it, with '/' as the separator)."""
@@ -156,28 +159,105 @@ def _ctx_boot(spec_path):
                 return i
         return None
 
-    def reaches_top(base, parts):
-        """Do the parts, read from the directory base, lead to '/'? Only a
-        climb does: enough '..' parts, with '.', empty or 'x/..' on the way."""
-        return posixpath.normpath("/" + "/".join((base, *parts)).lstrip("/")) == "/"
+    def resolve(state, name):
+        """One name further along an os.path.realpath reading. A state is
+        (the resolved parts, how many of them may exist, alive): one lstat per
+        name while the path exists, a symlink resolved by realpath, and below
+        a missing name the rest read as written. A NUL byte, or a surrogate
+        that escapes no byte, anywhere makes realpath raise: no file has that
+        path, and nothing after it is read."""
+        names, known, alive = state
+        try:
+            if "\x00" in name:
+                raise ValueError(name)
+            os.fsencode(name)
+        except ValueError:
+            alive = False
+        if not alive or known < len(names):
+            return names + (name,), known, alive
+        path = "/" + "/".join(names + (name,))
+        try:
+            if not stat.S_ISLNK(os.lstat(path).st_mode):
+                return names + (name,), known + 1, True
+            names = tuple(p for p in os.path.realpath(path).split("/") if p)
+            return names, len(names), True
+        except ValueError:
+            return names, known, False
+        except OSError:
+            return names + (name,), known, True
+
+    class Walk:
+        """Where the parts of a path lead, read one at a time from a resolved
+        directory. Lexically, as norm() reads an absolute path ('.', '//' and
+        'x/..' on the way), then resolved as root_run() resolves that
+        (through a symlink); and as os.path.realpath resolves the path as
+        written. A long path costs one pass, not a realpath per prefix."""
+
+        def __init__(self, start):
+            self.lex = []
+            self.lexreal = [((), 0, True)]  # the resolution of each lexical prefix
+            for name in (p for p in start.split("/") if p):
+                self.lex.append(name)
+                self.lexreal.append((tuple(self.lex), len(self.lex), True))
+            self.raw = self.lexreal[-1]
+
+        def step(self, part):
+            if part in ("", "."):
+                return
+            if part == "..":
+                del self.lex[-1:]
+                del self.lexreal[1 + len(self.lex):]
+                names, known, alive = self.raw
+                self.raw = names[:-1], min(known, len(names[:-1])), alive
+                return
+            self.lex.append(part)
+            self.lexreal.append(resolve(self.lexreal[-1], part))
+            self.raw = resolve(self.raw, part)
+
+        def lexical(self):
+            """'top' at '/', 'root' at the root, lexically or resolved."""
+            if not self.lex:
+                return "top"
+            names, _known, alive = self.lexreal[-1]
+            if (len(self.lex) in root_lens and tuple(self.lex) in root_names) or (
+                    alive and names == real_names):
+                return "root"
+            return None
+
+        def physical(self):
+            """'top' or 'root' as os.path.realpath reads the path as written."""
+            names, _known, alive = self.raw
+            if not alive:
+                return None
+            return "top" if not names else "root" if names == real_names else None
 
     def scrub(parts, base):
-        """The parts joined by '/'. A run of whole parts that spells the root
-        reads <ws>, the '/' before it included, when the parts before it,
-        read from the directory base, lead to '/': with the root at /w/r,
-        '../../w/r/x' reads '../..<ws>/x'. Anywhere else the root's spelling
-        names another path and stays as given: 'w/r/x', 'x/w/r/y',
-        '../w/r/x' (one climb from /w/r is /w) and '../../w/r-old'."""
-        pieces, start, j = [], 0, 0
-        while j < len(parts):
-            k = next((len(run) for run in root_parts
-                      if tuple(parts[j:j + len(run)]) == run and reaches_top(base, parts[start:j])), 0)
-            if k:
-                pieces.append("/".join(parts[start:j]) + "<ws>")
-                start = j = j + k
-                base = real_root  # what follows is read from the root
-            else:
-                j += 1
+        """The parts joined by '/'. A run of whole parts reads <ws>, the '/'
+        before it included, where the parts before it, read from the
+        directory base, lead to '/' and the run then leads to the root,
+        read one way throughout: lexically and resolved, as an absolute path
+        is accepted ('.', '//' or 'x/..' on the way, or a symlink to the
+        root; root_run()), or as os.path.realpath resolves it as written.
+        With the root at /w/r and /l a symlink to it, '../../w/r/x',
+        '../../w/./r/x' and '../../l/x' read '../..<ws>/x'. Anywhere else the
+        root's spelling names another path and stays as given: 'w/r/x',
+        'x/w/r/y', '../w/r/x' (one climb from /w/r is /w), '../../w/r-old'."""
+        if not real_names:  # the root is '/': no host path to hide
+            return "/".join(parts)
+        pieces, start = [], 0
+        walk = Walk(base)
+        # The latest point at '/' since start, per reading: a run starts there.
+        last = [0 if read() == "top" else None for read in (walk.lexical, walk.physical)]
+        for i, part in enumerate(parts):
+            walk.step(part)
+            reads = (walk.lexical(), walk.physical())
+            starts = [last[k] for k in (0, 1) if reads[k] == "root" and last[k] is not None]
+            if starts:
+                pieces.append("/".join(parts[start:min(starts)]) + "<ws>")
+                start, last = i + 1, [None, None]
+                walk = Walk(real_root)  # what follows is read from the root
+                continue
+            last = [i + 1 if reads[k] == "top" else last[k] for k in (0, 1)]
         if start < len(parts) or not pieces:
             pieces.append("/".join(parts[start:]))
         return "/".join(pieces)
@@ -185,22 +265,21 @@ def _ctx_boot(spec_path):
     def shown(path):
         """The path as an error quotes it: <ws> stands for each run of it that
         reaches the workspace root, that is the leading run of an absolute
-        path that names the root, however spelled, and the root's spelling
-        after '..' parts that climb to '/'. A repeated 'repo:' tag is quoted as
-        given and the path after it like any other. The rest is as given."""
+        path that names the root, however spelled (root_run()), and the
+        root's spelling, in any of those ways, after parts that lead to '/'
+        (scrub()). A repeated 'repo:' tag is quoted as given and the path
+        after it like any other. The rest is as given."""
         if not isinstance(path, str):
             return repr(path)
         tag, rest = unrepo(path)
         extra = re.match("(?:repo:)*", rest).group()
         tag, rest = tag + extra, rest[len(extra):]
         parts = rest.split("/")
-        if rest.startswith("/"):
-            i = root_run(parts)
-            if i is None:
-                return repr(path)
+        i = root_run(parts) if rest.startswith("/") else None
+        if i is not None:
             tail = parts[i:]
             return repr(tag + "<ws>" + ("/" + scrub(tail, real_root) if tail else ""))
-        scrubbed = scrub(parts, real_root)
+        scrubbed = scrub(parts, "/" if rest.startswith("/") else real_root)
         return repr(path if scrubbed == rest else tag + scrubbed)
 
     def norm(path, who):

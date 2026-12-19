@@ -190,11 +190,15 @@ spelled as `os.getcwd()` gives it, as the session was opened, or through a
 symlink to it, with `repo:` before it, extra leading slashes (`//` reads as
 `/`, as the OS reads it), `.` or `x/..` on the way; an error quotes the root as
 `<ws>` in each of those spellings, never the host path. It also quotes as
-`<ws>` the root's spelling after `..` parts that climb to `/` (`../..<ws>/x`)
-or after a repeated `repo:` tag (`repo:repo:<ws>/x`). Anywhere else the root's
-spelling names another path and is quoted as given: with the root at `/srv`,
-`srv/x.py`, `lib/srvutil.py`, `../srvdata` and `/srv-old` are quoted as typed,
-and `/srv/srv/x.py` as `<ws>/srv/x.py`. On POSIX a backslash is part of a file
+`<ws>` any of those spellings where the parts before it lead to `/`, by `..`
+parts that climb there or through a symlink to `/` (`../..<ws>/x`, whether
+the root follows as `os.getcwd()` gives it, through a symlink, or with `.`,
+`//` or `x/..` inside it), or after a repeated `repo:` tag
+(`repo:repo:<ws>/x`), and a path the OS resolves to the root as written (a
+symlink, then `..`). Anywhere else the root's spelling names another path and
+is quoted as given: with the root at `/srv`, `srv/x.py`, `lib/srvutil.py`,
+`../srvdata` and `/srv-old` are quoted as typed, and `/srv/srv/x.py` as
+`<ws>/srv/x.py`. On POSIX a backslash is part of a file
 name, not a separator, so every name `ws.files()` lists can be read. A traceback shows only
 the script's own `<stdin>` frames, and quotes the source line the compiler
 numbered. A file name that is not UTF-8 (`caf\xe9.py` on disk) is listed the

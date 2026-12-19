@@ -856,6 +856,14 @@ def test_ws_quotes_the_root_as_ws_in_every_spelling_it_accepts(state_home, works
         ("repo:repo:", "read", "repo:repo:" + real + "/src/a.py",
          "PermissionError ws.read('repo:repo:<ws>/src/a.py'): not a visible workspace file"),
     ]
+    # Review round 7: after a climb to '/', only the root's own spelling read
+    # <ws>; through the symlink, or with '.', '//' or 'x/..' inside it, the
+    # host path was quoted whole. After a climb every spelling above does.
+    for base in hosts:
+        for label, tag, spelled in spellings(base):
+            if not tag and spelled.startswith("/") and not spelled.startswith("//"):
+                cases.append((f"climb, then {label}", "read", climb + spelled.lstrip("/") + "/x.py",
+                              f"PermissionError ws.read('{climb[:-1]}<ws>/x.py'): outside the workspace"))
     # Review round 6: these hold the root's spelling where it does not reach
     # the root, so <ws> there misquoted them; each is quoted as given (round
     # 5 expected '/\x00<ws>/src/a.py', '<ws>\x00/src/a.py', '/\ud800<ws>',
@@ -869,6 +877,10 @@ def test_ws_quotes_the_root_as_ws_in_every_spelling_it_accepts(state_home, works
         ("a sibling", "search", real + "-other", "outside the workspace"),
         ("the root's text, relative", "read", real.lstrip("/") + "/src/a.py", "not a visible workspace file"),
         ("one climb short", "read", climb[3:] + real.lstrip("/") + "/src/a.py", "outside the workspace"),
+        ("one climb short, then the link", "read", climb[3:] + str(link).lstrip("/") + "/x.py",
+         "outside the workspace"),
+        ("one climb short, then '.'", "read", climb[3:] + real.replace("/", "/./", 1).lstrip("/") + "/x.py",
+         "outside the workspace"),
         ("below a name", "read", "x" + real + "/y", "not a visible workspace file"),
         ("a name prefix", "read", "lib" + real + "util.py", "not a visible workspace file"),
         ("in the tail", "read", real + "/" + real.lstrip("/") + "/missing.py", "not a visible workspace file"),
