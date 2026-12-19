@@ -2943,7 +2943,8 @@ _CUT_SECRETS = {
         "", "", "", "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
         ("wJalrXUtnFEMI", "EXAMPLEKEY")),
     "Slack webhook at the tail's start": (
-        "", "", "", "https://hooks.slack.com/services/REMOVED",
+        "", "", "", "https://hooks.slack.com/services/"
+        + "T0ABCDEFG/B0HIJKLMN/" + "q1w2e3r4t5y6u7i8o9p0asdf",
         ("T0ABCDEFG", "q1w2e3r4t5")),
     "one-line JSON private key at the tail's start": (
         "", "", '{"private_key": "',
