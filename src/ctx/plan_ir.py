@@ -439,8 +439,13 @@ def validate_plan(
                 )
         # q.pipe: the pipeline's own kind chain is statically checkable too.
         if step.op == "q.pipe":
-            from ctx.query import QueryError, parse_query, STAGES
+            from ctx.query import QueryError, STAGES, _load_registered_extensions, parse_query
 
+            # The stages ctx.facts registers (`fails`, `in-changed`, `decls`,
+            # `shared-cause`) load on first use. Without this a fresh process
+            # rejected `fails last` as an unknown stage, and accepted it once
+            # any query had loaded them: one plan, two answers.
+            _load_registered_extensions()
             try:
                 parsed = parse_query(str(step.args.get("query") or ""))
                 kind = None

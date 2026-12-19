@@ -691,7 +691,10 @@ def test_unapproved_ctx_query_runs_no_workspace_code(shim, fake_sdk, state_home,
     plan = {"version": "ctx.plan/v1", "objective": {"kind": "survey", "question": "q"},
             "budget": {"wall_seconds": 60},
             "steps": [{"id": "f", "op": "q.pipe", "args": {"query": "fails last"}}]}
-    run(tools["ctx_investigate"](plan))
+    investigated = run(tools["ctx_investigate"](plan))
+    assert ("f · q.pipe · engine q · 0 rows after stage 1 (fails): no captured test run (this "
+            "read-only surface does not run tests) — run: ctx run -- python -m pytest tests -q"
+            ) in investigated
     assert not marker.exists()
     store = make_store(make_ws(workspace_dir), state_home)
     try:
@@ -785,3 +788,54 @@ def test_launcher_refuses_the_code_profile_without_approve_commands(shim, fake_s
     readme = _flat((ROOT / "contrib/ctx-agy/README.md").read_text())
     assert "`--tool-profile code` is opt-in and needs `--approve-commands`" in readme
     assert "The launcher refuses that combination (exit 2)" in readme
+
+
+# --------------------------------------------------------------- review round 4
+@pytest.mark.parametrize("query", ["fails last", "fails last | top 3"])
+def test_plan_q_pipe_says_why_fails_last_is_empty(state_home, workspace_dir, query):
+    """`ctx q` and ToolSession.query say that no test run was captured, that
+    the surface runs no tests, and the command to run; a plan's q.pipe over
+    the same stage returned a bare "0 rows" to ctx_investigate, the MCP
+    investigate op and `ctx plan`."""
+    from ctx.mcp import dispatch_bounded
+    from ctx.plan_exec import execute_plan
+
+    (workspace_dir / "tests").mkdir()
+    (workspace_dir / "tests" / "test_a.py").write_text("def test_a():\n    assert False\n")
+    plan = {"version": "ctx.plan/v1", "objective": {"kind": "survey", "question": "q"},
+            "budget": {"wall_seconds": 60},
+            "steps": [{"id": "f", "op": "q.pipe", "args": {"query": query}}]}
+    outs = {"ToolSession.investigate": run(ToolSession(workspace_dir).investigate(plan))}
+    ws = make_ws(workspace_dir)
+    store = make_store(ws, state_home)
+    try:
+        outs["MCP investigate"] = dispatch_bounded(ws, store, {"op": "investigate",
+                                                              "options": {"plan": plan}})
+        outs["ctx plan"], _code = execute_plan(ws, store, plan, tier="cli")
+        assert store.db.execute("SELECT COUNT(*) FROM objects WHERE kind='run'").fetchone()[0] == 0
+    finally:
+        store.close()
+    for surface, out in outs.items():
+        assert ("  f · q.pipe · engine q · 0 rows after stage 1 (fails): no captured test run "
+                "(this read-only surface does not run tests) — run: ctx run -- python -m pytest "
+                "tests -q") in out, (surface, out)
+
+
+def test_plan_validation_knows_the_fact_stages_in_a_fresh_process(state_home):
+    """A plan was checked against the q stages loaded so far: in a fresh
+    process `fails last` was rejected as an unknown stage, and once any query
+    had imported ctx.facts the same plan was accepted."""
+    child = ("import json, sys\n"
+             "from ctx.plan_ir import parse_plan, validate_plan\n"
+             "assert 'ctx.facts' not in sys.modules\n"
+             "doc = {'version': 'ctx.plan/v1', 'objective': {'kind': 'survey', 'question': 'q'},\n"
+             "       'budget': {'wall_seconds': 60},\n"
+             "       'steps': [{'id': 'f', 'op': 'q.pipe', 'args': {'query': 'fails last | in-changed'}}]}\n"
+             "print(json.dumps([r.render() for r in validate_plan(parse_plan(doc))]))\n")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT / "src") + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    import subprocess
+    proc = subprocess.run([sys.executable, "-c", child], env=env, capture_output=True, text=True,
+                          check=False, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == []

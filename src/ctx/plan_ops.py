@@ -350,18 +350,26 @@ def _op_q_pipe(pc: PlanContext, args: dict, _inp) -> dict[str, Any]:
     stream = query.Stream("start", [])
     qc = _q_ctx(pc)
     drops: list = []
+    stage_stats: list[tuple[str, int, int, str | None]] = []
     for name, argv in parsed:
         # The executor `run_query` uses: row caps, and the source caveat
         # (refs' unresolved-receiver candidates) carried through every stage.
+        n_in = len(stream.rows)
         stream = query._advance(qc, name, argv, stream, drops)
+        stage_stats.append((name, n_in, len(stream.rows), stream.note))
     public = [{k: v for k, v in r.items() if not k.startswith("_")} for r in stream.rows]
     # The plan's coverage section prints each node's engine; a source caveat
     # (refs' unresolved-receiver candidates) rides it there.
     engine = f"q · {stream.disclosure}" if stream.disclosure else "q"
-    return payload(
-        stream.kind, public, omitted=stream.omitted,
-        meta={"engine": engine, "stages": len(parsed)},
-    )
+    meta: dict[str, Any] = {"engine": engine, "stages": len(parsed)}
+    # A 0-row answer says where the stream went empty and why, in the line
+    # `ctx q` prints: the note a stage attached (`fails last` with no captured
+    # run names the command, and that this surface runs no tests), else the
+    # stage's own hint. Without it the plan reader saw a bare "0 rows".
+    diagnosis = query._empty_diagnosis(stage_stats) if not stream.rows else None
+    if diagnosis:
+        meta["empty"] = diagnosis[0]
+    return payload(stream.kind, public, omitted=stream.omitted, meta=meta)
 
 
 # --------------------------------------------------------------- transforms

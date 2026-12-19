@@ -218,6 +218,17 @@ Notes binding the table:
   **observe-class plans only** — the read-only investigation is the
   TokenSave-shaped voluntary tier's biggest capability gain, and it gains
   it without gaining code execution.
+- **`q.pipe` reads a pipeline as `ctx q` does.** The validator loads the
+  stages `ctx.facts` registers (`fails`, `in-changed`, `decls`,
+  `shared-cause`) before it checks a pipeline, so a plan gets the same
+  answer in a fresh process as after a query. A node that returns 0 rows
+  says in its coverage row where the stream went empty and why, in the line
+  `ctx q` prints (the stored node keeps it as `meta.empty`). `q.pipe` never
+  runs the test suite (the execute-class `test.run` does), so `fails last`
+  with no captured run reads
+  `f · q.pipe · engine q · 0 rows after stage 1 (fails): no captured test
+  run (this read-only surface does not run tests) — run: ctx run -- python
+  -m pytest tests -q, then re-run this query`.
 
 ## The ast-grep tier
 

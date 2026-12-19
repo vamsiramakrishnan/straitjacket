@@ -995,9 +995,13 @@ def _render_investigation(
                 out_s = f" · outcome {outcome}" if outcome else ""
                 prec = (res.get("meta") or {}).get("precision")
                 prec_s = f" · {prec}" if prec and prec != "structural" else ""
+                # An empty q.pipe node names the stage it went empty at and
+                # why ("0 rows after stage 1 (fails): …"), as `ctx q` does.
+                empty = (res.get("meta") or {}).get("empty")
+                count_s = str(empty) if empty and n == 0 else f"{fmt_int(n)} rows"
                 lines.append(
                     f"  {step.id} · {step.op} · engine {engine} · "
-                    f"{fmt_int(n)} rows{extra}{run_s}{out_s}{prec_s}"
+                    f"{count_s}{extra}{run_s}{out_s}{prec_s}"
                 )
             elif status == "skipped":
                 why = meta.get("reason")
