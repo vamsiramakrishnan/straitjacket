@@ -3114,6 +3114,44 @@ def test_a_capped_capture_says_which_bytes_beside_its_cuts_are_blanked(
             in done.stdout), done.stdout
 
 
+
+def test_a_capped_bytes_page_too_small_for_its_blanked_note_goes_without_it(
+        state_home, workspace_dir):
+    """The `redacted (*)` note took the room of the one byte a `--bytes` page
+    shows at the smallest budgets: on a one-run line capped at 4,096 bytes,
+    MCP maxTokens 64-70 answered "the result budget cannot hold this
+    answer's header and one byte" for the head's last byte and for the
+    tail's first page of a read across the dropped middle, pages the same
+    budgets served before the note. Such a page goes without the note now,
+    as it was before, and the head's last names the tail's whole window; a
+    budget that holds the note still carries it."""
+    from ctx.execution import run_capture
+    from ctx.textutil import short_id
+
+    (workspace_dir / "ctx.toml").write_text(
+        "version = 1\n[store]\nmax_capture_bytes = 4096\n", encoding="utf-8")
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    m = run_capture(ws, [sys.executable, "-c", "print('x' * 20479)"], store=store).manifest
+    block = m["streams"]["stdout"]["capture"]
+    head, ts, total = block["headBytes"], block["tailStartByte"], block["totalBytes"]
+    assert (head, ts, total) == (2048, 18433, 20480), block
+    ref = f"run:{short_id(m['id'])}#stdout"
+    for tokens in (64, 65, 66, 70):
+        page = _get_page(f"ctx get {ref} --bytes {head}:{head + 70}", workspace_dir,
+                         mcp=True, tokens=tokens)
+        assert page.endswith(f"\n*\nnext: ctx get {ref} --bytes {ts}:{total}"), (tokens, page)
+    for tokens in (65, 66, 70, 100, 300):
+        page = _get_page(f"ctx get {ref} --bytes {head + 1}:{ts + 10}", workspace_dir,
+                         mcp=True, tokens=tokens)
+        assert f"note: bytes {head + 1}:{ts - 1} were not stored; showing from byte {ts}\n" in page
+        shown = re.search(r"^selector: --bytes (\d+):(\d+) of ", page, re.MULTILINE)
+        assert shown and int(shown.group(1)) == ts, (tokens, page)
+        body = page.split("\n")[-2]
+        assert body == "*" * (int(shown.group(2)) - ts + 1), (tokens, page)
+        noted = f"note: bytes {ts}:{total - 1} redacted (*)\n" in page
+        assert noted == (tokens >= 100), (tokens, page)
+
 def test_get_bytes_names_a_head_window_that_stops_at_the_heads_end(
         state_home, workspace_dir):
     """`--bytes` named the window after a narrowed head page as far as the

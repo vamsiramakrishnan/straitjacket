@@ -183,9 +183,11 @@ of any secret such a run is part of (`Bearer <token>`, a URL with its password).
 part of a secret that says what it is may be in the dropped middle, so these runs are
 blanked whatever they hold ([redaction](CONFIGURATION.md#redaction-secret-redaction)).
 A `ctx get` page that shows blanked bytes says which, in the stream's offsets
-(`note: bytes 2035:2048 redacted (*)`); `ctx search` names them on a `blanked:` line
-and counts the matches there it did not show, and the digest names them under the
-stream's `not stored:` line.
+(`note: bytes 2035:2048 redacted (*)`), except a `--bytes` page whose budget has no
+room for that note and one byte (MCP `maxTokens` 64-70 on a capture of one long
+line), which shows its bytes without it rather than fail; `ctx search` names them on
+a `blanked:` line and counts the matches there it did not show, and the digest names
+them under the stream's `not stored:` line.
 
 Past the cap the command keeps running: its output is read and counted but not
 stored, until it exits or `--timeout` stops it, so a large build is never cut

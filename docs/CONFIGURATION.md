@@ -623,11 +623,12 @@ grows over every match of an enabled pattern, judged on the bytes as stored, tha
 crosses or touches it, so blanking never takes from a pattern the words it needs
 (`Bearer`, a URL's scheme, `aws_secret_access_key`, a BEGIN line) and leaves the
 rest of the secret to be shown: a tail that starts `Bearer <token>` is blanked
-whole. The readers that blank are `ctx get` of a `run:` stream (it says so on the
-page: `note: bytes 2035:2048 redacted (*)`), the digest and `ctx search` (which name
-the blanked bytes), `ctx q`, `ctx compress` (its text, and the `blob:` it stores for
-`retrieve`), an inline `ctx run --json` result and a semantic map's model view. A
-`blob:` read of the stream's own blob shows what is stored, as for any blob.
+whole. The readers that blank are `ctx get` of a `run:` stream (it says so on a
+page with room for it: `note: bytes 2035:2048 redacted (*)`), the digest and
+`ctx search` (which name the blanked bytes), `ctx q`, `ctx compress` (its text, and the
+`blob:` it stores for `retrieve`), an inline `ctx run --json` result and a semantic
+map's model view. A `blob:` read of the stream's own blob shows what is stored, as
+for any blob.
 
 That is a real line from `ctx run -- cat` on a file whose line holds a synthetic
 `ghp_` token (36 random characters) that crosses the digest's display width: the

@@ -330,16 +330,20 @@ class _Window:
     ``next_item(x)`` is the item after ``x`` (None past the end); for
     ``--lines``, ``line_span(x)`` is line ``x``'s 1-based inclusive byte
     span, and ``addr`` spells a ``--lines`` value (anchored for ``repo:``).
+    ``bare(b2)``, when given, renders the page without the notes it can go
+    without (a capped capture's ``redacted (*)`` note), for a budget that
+    cannot hold them and one byte.
     """
 
-    __slots__ = ("a", "addr", "b", "end_of", "flag", "line_span", "n_notes", "next_item",
-                 "notes_at", "render", "sel_at", "total", "width")
+    __slots__ = ("a", "addr", "b", "bare", "end_of", "flag", "line_span", "n_notes",
+                 "next_item", "notes_at", "render", "sel_at", "total", "width")
 
     def __init__(self, flag, a, b, total, sel_at, render, next_item, *,
                  line_span=None, addr=None, notes_at=None, n_notes=0, width=None,
-                 end_of=None):
+                 end_of=None, bare=None):
         self.flag, self.a, self.b, self.total = flag, a, b, total
         self.sel_at, self.render, self.next_item = sel_at, render, next_item
+        self.bare = bare
         self.line_span, self.addr = line_span, addr
         self.notes_at = notes_at if notes_at is not None else sel_at + 1
         self.n_notes = n_notes
@@ -363,10 +367,12 @@ class _Window:
         return f"ctx get {ref_text} {self.flag} {self.value(x, min(end, x + width - 1))}"
 
 
-def _fit_emitted(ref_text, win: _Window, header: list[str], body: str, text_of, fits):
+def _fit_emitted(ref_text, win: _Window, header: list[str], body: str, text_of, fits,
+                 continuation=None):
     """Narrow ``win`` until the answer it renders fits the budget AS EMITTED,
     and name what follows the window it shows. Returns ``(header, body,
-    continuation)``, or None when the window fits as it is.
+    continuation)``, or None when the window fits as it is; ``continuation``
+    is the one named after the whole window.
 
     ``header`` and ``body`` are the window ``a..b`` as rendered;
     ``text_of(header, body)`` is the full text; ``fits(text)`` says whether
@@ -374,11 +380,13 @@ def _fit_emitted(ref_text, win: _Window, header: list[str], body: str, text_of, 
     ``--lines`` page shows its first line (the budget cuts it) and names a
     ``--bytes`` read of all of that line, then the ``--lines`` window after
     it, so no line is skipped and none is named twice in a row; a
-    ``--bytes`` page has no smaller window to show, and a header the budget
-    cannot hold is an error that says so, not a ``next:`` naming itself."""
+    ``--bytes`` page has no smaller window to show: it goes without the
+    notes ``win.bare`` leaves out when that lets it show one byte, and a
+    header the budget cannot hold even so is an error that says so, not a
+    ``next:`` naming itself."""
 
-    def page(b2: int) -> tuple[list[str], str]:
-        sel, notes, body = win.render(b2)
+    def page(b2: int, render=win.render) -> tuple[list[str], str]:
+        sel, notes, body = render(b2)
         hdr = list(header)
         hdr[win.sel_at] = sel
         hdr[win.notes_at:win.notes_at + win.n_notes] = notes
@@ -387,15 +395,21 @@ def _fit_emitted(ref_text, win: _Window, header: list[str], body: str, text_of, 
     if fits(text_of(header, body)):  # the window as rendered, ``a..b``
         return None
     width = win.b - win.a + 1
-    if fits(text_of(*page(win.a))):
+    for render in (win.render, win.bare):
+        if render is None or not fits(text_of(*page(win.a, render))):
+            continue
+        if render is win.bare:  # the whole window, if it fits without the notes
+            whole = page(win.b, render)
+            if fits(text_of(*whole)):
+                return (*whole, continuation)
         lo, hi = win.a, win.b  # lo fits, hi does not
         while hi - lo > 1:
             mid = (lo + hi) // 2
-            if fits(text_of(*page(mid))):
+            if fits(text_of(*page(mid, render))):
                 lo = mid
             else:
                 hi = mid
-        hdr, body = page(lo)
+        hdr, body = page(lo, render)
         return hdr, body, win.after(ref_text, lo, win.width or (lo - win.a + 1))
     hdr, body = page(win.a)
     if win.line_span is None:
@@ -1021,6 +1035,7 @@ def _get_routed(
             ref_text, win, header, body, text_of,
             lambda text: len(encode_exact(_emitted(ws, text, exact=exact)))
             <= bounds.budget_bytes(tokens_of(text)),
+            continuation,
         )
         if fitted is not None:
             header, body, continuation = fitted
@@ -1238,9 +1253,9 @@ def _capped_bytes(store, ws, ref_text, blob_hash, cm: CapMap, a, b, budget, eff_
     spans = cm.cut_spans(raw, ws.config.redaction)
     read = blanked_read(raw, spans)
 
-    def render(b2: int) -> tuple[str, list[str], str]:
+    def render(b2: int, say_blanked: bool = True) -> tuple[str, list[str], str]:
         notes = [gap_note] if gap_note and b2 == seg_end else []
-        blanked = cm.blanked_note(spans, a - 1 + off, b2 + off)
+        blanked = cm.blanked_note(spans, a - 1 + off, b2 + off) if say_blanked else None
         return (f"selector: --bytes {a}:{b2} of {fmt_int(total)}", notes + ([blanked] if blanked else []),
                 edge_masked_bytes(read, a - 1 + off, b2 + off, stored,
                                   ws.config.redaction, exact=True))
@@ -1252,7 +1267,8 @@ def _capped_bytes(store, ws, ref_text, blob_hash, cm: CapMap, a, b, budget, eff_
     return a, b, body, continuation, _Window(
         "--bytes", a, b, total, 1, render, next_byte, width=asked,
         notes_at=notes_at, n_notes=len(notes),
-        end_of=lambda x: cm.head_bytes if x <= cm.head_bytes else total)
+        end_of=lambda x: cm.head_bytes if x <= cm.head_bytes else total,
+        bare=lambda b2: render(b2, say_blanked=False))
 
 
 def _python_symbol_span(source: str, dotted: str) -> tuple[int, int] | None:
