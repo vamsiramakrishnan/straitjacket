@@ -630,19 +630,31 @@ tables can have; the parser raises `MemoryError` and Python itself cannot load
 the file), or a file holding a NUL byte after its first 8 KiB. A file with a
 NUL byte inside its first 8 KiB gets a note of its own, because `ctx search`
 skips it as binary (`1 binary skipped`) and that search lists none of its
-accesses. Its note names `ctx run --cwd . -- grep -an -e '\.charge\b' -- <files>`
-with every such file, the ones past the three it names too, so the grep
-prints their accesses and nothing else (`-e` and `--` keep a file named
-`-n.py` an operand). Past 20 files it names
-`ctx run --cwd . -- grep -anr '--include=*.py' '--include=*.pyi' -e '\.charge\b' -- .`
+accesses. Its note names
+`ctx run --passthrough --cwd . -- grep -an -e '\.charge\b' -- <files>` with
+every such file, the ones past the three it names too, so the grep prints
+their accesses and nothing else (`-e` and `--` keep a file named `-n.py` an
+operand). `--passthrough` prints grep's own lines, whole, while they fit the
+inline budget (16 KiB and 240 lines by default); past it the run prints its
+digest, which shows some of them, and the note says that
+`ctx get run:<id>#stdout`, with the id from the run's header, holds every
+line. Past 20 files it names
+`ctx run --passthrough --cwd . -- grep -anr '--include=*.py' '--include=*.pyi' -e '\.charge\b' -- .`
 (or the `--path` subtree in place of `.`), which reads them among every other
 Python file under the tree, files the pass's walk leaves out (`.gitignore`,
 `.ctxignore`) included, so their lines come with every other file's; `--path`
-narrows it. `ctx run` needs the CLI: the MCP tool has no `run` op. The note
-also names `ctx get repo:<file> --bytes 1:<size>` with the largest file's size
-(and the file itself when there is one), which shows a file's text over the
-CLI or the MCP `get` op (`{bytes:'1:<size>'}`); `ctx get` refuses binary
-content without `--bytes`, and pages a long file with a `next:` line. A file
+narrows it. `ctx run` needs the CLI: the MCP tool has no `run` op. Each file
+the note names comes with the line the name first occurs on, a member access
+in preference to any other spelling, counted as grep and `ctx get` count
+lines, and a byte span of about 1 KiB centred on that match and clamped to
+the file (`gen/big.py L40003 --bytes 577307:577827` among several; for a
+single file, `gen/big.py L40003` and then
+`ctx get repo:gen/big.py --bytes 577307:577827`). `ctx get` reads that span
+over the CLI or the MCP `get` op (`{bytes:'577307:577827'}`) and shows the
+line at once, where a span from byte 1 paged a large file from its start;
+it refuses binary content without `--bytes`. A later access in the same
+file, and any file past the three named, are the grep's to list, which
+needs the CLI. A file
 saved with a UTF-8 byte-order mark parses, as it does for Python. `ctx diag`
 is not the way to find them: it checks the first 200 `.py` files and no `.pyi` stub. A scan
 that stopped at its 5,000-file cap says how many Python files it read of how

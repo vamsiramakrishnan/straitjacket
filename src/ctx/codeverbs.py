@@ -536,9 +536,17 @@ def member_grep_command(name: str, files: list[str], scope: str | None = None) -
     too. ``--cwd .`` runs it at the workspace root, where the repo-relative
     paths resolve, from whatever directory the reader is in. The pattern
     goes after ``-e`` and the operands after ``--``, so a file named
-    ``-n.py`` is a file to grep, not an option."""
+    ``-n.py`` is a file to grep, not an option.
+
+    ``--passthrough`` prints grep's own lines, whole, when they fit the
+    inline budget (16 KiB and 240 lines by default; grep is never given
+    less). The run digest it printed without it shows a search's first 8
+    matches, and with 20 long paths it spent its budget on the echoed
+    command line and showed none. Past the budget it still prints that
+    digest, and ``ctx get run:<id>#stdout`` holds every line, which the
+    note says."""
     rx = rf"\.{name}\b"
-    run = ["ctx", "run", "--cwd", ".", "--", "grep"]
+    run = ["ctx", "run", "--passthrough", "--cwd", ".", "--", "grep"]
     if files:
         return shlex.join([*run, "-an", "-e", rx, "--", *files])
     return shlex.join(
@@ -551,13 +559,40 @@ def member_grep_command(name: str, files: list[str], scope: str | None = None) -
 #: their accesses alone; past it, the recursive form reads every Python file
 #: under the scanned tree, and the NUL files' lines are among the rest.
 _GREP_FILES_MAX = 20
+#: Bytes on each side of the middle of a NUL file's first match in the
+#: ``ctx get --bytes`` span the note names with that file: about 1 KiB of
+#: text around the line, where a span from byte 1 paged a large file from
+#: its start (a 577 KB file's access was ~127 pages away over MCP).
+_NUL_SPAN_HALF = 512
+
+
+def _first_match_span(text: str, name: str, size: int) -> tuple[int, int, int] | None:
+    """Where ``name`` first occurs in a NUL-holding file of ``size`` bytes:
+    its line as ``grep -n`` and ``ctx get`` count lines (``\\n`` ends one),
+    and a 1-based inclusive byte span centred on the match, clamped to the
+    file, that ``ctx get --bytes A:B`` reads. A member access (``.name``) is
+    preferred to any other spelling of the name; None when neither occurs.
+
+    ``text`` is the file decoded with ``surrogateescape``, so an invalid
+    UTF-8 byte stays one character and re-encodes to the one byte it was:
+    the offsets are the file's own bytes."""
+    m = re.search(rf"\.{re.escape(name)}\b", text) or re.search(
+        rf"\b{re.escape(name)}\b", text
+    )
+    if m is None:
+        return None
+    first = len(text[: m.start()].encode("utf-8", "surrogateescape")) + 1
+    last = first + len(m.group().encode("utf-8", "surrogateescape")) - 1
+    mid = (first + last) // 2
+    line = text.count("\n", 0, m.start()) + 1
+    return line, max(1, mid - _NUL_SPAN_HALF), min(size, mid + _NUL_SPAN_HALF)
 
 
 class _MemberScan:
     """What one pass over the workspace's Python files found for a name."""
 
     __slots__ = (
-        "accesses", "counts", "defined", "unparsed", "binary", "binary_bytes",
+        "accesses", "counts", "defined", "unparsed", "binary", "binary_at",
         "considered", "read",
     )
 
@@ -579,9 +614,11 @@ class _MemberScan:
         # walk sets them aside as binary, Python does not parse them either,
         # and `ctx search` skips them too, so they need a remedy of their own.
         self.binary: list[str] = []
-        # Each of those files' size, for the byte span `ctx get` reads it by
-        # (it refuses binary content without `--bytes`).
-        self.binary_bytes: dict[str, int] = {}
+        # Where the name first occurs in each of those files: its line (as
+        # grep counts lines) and a byte span around it that `ctx get --bytes`
+        # reads (it refuses binary content without `--bytes`, and over MCP,
+        # which has no `run`, it is the only way to read one).
+        self.binary_at: dict[str, tuple[int, int, int]] = {}
         self.considered = 0  # Python files in the scanned tree
         self.read = 0  # Python files actually read (<= the cap)
 
@@ -692,10 +729,11 @@ def _python_member_scan(
             data = (ws.root / rel).read_bytes()
         except OSError:
             continue
-        text = data.decode("utf-8", "replace")
-        if name in text and rx.search(text):
+        text = data.decode("utf-8", "surrogateescape")
+        at = _first_match_span(text, name, len(data)) if name in text else None
+        if at is not None:
             nul.add(rel)
-            scan.binary_bytes[rel] = len(data)
+            scan.binary_at[rel] = at
     scan.binary = sorted(nul)
     for t in targets:
         # Substring first (C speed over every file), the word boundary only
@@ -838,8 +876,12 @@ def _add_unresolved_members(
     :data:`_UNPARSED_NAMED`, then how many more) with the search that reads
     it as text. A file with a NUL byte inside its first 8 KiB is counted in
     a note of its own: `ctx search` skips it as binary, so its remedy is a
-    ``grep -a`` handed every such file (up to :data:`_GREP_FILES_MAX`), and,
-    for an MCP client with no `run`, a ``ctx get --bytes`` span. A scan
+    ``grep -a`` handed every such file (up to :data:`_GREP_FILES_MAX`),
+    run with ``--passthrough`` so its lines print whole while they fit the
+    inline budget (past it, ``ctx get run:<id>#stdout`` holds them, which the
+    note says). Each file the note names comes with the line the name first
+    occurs on and a ``--bytes`` span centred on it, which ``ctx get`` reads
+    over the CLI or MCP (no `run` there) without paging from byte 1. A scan
     capped at ``_MEMBER_SCAN_MAX_FILES`` names ``--path``, which scans a
     subtree on its own (the searches share the cap, and the bare-name one
     says so), and a scan that failed names the search. Each note appears
@@ -936,15 +978,26 @@ def _add_unresolved_members(
         )
         # `ctx run` is a CLI verb (the MCP tool has no `run` op); `ctx get`
         # reads such a file over either, given a byte span (it refuses
-        # binary content without one). The span is the largest file's size,
-        # which `--bytes` clamps to each smaller file's end.
-        span = f"--bytes 1:{max(scan.binary_bytes.get(rel, 1) for rel in binary)}"
-        one = shlex.quote(f"repo:{binary[0]}") if k == 1 else "repo:<file>"
+        # binary content without one). Each named file comes with the line
+        # its first match is on and a span centred there, so a reader goes
+        # straight to it instead of paging a large file from byte 1.
+        def at(rel: str) -> str:
+            line, a, b = scan.binary_at[rel]
+            return f"{rel} L{line}" + (f" --bytes {a}:{b}" if k > 1 else "")
+
+        if k == 1:
+            line, a, b = scan.binary_at[binary[0]]
+            get = (f"ctx get {shlex.quote('repo:' + binary[0])} --bytes {a}:{b} "
+                   f"shows the text around L{line}")
+        else:
+            get = ("ctx get repo:<file> --bytes <the span named with it> shows the "
+                   "text around that line")
         notes.append(
             f"member-access pass skipped {fmt_int(k)} python file{'s' if k != 1 else ''} "
             f"naming {name} that hold{'s' if k == 1 else ''} a NUL byte, which ctx search "
-            f"skips as binary ({_named(binary)}; {grep} lists the accesses as text; "
-            f"without ctx run, ctx get {one} {span} shows a file's text)"
+            f"skips as binary ({_named([at(rel) for rel in binary])}; {grep} lists the "
+            f"accesses as text (all of them at ctx get run:<id>#stdout when it prints a "
+            f"digest instead); without ctx run, {get})"
         )
     if capped:
         # The searches share this cap (the first 5,000 Python files in path
