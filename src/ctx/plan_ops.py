@@ -488,8 +488,10 @@ def _op_test_run(pc: PlanContext, args: dict, _inp) -> dict[str, Any]:
         "exit": result.get("exitCode"),
         "profile": (manifest.get("digest") or {}).get("profile"),
         "derived_fails": derived.get("fail", 0),
-        # What the fact tier read in the output: pass, fail or error from a
-        # test runner's result lines, else unknown (exit 3, true, a typo).
+        # What the fact tier read in the output (facts.derive_run): pass,
+        # fail or error from the detected runner profile's extractor, or from
+        # pytest's result lines under any other profile; else unknown (exit 3,
+        # true, a typo, a capped unittest run).
         "derived_outcome": derived.get("outcome", "unknown"),
     }
     return payload("records", rows, meta=meta, artifacts={"run": f"run:{short}"})

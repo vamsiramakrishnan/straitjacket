@@ -444,12 +444,15 @@ def _deepest_locus(out_lines: list[str], item: Any, store: Store) -> str | None:
 def derive_run(
     store: Store, ws: Workspace, run_ref_or_manifest: str | dict[str, Any]
 ) -> dict[str, Any]:
-    """Upsert fail facts from one captured run's pytest evidence graph.
+    """Upsert fail facts from one captured run's evidence graph.
 
     Accepts a run reference (``run:<id>`` / short id / full id) or an
-    invocation manifest dict. Extraction is the REAL extractor
-    (``ctx.digest.pytestprof.extract_pytest``) over the run's stored
-    stream blobs; failure locations come from ``item.location``
+    invocation manifest dict. Extraction is the extractor of the profile the
+    digest detects for the run (a test runner's: pytest, unittest, go test,
+    cargo test, jest), and under a profile with none (text/v1, capped/v1,
+    any other) ``ctx.digest.pytestprof.extract_pytest``, over the run's
+    stored stream blobs; ``outcome`` is the graph's (``unknown`` where it
+    read no result). Failure locations come from ``item.location``
     (``file:line`` traceback locus). Items without a file:line location
     are counted in ``no_location`` and skipped — never invented.
 

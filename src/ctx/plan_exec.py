@@ -910,10 +910,12 @@ def _census_read_a_run(plan: Any, results: dict[str, dict], node_meta: dict[str,
     captured a test run? Then an empty census is that run's answer, not a
     missing run. A test run is one the fact tier read a result from
     (``facts.derive_run``): failing tests (the node's rows, its derived
-    fails), or an outcome that is not unknown (a pytest summary line, a
-    unittest, go test, cargo test or jest result), whichever profile
-    digested the output, so a wrapper script or a capped run counts. A node
-    whose output holds no test result (``exit 3``, ``true``, a typo)
+    fails), or an outcome that is not unknown. derive_run reads it with the
+    extractor of the profile that digested the output (a test runner's,
+    detected by its command or its output's shape) and under any other
+    profile (text/v1, capped/v1) pytest's result lines only. So a capped
+    unittest run, a wrapper that prints only go test's ``ok`` lines, and a
+    node whose output holds no test result (``exit 3``, ``true``, a typo)
     captured none. An execute-class node runs in a wave of its own, in plan
     order, so a step listed after it ran after it."""
     captured = False

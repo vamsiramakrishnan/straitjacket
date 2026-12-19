@@ -1305,6 +1305,35 @@ def test_cli_plan_q_pipe_names_a_test_run_node_not_a_read_only_surface(state_hom
     out = plan_run("capped", q_node, t_node, j_node)
     assert re.search(r"\n  t · test\.run · engine run-capture · 1 rows · run:\w+ · outcome fail", out), out
     assert plain in out and "  none — f:" not in out, out
+    # Review round 10: the fact tier reads a run with the detected runner
+    # profile's extractor, and under any other profile (text/v1, capped/v1)
+    # pytest's result lines only. A wrapper whose output has a runner's shape
+    # (cargo's `test result: ok.`) captured a test run; a capped unittest
+    # run, and a wrapper that prints only go test's passing `ok` line, read
+    # no result, so they captured none and f's note stays, as
+    # docs/EVIDENCE-PLANS.md says.
+    def wrapped(label, script):
+        (workspace_dir / "rt.sh").write_text("#!/bin/sh\n" + script)
+        for argv in (["add", "-A"], ["commit", "-qm", label]):
+            subprocess.run(["git", *argv], cwd=workspace_dir, env=git_env, check=True)
+        return plan_run(label, q_node, wrapper, j_node)
+
+    out = wrapped("cargo-ok", "printf 'running 1 test\\ntest t ... ok\\n\\ntest result: ok. 1 passed; "
+                              "0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\\n'\n")
+    assert plain in out and "  none — f:" not in out, out
+    out = wrapped("go-ok", "printf 'ok  \\texample.com/m/pkg\\t0.012s\\n'\n")
+    assert re.search(r"\n  t · test\.run · engine run-capture · 0 rows · run:\w+ · outcome pass", out), out
+    assert f"conclusion candidates (census): 0\n  none — f: {CLI_PLAN_NO_RUN}\n" in out, out
+    (workspace_dir / "tests" / "test_a.py").write_text(
+        "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+        "        print('z' * 20000)\n        self.fail('boom')\n")
+    for argv in (["add", "-A"], ["commit", "-qm", "capped-unittest"]):
+        subprocess.run(["git", *argv], cwd=workspace_dir, env=git_env, check=True)
+    unittest_node = {"id": "t", "op": "test.run",
+                     "args": {"command": f"{sys.executable} -m unittest discover -s tests"}}
+    out = plan_run("capped-unittest", q_node, unittest_node, j_node)
+    assert re.search(r"\n  t · test\.run · engine run-capture · 0 rows · run:\w+ · outcome fail", out), out
+    assert f"conclusion candidates (census): 0\n  none — f: {CLI_PLAN_NO_RUN}\n" in out, out
 
 
 def test_plan_validation_knows_the_fact_stages_in_a_fresh_process(state_home):

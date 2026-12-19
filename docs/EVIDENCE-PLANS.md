@@ -242,12 +242,16 @@ Notes binding the table:
   census is that run's answer and the line stays `none — no failing test
   locates …`; the node's own coverage row keeps its note. A test run is one
   the fact tier read a result from: failing tests (the node's rows), or a
-  pass, fail or error in its output (a pytest summary line, a unittest, go
-  test, cargo test or jest result), whichever digest profile rendered it, so
-  a suite run through a wrapper script or a run capped at
-  `max_capture_bytes` counts. A `test.run` command whose output holds no
-  test result (`exit 3`, `true`, a mistyped command) captured no test run,
-  and the line keeps the node's note.
+  pass, fail or error. It reads one with the extractor of the profile that
+  digested the output: pytest, unittest, go test, cargo test or jest, each
+  detected by its command or by its output's shape, so a wrapper script
+  whose output has that shape counts. Under any other profile (plain text,
+  or `capped/v1` for a run capped at `max_capture_bytes`) it reads pytest's
+  result lines only. So a capped or wrapped pytest run counts, while a
+  capped unittest run, a wrapper around a passing `go test` that prints only
+  its `ok` lines, and a command whose output holds no test result (`exit 3`,
+  `true`, a mistyped command) captured no test run, and the line keeps the
+  node's note.
 
 ## The ast-grep tier
 
