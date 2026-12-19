@@ -237,6 +237,10 @@ Notes binding the table:
   names that node and repeats the note (`none — f: no captured test run …`)
   instead of `none — no failing test locates in a changed symbol this
   generation`, which would read as "no failing tests" with no run to read.
+  The census is the `failing_in_changed` join, so when such a join ran after
+  a `test.run` node of the plan captured a run (`[f, t, j]`), an empty census
+  is that run's answer and the line stays `none — no failing test locates …`;
+  the node's own coverage row keeps its note.
 
 ## The ast-grep tier
 

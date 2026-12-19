@@ -904,6 +904,25 @@ def _build_graph(plan: Any, candidates: list[dict], generation: str | None):
     )
 
 
+def _census_read_a_run(plan: Any, results: dict[str, dict], node_meta: dict[str, dict]) -> bool:
+    """Did a census source (a failing_in_changed join, see
+    :func:`_build_candidates`) run after a ``test.run`` node of this plan
+    captured a run? Then an empty census is that run's answer, not a missing
+    run. An execute-class node runs in a wave of its own, in plan order, so a
+    step listed after it ran after it."""
+    captured = False
+    for step in plan.steps:
+        if (node_meta.get(step.id) or {}).get("status") != "ok":
+            continue
+        if step.op == "test.run":
+            captured = True
+        elif captured and ((results.get(step.id) or {}).get("meta") or {}).get(
+            "join"
+        ) == "failing_in_changed":
+            return True
+    return False
+
+
 def _render_investigation(
     ws: Workspace,
     store: Store,
@@ -963,8 +982,10 @@ def _render_investigation(
             lines.append(f"  … +{fmt_int(len(ranked) - _CANDIDATE_CAP)} more candidates (addressed below)")
         if not ranked:
             # A fails source with no captured run to read makes "no failing
-            # test" vacuous: name that node and its teaching note instead.
-            no_run = next(
+            # test" vacuous: name that node and its teaching note instead,
+            # unless the census itself read a run that a test.run node of
+            # this plan captured after that source ran.
+            no_run = None if _census_read_a_run(plan, results, node_meta) else next(
                 ((step.id, str(note)) for step in plan.steps
                  if (node_meta.get(step.id) or {}).get("status") == "ok"
                  and (note := ((results.get(step.id) or {}).get("meta") or {}).get("no_run"))),

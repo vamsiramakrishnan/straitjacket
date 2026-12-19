@@ -1046,6 +1046,26 @@ def test_cli_plan_q_pipe_names_a_test_run_node_not_a_read_only_surface(state_hom
     assert f"  none — f: {CLI_PLAN_NO_RUN}\n" in out
     assert "read-only surface" not in out
     assert re.search(r"\n  t · test\.run · engine run-capture · 1 rows · run:\w+ · outcome fail", out)
+    # Review round 7: the census is the failing_in_changed join. When it ran
+    # after the plan's test.run captured a run, an empty census is that run's
+    # answer, not a missing run, and the line says so; f keeps its own note.
+    # (A git workspace, so the join has a generation to read the run against.)
+    import subprocess
+    git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    for argv in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
+        subprocess.run(["git", *argv], cwd=workspace_dir, env=git_env, check=True)
+    j_node = {"id": "j", "op": "evidence.join", "args": {"on": "failing_in_changed"}}
+    out = plan_run("census", q_node, t_node, j_node)
+    assert "· generation: unknown ·" not in out, out
+    assert f"  f · q.pipe · engine q · 0 rows after stage 1 (fails): {CLI_PLAN_NO_RUN}\n" in out
+    assert "  j · evidence.join · engine facts.sqlite · 0 rows\n" in out, out
+    assert ("conclusion candidates (census): 0\n"
+            "  none — no failing test locates in a changed symbol this generation\n") in out, out
+    assert "  none — f:" not in out, out
+    # A join that ran before any run was captured read none: f's note stays.
+    out = plan_run("census-first", q_node, j_node, t_node)
+    assert f"conclusion candidates (census): 0\n  none — f: {CLI_PLAN_NO_RUN}\n" in out, out
     # The remedy it names first: a test.run node before the q.pipe.
     out = plan_run("second", t_node, q_node)
     assert "  f · q.pipe · engine q · 1 rows\n" in out and "no captured test run" not in out, out
