@@ -27,6 +27,7 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("digest/shapeutil.py", "text[:LINE_EXAMINE_CAP]"): "examine_line: line classification prefix, never rendered",
     # -- not a display clip: parsing, classification, config editing, lists ------
     ("codeverbs.py", "text[: m.start()]"): "_first_match_span: encoded to count the bytes before a match, never rendered",
+    ("capture.py", "text[:i]"): "_widened: encoded to count the bytes before a span's edge, never rendered",
     ("digest/chunkmap.py", "raw[:-1]"): "drops a trailing CR",
     ("digest/chunkmap.py", "text[:sample_bytes]"): "flavor() classification sample, never rendered",
     ("digest/intakeprof.py", "text[: cut + 1]"): "mapped text cut at its last newline (no line is cut)",
