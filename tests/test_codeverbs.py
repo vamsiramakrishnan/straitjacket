@@ -1899,6 +1899,71 @@ def test_refs_capped_scan_qualifies_the_bare_name_search(state_home, workspace_d
     assert "  L2:     return gw.charge(9)" in done.stdout.splitlines()
 
 
+def test_search_declares_the_files_its_capped_walk_did_not_read(
+    state_home, workspace_dir, monkeypatch
+):
+    """`ctx search repo: '\\.charge\\b' lang:python`, the search the refs
+    notes name, reads the first 5,000 Python files in path order with the
+    Python scan and stops there. On a 5,003-file tree it printed `scanned:
+    5,003 targets` and `matches: 0`, with no word of the cap, and the
+    accesses in the three files past it were never read. It says how many
+    it read of how many now, counts the files it did not read, names the
+    subtrees they are in, and gives the same search of the first one,
+    which, run with the subtree in its place, reads each of them. (The
+    text index and ripgrep have no file cap; this is the Python scan.)"""
+    import shlex
+
+    from _cli_harness import run_ctx_inproc
+
+    monkeypatch.setenv("CTX_SEARCH_ENGINE", "python")
+    make_ws(workspace_dir)
+    (workspace_dir / "aaa").mkdir()
+    for i in range(5000):
+        (workspace_dir / "aaa" / f"f{i:04}.py").write_text(f"X{i} = {i}\n", encoding="utf-8")
+    _seed_charge(workspace_dir, {"zzz/late.py": "def late(gw):\n    return gw.charge(9)\n"})
+
+    def search(argv, cwd=workspace_dir):
+        done = run_ctx_inproc(argv, cwd=cwd)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.splitlines()
+
+    out = search(["search", "repo:", "\\.charge\\b", "lang:python"])
+    assert "  scanned: 5,000 of 5,003 targets · 5,000 lines" in out, out
+    named = ("ctx search repo:billing '\\.charge\\b' lang:python")
+    assert (
+        "  capped: the walk reads the first 5,000 files in path order; 3 files were not "
+        f"searched, in billing and zzz ({named} searches billing under a cap of its own, "
+        "and repo:zzz in its place each of the others)"
+    ) in out, out
+    assert "  matches: 0 · shown: 0" in out
+    found = search(shlex.split(named)[1:], cwd=workspace_dir / "aaa")
+    assert "  L2:     return gw.charge(1)" in found, found
+    assert "  scanned: 2 targets · 5 lines" in found  # complete, no cap note
+    found = search(shlex.split(named.replace("repo:billing", "repo:zzz"))[1:])
+    assert "  L2:     return gw.charge(9)" in found, found
+
+    # A subtree still over the cap names the subtrees below it, the first
+    # three and then how many more; flags and a dash-leading filter ride
+    # along, after `--`.
+    for i in range(5000, 5005):
+        (workspace_dir / "aaa" / f"f{i:04}.py").write_text(f"x.charge({i})\n", encoding="utf-8")
+    out = search(["search", "--fixed", "--glob", "aaa/*", "--", "repo:aaa", ".charge",
+                  "-file:billing"])
+    assert "  scanned: 5,000 of 5,005 targets · 5,000 lines" in out, out
+    named = "ctx search --fixed --glob 'aaa/*' -- repo:aaa/f5000.py .charge -file:billing"
+    assert (
+        "  capped: the walk reads the first 5,000 files in path order; 5 files were not "
+        "searched, in aaa/f5000.py, aaa/f5001.py, aaa/f5002.py and 2 more after "
+        f"aaa/f5002.py in path order ({named} searches aaa/f5000.py under a cap of its "
+        "own, and repo:<subtree> in its place each of the others)"
+    ) in out, out
+    assert "  L1: x.charge(5000)" in search(shlex.split(named)[1:])
+    # Under the cap the coverage line is what it was.
+    out = search(["search", "repo:zzz", "\\.charge\\b", "lang:python"])
+    assert "  scanned: 1 targets · 2 lines" in out
+    assert not any(ln.startswith("  capped:") for ln in out)
+
+
 def test_cmd_refs_path_counts_the_header_inside_the_path(state_home, workspace_dir, monkeypatch):
     """The label was computed before `--path` narrowed the sites: the header
     said 31 `.charge` accesses were added over a coverage line counting 1,

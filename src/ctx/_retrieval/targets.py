@@ -117,6 +117,10 @@ def _resolve_run_targets(
     return targets, skipped_binary
 
 
+#: Files a repo walk reads at most, in path order (``max_files``'s default).
+REPO_SCAN_MAX_FILES = 5000
+
+
 def _resolve_repo_targets(
     store: Store,
     ws: Workspace,
@@ -124,16 +128,19 @@ def _resolve_repo_targets(
     *,
     glob: str | None,
     scope: str | None,
-    max_files: int = 5000,
+    max_files: int = REPO_SCAN_MAX_FILES,
     keep=None,
     binary: list[str] | None = None,
+    unread: list[str] | None = None,
 ) -> tuple[list[SearchTarget], int, int]:
     """Returns (targets, files_considered, files_skipped_binary). ``keep``
     is an optional per-path predicate (the query language's path and
     language filters) applied after the glob. ``binary``, when given, also
     receives the path of each file skipped as binary, for a caller that
     must say which files it could not read (refs' member pass: a ``.py``
-    file holding a NUL byte is one Python refuses to parse)."""
+    file holding a NUL byte is one Python refuses to parse). ``unread``,
+    when given, receives the paths past ``max_files``, in path order, for a
+    caller that must say what its capped walk did not read."""
     roots: list[str | None]
     if scope:
         scoped = ws.config.scopes.get(scope)
@@ -161,6 +168,8 @@ def _resolve_repo_targets(
     if keep is not None:
         rels = [r for r in rels if keep(r)]
     total_before_cap = len(rels)  # considered must reflect pre-cap size, not the capped list
+    if unread is not None:
+        unread.extend(rels[max_files:])
     rels = rels[:max_files]
 
     targets: list[SearchTarget] = []

@@ -447,6 +447,25 @@ the Python scan) and, for the index, how many of the corpus's files were read
 to verify. `CTX_SEARCH_ENGINE=rg|python` bypasses the index for one call;
 `CTX_SEARCH_INDEX=off` disables it.
 
+The Python scan, which answers when the index cannot (not built and over its
+size guard, bypassed, or a pattern with no three literal bytes) and ripgrep
+cannot (not installed, or a filter such as `lang:` in the query), reads at
+most the first 5,000 files of the corpus in path order. Past them it says so:
+`scanned: 5,000 of 5,003 targets`, then a `capped:` line that counts the files
+it did not search, names the subtrees one level below the searched path that
+hold them (the first three, then how many more after the third in path
+order), and gives the same search of the first subtree, patterns, filters and
+flags included:
+
+```text
+  capped: the walk reads the first 5,000 files in path order; 3 files were not searched, in billing and zzz (ctx search repo:billing '\.charge\b' lang:python searches billing under a cap of its own, and repo:zzz in its place each of the others)
+```
+
+A subtree that is still over the cap names the subtrees below it in turn.
+Past three subtrees the others are counted, not named. The index and ripgrep
+have no file cap: once `ctx index --text` has built the index, the default
+engine answers a pattern with three literal bytes from it, over every file.
+
 ## Answer exactly, not approximately: `ctx index`
 
 ```bash
@@ -659,8 +678,9 @@ saved with a UTF-8 byte-order mark parses, as it does for Python. `ctx diag`
 is not the way to find them: it checks the first 200 `.py` files and no `.pyi` stub. A scan
 that stopped at its 5,000-file cap says how many Python files it read of how
 many (the first in path order) and names `ctx refs charge --path <subtree>`,
-which scans a subtree alone, under a cap of its own; `ctx search` reads the
-same first 5,000 Python files, so it is no remedy for the rest, and the
+which scans a subtree alone, under a cap of its own; `ctx search`'s Python
+scan reads the same first 5,000 Python files, so it is no remedy for the rest
+(its own coverage says so and names the subtrees it did not read), and the
 bare-name search the label names then says it `shares this pass's file cap`
 (under `--path` it is scoped to the subtree as well). A scan that failed says
 so with the search, scoped the same way and under the same cap. Each note
