@@ -1522,13 +1522,15 @@ def test_refs_member_pass_counts_a_python_file_holding_a_nul_byte(
         "other/blob.py": b"X = '\x00'\n",
     })
     _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
-    grep = "ctx run --cwd . -- grep -an '\\.charge\\b' billing/nul.py"
+    grep = "ctx run --cwd . -- grep -an -e '\\.charge\\b' -- billing/nul.py"
+    get = f"ctx get repo:billing/nul.py --bytes 1:{len(body)}"
 
     sites, label = codeverbs.resolve_refs(store, ws, "charge")
     assert sites == [_CHARGE_DEF, _CHARGE_USE]
     assert label.endswith(
         " · member-access pass skipped 1 python file naming charge that holds a NUL byte, "
-        f"which ctx search skips as binary (billing/nul.py; {grep} lists the accesses as text)"
+        f"which ctx search skips as binary (billing/nul.py; {grep} lists the accesses as text; "
+        f"without ctx run, {get} shows a file's text)"
     )
     # The same file with the NUL past the walk's 8 KiB sniff is read as text,
     # does not parse, and the search the note names finds its access.
@@ -1578,37 +1580,167 @@ def test_refs_nul_byte_note_names_a_command_that_reads_the_file(
     note = label.split(" · member-access pass skipped 1 python file naming charge ", 1)[1]
     assert note.startswith("that holds a NUL byte, which ctx search skips as binary (billing/nul.py; ")
     assert _MEMBER_SEARCH not in note
-    command = note.split("; ", 1)[1].removesuffix(" lists the accesses as text)")
+    command, sep, get = note.split("; ", 1)[1].removesuffix(" shows a file's text)").partition(
+        " lists the accesses as text; without ctx run, "
+    )
+    assert sep and get.startswith("ctx get "), note
     assert "2:    return gw.charge(1)" in run(command).splitlines()
+    assert "    return gw.charge(1)" in run(get).splitlines()
     # What the search the note no longer names reports for the same file.
     assert "billing/nul.py" not in run(_MEMBER_SEARCH)
 
-    # Past the three files the note names, its command reads every Python
-    # file under the tree, the unnamed ones too.
+    # Past the three files the note names, grep is still handed every one
+    # of them, so it prints their accesses and nothing else: the recursive
+    # grep named here before printed every Python file's `.charge` too
+    # (billing/use.py's below; 600 of a virtualenv's in a probe), and its
+    # run digest showed those and omitted the NUL files' lines.
     more = {f"zz/n{i}.py": f"def s{i}(gw):\n    return gw.charge({i})\nX = '\x00'\n".encode()
             for i in range(4)}
     _seed_charge(workspace_dir, more)
+    nul = ["billing/nul.py", *more]
+    size = max(len((workspace_dir / rel).read_bytes()) for rel in nul)
     _, label = codeverbs.resolve_refs(store, ws, "charge")
-    grep = ("ctx run --cwd . -- grep -anr '--include=*.py' '--include=*.pyi' "
-            "'\\.charge\\b' .")
+    grep = "ctx run --cwd . -- grep -an -e '\\.charge\\b' -- " + " ".join(nul)
     assert label.endswith(
         " · member-access pass skipped 5 python files naming charge that hold a NUL byte, "
         "which ctx search skips as binary (billing/nul.py, zz/n0.py, zz/n1.py and 2 more; "
-        f"{grep} lists the accesses as text)"
+        f"{grep} lists the accesses as text; without ctx run, ctx get repo:<file> "
+        f"--bytes 1:{size} shows a file's text)"
     )
+    lines = [("billing/nul.py", "    return gw.charge(1)"),
+             *((f"zz/n{i}.py", f"    return gw.charge({i})") for i in range(4))]
+    out = run(grep)
+    found = out.splitlines()
+    for rel, line in lines:
+        assert f"{rel}:2:{line}" in found, (rel, found)
+    assert "billing/use.py" not in out
+    assert "output (complete)" in out
+    for rel, line in lines:
+        assert line in run(f"ctx get repo:{rel} --bytes 1:{size}").splitlines()
+
+    # Past _GREP_FILES_MAX files the command reads every Python file under
+    # the tree, these among them.
+    monkeypatch.setattr(codeverbs, "_GREP_FILES_MAX", 3)
+    _, label = codeverbs.resolve_refs(store, ws, "charge")
+    grep = ("ctx run --cwd . -- grep -anr '--include=*.py' '--include=*.pyi' "
+            "-e '\\.charge\\b' -- .")
+    assert f"and 2 more; {grep} lists the accesses as text; without ctx run, " in label
     found = run(grep).splitlines()
-    for rel, line in [("billing/nul.py", "    return gw.charge(1)"),
-                      *((f"zz/n{i}.py", f"    return gw.charge({i})") for i in range(4))]:
+    for rel, line in lines:
         assert f"./{rel}:2:{line}" in found, (rel, found)
     # Under --path the note and its command are the subtree's.
     scoped = codeverbs.cmd_refs(store, ws, "charge", "zz").splitlines()[0]
     grep_zz = grep.removesuffix(" .") + " zz"
+    size_zz = max(len(data) for data in more.values())  # the subtree's largest
     assert scoped.endswith(
         "member-access pass skipped 4 python files naming charge that hold a NUL byte, "
         "which ctx search skips as binary (zz/n0.py, zz/n1.py, zz/n2.py and 1 more; "
-        f"{grep_zz} lists the accesses as text)]"
+        f"{grep_zz} lists the accesses as text; without ctx run, ctx get repo:<file> "
+        f"--bytes 1:{size_zz} shows a file's text)]"
     )
     assert sum(1 for ln in run(grep_zz).splitlines() if ln.startswith("zz/n")) == 4
+
+
+@pytest.mark.skipif(shutil.which("grep") is None, reason="the remedy runs grep")
+def test_refs_nul_byte_grep_reads_a_file_named_like_an_option(
+    state_home, workspace_dir, monkeypatch
+):
+    """The NUL note named `grep -an '\\.charge\\b' -n.py …`: grep read
+    `-n.py` as options (`invalid option -- '.'`, exit 2) and listed no
+    access at all. The pattern goes after `-e` and the files after `--`
+    now, so a dash-leading name, a stub and a name with spaces are all
+    files to read. `ctx run` is a CLI verb the MCP tool lacks; the `ctx get`
+    span the note also names reads each file over MCP's `get` op."""
+    import shlex
+
+    from _cli_harness import run_ctx_inproc
+
+    from ctx import codeverbs
+    from ctx.mcp import _dispatch
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    nul = {
+        "-n.py": b"def a(gw):\n    return gw.charge(2)\nX = '\x00'\n",
+        "billing/stub.pyi": b"def b(gw):\n    return gw.charge(3)\nX = '\x00'\n",
+        "my dir/nul a.py": b"def c(gw):\n    return gw.charge(1)\nX = '\x00'\n",
+    }
+    _seed_charge(workspace_dir, nul)
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+
+    label = _dispatch({
+        "op": "refs", "workspace": str(workspace_dir), "options": {"symbol": "charge"},
+    }).splitlines()[0]
+    grep = ("ctx run --cwd . -- grep -an -e '\\.charge\\b' -- -n.py billing/stub.pyi "
+            "'my dir/nul a.py'")
+    assert label.endswith(
+        "skipped 3 python files naming charge that hold a NUL byte, which ctx search skips "
+        f"as binary (-n.py, billing/stub.pyi, my dir/nul a.py; {grep} lists the accesses as "
+        "text; without ctx run, ctx get repo:<file> --bytes 1:43 shows a file's text)]"
+    )
+    done = run_ctx_inproc(shlex.split(grep)[1:], cwd=workspace_dir / "billing")
+    assert done.returncode == 0, done.stderr
+    found = done.stdout.splitlines()
+    for rel, data in nul.items():
+        assert f"{rel}:2:{data.splitlines()[1].decode()}" in found, (rel, found)
+    for rel, data in nul.items():
+        shown = _dispatch({
+            "op": "get", "workspace": str(workspace_dir), "ref": f"repo:{rel}",
+            "selector": {"bytes": "1:43"},
+        })
+        assert data.splitlines()[1].decode() in shown.splitlines(), (rel, shown)
+    # One file: the note names it in the `ctx get` it gives.
+    for rel in ("billing/stub.pyi", "my dir/nul a.py"):
+        (workspace_dir / rel).unlink()
+    _, label = codeverbs.resolve_refs(store, ws, "charge")
+    assert label.endswith(
+        "lists the accesses as text; without ctx run, ctx get repo:-n.py --bytes 1:43 "
+        "shows a file's text)"
+    )
+    done = run_ctx_inproc(["get", "repo:-n.py", "--bytes", "1:43"], cwd=workspace_dir)
+    assert done.returncode == 0, done.stderr
+    assert "    return gw.charge(2)" in done.stdout.splitlines()
+
+
+def test_refs_capped_scan_qualifies_the_bare_name_search(state_home, workspace_dir, monkeypatch):
+    """Under a capped scan the label still named `ctx search repo:
+    '\\bcharge\\b' lang:python` for the bare-name uses, without saying that
+    the search reads the same first files the pass did (on a 5,007-file
+    tree it found none of the rest). The clause says so now; `--path`,
+    which the cap note names, scopes it, and an uncapped subtree drops it."""
+    from _cli_harness import run_ctx_inproc
+
+    from ctx import codeverbs
+
+    monkeypatch.setattr(codeverbs, "_MEMBER_SCAN_MAX_FILES", 2)
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    _seed_charge(workspace_dir, {"zzz/late.py": "def late(gw):\n    return gw.charge(9)\n"})
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+
+    sites, label = codeverbs.resolve_refs(store, ws, "charge")
+    assert sites == [_CHARGE_DEF, _CHARGE_USE]
+    assert label == (
+        "lsp (fake-ls) · 1 .charge member access not returned by the engine added via ast "
+        "(receiver type unchecked; bare-name uses not searched: ctx search repo: "
+        "'\\bcharge\\b' lang:python, which shares this pass's file cap) · member-access "
+        "pass read 2 of 3 python files (the first in path order; ctx refs charge --path "
+        "<subtree> scans a subtree alone)"
+    )
+    assert codeverbs.resolve_refs(store, ws, "charge", path="zzz") == (
+        [_CHARGE_DEF, ("zzz/late.py", 2, "    return gw.charge(9)")],
+        (
+            "lsp (fake-ls) · 1 .charge member access not returned by the engine added via "
+            "ast (receiver type unchecked; bare-name uses not searched: ctx search repo:zzz "
+            "'\\bcharge\\b' lang:python)"
+        ),
+    )
+    # The scoped search that label names reads the file past the cap.
+    done = run_ctx_inproc(
+        ["search", "repo:zzz", "\\bcharge\\b", "lang:python"], cwd=workspace_dir
+    )
+    assert done.returncode == 0, done.stderr
+    assert "  L2:     return gw.charge(9)" in done.stdout.splitlines()
 
 
 def test_cmd_refs_path_counts_the_header_inside_the_path(state_home, workspace_dir, monkeypatch):

@@ -14,6 +14,7 @@ from ctx.textutil import clip_redacting  # redaction-aware clips
 import ast
 import os
 import re
+import shlex
 import warnings
 from pathlib import Path
 
@@ -522,8 +523,6 @@ def member_search_command(name: str, *, bare: bool = False, path: str | None = N
     The search walks the same first 5,000 Python files the pass does, so a
     repo-wide search named under ``--path`` could miss a subtree that lies
     past them, which the pass itself reads."""
-    import shlex
-
     rx = rf"\b{name}\b" if bare else rf"\.{name}\b"
     return f"ctx search {shlex.quote('repo:' + (path or ''))} {shlex.quote(rx)} lang:python"
 
@@ -535,21 +534,31 @@ def member_grep_command(name: str, files: list[str], scope: str | None = None) -
     ``files``, every ``.py``/``.pyi`` file under ``scope`` (the repository
     when None) is read, so files the note counts but does not name are read
     too. ``--cwd .`` runs it at the workspace root, where the repo-relative
-    paths resolve, from whatever directory the reader is in."""
-    import shlex
-
+    paths resolve, from whatever directory the reader is in. The pattern
+    goes after ``-e`` and the operands after ``--``, so a file named
+    ``-n.py`` is a file to grep, not an option."""
     rx = rf"\.{name}\b"
     run = ["ctx", "run", "--cwd", ".", "--", "grep"]
     if files:
-        return shlex.join([*run, "-an", rx, *files])
-    return shlex.join([*run, "-anr", "--include=*.py", "--include=*.pyi", rx, scope or "."])
+        return shlex.join([*run, "-an", "-e", rx, "--", *files])
+    return shlex.join(
+        [*run, "-anr", "--include=*.py", "--include=*.pyi", "-e", rx, "--", scope or "."]
+    )
+
+
+#: How many NUL-byte files the member pass's note hands to ``grep`` by name.
+#: Up to this many the grep reads exactly those files, so its output is
+#: their accesses alone; past it, the recursive form reads every Python file
+#: under the scanned tree, and the NUL files' lines are among the rest.
+_GREP_FILES_MAX = 20
 
 
 class _MemberScan:
     """What one pass over the workspace's Python files found for a name."""
 
     __slots__ = (
-        "accesses", "counts", "defined", "unparsed", "binary", "considered", "read",
+        "accesses", "counts", "defined", "unparsed", "binary", "binary_bytes",
+        "considered", "read",
     )
 
     def __init__(self) -> None:
@@ -570,6 +579,9 @@ class _MemberScan:
         # walk sets them aside as binary, Python does not parse them either,
         # and `ctx search` skips them too, so they need a remedy of their own.
         self.binary: list[str] = []
+        # Each of those files' size, for the byte span `ctx get` reads it by
+        # (it refuses binary content without `--bytes`).
+        self.binary_bytes: dict[str, int] = {}
         self.considered = 0  # Python files in the scanned tree
         self.read = 0  # Python files actually read (<= the cap)
 
@@ -683,6 +695,7 @@ def _python_member_scan(
         text = data.decode("utf-8", "replace")
         if name in text and rx.search(text):
             nul.add(rel)
+            scan.binary_bytes[rel] = len(data)
     scan.binary = sorted(nul)
     for t in targets:
         # Substring first (C speed over every file), the word boundary only
@@ -825,9 +838,11 @@ def _add_unresolved_members(
     :data:`_UNPARSED_NAMED`, then how many more) with the search that reads
     it as text. A file with a NUL byte inside its first 8 KiB is counted in
     a note of its own: `ctx search` skips it as binary, so its remedy is a
-    ``grep -a`` that reads it. A scan capped at ``_MEMBER_SCAN_MAX_FILES``
-    names ``--path``, which scans a subtree on its own (the search shares
-    the cap), and a scan that failed names the search. Each note appears
+    ``grep -a`` handed every such file (up to :data:`_GREP_FILES_MAX`), and,
+    for an MCP client with no `run`, a ``ctx get --bytes`` span. A scan
+    capped at ``_MEMBER_SCAN_MAX_FILES`` names ``--path``, which scans a
+    subtree on its own (the searches share the cap, and the bare-name one
+    says so), and a scan that failed names the search. Each note appears
     whether or not anything was added. Nothing to add and nothing skipped
     leaves sites and label byte-identical.
 
@@ -883,14 +898,20 @@ def _add_unresolved_members(
     unparsed = [rel for rel in scan.unparsed if _under(rel, path)]
     binary = [rel for rel in scan.binary if _under(rel, path)]
     notes: list[str] = []
+    capped = scan.considered > scan.read
     if added:
         n = len(added)
         k = sum(scan.counts.get((s[0], s[1]), 1) for s in added)
         on = f" on {fmt_int(n)} line{'s' if n != 1 else ''}" if k != n else ""
+        # Past the cap the search reads the same first files the pass did
+        # (the retrieval walk's cap), so it lists no bare use in the rest;
+        # the cap note below names the `--path` that scopes it.
+        shares = ", which shares this pass's file cap" if capped else ""
         notes.append(
             f"{fmt_int(k)} .{name} member access{'es' if k != 1 else ''}{on} not returned "
             f"by the engine added via {MEMBER_VIA} (receiver type unchecked; "
-            f"bare-name uses not searched: {member_search_command(name, bare=True, path=path)})"
+            f"bare-name uses not searched: "
+            f"{member_search_command(name, bare=True, path=path)}{shares})"
         )
     if unparsed:
         k = len(unparsed)
@@ -906,17 +927,26 @@ def _add_unresolved_members(
         k = len(binary)
         # `ctx search` shares the walk that set these aside, so the search
         # the note above names listed none of their accesses; `grep -a`
-        # reads them. It names the files when the note does; past that it
-        # reads every Python file under the scanned tree, the unnamed too.
+        # reads them. It is handed every one of them by name, the ones the
+        # note does not name too, so its output is their accesses alone;
+        # only past _GREP_FILES_MAX does it read every Python file under
+        # the scanned tree, with these among the rest.
         grep = member_grep_command(
-            name, binary if k <= _UNPARSED_NAMED else [], scope=path
+            name, binary if k <= _GREP_FILES_MAX else [], scope=path
         )
+        # `ctx run` is a CLI verb (the MCP tool has no `run` op); `ctx get`
+        # reads such a file over either, given a byte span (it refuses
+        # binary content without one). The span is the largest file's size,
+        # which `--bytes` clamps to each smaller file's end.
+        span = f"--bytes 1:{max(scan.binary_bytes.get(rel, 1) for rel in binary)}"
+        one = shlex.quote(f"repo:{binary[0]}") if k == 1 else "repo:<file>"
         notes.append(
             f"member-access pass skipped {fmt_int(k)} python file{'s' if k != 1 else ''} "
             f"naming {name} that hold{'s' if k == 1 else ''} a NUL byte, which ctx search "
-            f"skips as binary ({_named(binary)}; {grep} lists the accesses as text)"
+            f"skips as binary ({_named(binary)}; {grep} lists the accesses as text; "
+            f"without ctx run, ctx get {one} {span} shows a file's text)"
         )
-    if scan.considered > scan.read:
+    if capped:
         # The searches share this cap (the first 5,000 Python files in path
         # order), so "ctx search ... for the rest" found none of the rest.
         # `--path` walks the subtree alone, under a cap of its own.

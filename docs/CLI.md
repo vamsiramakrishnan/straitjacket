@@ -578,15 +578,18 @@ size, and every engine row comes before every candidate, so `refs Store.get |
 group file | top 3 | get --context 5` reads pyright's sites, not the file of
 197 `d.get` calls (the census then says `groups (census, engine rows first)`).
 `files` is a count per file and still orders by it, candidates included; `where
-via!=ast` before it counts the engine's sites alone. A `where` after a `group`
-that ranked engine rows first ranks the groups again by the same rule over the
-rows it keeps: once no engine row is left (`where via=ast`), the candidates'
-groups rank by size and the census no longer says `engine rows first`. Any
-other `where` keeps the order the groups had, as it did before the pass, so a
-label that only notes a file the pass could not read changes no order and no
-group a later `top` keeps. `count` after an engine-first `group` gives each
-group the engine rows it was ranked by, since its records carry no census line
-to say so (`engine_rows=1 · group=billing/gateway.py · n=2` above
+via!=ast` before it counts the engine's sites alone. A `where` whose input still
+holds both engine rows and candidates, after a `group` that ranked engine rows
+first, ranks the groups again by the same rule over the rows it keeps: once no
+engine row is left (`where via=ast`), the candidates' groups rank by size and
+the census no longer says `engine rows first`. Any other `where` keeps the order
+the groups had, as it did before the pass: one whose input holds only
+candidates (a second `where` after `where via=ast`) or only engine rows, and
+any `where` under a label that only notes a file the pass could not read,
+which therefore changes no order and no group a later `top` keeps. `count`
+after an engine-first `group` gives each group the engine rows it was ranked
+by, since its records carry no census line to say so
+(`engine_rows=1 · group=billing/gateway.py · n=2` above
 `engine_rows=0 · group=billing/settle.py · n=3`).
 The `refs` source keeps every engine row inside its 200-row cap and drops
 candidates first, declaring them (`capped: 53 rows omitted upstream (all via
@@ -627,20 +630,30 @@ tables can have; the parser raises `MemoryError` and Python itself cannot load
 the file), or a file holding a NUL byte after its first 8 KiB. A file with a
 NUL byte inside its first 8 KiB gets a note of its own, because `ctx search`
 skips it as binary (`1 binary skipped`) and that search lists none of its
-accesses. Its note names `ctx run --cwd . -- grep -an '\.charge\b' <files>`,
-which reads the files as text; with more than three files it names
-`ctx run --cwd . -- grep -anr '--include=*.py' '--include=*.pyi' '\.charge\b' .`
-(or the `--path` subtree in place of `.`), which reads the unnamed ones too,
-among every other Python file. A file saved with a
-UTF-8 byte-order mark parses, as it does for Python. `ctx diag` is not the way
-to find them: it checks the first 200 `.py` files and no `.pyi` stub. A scan
+accesses. Its note names `ctx run --cwd . -- grep -an -e '\.charge\b' -- <files>`
+with every such file, the ones past the three it names too, so the grep
+prints their accesses and nothing else (`-e` and `--` keep a file named
+`-n.py` an operand). Past 20 files it names
+`ctx run --cwd . -- grep -anr '--include=*.py' '--include=*.pyi' -e '\.charge\b' -- .`
+(or the `--path` subtree in place of `.`), which reads them among every other
+Python file under the tree, files the pass's walk leaves out (`.gitignore`,
+`.ctxignore`) included, so their lines come with every other file's; `--path`
+narrows it. `ctx run` needs the CLI: the MCP tool has no `run` op. The note
+also names `ctx get repo:<file> --bytes 1:<size>` with the largest file's size
+(and the file itself when there is one), which shows a file's text over the
+CLI or the MCP `get` op (`{bytes:'1:<size>'}`); `ctx get` refuses binary
+content without `--bytes`, and pages a long file with a `next:` line. A file
+saved with a UTF-8 byte-order mark parses, as it does for Python. `ctx diag`
+is not the way to find them: it checks the first 200 `.py` files and no `.pyi` stub. A scan
 that stopped at its 5,000-file cap says how many Python files it read of how
 many (the first in path order) and names `ctx refs charge --path <subtree>`,
 which scans a subtree alone, under a cap of its own; `ctx search` reads the
-same first 5,000 Python files, so it is no remedy for the rest. A scan that
-failed says so with the search. Each note appears whether or not anything was
-added, so a census of 1 from a definition the scan could not read still carries
-its caveat.
+same first 5,000 Python files, so it is no remedy for the rest, and the
+bare-name search the label names then says it `shares this pass's file cap`
+(under `--path` it is scoped to the subtree as well). A scan that failed says
+so with the search, scoped the same way and under the same cap. Each note
+appears whether or not anything was added, so a census of 1 from a definition
+the scan could not read still carries its caveat.
 
 Limits: the pass is Python-only, and it looks for member accesses only. A name
 used bare is not searched: `charge(subscription.amount)` through a parameter
