@@ -177,9 +177,9 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
   - A scan capped at 5,000 files, or one that failed, says so with the same search. `ctx refs --path` counts only inside the subtree.
   - Lines are counted the way the parser counts them, so a bare `\r` also ends a line. A file with a UTF-8 BOM parses, and the `ctx diag` py_compile fallback no longer reports a BOM file as `U+FEFF`.
   - When the engine already returned every access, the output is byte-identical to 1.9.0.
-  - Cost: one parse per Python file that spells the name, per call. It was measured on 2026-12-19 on fresh clones of the pull request's tree: 844 Python files as the pass walks them, 4 cores, CPython 3.13, best of 3 calls of the scan alone, in six series.
+  - Cost: one parse per Python file that spells the name, per call. It was measured on 2026-12-19 on fresh clones of the pull request's tree: 844 Python files as the pass walks them, 4 cores, CPython 3.13, best of 3 calls of the scan alone, in seven series. The counts move a little with every commit, so the `get` counts are rounded.
     - `put_blob`: 0.46 to 0.49 s (130 accesses on 128 lines in 63 files).
-    - `get`: 1.9 to 2.3 s (7,422 accesses on 6,481 lines in 482 files; two fewer accesses, on two fewer lines, in the two earliest series).
+    - `get`: 1.9 to 2.3 s (about 7,400 accesses on about 6,500 lines in about 480 files).
     - The common names `get`, `append`, `name`, `path` and `run` took 1.6 to 2.3 s.
   - Evidence: hermetic tests with stand-in language-server and SCIP rungs, plus local runs of pyright-langserver on this repository.
   - Not done: bare-name uses (`charge(x)` through a parameter bound to the method) are not searched, though the label names the search that lists them. Statically typed languages are left to their servers. There is no parse cache across calls. The Antigravity experiment was not re-run against the fix. `ctx diag` still checks only the first 200 `.py` files and no `.pyi` stubs.
