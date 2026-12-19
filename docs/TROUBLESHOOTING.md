@@ -324,7 +324,9 @@ can split it into its commands; one behind options it does not read (`bash -o pi
 not read: put the options inside the script, `bash -c 'set -o pipefail; …'`) or one it
 cannot split (`bash -ec 'case x in x) cat ../outside.txt;; esac'`; "cannot be split")
 puts the whole line to you as written on Antigravity and dsh, as `bash -c` with such a
-script already did, and leaves it to Claude Code and Codex. Before, Antigravity
+script already did, and leaves it to Claude Code and Codex. Not yet inside `( )` or `{
+}` (still captured on Antigravity) or behind `ctx run --` (still run as typed), where
+the shell behind options keeps its earlier decision. Before, Antigravity
 captured such a line when ctx could not split the script (a `case` statement, behind
 any of these options), which ran the script unread; one whose script splits was
 already asked about there. The target of an output redirect
@@ -342,11 +344,14 @@ DIR` in every spelling env takes (`-CDIR`, `-iC DIR`, `--chdir DIR`, `--chdir=DI
 `--ch DIR`), `sudo -D DIR` and `run0 -D DIR` (or `--chdir`), `sudo -i` (`--login`),
 which runs it from the target user's home (root's, or that of `-u USER`; `/` when the
 account database does not name it), and `ctx run --cwd DIR`, which is resolved from the
-workspace root rather than the shell's directory (ctx's own `--workspace W` names that
-root). Each of these directories is a change of directory the kernel makes, so it is
+workspace root ctx finds where it starts rather than from the shell's directory (after
+`cd ..`, `ctx run --cwd .` runs in the directory above the workspace; ctx's own
+`--workspace W` names that root, and a line that assigns a `GIT_*` variable, or may set
+variables ctx cannot see, loses it). Each of these directories is a change of directory the kernel makes, so it is
 resolved through its links like a path (`env -C link/.. head -n 3 outside.txt`, with
-`link` pointing outside, runs beside where `link` points; before, `link/..` was dropped
-as text and the line ran as typed). The program's relative operands are resolved there,
+`link` pointing outside, runs beside where `link` points; in 1.9.0 the spellings `env
+--chdir=link/..` and `ctx run --cwd link/..` dropped `link/..` as text and ran as typed,
+and `env -C link/..` was asked about). The program's relative operands are resolved there,
 so `env -C .. head -n 3 outside.txt` reads `../outside.txt` and is asked about like `cat
 ../outside.txt`, and
 `sudo -i head -n 3 .bash_history` reads root's history and is asked about as outside;
@@ -382,7 +387,9 @@ Antigravity's MCP schema files.
 
 **Cause:** a part before the read changes the shell's directory, or may, in a way ctx
 does not follow ("One rule for every read" above says which), or a wrapper runs the
-reader in a directory ctx cannot name (`env -C "$X"`, `env -C ~-`), so ctx does not
+reader in a directory ctx cannot name (`env -C "$X"`, `env -C ~-`), or `find -exec`
+hands a reader the files under a start point ctx cannot expand (`find "$X" -exec cat {}
++`, `` find `pwd`/.. -exec head -n 1 {} \; ``), so ctx does not
 know which directory a relative path, `$PWD` or `~+` is read from. The file may well be
 inside the workspace; ctx cannot tell, so it asks (refused on Codex, which has no ask).
 The same reason is given for a path named through `$OLDPWD` or `~-`, an expansion of
@@ -400,6 +407,7 @@ the prompt. Common lines:
 | `make && cd sub; cat a.txt` | a `cd` after `&&`, which may not have run | `make && env -C sub cat a.txt` |
 | `env -C sub sh -c 'head -n 3 a.txt'` | a script that starts behind a wrapper option | `env -C sub head -n 3 a.txt` |
 | `env -C "$DIR" cat a.txt` | a directory named by a variable | `env -C /path/to/dir cat a.txt` |
+| `find "$DIR" -name '*.txt' -exec head -n 1 {} \;` | a start point named by a variable | `find /path/to/dir -name '*.txt' -exec head -n 1 {} \;` |
 | `export PATH="$PWD/bin:$PATH"; head -n 3 "$PWD/a.txt"` | `export` with a word that is not literal may set `PWD` | `export PATH="$PWD/bin:$PATH"; head -n 3 a.txt` |
 | `for f in a.txt b.txt; do head -n 3 "$PWD/$f"; done` | `$PWD` on a line that is not a flat list | `head -n 3 a.txt b.txt` |
 

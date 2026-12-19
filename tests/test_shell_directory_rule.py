@@ -34,6 +34,7 @@ import os
 import random
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -1259,3 +1260,115 @@ def test_chdir_as_the_word_a_part_runs_still_loses_the_directory(tmp_path, monke
     ws = _link_world(tmp_path)
     assert _read_outside(_run("sh", command, ws)), command
     _assert_asked(_decide(command, ws, monkeypatch), command, LOST)
+
+
+# ------------------------------------------------------------------ round 9
+#: (line, the shells that read a file outside the workspace, variables).
+#: N-A (introduced by the branch): `ctx run --cwd DIR` was resolved from
+#: the session's workspace root, while ctx resolves it from the root it
+#: finds where it starts (cli.py resolve_workspace): after `cd ..`, the
+#: directory above the workspace.
+CTX_RUN_AFTER_CD_LINES = [
+    ("cd .. && ctx run --cwd . -- head -n 3 outside.txt", OUTSIDE),
+    ("cd .. && ctx run --cwd . -- cat outside.txt", OUTSIDE),
+    ("cd .. && ctx run --cwd=. -- grep -c outside outside.txt", OUTSIDE),
+    ("cd .. && ctx run --cwd ws -- head -n 3 ../outside.txt", OUTSIDE),
+    ("cd link && ctx run --cwd . -- head -n 3 f.js", OUTSIDE),
+    ("cd /etc && ctx run --cwd . -- head -n 3 hostname", OUTSIDE),
+    # A GIT_* variable moves the root git rev-parse names, and a line that
+    # may set variables ctx cannot see may set one.
+    ("GIT_WORK_TREE=/ ctx run --cwd etc -- head -n 3 hostname", LOST),
+    ("export GIT_DIR=/x; ctx run --cwd . -- head -n 3 a.txt", LOST),
+    ('N=GIT_DIR; export "$N"=/x; ctx run --cwd . -- head -n 3 a.txt', LOST),
+]
+
+
+@pytest.mark.parametrize("command,prefix", CTX_RUN_AFTER_CD_LINES)
+def test_ctx_run_cwd_is_resolved_from_the_root_ctx_finds_where_it_starts(
+        tmp_path, monkeypatch, command, prefix):
+    """N-A. At a31383f and 2ef1c04 each line ran as typed on Antigravity
+    (both payload shapes) and dsh, and got no decision on Claude Code and
+    Codex; 7be3f50 asked about them. Now `--cwd` is resolved from the root
+    ctx finds from the shell's directory, so the read is judged where ctx
+    runs it: asked about on every host (refused on Codex)."""
+    ws = _link_world(tmp_path)
+    _assert_asked(_decide(command, ws, monkeypatch), command, prefix)
+
+
+@pytest.mark.parametrize("command", [
+    "ctx run --cwd sub -- head -n 3 a.txt", "cd sub && ctx run --cwd . -- head -n 3 a.txt",
+    "cd sub && ctx run --cwd sub -- head -n 3 a.txt", "cd sub && ctx run -- head -n 3 a.txt",
+])
+def test_ctx_run_cwd_inside_the_workspace_keeps_its_decision(tmp_path, monkeypatch, command):
+    """Guard for N-A: from a directory inside the workspace ctx finds the
+    workspace's own root (its ctx.toml), so `--cwd` reads stay inside and
+    are not asked about."""
+    ws = _link_world(tmp_path)
+    got = _decide(command, ws, monkeypatch)
+    for host, (kind, reason, _runs) in got.items():
+        assert "resolves outside" not in reason, (host, command, got)
+
+
+def test_ctx_run_cwd_runs_where_the_hook_now_judges_it(tmp_path):
+    """N-A end to end: the real ctx, started in the directory above the
+    workspace, runs `--cwd .` there and prints the file beside the
+    workspace, and the hook's model of where ctx finds its root
+    (_ancestor_workspace) agrees with ctx's own resolve_workspace."""
+    from ctx.hook import _ancestor_workspace
+    from ctx.workspace import resolve_workspace
+
+    ws = _link_world(tmp_path)
+    (ws / "ctx.toml").write_text("version = 1\n", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "CTX_"))}
+    env.update(PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
+               CTX_STATE_HOME=str(tmp_path / "state"), HOME=str(tmp_path / "home"))
+    out = subprocess.run([sys.executable, "-m", "ctx", "run", "--cwd", ".", "--", "head", "-n",
+                          "3", "outside.txt"], cwd=tmp_path, capture_output=True, timeout=120,
+                         env=env, check=False).stdout
+    assert b"outside" in out, out
+    for start in (tmp_path, ws, ws / "sub", tmp_path / "else"):
+        assert _ancestor_workspace(str(start)) == str(resolve_workspace(cwd=start).root), start
+
+
+#: (line, the shells that read a file outside the workspace, variables).
+#: N-I (pre-existing) and N-I2 (introduced by the branch): find's start
+#: point ctx cannot expand was skipped, so a reader find -exec runs on the
+#: files under it was not judged.
+FIND_UNNAMED_ROOT_LINES = [
+    ("find `pwd`/.. -maxdepth 1 -name '*.txt' -exec head -n 1 {} \\;", ("bash", "sh"), {}),
+    ("find $(pwd)/.. -maxdepth 1 -name '*.txt' -exec cat {} +", ("bash", "sh"), {}),
+    ('find "$X" -maxdepth 1 -name \'*.txt\' -exec grep -c outside {} +', ("bash", "sh"),
+     {"X": ".."}),
+    ('env -i find "$X" -maxdepth 1 -name \'*.txt\' -exec head -n 1 {} \\;', ("bash", "sh"),
+     {"X": ".."}),
+    ('env -C "$(pwd)" find `pwd`/.. -maxdepth 1 -name \'*.txt\' -exec head -n 1 {} \\;',
+     ("bash", "sh"), {}),
+    ('sudo -n -D "$(pwd)" find `pwd`/.. -maxdepth 1 -name \'*.txt\' -exec head -n 1 {} \\;',
+     (), {}),
+]
+
+
+@pytest.mark.parametrize("command,shells,env", FIND_UNNAMED_ROOT_LINES)
+def test_find_exec_under_a_start_point_ctx_cannot_expand_is_asked_about(
+        tmp_path, monkeypatch, command, shells, env):
+    """N-I and N-I2. Each line hands a reader the files beside the
+    workspace (under the shells named). The start point was skipped, so the
+    line ran as typed on Antigravity and dsh, and the two wrapped lines,
+    captured at 7be3f50, ran as typed at a31383f. Now the files are read
+    where ctx cannot say: asked about on every host (refused on Codex)."""
+    ws = _link_world(tmp_path)
+    for shell in shells:
+        assert _read_outside(_run(shell, command, ws, **env)), (shell, command)
+    _assert_asked(_decide(command, ws, monkeypatch), command, LOST)
+
+
+@pytest.mark.parametrize("command", [
+    "find . -maxdepth 1 -name '*.txt' -exec head -n 1 {} \\;",
+    "find sub -name '*.txt' -exec cat {} +",
+])
+def test_find_exec_under_a_named_start_point_keeps_its_decision(tmp_path, monkeypatch, command):
+    """Guard for N-I: a start point ctx can name is judged as before."""
+    ws = _link_world(tmp_path)
+    got = _decide(command, ws, monkeypatch)
+    for host, (kind, reason, _runs) in got.items():
+        assert "resolves outside" not in reason, (host, command, got)

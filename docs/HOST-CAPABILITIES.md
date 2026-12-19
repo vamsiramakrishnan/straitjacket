@@ -457,7 +457,8 @@ host may trim it first). A shell's script is read only where ctx finds it among 
 shell's options and can split it. Behind other options (`bash -o pipefail -c`,
 `bash --norc -c`) the line is asked about as written on Antigravity and dsh, with the
 reason that the script is behind shell options ctx does not read, and left to Claude
-Code and Codex; a script ctx cannot split (`bash -ec 'case …'`) is asked about as one
+Code and Codex (not yet inside `( )` or `{ }`, still captured on Antigravity, or
+behind `ctx run --`, still run as typed); a script ctx cannot split (`bash -ec 'case …'`) is asked about as one
 that cannot be split. Earlier versions captured a script ctx could not split behind
 options (`bash -ec 'case …'`) on Antigravity; one behind options that ctx could split
 was asked about there already.

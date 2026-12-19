@@ -4924,17 +4924,22 @@ def _ctx_run_split(argv: list[str]) -> tuple[list[str], str | None] | None:
 
 
 def _ctx_run_dir(argv: list[str], workspace: str | None, start: str,
-                 root: str | None, ctx: dict[str, Any]) -> str | None:
+                 git_env: bool, ctx: dict[str, Any]) -> str | None:
     """Where ``ctx run [flags] -- CMD`` (``argv``, as :func:`_ctx_run_split`
     gives it) runs CMD, from the shell's ``start`` directory: ``--cwd DIR``
     is resolved from the workspace root (ctx.commands.execute,
     ``Workspace.confine``), not from the shell's directory, so ``ctx run
     --cwd . -- head ../x`` reads the file beside the workspace whatever
-    directory it is typed in. ctx's own ``--workspace W`` (resolved from
-    ``start``) names that root, and without ``--cwd`` the command then runs
-    at ``start`` when that is inside W, else at W. Without either, ``start``.
-    None when a value cannot be resolved, or there is no workspace root to
-    resolve ``--cwd`` from."""
+    directory it is typed in. That root is the one ctx itself finds where
+    it starts (cli.py ``resolve_workspace``: from ``start``, by the markers
+    :func:`_ancestor_workspace` reads), not the session's: after ``cd ..``,
+    ``ctx run --cwd .`` runs in the directory above the workspace. ctx's
+    own ``--workspace W`` (resolved from ``start``) names that root instead,
+    and without ``--cwd`` the command then runs at ``start`` when that is
+    inside W, else at W. Without either, ``start``. None when a value cannot
+    be resolved, or when the line may point git somewhere else (``git_env``:
+    a ``GIT_*`` variable assigned on the line, or a line that may set any
+    variable), which moves the root ctx finds through ``git rev-parse``."""
     values: dict[str, str] = {}
     sep = _ctx_run_command_at(argv)
     if sep is None:
@@ -4953,6 +4958,10 @@ def _ctx_run_dir(argv: list[str], workspace: str | None, start: str,
         return start
     if workspace is not None:
         root = _follow_dirs(start, [workspace], ctx)
+    elif git_env:
+        return None
+    else:
+        root = _ancestor_workspace(start)
     if root is None:
         return None
     root = _physical_path(None, root)  # ctx run compares real paths (_caller_cwd)
@@ -5015,7 +5024,10 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
     run = _ctx_run_split(argv)
     if run is not None:
         if where is not None:
-            where = _ctx_run_dir(run[0], run[1], where, root, ctx)
+            git_env = bool(ctx.get("pwd_moves")) or any(
+                name.startswith("GIT_") for name in ctx.get("vars") or {}) or any(
+                _ENV_ASSIGN_RE.match(w) and w.startswith("GIT_") for w in typed)
+            where = _ctx_run_dir(run[0], run[1], where, git_env, ctx)
         argv, again, more = _unwrap_for_read(_ctx_run_inner(run[0]))  # what `ctx run --` runs
         elevated = elevated or again
         if where is not None:
@@ -5044,6 +5056,7 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
     own: list[str] = []  # read by the program, from where it runs
     execs: list[str] = []  # read by what find -exec runs, from where that runs
     exec_at, exec_lost = at, lost
+    unnamed_root = False
     if not argv:
         operands += inputs  # a part that is only `< f`: the inside of `$(< f)`
     elif prog == "find":
@@ -5053,6 +5066,10 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
             execs += found[1]
             exec_where = _follow_dirs(at, found[2], ctx)
             exec_at, exec_lost = exec_where or at, lost or exec_where is None
+            # A start point ctx cannot expand (`find "$X" -exec cat {} +`,
+            # `find $(pwd)/.. ...`): the files the reader is handed lie
+            # under a directory ctx cannot name, so they are `lost`.
+            unnamed_root = any(_expand_word(r, ctx) is None for r in found[0])
     elif prog in _FILE_READERS and not (prog == "gzip" and not _gzip_prints(argv)):
         operands += inputs
         own += _reader_operands(prog, argv)
@@ -5065,6 +5082,8 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
         if cls and _READ_CLASS_RANK[cls] > _READ_CLASS_RANK.get(worst or "", 0):
             worst = cls
 
+    if unnamed_root:
+        note("lost")
     for op, here, here_lost in ([(o, base, shell_lost) for o in operands]
                                 + [(o, at, lost) for o in own]
                                 + [(o, exec_at, exec_lost) for o in execs]):
@@ -5268,10 +5287,10 @@ _OUTSIDE_READ_REASON = (
 #: host like the outside reason (_OUTSIDE_READ_REASONS).
 _LOST_DIR_READ_REASON = (
     "CTX_CONTEXT_GUARD: ctx cannot tell whether this path resolves outside the active "
-    "workspace: an earlier part of the command changes directory (or runs a script) in "
-    "a way ctx does not follow, so it does not know which directory the file is read "
-    "from. Confirm it explicitly, or name the file by an absolute path or run the "
-    "command as env -C DIR ..."
+    "workspace: it does not know which directory the file is read from (a directory "
+    "change or script ctx does not follow, a wrapper directory or find start point it "
+    "cannot name, or a $PWD, $OLDPWD or ~- it does not compute). Confirm it explicitly, "
+    "or name the file by an absolute path or run the command as env -C DIR ..."
 )
 #: The Read rule's asks a trusted host allow rule may withdraw
 #: (_host_allow_keeps_base): the file is, or may be, outside the workspace.
