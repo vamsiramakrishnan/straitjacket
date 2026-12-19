@@ -798,10 +798,12 @@ and the output is the same, byte for byte, as before. Cost: one parse per Python
 the name, per call, with no cache across calls. Measured on 2026-12-19 on
 fresh clones of the pull request that added the pass, 844 Python files as the
 pass walks them (4 cores, CPython 3.13), best of 3 calls of the scan alone, in
-seven series: 0.46 to 0.49 s for `refs put_blob` (130 accesses on 128 lines in
-63 files) and 1.9 to 2.3 s for a common name, `get` (about 7,400 accesses on
-about 6,500 lines in about 480 files); the common names `get`, `append`,
-`name`, `path` and `run` took 1.6 to 2.3 s. The counts are that tree's, tests
+22 series, seven on earlier commits of that pull request and fifteen at its
+head: 0.42 to 0.63 s for `refs put_blob` (130 accesses on 128 lines in
+63 files) and 1.9 to 2.8 s for a common name, `get` (about 7,500 accesses on
+about 6,500 lines in about 480 files). The times vary from series to series on
+the same machine. In the seven earlier series the common names `get`, `append`,
+`name`, `path` and `run` took 1.6 to 2.3 s. The counts are the head's, tests
 included, and move a little with every commit, so the `get` counts are rounded. End to end, warm
 (runs 2 to 6 of 6, pyright-langserver 1.1.414 on `PATH` answering each run),
 `ctx q 'refs append'` took 3.1 to 4.3 s, against 1.5 to 3.1 s for the code

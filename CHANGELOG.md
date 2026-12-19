@@ -203,10 +203,10 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
   - A scan capped at 5,000 files, or one that failed, says so with the same search. `ctx refs --path` counts only inside the subtree.
   - Lines are counted the way the parser counts them, so a bare `\r` also ends a line. A file with a UTF-8 BOM parses, and the `ctx diag` py_compile fallback no longer reports a BOM file as `U+FEFF`.
   - When the engine already returned every access, the output is byte-identical to 1.9.0.
-  - Cost: one parse per Python file that spells the name, per call. It was measured on 2026-12-19 on fresh clones of the pull request's tree: 844 Python files as the pass walks them, 4 cores, CPython 3.13, best of 3 calls of the scan alone, in seven series. The counts move a little with every commit, so the `get` counts are rounded.
-    - `put_blob`: 0.46 to 0.49 s (130 accesses on 128 lines in 63 files).
-    - `get`: 1.9 to 2.3 s (about 7,400 accesses on about 6,500 lines in about 480 files).
-    - The common names `get`, `append`, `name`, `path` and `run` took 1.6 to 2.3 s.
+  - Cost: one parse per Python file that spells the name, per call. It was measured on 2026-12-19 on fresh clones of the pull request's tree: 844 Python files as the pass walks them, 4 cores, CPython 3.13, best of 3 calls of the scan alone, in 22 series: seven on earlier commits of the pull request and fifteen at its head. The times vary from series to series on the same machine. The counts move a little with every commit, so the `get` counts are rounded; those below are the head's.
+    - `put_blob`: 0.42 to 0.63 s (130 accesses on 128 lines in 63 files).
+    - `get`: 1.9 to 2.8 s (about 7,500 accesses on about 6,500 lines in about 480 files).
+    - In the seven earlier series, the common names `get`, `append`, `name`, `path` and `run` took 1.6 to 2.3 s.
   - Evidence: hermetic tests with stand-in language-server and SCIP rungs, plus local runs of pyright-langserver on this repository.
   - Not done: bare-name uses (`charge(x)` through a parameter bound to the method) are not searched, though the label names the search that lists them. Statically typed languages are left to their servers. There is no parse cache across calls. The Antigravity experiment was not re-run against the fix. `ctx diag` still checks only the first 200 `.py` files and no `.pyi` stubs.
 - **`ctx search` and `ctx q` say when the 5,000-file walk stopped.** In 1.9.0, a Python scan that reached its cap printed `scanned: 5,002 targets · 5,000 lines` and `matches: 0`, and `ctx q` said the evidence it reads may not exist yet. Now `ctx search` prints `scanned: 5,000 of 5,002 targets` and a `capped:` line that names a narrower search (`ctx search repo:billing '\.charge\b' lang:python`), keeping the workspace alias and the context and max-matches options. A `ctx q` search stage says `search scanned: 5,000 of 5,002 files · capped: …`, and an empty answer says there was no match in the files the walk read.
