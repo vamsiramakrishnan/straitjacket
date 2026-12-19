@@ -550,8 +550,10 @@ the engine did type and rightly left out (`d.get` on a `dict` for `refs
 Store.get`). The header counts the accesses, and also the lines they are on
 when a line holds more than one (`3 .charge member accesses on 1 line`), since a
 row, a marked line and the coverage count are per line. Each added line is
-marked, and the engine's own sites come first. With `--path` every count in the
-header is the subtree's, as the coverage line's is:
+marked, and the engine's own sites come first. With `--path` the pass scans
+that subtree alone, so every count in the header is the subtree's, as the
+coverage line's is, and so are its file cap and the searches it names
+(`ctx search repo:billing '\bcharge\b' lang:python`):
 
 ```
 [ctx refs charge · engine lsp (pyright-langserver) · 24 .charge member accesses not returned by the engine added via ast (receiver type unchecked; bare-name uses not searched: ctx search repo: '\bcharge\b' lang:python)]
@@ -576,10 +578,16 @@ size, and every engine row comes before every candidate, so `refs Store.get |
 group file | top 3 | get --context 5` reads pyright's sites, not the file of
 197 `d.get` calls (the census then says `groups (census, engine rows first)`).
 `files` is a count per file and still orders by it, candidates included; `where
-via!=ast` before it counts the engine's sites alone. A `where` after `group`
-ranks the groups again by the same rule over the rows it keeps: once no engine
-row is left (`where via=ast`), the candidates' groups rank by size and the
-census no longer says `engine rows first`.
+via!=ast` before it counts the engine's sites alone. A `where` after a `group`
+that ranked engine rows first ranks the groups again by the same rule over the
+rows it keeps: once no engine row is left (`where via=ast`), the candidates'
+groups rank by size and the census no longer says `engine rows first`. Any
+other `where` keeps the order the groups had, as it did before the pass, so a
+label that only notes a file the pass could not read changes no order and no
+group a later `top` keeps. `count` after an engine-first `group` gives each
+group the engine rows it was ranked by, since its records carry no census line
+to say so (`engine_rows=1 · group=billing/gateway.py · n=2` above
+`engine_rows=0 · group=billing/settle.py · n=3`).
 The `refs` source keeps every engine row inside its 200-row cap and drops
 candidates first, declaring them (`capped: 53 rows omitted upstream (all via
 ast candidates, after every row the engine returned; …)`), so `where via!=ast`
@@ -593,7 +601,9 @@ cut (`capped: 251 rows omitted upstream (53 at refs: all via ast candidates, …
 keep them)`). Only rows `refs` took from the engine count as engine rows, through
 `where`, `group`, `top`, `history` and `get`; the rows `files`, `count`,
 `distinct`, `histogram` and `outline` derive from them are summaries, and a `top`
-cut of those keeps the default declaration.
+cut of those keeps the default declaration. The mark that tells them apart is
+internal: `group`, `where`, `distinct` and `histogram` read a field named
+`_engine` as one no row has.
 
 Which symbols: the engine's answer decides. When it cites a Python file the
 pass runs, for a method or class and also for an attribute (a class attribute
@@ -614,13 +624,23 @@ text: syntax newer than the running interpreter (a t-string under 3.13), a
 broken file, source nested too deeply for CPython's parser (about 6,000 chained
 `elif`s, nested conditional expressions or unary `not`s, as generated dispatch
 tables can have; the parser raises `MemoryError` and Python itself cannot load
-the file), or a file holding a NUL byte. A file saved with a UTF-8 byte-order
-mark parses, as it does for Python. `ctx diag` is not the way to find them: it
-checks the first 200 `.py` files and no `.pyi` stub. A scan that stopped at its
-5,000-file cap says how many Python files it read of how many, with the same
-search for the rest; a scan that failed says so with the same search. Each note appears whether or not
-anything was added, so a census of 1 from a definition the scan could not read
-still carries its caveat.
+the file), or a file holding a NUL byte after its first 8 KiB. A file with a
+NUL byte inside its first 8 KiB gets a note of its own, because `ctx search`
+skips it as binary (`1 binary skipped`) and that search lists none of its
+accesses. Its note names `ctx run --cwd . -- grep -an '\.charge\b' <files>`,
+which reads the files as text; with more than three files it names
+`ctx run --cwd . -- grep -anr '--include=*.py' '--include=*.pyi' '\.charge\b' .`
+(or the `--path` subtree in place of `.`), which reads the unnamed ones too,
+among every other Python file. A file saved with a
+UTF-8 byte-order mark parses, as it does for Python. `ctx diag` is not the way
+to find them: it checks the first 200 `.py` files and no `.pyi` stub. A scan
+that stopped at its 5,000-file cap says how many Python files it read of how
+many (the first in path order) and names `ctx refs charge --path <subtree>`,
+which scans a subtree alone, under a cap of its own; `ctx search` reads the
+same first 5,000 Python files, so it is no remedy for the rest. A scan that
+failed says so with the search. Each note appears whether or not anything was
+added, so a census of 1 from a definition the scan could not read still carries
+its caveat.
 
 Limits: the pass is Python-only, and it looks for member accesses only. A name
 used bare is not searched: `charge(subscription.amount)` through a parameter
@@ -635,15 +655,18 @@ number higher than `ctx get` shows, by one for each bare `\r` above it. The
 textual floor (`ast (textual)`) already matches every spelling of the name and
 is unchanged. When the engine already returned every access, nothing is added
 and the output is the same, byte for byte, as before. Cost: one parse per Python file that spells
-the name, per call, with no cache across calls. On this repository (836 Python
-files, 4 cores) the scan measured 0.10 s for `refs resolve_refs` (37 accesses
-on 37 lines in 4 files), 0.44 s for `refs put_blob` (124 accesses on 122 lines
-in 60 files) and 2.1 s for a common name, `get` (7,285 accesses on 6,372 lines
-in 476 files); earlier measurements put common names (`get`, `append`, `name`,
-`path`, `run`) at 2 to 3.1 s. End to end, warm, `ctx q 'refs append'` took
-3.8 s against 2.3 s before the pass. For `refs put_blob` pyright, resolving
-this repository's own `ctx` package, returned 87 sites; the pass adds the 37
-accesses (on 36 lines in 24 files) it did not return, such as
+the name, per call, with no cache across calls. Measured on 2026-12-19 on the
+tree of the commit that added this sentence (whose parent is 7be3f50: 843
+Python files as the pass walks them; 4 cores, CPython 3.13), best of 3 calls of
+the scan alone: 0.10 s for `refs resolve_refs` (42 accesses on 42 lines in 4
+files), 0.45 s for `refs put_blob` (126 accesses on 124 lines in 61 files) and
+2.1 s for a common name, `get` (7,329 accesses on 6,405 lines in 481 files);
+the common names `get`, `append`, `name`, `path` and `run` took 1.7 to 2.1 s.
+End to end, warm (runs 2 to 6 of 6, with pyright-langserver 1.1.414 on `PATH`),
+`ctx q 'refs append'` took 3.6 to 4.2 s, against 1.6 to 2.1 s for the code
+before the pass (57ff133's `src`) on the same files. For `refs put_blob`
+pyright, resolving this repository's own `ctx` package, returned 87 sites; the
+pass adds the 39 accesses (on 38 lines in 25 files) it did not return, such as
 `store.put_blob(text.encode())` in `compress_stored(store, …)`, whose `store`
 parameter has no annotation. Run from a second checkout whose environment had
 `ctx` installed from the first, pyright resolved the imports to that one and

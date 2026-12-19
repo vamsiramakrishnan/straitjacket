@@ -514,19 +514,43 @@ MEMBER_VIA = "ast"
 _MEMBER_SCAN_MAX_FILES = 5000
 
 
-def member_search_command(name: str, *, bare: bool = False) -> str:
+def member_search_command(name: str, *, bare: bool = False, path: str | None = None) -> str:
     """The ``ctx search`` that lists every textual ``.name`` (or, ``bare``,
-    every ``name``) in Python files: the remedy each member-pass note names."""
+    every ``name``) in Python files: the remedy each member-pass note names.
+
+    ``path`` scopes it to the subtree the pass scanned (`ctx refs --path`).
+    The search walks the same first 5,000 Python files the pass does, so a
+    repo-wide search named under ``--path`` could miss a subtree that lies
+    past them, which the pass itself reads."""
     import shlex
 
     rx = rf"\b{name}\b" if bare else rf"\.{name}\b"
-    return f"ctx search repo: {shlex.quote(rx)} lang:python"
+    return f"ctx search {shlex.quote('repo:' + (path or ''))} {shlex.quote(rx)} lang:python"
+
+
+def member_grep_command(name: str, files: list[str], scope: str | None = None) -> str:
+    """The ``ctx run -- grep -a`` that lists every textual ``.name`` in
+    ``files``: the remedy for Python files `ctx search` skips as binary (a
+    NUL byte in the first 8 KiB), which ``grep -a`` reads as text. With no
+    ``files``, every ``.py``/``.pyi`` file under ``scope`` (the repository
+    when None) is read, so files the note counts but does not name are read
+    too. ``--cwd .`` runs it at the workspace root, where the repo-relative
+    paths resolve, from whatever directory the reader is in."""
+    import shlex
+
+    rx = rf"\.{name}\b"
+    run = ["ctx", "run", "--cwd", ".", "--", "grep"]
+    if files:
+        return shlex.join([*run, "-an", rx, *files])
+    return shlex.join([*run, "-anr", "--include=*.py", "--include=*.pyi", rx, scope or "."])
 
 
 class _MemberScan:
     """What one pass over the workspace's Python files found for a name."""
 
-    __slots__ = ("accesses", "counts", "defined", "unparsed", "considered", "read")
+    __slots__ = (
+        "accesses", "counts", "defined", "unparsed", "binary", "considered", "read",
+    )
 
     def __init__(self) -> None:
         # One entry per (file, line) holding an access: a row cites a line.
@@ -540,10 +564,22 @@ class _MemberScan:
         self.defined = False
         # Files naming it that Python cannot parse, sorted: a syntax error,
         # syntax newer than this interpreter, source too deeply nested for
-        # the parser (``MemoryError``), or a NUL byte.
+        # the parser (``MemoryError``), or a NUL byte past the first 8 KiB.
         self.unparsed: list[str] = []
-        self.considered = 0  # Python files in the workspace
+        # Files naming it with a NUL byte in their first 8 KiB, sorted: the
+        # walk sets them aside as binary, Python does not parse them either,
+        # and `ctx search` skips them too, so they need a remedy of their own.
+        self.binary: list[str] = []
+        self.considered = 0  # Python files in the scanned tree
         self.read = 0  # Python files actually read (<= the cap)
+
+    def may_hold_member(self) -> bool:
+        """True when the scan found the name defined or assigned as a Python
+        member, or could not rule that out (a file it could not parse, or
+        files past its cap)."""
+        return bool(
+            self.defined or self.unparsed or self.binary or self.considered > self.read
+        )
 
 
 def _assigns_name(body: list, name: str) -> bool:
@@ -565,8 +601,16 @@ def _assigns_name(body: list, name: str) -> bool:
     return False
 
 
-def _python_member_scan(store: Store, ws: Workspace, name: str) -> _MemberScan:
+def _python_member_scan(
+    store: Store, ws: Workspace, name: str, path: str | None = None
+) -> _MemberScan:
     """Every ``<expr>.name`` in the workspace's Python files, via ``ast``.
+
+    ``path`` narrows the walk to that subtree (or file), so the file cap and
+    the read/considered counts are the subtree's: walked repo-wide and
+    filtered after, a subtree past the first 5,000 Python files was never
+    read, and ``--path`` could not reach it. A path that does not exist, or
+    leaves the workspace, holds no file.
 
     The file set is the retrieval walk's (``.gitignore``/``.ctxignore``
     honoured, the session ledger excluded) minus credential files, so the
@@ -592,25 +636,35 @@ def _python_member_scan(store: Store, ws: Workspace, name: str) -> _MemberScan:
 
     A file Python cannot parse is recorded in ``unparsed`` when it spells
     the name, whatever the reason: a ``SyntaxError``, the parser's own
-    ``MemoryError`` for source nested too deeply, or a NUL byte (which the
-    walk sets aside as binary before any parse is tried).
+    ``MemoryError`` for source nested too deeply, or a NUL byte past the
+    first 8 KiB. A file with a NUL byte inside them is recorded in
+    ``binary`` instead: the walk sets it aside before any parse is tried,
+    and `ctx search`, which shares the walk, skips it as well.
     """
-    from ctx.refs import parse_ref
+    from ctx.refs import RefError, parse_ref
     from ctx.secretpaths import is_credential_file
     from ctx.skeleton import language_for
+    from ctx.workspace import WorkspaceError
 
     scan = _MemberScan()
     binary: list[str] = []
-    targets, considered, _ = _resolve_repo_targets(
-        store,
-        ws,
-        parse_ref("repo:"),
-        glob=None,
-        scope=None,
-        max_files=_MEMBER_SCAN_MAX_FILES,
-        keep=lambda rel: language_for(rel) == "python" and not is_credential_file(rel),
-        binary=binary,
-    )
+    try:
+        targets, considered, _ = _resolve_repo_targets(
+            store,
+            ws,
+            parse_ref("repo:" + (path or "")),
+            glob=None,
+            scope=None,
+            max_files=_MEMBER_SCAN_MAX_FILES,
+            keep=lambda rel: language_for(rel) == "python" and not is_credential_file(rel),
+            binary=binary,
+        )
+    except (WorkspaceError, RefError):
+        if path is None:
+            raise
+        # `--path` named nothing in the workspace: no file there to scan, as
+        # no engine site there survives the caller's filter.
+        return scan
     scan.considered = considered
     scan.read = min(considered, _MEMBER_SCAN_MAX_FILES)
     rx = re.compile(rf"\b{re.escape(name)}\b")
@@ -618,7 +672,9 @@ def _python_member_scan(store: Store, ws: Workspace, name: str) -> _MemberScan:
     # The walk skips a file with a NUL byte in its first 8 KiB as binary.
     # Python refuses NUL anywhere in source ("source code string cannot
     # contain null bytes"), so such a .py file is one that does not parse;
-    # dropped with the binaries it was neither read nor counted.
+    # dropped with the binaries it was neither read nor counted. It is not
+    # "unparsed": that note's remedy, `ctx search`, skips it too.
+    nul: set[str] = set()
     for rel in binary:
         try:
             data = (ws.root / rel).read_bytes()
@@ -626,7 +682,8 @@ def _python_member_scan(store: Store, ws: Workspace, name: str) -> _MemberScan:
             continue
         text = data.decode("utf-8", "replace")
         if name in text and rx.search(text):
-            unparsed.add(rel)
+            nul.add(rel)
+    scan.binary = sorted(nul)
     for t in targets:
         # Substring first (C speed over every file), the word boundary only
         # on what survives: the regex over the whole corpus was half the cost.
@@ -763,10 +820,14 @@ def _add_unresolved_members(
 
     Nothing is ever skipped silently: a Python file that names the symbol
     and does not parse (syntax newer than this interpreter's ``ast``,
-    broken, too deeply nested for the parser, or holding a NUL byte) is
-    counted and named (the first :data:`_UNPARSED_NAMED`, then how many
-    more), a scan capped at ``_MEMBER_SCAN_MAX_FILES`` and a scan that
-    failed are declared, each with the search that finds the rest as text,
+    broken, too deeply nested for the parser, or holding a NUL byte past
+    its first 8 KiB) is counted and named (the first
+    :data:`_UNPARSED_NAMED`, then how many more) with the search that reads
+    it as text. A file with a NUL byte inside its first 8 KiB is counted in
+    a note of its own: `ctx search` skips it as binary, so its remedy is a
+    ``grep -a`` that reads it. A scan capped at ``_MEMBER_SCAN_MAX_FILES``
+    names ``--path``, which scans a subtree on its own (the search shares
+    the cap), and a scan that failed names the search. Each note appears
     whether or not anything was added. Nothing to add and nothing skipped
     leaves sites and label byte-identical.
 
@@ -776,11 +837,13 @@ def _add_unresolved_members(
     on, which is what a census of rows counts.
 
     ``path`` is the subtree the caller narrows the answer to (`ctx refs
-    --path`): the added sites and every count in the label are then the
-    ones inside it, so the header agrees with the coverage line under it.
+    --path`): the pass walks that subtree alone, so its file cap, the added
+    sites, every count in the label and the searches it names are the
+    subtree's, and the header agrees with the coverage line under it.
     Whether the pass runs at all is still decided by the whole answer and
-    the whole tree; the engine's own sites are returned whole, for the
-    caller to filter as it always has.
+    the whole tree (an empty answer with no definition in the subtree
+    consults a repo-wide scan); the engine's own sites are returned whole,
+    for the caller to filter as it always has.
     """
     from ctx.skeleton import language_for
 
@@ -791,15 +854,26 @@ def _add_unresolved_members(
     if answer and not any(language_for(str(s[0])) == "python" for s in answer):
         return sites, label
     try:
-        scan = _python_member_scan(store, ws, name)
+        # Unscoped, the call keeps its three-argument shape, which stand-ins
+        # for the scan (tests, embedders) are written against.
+        scan = (
+            _python_member_scan(store, ws, name)
+            if path is None
+            else _python_member_scan(store, ws, name, path)
+        )
+        # Whether the pass runs is the whole tree's question: under `--path`
+        # the name may be defined outside the subtree and accessed inside it.
+        if (
+            not answer
+            and not scan.may_hold_member()
+            and (path is None or not _python_member_scan(store, ws, name).may_hold_member())
+        ):
+            return sites, label
     except (RetrievalError, OSError, MemoryError, RecursionError) as exc:
         return sites, (
             f"{label} · member-access pass unavailable ({type(exc).__name__}; "
-            f"{member_search_command(name)} finds the accesses)"
+            f"{member_search_command(name, path=path)} finds the accesses)"
         )
-    capped = scan.considered > scan.read
-    if not answer and not (scan.defined or scan.unparsed or capped):
-        return sites, label
     have = {(s[0], int(s[1])) for s in sites}
     added = [
         UnresolvedSite(rel, ln, text)
@@ -807,6 +881,7 @@ def _add_unresolved_members(
         if (rel, ln) not in have and _under(rel, path)
     ]
     unparsed = [rel for rel in scan.unparsed if _under(rel, path)]
+    binary = [rel for rel in scan.binary if _under(rel, path)]
     notes: list[str] = []
     if added:
         n = len(added)
@@ -815,30 +890,52 @@ def _add_unresolved_members(
         notes.append(
             f"{fmt_int(k)} .{name} member access{'es' if k != 1 else ''}{on} not returned "
             f"by the engine added via {MEMBER_VIA} (receiver type unchecked; "
-            f"bare-name uses not searched: {member_search_command(name, bare=True)})"
+            f"bare-name uses not searched: {member_search_command(name, bare=True, path=path)})"
         )
     if unparsed:
         k = len(unparsed)
-        named = ", ".join(unparsed[:_UNPARSED_NAMED])
-        if k > _UNPARSED_NAMED:
-            named += f" and {fmt_int(k - _UNPARSED_NAMED)} more"
         # The search reads every one of them as text, the named and the
         # rest; `ctx diag`, named here before, checks `.py` files only, the
         # first 200 of them, so a stub or a file past the 200th was "none".
         notes.append(
             f"member-access pass skipped {fmt_int(k)} python file{'s' if k != 1 else ''} "
-            f"naming {name} that did not parse ({named}; "
-            f"{member_search_command(name)} finds the accesses as text)"
+            f"naming {name} that did not parse ({_named(unparsed)}; "
+            f"{member_search_command(name, path=path)} finds the accesses as text)"
         )
-    if capped:
+    if binary:
+        k = len(binary)
+        # `ctx search` shares the walk that set these aside, so the search
+        # the note above names listed none of their accesses; `grep -a`
+        # reads them. It names the files when the note does; past that it
+        # reads every Python file under the scanned tree, the unnamed too.
+        grep = member_grep_command(
+            name, binary if k <= _UNPARSED_NAMED else [], scope=path
+        )
+        notes.append(
+            f"member-access pass skipped {fmt_int(k)} python file{'s' if k != 1 else ''} "
+            f"naming {name} that hold{'s' if k == 1 else ''} a NUL byte, which ctx search "
+            f"skips as binary ({_named(binary)}; {grep} lists the accesses as text)"
+        )
+    if scan.considered > scan.read:
+        # The searches share this cap (the first 5,000 Python files in path
+        # order), so "ctx search ... for the rest" found none of the rest.
+        # `--path` walks the subtree alone, under a cap of its own.
         notes.append(
             f"member-access pass read {fmt_int(scan.read)} of "
-            f"{fmt_int(scan.considered)} python files "
-            f"({member_search_command(name)} for the rest)"
+            f"{fmt_int(scan.considered)} python files (the first in path order; "
+            f"ctx refs {symbol} --path <subtree> scans a subtree alone)"
         )
     if not notes:
         return sites, label
     return [*sites, *added], label + "".join(f" · {n}" for n in notes)
+
+
+def _named(rels: list[str]) -> str:
+    """The first :data:`_UNPARSED_NAMED` of ``rels``, then how many more."""
+    named = ", ".join(rels[:_UNPARSED_NAMED])
+    if len(rels) > _UNPARSED_NAMED:
+        named += f" and {fmt_int(len(rels) - _UNPARSED_NAMED)} more"
+    return named
 
 
 #: How many unparsed files the member pass's note names before "and N more".

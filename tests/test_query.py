@@ -894,3 +894,102 @@ def test_each_stage_declares_only_the_rows_it_dropped(state_home, tmp_path):
         "rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream "
         f"(1 at callers: {unscoped} + 1 at top: declared; narrow with where/top)"
     )
+
+
+_NOTE_ONLY_LABEL = (
+    "lsp (fake) · member-access pass skipped 1 python file naming fold that did not "
+    "parse (zz/broken.py; ctx search repo: '\\.fold\\b' lang:python finds the accesses as text)"
+)
+_FIVE_ENGINE_SITES = [
+    ("a.py", 1, "def fold(self):"), ("a.py", 2, "self.fold()"),
+    ("b.py", 1, "x.fold()"), ("b.py", 2, "y.fold()"), ("b.py", 3, "z.fold()"),
+]
+
+
+def _rows_and_groups(out: str) -> list[str]:
+    """The groups census and the rows: what a pipeline kept, and in which
+    order, without the census line or the disclosure under it."""
+    lines = out.splitlines()
+    return [ln for ln in lines if ln.startswith(("groups (census", "repo:"))]
+
+
+@pytest.mark.parametrize("pipeline", [
+    "refs fold | group file | where line!=3",
+    "refs fold | group file | where line!=3 | top 1",
+])
+def test_where_keeps_the_rank_when_the_disclosure_is_only_a_note(ws_store, monkeypatch, pipeline):
+    """`where` re-ranked the groups whenever the source carried a disclosure.
+    One that is only a note (a file that did not parse, no candidate added)
+    ranked nothing engine-first, yet `where` re-sorted the groups by size and
+    key, so tied groups swapped and `top 1` kept a.py where the same pipeline
+    without the note (and 57ff133, before the pass) kept b.py. The order is
+    the note-free one again; only the disclosure line differs."""
+    from ctx import codeverbs
+
+    def run(label):
+        monkeypatch.setattr(codeverbs, "resolve_refs",
+                            lambda _s, _w, _sym: (list(_FIVE_ENGINE_SITES), label))
+        out, code = run_q(ws_store, pipeline)
+        assert code == 0
+        return out
+
+    noted, plain = run(_NOTE_ONLY_LABEL), run("lsp (fake)")
+    assert f"refs engine: {_NOTE_ONLY_LABEL}" in noted.splitlines()
+    assert _rows_and_groups(noted) == _rows_and_groups(plain)
+    assert _rows_and_groups(noted)[:3] == [
+        "groups (census): b.py:2" + ("" if pipeline.endswith("top 1") else " · a.py:2"),
+        "repo:b.py:L1: x.fold()", "repo:b.py:L2: y.fold()",
+    ]
+
+
+@pytest.mark.parametrize("stage", [
+    "group {f}", "group {f} | count", "where {f}=True", "where {f}!=True", "where {f}~T",
+    "distinct {f}", "histogram {f}",
+])
+def test_the_private_engine_mark_is_absent_to_named_fields(mixed_refs, stage):
+    """The `_engine` mark that tells `top` which rows the engine returned is
+    the executor's, not data, yet a user could name it: `refs fold | group
+    _engine` printed `True:1 · ∅:2`, `histogram _engine` a `True` bucket and
+    `where _engine=True` filtered on it. Named, it reads as a field no row
+    has."""
+    import re
+
+    def run(field):
+        out, code = run_q(mixed_refs, "refs fold | " + stage.format(f=field))
+        assert code == 0
+        return re.sub(r"blob:[0-9a-f]{12}", "blob:…", out)
+
+    assert run("_engine") == run("_absent")
+
+
+def test_count_after_an_engine_first_group_carries_the_engine_rows(ws_store, monkeypatch):
+    """`refs get | group file | count` listed `a.py n=4`, `b.py n=1`, then
+    `c.py n=5`: ranked engine-first, with no census line to say so, a group
+    of 1 above a group of 5 read as a mis-sort. Each group row now carries
+    the engine rows it is ranked by; without candidates nothing changes."""
+    from ctx import codeverbs
+
+    U = _candidate
+    engine = [("a.py", 1, "def get(self):"), ("b.py", 3, "s.get()")]
+    cands = [U("a.py", 5, "d.get(1)"), U("a.py", 6, "d.get(2)"), U("a.py", 7, "d.get(3)"),
+             *(U("c.py", i, f"m.get({i})") for i in range(1, 6))]
+
+    def body(sites, pipeline):
+        monkeypatch.setattr(codeverbs, "resolve_refs",
+                            lambda _s, _w, _sym: (list(sites), "lsp (fake) · …"))
+        out, code = run_q(ws_store, pipeline)
+        assert code == 0
+        return [ln for ln in out.splitlines() if ln.startswith(("group=", "engine_rows="))]
+
+    assert body(engine + cands, "refs get | group file | count") == [
+        "engine_rows=1 · group=a.py · n=4",
+        "engine_rows=1 · group=b.py · n=1",
+        "engine_rows=0 · group=c.py · n=5",
+    ]
+    # Ranked by size (no engine row left, or no candidate): no new field.
+    assert body(engine + cands, "refs get | group file | where via=ast | count") == [
+        "group=c.py · n=5", "group=a.py · n=3",
+    ]
+    assert body(engine, "refs get | group file | count") == [
+        "group=a.py · n=1", "group=b.py · n=1",
+    ]

@@ -1028,7 +1028,7 @@ def _stage_group(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
     """
     fld = _need_arg(args, "group", "a <field>")
     for r in stream.rows:
-        r["_group"] = str(r.get(fld, ""))
+        r["_group"] = str(_field(r, fld))
     rows, order = _rank_groups(stream, stream.rows)
     out = Stream(stream.kind, rows, omitted=stream.omitted, omitted_reason=stream.omitted_reason)  # was dropping the specific omission remedy
     out.groups = order
@@ -1133,6 +1133,26 @@ def _top_drop_reason(stream: Stream, dropped: list[dict], n: int, *, grouped: bo
 _WHERE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(!=|=|~)(.*)$")
 
 
+def _field(r: dict, fld: str):
+    """A row's value for a field a user named (`group`, `where`, `distinct`,
+    `histogram`). :data:`ENGINE_ROW` is the executor's mark, not data: it is
+    absent here, so naming it neither shows nor filters on it."""
+    return "" if fld == ENGINE_ROW else r.get(fld, "")
+
+
+def _engine_first(stream: Stream) -> bool:
+    """True when ``stream``'s groups are ranked with the engine's rows first
+    (:func:`_rank_groups`): a source's disclosure, and both the engine's own
+    rows and ``via`` candidates among the rows. A disclosure that is only a
+    note (no candidate added) leaves the rank by size."""
+    return (
+        stream.groups is not None
+        and stream.disclosure is not None
+        and any(r.get("via") for r in stream.rows)
+        and any(r.get(ENGINE_ROW) for r in stream.rows)
+    )
+
+
 def _regroup(groups, rows):
     """Recompute a group census from surviving rows, preserving group order.
 
@@ -1163,17 +1183,21 @@ def _stage_where(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
         )
     fld, op, val = m.group(1), m.group(2), m.group(3)
     if op == "=":
-        keep = lambda r: str(r.get(fld, "")) == val  # noqa: E731
+        keep = lambda r: str(_field(r, fld)) == val  # noqa: E731
     elif op == "!=":
-        keep = lambda r: str(r.get(fld, "")) != val  # noqa: E731
+        keep = lambda r: str(_field(r, fld)) != val  # noqa: E731
     else:
-        keep = lambda r: val in str(r.get(fld, ""))  # noqa: E731
+        keep = lambda r: val in str(_field(r, fld))  # noqa: E731
     rows = [r for r in stream.rows if keep(r)]
     out = Stream(stream.kind, rows, omitted=stream.omitted)
-    # Derived state must not outlive its source (see _regroup). Under a
-    # source's disclosure the rank itself depends on which rows are left (the
-    # engine's groups lead only while engine rows remain), so it is redone.
-    if stream.groups is not None and stream.disclosure is not None:
+    # Derived state must not outlive its source (see _regroup). When the
+    # groups were ranked engine-first, the rank itself depends on which rows
+    # are left (the engine's groups lead only while engine rows remain), so
+    # it is redone. Any other rank is kept, as it always was: redone under a
+    # disclosure that was only a note (a file that did not parse, no row
+    # added), it re-sorted tied groups and `top` kept a different one than
+    # the same pipeline without the note.
+    if _engine_first(stream):
         out.rows, out.groups = _rank_groups(stream, rows)
     else:
         out.groups = _regroup(stream.groups, rows)
@@ -1181,8 +1205,24 @@ def _stage_where(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
 
 
 def _stage_count(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
+    """One row of ``n``, or one per group in group order. When the groups
+    are ranked engine-first, each also counts its engine rows
+    (``engine_rows``), the key they are ranked by: without it a group of 2
+    listed above a group of 3 read as a mis-sort, since the census line
+    that says "engine rows first" is not printed for these records."""
     if stream.groups is not None:
-        rows = [{"group": k, "n": n} for k, n in stream.groups]
+        if _engine_first(stream):
+            engine: dict[str, int] = {}
+            for r in stream.rows:
+                if not r.get("via"):
+                    k = str(r.get("_group", ""))
+                    engine[k] = engine.get(k, 0) + 1
+            rows = [
+                {"group": k, "n": n, "engine_rows": engine.get(k, 0)}
+                for k, n in stream.groups
+            ]
+        else:
+            rows = [{"group": k, "n": n} for k, n in stream.groups]
     else:
         rows = [{"n": len(stream.rows)}]
     return Stream("records", rows, omitted=stream.omitted)
@@ -1192,7 +1232,7 @@ def _stage_distinct(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
     """M-K3: the unique values of one field, sorted — ``sort -u`` as a
     typed, closed stage."""
     fld = _need_arg(args, "distinct", "a <field>")
-    vals = sorted({str(r.get(fld, "")) for r in stream.rows})
+    vals = sorted({str(_field(r, fld)) for r in stream.rows})
     return Stream("records", [{fld: v} for v in vals], omitted=stream.omitted)
 
 
@@ -1212,7 +1252,7 @@ def _stage_histogram(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
         # the zero real and exposed that the arithmetic below divides by this
         # value -- a defensive floor doing load-bearing work by accident.
         return Stream("records", [], omitted=stream.omitted)
-    raw = [str(r.get(fld, "")) for r in stream.rows]
+    raw = [str(_field(r, fld)) for r in stream.rows]
     nums: list[float] | None
     try:
         nums = [float(v) for v in raw] if raw else None
@@ -1299,7 +1339,8 @@ register_stage("top", _stage_top, input_kinds=KINDS, output_kind=SAME,
 register_stage("where", _stage_where, input_kinds=KINDS, output_kind=SAME,
                doc="where <field><op><value> — filter rows (= != ~substring)")
 register_stage("count", _stage_count, input_kinds=KINDS, output_kind="records",
-               doc="count — row count, or per-group counts after group")
+               doc="count — row count, or per-group counts after group (with "
+                   "each group's engine_rows when the engine's rows rank first)")
 register_stage("distinct", _stage_distinct, input_kinds=REPRESENTATION_KINDS,
                output_kind="records",
                doc="distinct <field> — unique values of a field, sorted")

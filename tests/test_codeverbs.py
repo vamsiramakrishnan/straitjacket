@@ -4,6 +4,7 @@ provenance contract — every emitted site snapshot-backed and span-tagged."""
 import builtins
 import os
 import re
+import shutil
 import sys
 
 import pytest
@@ -575,8 +576,8 @@ def test_cmd_refs_marks_added_rows_and_counts_them(state_home, workspace_dir, mo
     assert scoped.splitlines()[0] == (
         "[ctx refs charge · path billing/gateway.py · engine lsp (fake-ls) · 1 .charge "
         "member access not returned by the engine added via ast (receiver type "
-        "unchecked; bare-name uses not searched: ctx search repo: '\\bcharge\\b' "
-        "lang:python)]"
+        "unchecked; bare-name uses not searched: ctx search repo:billing/gateway.py "
+        "'\\bcharge\\b' lang:python)]"
     )
 
 
@@ -1007,7 +1008,7 @@ def test_refs_member_pass_declares_a_capped_scan_that_missed_the_definition(
     ]
     assert label.endswith(
         " · member-access pass read 2 of 3 python files "
-        "(ctx search repo: '\\.charge\\b' lang:python for the rest)"
+        "(the first in path order; ctx refs charge --path <subtree> scans a subtree alone)"
     )
 
 
@@ -1504,7 +1505,12 @@ def test_refs_member_pass_counts_a_python_file_holding_a_nul_byte(
     binary, and the pass dropped those: a .py file Python refuses ("source
     code string cannot contain null bytes") that names the symbol got no
     count and no note, while the same file with the NUL past 8 KiB was
-    counted as "did not parse". Both are counted and named now."""
+    counted as "did not parse". Both are counted and named now, each with a
+    command that reads it (the early-NUL file has a note of its own: `ctx
+    search` skips it as binary too; see the test after this one)."""
+    import shlex
+
+    from _cli_harness import run_ctx_inproc
     from ctx import codeverbs
 
     ws = make_ws(workspace_dir)
@@ -1516,17 +1522,93 @@ def test_refs_member_pass_counts_a_python_file_holding_a_nul_byte(
         "other/blob.py": b"X = '\x00'\n",
     })
     _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
-    skipped = (
-        " · member-access pass skipped 1 python file naming charge that did not parse "
-        f"(billing/nul.py; {_MEMBER_SEARCH} finds the accesses as text)"
-    )
+    grep = "ctx run --cwd . -- grep -an '\\.charge\\b' billing/nul.py"
 
     sites, label = codeverbs.resolve_refs(store, ws, "charge")
     assert sites == [_CHARGE_DEF, _CHARGE_USE]
-    assert label.endswith(skipped)
-    # The same file with the NUL past the walk's 8 KiB sniff: the same answer.
+    assert label.endswith(
+        " · member-access pass skipped 1 python file naming charge that holds a NUL byte, "
+        f"which ctx search skips as binary (billing/nul.py; {grep} lists the accesses as text)"
+    )
+    # The same file with the NUL past the walk's 8 KiB sniff is read as text,
+    # does not parse, and the search the note names finds its access.
     (workspace_dir / "billing" / "nul.py").write_bytes(b"#" * 9000 + b"\n" + body)
-    assert codeverbs.resolve_refs(store, ws, "charge") == (sites, label)
+    sites, label = codeverbs.resolve_refs(store, ws, "charge")
+    assert sites == [_CHARGE_DEF, _CHARGE_USE]
+    assert label.endswith(
+        " · member-access pass skipped 1 python file naming charge that did not parse "
+        f"(billing/nul.py; {_MEMBER_SEARCH} finds the accesses as text)"
+    )
+    done = run_ctx_inproc(shlex.split(_MEMBER_SEARCH)[1:], cwd=workspace_dir)
+    assert done.returncode == 0, done.stderr
+    found = done.stdout.splitlines()
+    assert found[found.index("billing/nul.py:") + 1] == "  L3:     return gw.charge(1)"
+
+
+@pytest.mark.skipif(shutil.which("grep") is None, reason="the remedy runs grep")
+def test_refs_nul_byte_note_names_a_command_that_reads_the_file(
+    state_home, workspace_dir, monkeypatch
+):
+    """A .py file with a NUL byte in its first 8 KiB was counted as "did not
+    parse", with `ctx search repo: '\\.charge\\b' lang:python` as the way to
+    find its accesses as text; but the search shares the walk that set the
+    file aside, and listed none of them (`1 binary skipped`), with every
+    engine. The file has a note of its own now, and the command it names
+    reads the file: run here from a subdirectory, as a reader might."""
+    import shlex
+
+    from _cli_harness import run_ctx_inproc
+    from ctx import codeverbs
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    _seed_charge(workspace_dir, {
+        "billing/nul.py": b"def settle2(gw):\n    return gw.charge(1)\nX = '\x00'\n",
+    })
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+
+    def run(command):
+        argv = shlex.split(command)
+        assert argv[0] == "ctx"
+        done = run_ctx_inproc(argv[1:], cwd=workspace_dir / "billing")
+        assert done.returncode == 0, done.stderr
+        return done.stdout
+
+    _, label = codeverbs.resolve_refs(store, ws, "charge")
+    note = label.split(" · member-access pass skipped 1 python file naming charge ", 1)[1]
+    assert note.startswith("that holds a NUL byte, which ctx search skips as binary (billing/nul.py; ")
+    assert _MEMBER_SEARCH not in note
+    command = note.split("; ", 1)[1].removesuffix(" lists the accesses as text)")
+    assert "2:    return gw.charge(1)" in run(command).splitlines()
+    # What the search the note no longer names reports for the same file.
+    assert "billing/nul.py" not in run(_MEMBER_SEARCH)
+
+    # Past the three files the note names, its command reads every Python
+    # file under the tree, the unnamed ones too.
+    more = {f"zz/n{i}.py": f"def s{i}(gw):\n    return gw.charge({i})\nX = '\x00'\n".encode()
+            for i in range(4)}
+    _seed_charge(workspace_dir, more)
+    _, label = codeverbs.resolve_refs(store, ws, "charge")
+    grep = ("ctx run --cwd . -- grep -anr '--include=*.py' '--include=*.pyi' "
+            "'\\.charge\\b' .")
+    assert label.endswith(
+        " · member-access pass skipped 5 python files naming charge that hold a NUL byte, "
+        "which ctx search skips as binary (billing/nul.py, zz/n0.py, zz/n1.py and 2 more; "
+        f"{grep} lists the accesses as text)"
+    )
+    found = run(grep).splitlines()
+    for rel, line in [("billing/nul.py", "    return gw.charge(1)"),
+                      *((f"zz/n{i}.py", f"    return gw.charge({i})") for i in range(4))]:
+        assert f"./{rel}:2:{line}" in found, (rel, found)
+    # Under --path the note and its command are the subtree's.
+    scoped = codeverbs.cmd_refs(store, ws, "charge", "zz").splitlines()[0]
+    grep_zz = grep.removesuffix(" .") + " zz"
+    assert scoped.endswith(
+        "member-access pass skipped 4 python files naming charge that hold a NUL byte, "
+        "which ctx search skips as binary (zz/n0.py, zz/n1.py, zz/n2.py and 1 more; "
+        f"{grep_zz} lists the accesses as text)]"
+    )
+    assert sum(1 for ln in run(grep_zz).splitlines() if ln.startswith("zz/n")) == 4
 
 
 def test_cmd_refs_path_counts_the_header_inside_the_path(state_home, workspace_dir, monkeypatch):
@@ -1544,14 +1626,17 @@ def test_cmd_refs_path_counts_the_header_inside_the_path(state_home, workspace_d
     extra["billing/bad.py"] = "def h(gw):\n    return gw.charge(2)\nif (\n"
     _seed_charge(workspace_dir, extra)
     _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
-    bare = "ctx search repo: '\\bcharge\\b' lang:python"
+    # The searches it names are the subtree's too (they share the pass's
+    # file cap, so a repo-wide one can miss a subtree the pass reads).
+    bare = "ctx search repo:billing '\\bcharge\\b' lang:python"
+    member = "ctx search repo:billing '\\.charge\\b' lang:python"
 
     scoped = codeverbs.cmd_refs(store, ws, "charge", "billing").splitlines()
     assert scoped[0] == (
         "[ctx refs charge · path billing · engine lsp (fake-ls) · 1 .charge member access "
         "not returned by the engine added via ast (receiver type unchecked; bare-name uses "
         f"not searched: {bare}) · member-access pass skipped 1 python file naming charge "
-        f"that did not parse (billing/bad.py; {_MEMBER_SEARCH} finds the accesses as text)]"
+        f"that did not parse (billing/bad.py; {member} finds the accesses as text)]"
     )
     assert "  sites: 2 · shown: 2 · via ast (receiver unchecked): 1" in scoped
     mcp = _dispatch({"op": "refs", "workspace": str(workspace_dir),
@@ -1567,3 +1652,83 @@ def test_cmd_refs_path_counts_the_header_inside_the_path(state_home, workspace_d
     whole = codeverbs.cmd_refs(store, ws, "charge", None).splitlines()[0]
     assert " · 30 .charge member accesses not returned" in whole
     assert "skipped 1 python file naming charge that did not parse (other/broken.py;" in whole
+
+
+def test_refs_path_scans_the_subtree_past_the_member_pass_cap(
+    state_home, workspace_dir, monkeypatch
+):
+    """The pass walked the whole tree under its 5,000-file cap and `--path`
+    only filtered what it found: a subtree past the first 5,000 Python files
+    was never read (`refs charge --path zzz`: `sites: 0`), `--path billing`
+    said `read 4 of 8 python files` though every billing file was read, and
+    the cap note's remedy, `ctx search repo: … lang:python for the rest`,
+    shares the cap and listed none of the rest. `--path` narrows the walk
+    now, its counts are the subtree's, and the cap note names it; the
+    command the note names finds the access the capped scan missed."""
+    import shlex
+
+    from _cli_harness import run_ctx_inproc
+    from ctx import codeverbs
+
+    monkeypatch.setattr(codeverbs, "_MEMBER_SCAN_MAX_FILES", 4)
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    late = ("zzz/late.py", 2, "    return gw.charge(9)")
+    _seed_charge(workspace_dir, {
+        **{f"aaa/f{i}.py": f"x = {i}\n" for i in range(5)},
+        "zzz/late.py": "def late(gw):\n    return gw.charge(9)\n",
+    })
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+
+    sites, label = codeverbs.resolve_refs(store, ws, "charge")
+    assert sites == [_CHARGE_DEF]  # the first 4 of 8 are aaa/f0..f3
+    note = label.split(" · member-access pass read 4 of 8 python files (", 1)[1]
+    assert note == "the first in path order; ctx refs charge --path <subtree> scans a subtree alone)"
+    assert "ctx search" not in note
+
+    def header(path):
+        return codeverbs.cmd_refs(store, ws, "charge", path).splitlines()
+
+    zzz = header("zzz")
+    assert zzz[0] == (
+        "[ctx refs charge · path zzz · engine lsp (fake-ls) · 1 .charge member access not "
+        "returned by the engine added via ast (receiver type unchecked; bare-name uses not "
+        "searched: ctx search repo:zzz '\\bcharge\\b' lang:python)]"
+    )
+    assert "repo:zzz/late.py:L2:     return gw.charge(9) · via ast" in zzz
+    # Every billing file is read: no cap note, and the subtree's own access.
+    assert codeverbs.resolve_refs(store, ws, "charge", path="billing") == (
+        [_CHARGE_DEF, _CHARGE_USE],
+        (
+            "lsp (fake-ls) · 1 .charge member access not returned by the engine added via ast "
+            "(receiver type unchecked; bare-name uses not searched: "
+            "ctx search repo:billing '\\bcharge\\b' lang:python)"
+        ),
+    )
+    # A subtree over the cap counts its own files, not the tree's.
+    assert header("aaa")[0] == (
+        "[ctx refs charge · path aaa · engine lsp (fake-ls) · member-access pass read 4 of 5 "
+        "python files (the first in path order; ctx refs charge --path <subtree> scans a "
+        "subtree alone)]"
+    )
+    # The remedy the note names, run as a reader runs it.
+    done = run_ctx_inproc(["refs", "charge", "--path", "zzz"], cwd=workspace_dir)
+    assert done.returncode == 0, done.stderr
+    assert "repo:zzz/late.py:L2:     return gw.charge(9) · via ast" in done.stdout
+    search = run_ctx_inproc(
+        shlex.split("ctx search repo:zzz '\\.charge\\b' lang:python")[1:], cwd=workspace_dir
+    )
+    assert search.returncode == 0, search.stderr
+    assert "  L2:     return gw.charge(9)" in search.stdout.splitlines()
+
+    # Whether the pass runs is still the whole tree's question: an empty
+    # engine answer with the definition outside the subtree still gets the
+    # subtree's accesses (the definition is found by a repo-wide scan).
+    monkeypatch.setattr(codeverbs, "_MEMBER_SCAN_MAX_FILES", 5000)
+    _fake_semantic_rung(monkeypatch, [])
+    sites, label = codeverbs.resolve_refs(store, ws, "charge", path="zzz")
+    assert sites == [late]
+    assert label.startswith("lsp (fake-ls) · 1 .charge member access not returned")
+    # A path that names nothing in the workspace scans nothing, as before.
+    _fake_semantic_rung(monkeypatch, [_CHARGE_DEF])
+    assert header("nope")[0] == "[ctx refs charge · path nope · engine lsp (fake-ls)]"
