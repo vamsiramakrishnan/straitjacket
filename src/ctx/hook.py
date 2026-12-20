@@ -2978,6 +2978,599 @@ def _vouched(prog: str, argv: list[str]) -> bool:
         return False
 
 
+#: ctx verbs that only read but that capture does not take in (as in
+#: 1.9.0): joined to a captured part they need no question
+#: (:func:`_needs_no_question`). ``job`` counts without the options that
+#: act on the job or call the decider (:data:`_CTX_JOB_ACTING`).
+_CTX_QUIET_VERBS = frozenset({"view", "map", "job"})
+_CTX_JOB_ACTING = ("kill", "announce", "until")
+#: git subcommands that only read in the form named here (``git notes
+#: list``, ``git submodule status``, ``git bisect log``).
+_GIT_QUIET_SUBS = {"notes": "list", "submodule": "status", "bisect": "log"}
+#: git's options before the subcommand that change nothing it reads.
+_GIT_QUIET_GLOBALS = frozenset({"--no-pager", "-P", "--no-optional-locks",
+                                "--no-replace-objects", "--literal-pathspecs"})
+#: ``git branch`` and ``git tag`` options that list: flags, options whose
+#: value is the next word or after ``=``, and filters whose commit is
+#: optional (``--contains`` alone means HEAD). A filter or ``--list`` makes
+#: every operand a pattern; without one an operand names a branch or tag
+#: to make.
+_GIT_LIST_FLAGS = frozenset({"--list", "--ignore-case", "--no-color", "--color",
+                             "--no-column", "--column", "--omit-empty", "--no-abbrev",
+                             "--abbrev"})
+_GIT_BRANCH_FLAGS = frozenset({"--all", "--remotes", "--verbose", "--show-current"})
+_GIT_LIST_VALUED = frozenset({"--sort", "--format", "--points-at"})
+_GIT_LIST_FILTERS = frozenset({"--contains", "--no-contains", "--merged", "--no-merged"})
+#: ``git config`` options that read, those that only shape what it
+#: prints, and the file options whose value is judged as a path.
+_GIT_CONFIG_READS = frozenset({"--get", "--get-all", "--get-regexp", "--list", "-l"})
+_GIT_CONFIG_SHAPES = frozenset({"--local", "--worktree", "--show-origin", "--show-scope",
+                                "--null", "-z", "--name-only"})
+#: Programs a ``find -exec`` may run on what it finds without a question:
+#: they print counts, sums, names or metadata of what they are handed ...
+_FIND_EXEC_COUNTERS = frozenset({
+    "wc", "md5sum", "sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum",
+    "b2sum", "cksum", "stat", "file", "ls", "du", "dirname", "basename", "realpath",
+    "readlink", "echo"})
+#: ... or what it holds (as ``find -exec`` alone, run as typed). Their
+#: first operand is a pattern or a filter when no option gives one.
+_FIND_EXEC_PRINTERS = frozenset({"cat", "head", "tail", "grep", "egrep", "fgrep", "jq"})
+#: Options that make one of those read a file it is not handed, follow a
+#: file forever, recurse, or write: the -exec is not judged then.
+_FIND_EXEC_BANNED = {
+    "wc": ("--files0-from",), "du": ("--files0-from", "-X", "--exclude-from", "-L",
+                                     "--dereference"),
+    "md5sum": ("-c", "--check"), "sha1sum": ("-c", "--check"),
+    "sha224sum": ("-c", "--check"), "sha256sum": ("-c", "--check"),
+    "sha384sum": ("-c", "--check"), "sha512sum": ("-c", "--check"),
+    "b2sum": ("-c", "--check"), "file": ("-f", "--files-from", "-m", "--magic-file",
+                                         "-C", "--compile"),
+    "tail": ("-f", "-F", "--follow"),
+    "grep": ("-f", "--file", "-r", "-R", "--recursive", "--dereference-recursive",
+             "--exclude-from", "-d", "--directories"),
+    "jq": ("-f", "--from-file", "-L", "--slurpfile", "--rawfile", "--arg", "--argjson",
+           "--args", "--jsonargs", "--seq", "--stream"),
+}
+_FIND_EXEC_BANNED["egrep"] = _FIND_EXEC_BANNED["fgrep"] = _FIND_EXEC_BANNED["grep"]
+
+
+def _in_workspace(path: str | None, root: str | None) -> bool:
+    """Whether the physical ``path`` lies in the workspace ``root``."""
+    if not path or not root:
+        return False
+    top = _real_root(root)
+    return path == top or path.startswith(top + os.sep)
+
+
+def _literal_word(word: str) -> bool:
+    """Whether ``word``, quotes taken out, names one path as written: no
+    expansion, glob, brace or tilde the shell could still apply."""
+    return bool(word) and not any(c in word for c in "$`*?[{~\\")
+
+
+def _place_in_workspace(at: str, word: str, root: str | None) -> str | None:
+    """``word`` joined to the directory ``at`` and resolved as the kernel
+    opens it, when it is literal and lies in the workspace and is not a
+    secret by name or by where it resolves; else None."""
+    if not _literal_word(word):
+        return None
+    p = _physical_path(at, word)
+    if p is None or not _in_workspace(p, root) or _read_path_class(p, root) is not None:
+        return None
+    return p
+
+
+def _quiet_output(words: list[str], at: str, root: str | None) -> bool | None:
+    """For a part's words (:func:`_shell_words`): None when one of its
+    redirections reads (``<``, a here-document) or writes where the hook
+    cannot vouch for it; else whether it has any output redirection. A
+    stream may go to another descriptor (``2>&1``), to ``/dev/null``, or
+    into a file in the workspace that is not a secret and not one of ctx's
+    or git's own (``ctx.toml``, ``.git``)."""
+    redirected = False
+    i = 0
+    while i < len(words):
+        m = _redirect_at(words, i)
+        if not m:
+            i += 1
+            continue
+        desc, op, rest = m.group(1), m.group(2), m.group(3)
+        target = rest or (words[i + 1] if i + 1 < len(words) else "")
+        i += 1 if rest else 2
+        if desc.startswith("{") or op not in (">", ">>", ">|", ">&"):
+            return None
+        redirected = True
+        if op == ">&" and (target.isdigit() or target == "-"):
+            continue
+        if target == "/dev/null" and _physical_path(None, "/dev") == "/dev":
+            continue
+        if _mentions_root_marker(target) or _place_in_workspace(at, target, root) is None:
+            return None
+    return redirected
+
+
+def _git_query(argv: list[str], at: str, root: str | None) -> bool:
+    """Whether ``argv`` (git, unwrapped) only reads the repository: ``branch``
+    with ``--show-current`` or only listing options, ``tag`` listing,
+    ``stash list``/``show``, ``remote`` (``-v``, ``get-url``, ``show -n``,
+    which asks no server), ``config`` with ``--get``/``--get-all``/
+    ``--get-regexp``/``--list`` or one name (a ``--file`` in the
+    workspace; not ``--global`` or ``--system``), ``worktree list``,
+    ``notes list``, ``submodule status``, ``bisect log``, ``clean -n``,
+    ``apply --check``, ``merge-base``, ``check-ignore``, ``name-rev``,
+    ``count-objects`` and ``var``. A ``-C DIR`` must stay in the
+    workspace; any other option before the subcommand (``-c``,
+    ``--git-dir``) is not judged."""
+    i = 1
+    while i < len(argv) and argv[i].startswith("-"):
+        if argv[i] in _GIT_QUIET_GLOBALS:
+            i += 1
+            continue
+        if argv[i] != "-C" or i + 1 >= len(argv):
+            return False
+        moved = _place_in_workspace(at, argv[i + 1], root)
+        if moved is None:
+            return False
+        at, i = moved, i + 2
+    if i >= len(argv):
+        return False
+    sub, rest = argv[i], argv[i + 1:]
+    if any(w.startswith("--output") for w in rest):
+        return False
+    if sub in ("branch", "tag"):
+        return _git_lists(sub, rest)
+    if sub == "stash":
+        return bool(rest) and rest[0] in ("list", "show")
+    if sub == "remote":
+        while rest and rest[0] in ("-v", "--verbose"):
+            rest = rest[1:]
+        if not rest:
+            return True
+        if rest[0] == "get-url":
+            return all(w in ("--push", "--all") or not w.startswith("-") for w in rest[1:])
+        return rest[0] == "show" and "-n" in rest[1:]
+    if sub == "config":
+        return _git_config_reads(rest, at, root)
+    if sub == "worktree":
+        return bool(rest) and rest[0] == "list" and all(
+            w in ("--porcelain", "-v", "--verbose", "-z") for w in rest[1:])
+    if sub in ("notes", "submodule", "bisect"):
+        # `git submodule` alone is its status.
+        return (rest[:1] == [_GIT_QUIET_SUBS[sub]]
+                or (sub == "submodule" and not [w for w in rest if not w.startswith("-")]
+                    and all(w in ("--quiet", "-q", "--cached", "--recursive") for w in rest)))
+    if sub == "clean":
+        # A dry run, whatever else it is given; -i asks on the terminal.
+        return any(w == "--dry-run" or (w[:1] == "-" and w[1:2] != "-" and "n" in w)
+                   for w in rest) and not any(
+            w == "--interactive" or (w[:1] == "-" and w[1:2] != "-" and "i" in w) for w in rest)
+    if sub == "apply":
+        return "--check" in rest and "--apply" not in rest
+    return sub in ("merge-base", "check-ignore", "name-rev", "count-objects", "var")
+
+
+def _git_lists(sub: str, rest: list[str]) -> bool:
+    """Whether ``git branch``/``git tag`` with the words ``rest`` lists (see
+    :func:`_git_query`)."""
+    listing = sub == "tag" and not rest
+    short = "arvil" if sub == "branch" else "li"
+    operands = 0
+    i = 0
+    while i < len(rest):
+        w = rest[i]
+        i += 1
+        name, eq, _value = w.partition("=")
+        nxt = rest[i] if i < len(rest) else ""
+        if w == "--":
+            operands += len(rest) - i
+            break
+        if name in _GIT_LIST_VALUED:
+            listing = listing or name == "--points-at"
+            i += 0 if eq else 1
+        elif name in _GIT_LIST_FILTERS:
+            listing = True
+            i += 1 if not eq and nxt and not nxt.startswith("-") else 0
+        elif name in _GIT_LIST_FLAGS or (sub == "branch" and name in _GIT_BRANCH_FLAGS):
+            listing = listing or name == "--list"
+        elif sub == "tag" and re.fullmatch(r"-n\d*", w):
+            listing = True
+        elif w.startswith("-") and not w.startswith("--") and len(w) > 1 and \
+                set(w[1:]) <= set(short):
+            listing = listing or "l" in w
+        elif w.startswith("-"):
+            return False
+        else:
+            operands += 1
+    return listing or not operands
+
+
+def _git_config_reads(rest: list[str], at: str, root: str | None) -> bool:
+    """Whether ``git config`` with the words ``rest`` only reads (see
+    :func:`_git_query`)."""
+    reads = False
+    operands: list[str] = []
+    i = 0
+    while i < len(rest):
+        w = rest[i]
+        i += 1
+        if w in _GIT_CONFIG_READS:
+            reads = True
+        elif w in ("--file", "-f") or w.startswith("--file="):
+            value = w.partition("=")[2] if "=" in w else (rest[i] if i < len(rest) else "")
+            i += 0 if "=" in w else 1
+            if _place_in_workspace(at, value, root) is None:
+                return False
+        elif w.startswith("-") and w not in _GIT_CONFIG_SHAPES:
+            return False
+        elif not w.startswith("-"):
+            operands.append(w)
+    # `git config NAME` gets a value, as `git config get NAME` and `git
+    # config list` do in git 2.46; `git config NAME VALUE` sets one.
+    return reads or (len(operands) == 1 and operands[0] != "list") or (
+        bool(operands) and operands[0] in ("get", "list") and len(operands) <= 2)
+
+
+def _find_reads_only(argv: list[str], at: str, root: str | None) -> bool:
+    """Whether ``find`` (unwrapped) only reads what it finds inside the
+    workspace: literal start points there, no ``-L``/``-follow`` or names
+    from a file, and its only actions ``-exec``/``-execdir`` of a program
+    that prints counts, sums, names or metadata
+    (:data:`_FIND_EXEC_COUNTERS`, ``gofmt -l``) or what the files hold
+    (:data:`_FIND_EXEC_PRINTERS`), given only options and ``{}`` (and the
+    pattern or filter), and what it may hand that program holds no secret
+    (:func:`_find_meets_no_secret`). ``-delete``, ``-ok``, ``-fprint`` and
+    the rest write or ask, and any other program may write."""
+    roots: list[str] = []
+    i = 1
+    while i < len(argv) and argv[i] in ("-H", "-P"):
+        i += 1
+    while i < len(argv) and not argv[i].startswith("-") and argv[i] not in ("(", "!"):
+        roots.append(argv[i])
+        i += 1
+    starts = [_place_in_workspace(at, r, root) for r in roots or ["."]]
+    if any(start is None for start in starts):
+        return False
+    if any(a in ("-L", "-follow", "-D") or a.startswith(("-files0-from", "-O"))
+           for a in argv):
+        return False
+    j = 0
+    while j < len(argv):
+        a = argv[j]
+        j += 1
+        if a not in _FIND_ACTIONS:
+            continue
+        if a not in ("-exec", "-execdir"):
+            return False
+        cmd: list[str] = []
+        while j < len(argv) and argv[j] != ";" and not (argv[j] == "+" and cmd and cmd[-1] == "{}"):
+            cmd.append(argv[j])
+            j += 1
+        j += 1
+        if not cmd or not _find_exec_reads(cmd):
+            return False
+    return _find_meets_no_secret(argv[i:], [s for s in starts if s], root)
+
+
+#: How many entries the hook walks to see what a ``find`` may hand on.
+_FIND_WALK_MAX = 5000
+
+
+def _find_name_may_match(name: str, pattern: str, fold: bool) -> bool:
+    """Whether find's ``-name`` pattern (``-iname`` when ``fold``) may
+    match the base name ``name``. Only ``*`` and ``?`` are read: a pattern
+    with a bracket or a backslash is taken to match every name, so the
+    walk in :func:`_find_meets_no_secret` never passes over what find
+    hands on (``-name '\\.env*'`` matches ``.env``)."""
+    if "[" in pattern or "\\" in pattern:
+        return True
+    expr = "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in pattern)
+    return re.fullmatch(expr, name, re.DOTALL | (re.IGNORECASE if fold else 0)) is not None
+
+
+def _find_meets_no_secret(expr: list[str], starts: list[str], root: str | None) -> bool:
+    """Whether ``find`` with the expression ``expr``, from the physical
+    start points ``starts`` in the workspace, can hand its ``-exec``
+    program no secret, no link out of the workspace or to a secret, and
+    nothing but files and directories. The hook walks the start points as
+    find does (no link followed, ``-maxdepth`` kept), at most
+    :data:`_FIND_WALK_MAX` entries: past that it cannot tell. When the
+    expression joins its tests only by and, an entry that a ``-name`` or
+    ``-iname`` pattern not negated does not match is passed over (``find
+    src -name '*.py'`` never hands on ``src/.env``;
+    :func:`_find_name_may_match`)."""
+    top = _real_root(root) if root else None
+    if not top:
+        return False
+    plain = not any(t in ("-o", "-or", "(", ")", ",") for t in expr)
+    pats = [(expr[k + 1], t == "-iname") for k, t in enumerate(expr[:-1])
+            if plain and t in ("-name", "-iname") and expr[k - 1:k] not in (["!"], ["-not"])]
+    depth_max: float = math.inf
+    for k, t in enumerate(expr[:-1]):
+        if t == "-maxdepth":
+            if not expr[k + 1].isdigit():
+                return False
+            depth_max = min(depth_max, int(expr[k + 1]))
+
+    def handed_on(name: str) -> bool:
+        return all(_find_name_may_match(name, pat, ci) for pat, ci in pats)
+
+    def secret(path: str) -> bool:
+        return bool(_SECRET_PATH_RE.search(_scoped_to(path, top))
+                    or _SECRET_BARE_RE.match(os.path.basename(path)))
+
+    seen = 0
+    todo = [(start, 0) for start in starts]
+    while todo:
+        folder, depth = todo.pop()
+        if depth >= depth_max:
+            continue
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue  # find cannot read it either
+        for entry in entries:
+            seen += 1
+            if seen > _FIND_WALK_MAX:
+                return False
+            try:
+                link = entry.is_symlink()
+                folder_here = not link and entry.is_dir(follow_symlinks=False)
+                regular = not link and entry.is_file(follow_symlinks=False)
+            except OSError:
+                return False
+            if handed_on(entry.name):
+                if link:
+                    if _read_path_class(entry.path, root) is not None:
+                        return False
+                elif not (folder_here or regular) or secret(entry.path):
+                    return False
+            if folder_here:
+                todo.append((entry.path, depth + 1))
+    return True
+
+
+def _find_exec_reads(cmd: list[str]) -> bool:
+    """Whether one ``find -exec`` command only reads (see
+    :func:`_find_reads_only`)."""
+    prog, args = cmd[0], cmd[1:]
+    banned = _FIND_EXEC_BANNED.get(prog, ())
+    first_operand = prog in ("grep", "egrep", "fgrep", "jq")
+    valued = _READER_VALUE_OPTS.get(prog, "") if prog in _FIND_EXEC_PRINTERS else ""
+    operands: list[str] = []
+    given = False  # the pattern given by -e or --regexp
+    i = 0
+    while i < len(args):
+        w = args[i]
+        i += 1
+        if w == "{}":
+            continue
+        if w.startswith("--"):
+            if w.partition("=")[0] in banned:
+                return False
+            given = given or (prog != "jq" and w.startswith("--regexp"))
+            continue
+        if not w.startswith("-") or w == "-":
+            operands.append(w)
+            continue
+        letters = w[1:]
+        if w in banned or any("-" + c in banned for c in letters):
+            return False
+        # A value option ending the cluster takes the next word (`head -n 5`).
+        if letters[-1] in valued:
+            given = given or (prog != "jq" and letters[-1] == "e")
+            i += 1
+    if prog == "gofmt":
+        return not operands and "-l" in args and all(
+            w in ("-l", "-s", "-e") for w in args if w.startswith("-"))
+    if first_operand and operands and not given:
+        operands = operands[1:]  # the pattern or the filter
+    return not operands and (prog in _FIND_EXEC_COUNTERS or prog in _FIND_EXEC_PRINTERS)
+
+
+def _ctx_would_run(got: dict[str, Any], script: bool) -> bool:
+    """Whether ``got``, the decision for a command alone, is ctx's own
+    answer about its output only: a capture (ctx would run it under ``ctx
+    run``, asked or refused with that rewrite), or, for a ``script`` (a
+    program named by its path in the workspace: ``./scripts/test.sh``), a
+    question only about its output bound, which ``ctx run`` or a
+    redirection into a file answers. A program named bare that is asked
+    about alone (``rm -rf build``, ``cp a b``) is not. Never one with a
+    safety rule or a Read-rule ask in it."""
+    if got.get("_safety") or got.get("_read_rule") or _is_safety_ask(got):
+        return False
+    if got.get("decision") in ("deny", "force_ask") and isinstance(got.get("_rewrite"), dict):
+        return True
+    return (script and got.get("decision") == "force_ask" and not got.get("_rewrite")
+            and "unknown output bound" in str(got.get("reason") or ""))
+
+
+def _workspace_script(words: list[str], at: str, root: str | None) -> bool:
+    """Whether ``words`` (a command's words, redirections out) run a
+    program named by a path to a file in the workspace (``./s.sh``,
+    ``scripts/check.sh``), or a shell given such a file as its first word
+    and no option (``bash scripts/check.sh``; the file must exist, since a
+    shell looks a name it cannot open up on ``PATH``), behind no wrapper
+    that moves or elevates it."""
+    argv, elevated, moved = _unwrap_for_read(words)
+    if not argv or elevated or moved:
+        return False
+    if "/" in argv[0]:
+        return _place_in_workspace(at, argv[0], root) is not None
+    if os.path.basename(argv[0]) not in _SHELLS or len(argv) < 2 or argv[1][:1] in ("-", "+"):
+        return False
+    script = _place_in_workspace(at, argv[1], root)
+    return script is not None and os.path.isfile(script)
+
+
+def _ctx_quiet(argv: list[str], policy: dict[str, Any], _depth: int,
+               cwd: str | None, here: dict[str, Any], before: str | None) -> bool:
+    """Whether ``argv`` (``ctx ...``, unwrapped) is one of ctx's own
+    commands that needs no question when it is joined to a captured part:
+    ``view``, ``map``, ``job`` without :data:`_CTX_JOB_ACTING`, and ``ctx
+    run [options] -- X`` run in the workspace where X alone would be
+    captured, a workspace script asked about only for its output bound
+    (:func:`_ctx_would_run`), vouched for, or is itself such a part. ctx
+    bounds what ``ctx run`` prints. A ``ctx run`` of anything else (``ctx
+    run -- git push``, ``ctx run -- rm -rf build``) runs a command the
+    agent would need approval for, so it still counts. ``before`` is the
+    line up to this part, which may change the root markers ctx finds for
+    ``--cwd`` (:func:`_ctx_run_dir`); None when that is not known."""
+    if len(argv) < 2 or not _is_ctx_invocation(shlex.join(argv), cwd):
+        return False
+    if argv[1] in _CTX_QUIET_VERBS:
+        for w in argv[2:] if argv[1] == "job" else ():
+            name = w[2:].partition("=")[0] if w.startswith("--") else ""
+            if name and any(full.startswith(name) for full in _CTX_JOB_ACTING):
+                return False
+        return True
+    run = _ctx_run_split(argv)
+    if run is None or _depth > 2:
+        return False
+    rargv, workspace = run
+    sep = _ctx_run_command_at(rargv)
+    at = here.get("cwd") or cwd
+    if sep is None or sep >= len(rargv) or not at:
+        return False
+    marks = before is None or _mentions_root_marker(argv[0] + " " + " ".join(argv[1:])) \
+        or _may_change_markers(before)
+    where = _ctx_run_dir(rargv, workspace, at, marks, here)
+    if where is None or not _in_workspace(where, policy.get("_ws_root")):
+        return False
+    shell = any(_long_option(w, _CTX_RUN_FLAGS)[0] == "shell" for w in rargv[2:sep])
+    inner = rargv[sep:]
+    text = inner[0] if shell and len(inner) == 1 else shlex.join(inner)
+    there = {**here, "cwd": where, "cwd_log": where}
+    there["key"] = _ctx_key(there)
+    got = classify_command(text, policy, _depth + 1, cwd=cwd, part=True, shctx=there)
+    if _ctx_would_run(got, not shell and _workspace_script(inner, where, policy.get("_ws_root"))):
+        return True
+    if got.get("decision") != "allow" or shell:
+        return False
+    part = _part_program(text)
+    return part is not None and bool(part[0]) and (
+        _vouched(*part) or _needs_no_question(text, policy, _depth + 1, cwd, there, None))
+
+
+def _may_change_markers(before: str) -> bool:
+    """Whether the line ``before`` a part may make, move or remove a root
+    marker ctx's root walk reads (``ctx.toml``, ``.git``): it names one,
+    holds a redirection that writes or a substitution, does not split, or
+    runs anything but ``cd``, a test or ``echo``."""
+    from ctx.shsplit import split_spans
+
+    if not before.strip(_SH_BLANKS):
+        return False
+    if _mentions_root_marker(before) or any(c in before for c in (">", "$(", "`", "<(")):
+        return True
+    spans = split_spans(before)
+    return spans is None or any(_command_word(before[a:b]) not in _NO_WRITE_PROGS
+                                for _seg, a, b in spans)
+
+
+def _needs_no_question(seg: str, policy: dict[str, Any], _depth: int, cwd: str | None,
+                       here: dict[str, Any], before: str | None) -> bool:
+    """Whether the part ``seg``, which capture does not take in (as in
+    1.9.0), still needs no question when it is joined to a part whose
+    output ctx would capture (the unvouched-part rule in
+    :func:`_compound_verdict_parts`). The line then runs as typed, or is
+    captured, as 1.9.0 decided it. The part must run in a directory the
+    hook places in the workspace, with no wrapper that moves or elevates
+    it, and send its output only where :func:`_quiet_output` allows; and
+    it must be a git query (:func:`_git_query`), one of ctx's own reads or
+    a ``ctx run`` of one (:func:`_ctx_quiet`), a ``find`` that only reads
+    (:func:`_find_reads_only`), or a part whose output redirection alone
+    kept it from what ctx gives it bare (``npm test > test.log 2>&1``:
+    ``npm test`` alone is captured, so ctx would run it anyway;
+    ``./scripts/test.sh > t.log 2>&1``: a workspace script asked about
+    alone only for its output bound, which the redirection answers; not
+    ``rm -rf build > x.log``). ``before`` is the line up to the part
+    (:func:`_ctx_quiet`)."""
+    words = _shell_words(seg)
+    at = here.get("cwd") or cwd
+    root = policy.get("_ws_root")
+    if words is None or not at or here.get("cwd_lost") or here.get("dir_gone") or \
+            not _in_workspace(_physical_path(None, at), root):
+        return False
+    redirected = _quiet_output(words, at, root)
+    if redirected is None:
+        return False
+    bare = _split_redirects(words)[0]
+    argv, elevated, moved = _unwrap_for_read(bare)
+    if not argv or elevated or moved:
+        return False
+    prog = os.path.basename(argv[0])
+    if prog == "git" and _git_query(argv, at, root):
+        return True
+    if prog == "ctx" and _ctx_quiet(argv, policy, _depth, cwd, here, before):
+        return True
+    if prog == "find" and _find_reads_only(argv, at, root):
+        return True
+    if not redirected or "$" in seg or "`" in seg:
+        return False
+    return _ctx_would_run(classify_command(shlex.join(bare), policy, _depth + 1, cwd=cwd,
+                                           part=True, shctx=here),
+                          _workspace_script(bare, at, root))
+
+
+#: A word that is an http(s) address, not a file.
+_WEB_ADDRESS_RE = re.compile(r"https?://[^\s'\"]*\Z")
+#: What sets a name off inside a word: ``=``, ``:``, ``@``, quotes, brackets.
+_NAME_BREAK_RE = re.compile(r"[^\w./~+-]+")
+
+
+def _expands(text: str) -> bool:
+    """Whether the shell text ``text`` holds a backquote, or a ``$`` that
+    expands to something other than a special parameter (``$?``, ``$#``,
+    ``$$``, ``$!``, ``$-``), outside single quotes. A ``$`` before anything
+    that cannot start an expansion (``grep -v "^$"``) is a plain ``$``; a
+    ``$'...'`` or ``$"..."`` quote counts as one."""
+    i, quote = 0, ""
+    while i < len(text):
+        c = text[i]
+        if quote == "'":
+            quote = "" if c == "'" else quote
+        elif c == "\\":
+            i += 1
+        elif c == "'" and not quote:
+            quote = "'"
+        elif c == '"':
+            quote = "" if quote else '"'
+        elif c == "`":
+            return True
+        elif c == "$":
+            nxt = text[i + 1:i + 2]
+            special = nxt in ("?", "#", "$", "!", "-") or (
+                nxt == "{" and text[i + 2:i + 3] in ("?", "#", "$", "!", "-")
+                and text[i + 3:i + 4] == "}")
+            if not special and nxt and (nxt.isalnum() or nxt in "_{(@*'" or (
+                    nxt == '"' and not quote)):
+                return True
+        i += 1
+    return False
+
+
+def _names_stay_in_workspace(seg: str, at: str | None, root: str | None) -> bool:
+    """Whether every name the part ``seg`` spells, run in ``at``, is a place
+    in the workspace that is not a secret. Each word is cut where a name in
+    code or in an option's value is set off (``--from-file=.env``,
+    ``HEAD:.env``, ``@../f``, ``open('../f')``), and each piece is resolved
+    as a path from ``at``. A word with an expansion other than a special
+    parameter (``$?``) or a backquote does not pass (:func:`_expands`);
+    ``/dev/null`` and an http(s) address do. The hook does not read what a
+    program like ``python3 -c`` does with a name, so this looks at every
+    name."""
+    words = _shell_words(seg)
+    if words is None or not at or not root or _expands(seg):
+        return False
+    for word in words:
+        if word == "/dev/null" or _WEB_ADDRESS_RE.match(word):
+            continue
+        for name in _NAME_BREAK_RE.split(word):
+            if name and _read_path_class(os.path.join(at, name), root) is not None:
+                return False
+    return True
+
+
 def _plain_base64_part(segment: str) -> bool:
     """``base64`` as a compound part is vouched like the other text readers
     in ``_INERT_PARTS`` -- but only the real tool reading: a bare program
@@ -3049,8 +3642,9 @@ def _silent_part(prog: str, argv: list[str], d: dict[str, Any]) -> bool:
     for its output bound, prints nothing: ``:``, ``set`` with options or
     operands (``set -euo pipefail``, not a bare ``set`` or ``set -o``),
     ``export``, ``readonly``, ``declare``, ``typeset`` and ``local`` with
-    names and no ``-p``, ``-f`` or ``-F``, ``unset`` and ``unalias`` with
-    names, ``shopt -s``/``-u``/``-q`` with names, and ``alias NAME=VALUE``."""
+    names and no ``-p``, ``-f`` or ``-F``, ``unset`` with names,
+    ``unalias`` with names or ``-a``, ``shopt -s``/``-u``/``-q`` with
+    names, and ``alias NAME=VALUE``."""
     if (prog not in _INERT_PARTS or d.get("decision") != "force_ask" or d.get("_rewrite")
             or "unknown output bound" not in str(d.get("reason") or "")):
         return False
@@ -3066,8 +3660,10 @@ def _silent_part(prog: str, argv: list[str], d: dict[str, Any]) -> bool:
         return bool(args) and not (tail[:1] in ("-", "+") and tail.endswith("o"))
     if prog in ("export", "readonly", "declare", "typeset", "local"):
         return bool(names) and not set(letters) & set("pfF")
-    if prog in ("unset", "unalias"):
+    if prog == "unset":
         return bool(names)
+    if prog == "unalias":
+        return bool(names) or "a" in letters
     if prog == "shopt":
         return bool(names) and bool(set(letters) & set("suq")) and "p" not in letters
     if prog == "alias":
@@ -3499,6 +4095,25 @@ def _unsplit_force_ask(whole: str) -> dict[str, Any]:
         f"it with bounded output: ctx run --shell -- {whole}")
 
 
+def _quiet_line(spans: list[tuple[str, int, int]], main: list[tuple[int, dict[str, Any]]],
+                quiet_at: list[int], bodies: bool, cwd: str | None, root: str | None) -> bool:
+    """Whether a line whose parts in ``quiet_at`` need no question
+    (:func:`_needs_no_question`) may run as typed, or be captured where
+    only a redirection made such a part a capture: it has no here-document
+    body with a substitution, and every other part runs in a directory the
+    hook places and names nothing outside the workspace and no secret
+    (:func:`_names_stay_in_workspace`)."""
+    if bodies:
+        return False
+    for index, here in main:
+        if index in quiet_at:
+            continue
+        if here.get("cwd_lost") or here.get("dir_gone") or \
+                not _names_stay_in_workspace(spans[index][0], here.get("cwd") or cwd, root):
+            return False
+    return True
+
+
 def _compound_verdict_parts(
     stripped: str, policy: dict[str, Any], _depth: int, *, cwd: str | None,
     shctx: dict[str, Any] | None = None, read_asks: list | None = None,
@@ -3534,7 +4149,16 @@ def _compound_verdict_parts(
         # (classify_command).
         return None
     hard: list[tuple[str, dict[str, Any]]] = []
+    # The parts capture does not take in, and of those the ones the
+    # unvouched-part rule below counts: not a part that needs no question
+    # (_needs_no_question), which leaves the line as typed, as in 1.9.0.
     unvouched: list[str] = []
+    counted: list[str] = []
+    quiet: dict[Any, bool] = {}
+    quiet_at: list[int] = []  # the index of each part not counted
+    # Each quiet part only its redirection made a capture: where its
+    # decision is, and the decision without the redirection.
+    kept: list[tuple[int, dict[str, Any], str]] = []
     decisions = []
     # Per decision, whether its output reaches the terminal for the
     # unvouched-part rule below: not a part in a word's substitution, and
@@ -3597,19 +4221,41 @@ def _compound_verdict_parts(
             return d  # a rule the repo committed, a secret, an escape: as is
         if part is None:
             hard.append((seg, d))
-        elif d.get("decision") in ("deny", "force_ask") and not d.get("_rewrite"):
+            continue
+        if d.get("decision") in ("deny", "force_ask") and not d.get("_rewrite"):
             if prog not in _INERT_PARTS and not _plain_base64_part(seg):
                 hard.append((seg, d))
-        elif _find_acts(argv):
-            unvouched.append(seg)
-        elif d.get("decision") == "allow" and prog and not _vouched(prog, argv):
-            unvouched.append(seg)
+            continue
+        # The part's decision without its redirection, where only that
+        # made it a capture.
+        bare: dict[str, Any] | None = None
+        if _find_acts(argv) or (d.get("decision") == "allow" and prog
+                                and not _vouched(prog, argv)):
+            pass
         elif plain is not None:
-            # Only its redirection made this part a capture: it is judged
-            # as the part without it (`mkdir -p out 2>/dev/null; cat f`
-            # as `mkdir -p out; cat f`).
-            decisions[-1] = plain
-            unvouched.append(seg)
+            bare = plain
+        else:
+            continue
+        # Where `ctx run --cwd` runs depends on what the line did before it.
+        qkey = (key, start if "--cw" in seg else None)
+        if qkey not in quiet:
+            quiet[qkey] = _needs_no_question(seg, policy, _depth, cwd, here, stripped[:start])
+        if quiet[qkey]:
+            quiet_at.append(index)
+            if bare is not None:
+                # Only its redirection made this part a capture, and it
+                # needs no question: it stays a capture, as in 1.9.0
+                # (`git tag -l 2>&1 | tee tags.txt` is captured), unless
+                # another part is counted below.
+                kept.append((len(decisions) - 1, bare, seg))
+                continue
+        if bare is not None:
+            # Otherwise it is judged as the part without its redirection
+            # (`mkdir -p out 2>/dev/null; cat f` as `mkdir -p out; cat f`).
+            decisions[-1] = bare
+        unvouched.append(seg)
+        if not quiet[qkey]:
+            counted.append(seg)
     wrapper = _unread_wrapper(stripped, spans)
     for index, here in main:
         seg, start, end = spans[index]
@@ -3626,8 +4272,24 @@ def _compound_verdict_parts(
             hard.append((seg, {}))
     if wrapper and not hard and _wrapped_feeds(stripped):
         hard.append((spans[main[0][0]][0] if main else stripped, {}))
-    if unvouched and not hard and any(d.get("decision") != "allow"
-                                      for d, shown in zip(decisions, printed) if shown):
+    shown_open = any(d.get("decision") != "allow" for d, shown in zip(decisions, printed) if shown)
+    if quiet_at and not counted and not hard and shown_open and not _quiet_line(
+            spans, main, quiet_at, any(body), cwd, policy.get("_ws_root")):
+        # The line would run as typed, or be captured: only when every
+        # other part names nothing outside the workspace and no secret
+        # (`ctx map && python3 -c "print(open('.env').read())"` is put to
+        # you, as before).
+        counted.append(spans[quiet_at[0]][0])
+    if counted and kept:
+        # A part counts, so each part kept a capture above is judged as it
+        # was before, without its redirection: `ctx job --help 2>&1 | head;
+        # ctx run --help 2>&1 | head` is not asked about for the capture.
+        for at, without, seg in kept:
+            decisions[at] = without
+            unvouched.append(seg)
+        shown_open = any(d.get("decision") != "allow"
+                         for d, shown in zip(decisions, printed) if shown)
+    if counted and not hard and shown_open:
         # A part ctx cannot vouch for, and another whose output has no
         # proven bound (`sh -c 'x'; grep -m 1 foo big.js`): capture would
         # run the first under the wrapper's approval, and as typed the
@@ -3635,7 +4297,9 @@ def _compound_verdict_parts(
         # a word's substitution prints into the word (`git commit -m
         # "$(cat <<'EOF' ...)"`), and a part that only sets the shell's
         # state prints nothing (`set -e`, `export CI=1`): neither counts.
-        hard.append((unvouched[0], {}))
+        # A part that needs no question (a git query, `npm test > t.log
+        # 2>&1`: _needs_no_question) is not counted.
+        hard.append((counted[0], {}))
     if hard:
         seg, d = hard[0]
         reason = str(d.get("reason") or "")

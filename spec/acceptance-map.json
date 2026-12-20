@@ -322,7 +322,10 @@
       "tests/test_shell_directory_rule.py::test_a_shell_script_ctx_cannot_judge_is_put_as_written_in_a_loop_or_body",
       "tests/test_hook_vouching.py::test_a_part_in_a_word_or_one_that_prints_nothing_does_not_make_a_line_ask",
       "tests/test_hook_vouching.py::test_a_write_joined_to_a_captured_part_is_still_asked_about",
-      "tests/test_hook_vouching.py::test_a_shell_named_by_a_variable_gets_what_bash_c_gets"
+      "tests/test_hook_vouching.py::test_a_shell_named_by_a_variable_gets_what_bash_c_gets",
+      "tests/test_hook_unvouched_ordinary.py::test_a_part_that_needs_no_question_does_not_make_an_ordinary_line_ask",
+      "tests/test_hook_unvouched_ordinary.py::test_a_query_that_only_its_redirection_made_a_capture_is_captured_again",
+      "tests/test_hook_unvouched_ordinary.py::test_guard_a_part_that_writes_or_leaves_the_workspace_still_counts"
     ],
     "A-HOOK-17": [
       "tests/test_steering.py::test_a_deny_line_keeps_the_time_keyword_in_front",
