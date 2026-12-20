@@ -243,7 +243,11 @@
       "tests/test_shell_directory_rule.py::test_a_cd_in_the_data_body_of_a_shell_given_c_moves_nothing",
       "tests/test_shell_directory_rule.py::test_a_read_after_a_here_document_no_shell_runs_is_judged",
       "tests/test_shell_directory_rule.py::test_a_here_document_the_shell_runs_or_expands_still_moves_the_shell",
-      "tests/test_shell_directory_rule.py::test_split_spans_names_the_text_of_here_documents_no_shell_runs"
+      "tests/test_shell_directory_rule.py::test_split_spans_names_the_text_of_here_documents_no_shell_runs",
+      "tests/test_hook_names.py::test_read_with_a_redirection_or_an_option_value_keeps_the_directory",
+      "tests/test_hook_names.py::test_read_with_a_redirection_still_lets_the_outside_read_after_it_be_judged",
+      "tests/test_hook_names.py::test_guard_read_of_a_name_made_at_run_time_still_loses_the_directory",
+      "tests/test_hook_names.py::test_guard_ordinary_read_and_mapfile_lines_stay_captured"
     ],
     "A-HOOK-11": [
       "tests/test_shell_directory_rule.py::test_a_dotdot_after_a_link_is_judged_where_the_kernel_opens_it",
@@ -363,7 +367,15 @@
       "tests/test_shell_directory_rule.py::test_a_redirection_in_front_does_not_hide_the_reader",
       "tests/test_shell_directory_rule.py::test_a_file_redirected_in_is_judged_for_every_program",
       "tests/test_shell_directory_rule.py::test_a_file_redirected_in_from_the_workspace_adds_no_question",
-      "tests/test_shell_directory_rule.py::test_a_body_substitution_meets_the_safety_rules"
+      "tests/test_shell_directory_rule.py::test_a_body_substitution_meets_the_safety_rules",
+      "tests/test_hook_names.py::test_a_name_bound_again_is_judged_with_each_value_it_may_hold",
+      "tests/test_hook_names.py::test_guard_a_name_that_holds_a_workspace_file_stays_captured",
+      "tests/test_hook_names.py::test_guard_a_name_that_holds_an_outside_file_stays_asked",
+      "tests/test_hook_names.py::test_bash_env_outside_the_workspace_is_asked_about_as_an_outside_read",
+      "tests/test_hook_names.py::test_bash_env_naming_a_secret_is_asked_about_as_a_secret",
+      "tests/test_hook_names.py::test_guard_bash_env_that_reads_nothing_outside_keeps_its_decision",
+      "tests/test_hook_names.py::test_an_alias_used_on_a_later_line_is_judged_by_its_value",
+      "tests/test_hook_names.py::test_guard_an_alias_that_reads_nothing_outside_adds_no_question"
     ],
     "A-HOOK-6": [
       "tests/test_no_cwd_shadowing.py::test_installed_claude_hook_never_runs_planted_code",

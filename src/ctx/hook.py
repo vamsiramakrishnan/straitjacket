@@ -5515,13 +5515,27 @@ def _split_redirects(argv: list[str]) -> tuple[list[str], list[str]]:
     return out, inputs
 
 
-_FOR_RE = _LazyRe(r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]*?)\s*(?:;|\n)\s*do\b")
+#: A loop header that binds NAME to its words: ``for NAME in WORDS; do``
+#: (each in turn) or ``select NAME in WORDS; do`` (the one chosen).
+_FOR_RE = _LazyRe(
+    r"\b(?:for|select)\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]*?)\s*(?:;|\n)\s*do\b")
 _VAR_REF_RE = _LazyRe(
     r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-=+?])([^}$`]*))?\}|([A-Za-z_][A-Za-z0-9_]*))")
 #: A reference to ``PWD`` or ``OLDPWD`` (``$PWD``, ``${PWD%/*}``, ``${#PWD}``).
 _PWD_REF_RE = _LazyRe(r"\$\{?#?(?:OLD)?PWD(?!\w)")
 #: A literal path inside any ${v<op>word} expansion, nested ones included.
 _EXPANSION_LITERAL_RE = _LazyRe(r"(?<=[-=+?])((?:/|~/|\.\./|\./)[^}$`\s\"']*)")
+
+
+def _line_ends(stripped: str) -> tuple[int, ...]:
+    """The offsets of the newlines in ``stripped`` outside its quotes
+    (:func:`ctx.shsplit.blank_quoted`), or of every newline where it does
+    not blank (a here-document)."""
+    from ctx.shsplit import blank_quoted
+
+    plain = blank_quoted(stripped)
+    text = stripped if plain is None else plain
+    return tuple(k for k, c in enumerate(text) if c == "\n")
 
 
 def _shell_context_start(stripped: str, cwd: str | None, outer: dict[str, Any] | None,
@@ -5565,7 +5579,13 @@ def _shell_context_start(stripped: str, cwd: str | None, outer: dict[str, Any] |
         # A cd in this `&&` list may not have run: the list's end loses the directory.
         "pending": False,
         "subst": bool(o.get("subst")) or "$(" in stripped or "`" in stripped,
-        "parts": (), "fed": fed, "scopes": ()}
+        "parts": (), "fed": fed, "scopes": (),
+        # Where the command's lines end, outside quotes: an alias defined
+        # before one is used by the lines after it (_alias_reads).
+        "newlines": _line_ends(stripped) if "alias" in stripped else (),
+        # The parts that run a shell, which runs the file BASH_ENV or ENV
+        # names (_startup_assigned).
+        "shells": _shell_parts(spans) if spans and "ENV" in stripped else ()}
     if "pwd_outer" in o:
         ctx["pwd_outer"] = o["pwd_outer"]  # a script: _pwd_value
     if spans:
@@ -5786,9 +5806,16 @@ def _part_moves(text: str, word: str | None, raw: bool = False) -> bool:
     in ``[[ ]]`` arithmetic (``raw``, for a line that holds ``[[``): there
     the quotes count as written, and so does a name made at run time or
     spelled in ``$'...'`` (:func:`_writes_unnamed`). Elsewhere quoted text
-    is plain text to the program (``grep -n "cd" f``, ``echo "HOME"``)."""
+    is plain text to the program (``grep -n "cd" f``, ``echo "HOME"``).
+    ``read``, ``mapfile`` and ``readarray`` set only the names they are
+    given (:func:`_read_builtin_names`): ``read -r v < "$HOME/.ver"`` sets
+    v, not HOME."""
     if word in _DIR_PROGS:
         return True
+    if word in _READ_BUILTIN_VALUED and not raw:
+        names = _read_builtin_names(text, word)
+        return names is None or any(
+            _NOT_LITERAL_CHARS & set(n) or _DIR_NAME_RE.fullmatch(n) for n in names)
     if raw or (word in _NAME_WRITERS and _sets_names(text, word)):
         return (_mentions_dir(_PLAIN_BRACE_VAR_RE.sub("$v", text), chdir=False)
                 or _writes_unnamed(text, word))
@@ -5813,12 +5840,64 @@ def _sets_names(text: str, word: str | None) -> bool:
     return any(w.startswith(flag) for w in words)
 
 
+#: The options of ``read``, ``mapfile`` and ``readarray`` that take a
+#: value: a prompt, a delimiter, a count, a time, a descriptor, a
+#: callback (``read -a`` takes the name of the array it sets).
+_READ_BUILTIN_VALUED = {"read": frozenset("adinNptu"), "mapfile": frozenset("dnOsuCc"),
+                        "readarray": frozenset("dnOsuCc")}
+
+
+def _read_builtin_names(text: str, word: str) -> list[str] | None:
+    """The words of the part ``text`` (``read``, ``mapfile`` or
+    ``readarray`` as ``word``) that name the variables it sets, quotes
+    taken out. Not a redirection or its target, a here-string's word
+    included (``read -r x < "$f"``), nor the value of an option
+    (``read -p "go? " x``, ``mapfile -d "$D" L``); ``read -a``'s array
+    name is one. An option cluster with a character that is not a letter
+    (``read -$o x``) may spell any option, so it is returned as a name.
+    None when the part does not split."""
+    words = _shell_words(text)
+    if words is None:
+        return None
+    args = _split_redirects(words)[0]
+    if word in args:
+        args = args[args.index(word) + 1:]
+    valued = _READ_BUILTIN_VALUED[word]
+    names: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            return names + args[i:]
+        if not a.startswith("-") or a == "-":
+            return names + args[i - 1:]
+        for j in range(1, len(a)):
+            if a[j] in valued:
+                value = a[j + 1:]
+                if not value and i < len(args):
+                    value = args[i]  # `-d ''`, `-p "go? "`: the next word
+                    i += 1
+                if word == "read" and a[j] == "a":
+                    names.append(value)
+                break
+            if not a[j].isalpha():
+                names.append(a)
+                break
+    return names
+
+
 def _writes_unnamed(text: str, word: str | None) -> bool:
     """Whether the part ``text`` (a builtin of :data:`_NAME_WRITERS` as
     ``word``) may set a variable whose name the text does not spell: a
     ``$'...'`` or ``$"..."`` string, a name made at run time (``export
     C${X}DPATH=/x``, ``read "$N"``, ``printf -v "$N"``) or a name reference
-    (``declare -n``)."""
+    (``declare -n``). For ``read``, ``mapfile`` and ``readarray`` only the
+    words that name variables count (:func:`_read_builtin_names`): ``read
+    -r x < "$f"`` sets x."""
+    if word in _READ_BUILTIN_VALUED:
+        names = _read_builtin_names(text, word)
+        return names is None or any(_NOT_LITERAL_CHARS & set(n) for n in names)
     if "$'" in text or '$"' in text:
         return True
     try:
@@ -6197,7 +6276,9 @@ def _shell_context_at(ctx: dict[str, Any], index: int, offset: int) -> dict[str,
     elif index < len(parts) and new.get("pending") and parts[index][3] in (";", "\n", "||"):
         new["cwd_lost"], new["pending"] = True, False
     fors = dict(ctx["fors"])
-    for start, name, words in ctx.get("for_headers") or ():
+    binds = new["vars"]
+    done = ctx.get("headers_done", 0)
+    for k, (start, name, words) in enumerate(ctx.get("for_headers") or ()):
         if start < offset:
             if words is not None:
                 expanded: list[str] | None = []
@@ -6209,7 +6290,14 @@ def _shell_context_at(ctx: dict[str, Any], index: int, offset: int) -> dict[str,
                     expanded += alts
                 words = expanded
             fors[name] = words
-    new["fors"] = fors
+            if k >= done and name in binds:
+                # `f=a.txt; for f in ../x; do ...`: the loop binds f again
+                # after its assignment. f may hold any word of the list, or
+                # (should the loop not run) what it held: each is judged.
+                binds = {**binds, name: _joined(_binding_alts(binds[name]), words)}
+            done = max(done, k + 1)
+    new["fors"], new["vars"], new["headers_done"] = fors, binds, done
+    new["at"] = offset
     new["key"] = _ctx_key(new)
     return new
 
@@ -6341,20 +6429,8 @@ def _shell_context_step(ctx: dict[str, Any], seg: str, index: int | None = None,
     except ValueError:
         words = None
     new = dict(ctx)
-    decl = words is not None and bool(words) and words[0] in (
-        "export", "local", "declare", "readonly", "typeset")
-    names = [w for w in words[1:] if not w.startswith("-")] if words and decl else words
-    if names and all(_ENV_ASSIGN_RE.match(w) for w in names):
-        new["vars"] = dict(ctx["vars"])
-        for w in names:
-            name, _, value = w.partition("=")
-            alts = _expand_word(value, ctx)
-            new["vars"][name] = alts[0] if alts and len(alts) == 1 else None
-    elif words and words[0] == "read":
-        new["vars"] = dict(ctx["vars"])
-        for w in words[1:]:
-            if not w.startswith("-"):
-                new["vars"][w] = None
+    if words:
+        _step_vars(new, ctx, words)
     parts = ctx.get("parts") or ()
     if index is not None and index < len(parts):
         text = _own_text(stripped, parts[index][1], parts[index][2], parts[index][7])
@@ -6370,6 +6446,134 @@ def _shell_context_step(ctx: dict[str, Any], seg: str, index: int | None = None,
             _dir_step(new, _shell_words(text), parts[index])
     new["key"] = _ctx_key(new)
     return new
+
+
+#: Builtins that declare names (``export f=..``, ``local f=..``).
+_DECL_BUILTINS = frozenset({"export", "local", "declare", "readonly", "typeset"})
+#: POSIX special builtins: an assignment in front of one stays set after it
+#: in dash and in bash's POSIX mode (``f=../x :``), and not in bash.
+_SPECIAL_BUILTINS = frozenset({":", ".", "break", "continue", "eval", "exec", "exit",
+                               "export", "readonly", "return", "set", "shift", "times",
+                               "trap", "unset"})
+#: ``NAME+=VALUE``: appended to what NAME holds.
+_APPEND_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\+=")
+#: A word that is a variable's name as it stands.
+_NAME_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _step_vars(new: dict[str, Any], ctx: dict[str, Any], words: list[str]) -> None:
+    """Set ``new["vars"]`` to the bindings after a part whose words (quotes
+    taken out) are ``words`` ran, from ``ctx``'s. A part of only literal
+    assignments (``f=a``), or ``export``/``local``/``declare``/``readonly``
+    /``typeset`` with only assignments, sets them, unless a name is
+    read-only on the line, where it keeps what it held as well. ``read``
+    makes its names unknown. Where the name may hold the new value or the
+    old one, both are kept (:func:`_joined`), so the hook never judges less
+    than the earlier assignment alone: a ``+=`` (``f+=/x``), an assignment
+    among other words of a declaring builtin (``export X f=..``), one in
+    front of a special builtin (``f=.. :``, which dash keeps), ``printf
+    -v`` with a format of ``%s`` alone, ``unset`` (``${f:-x}`` may then
+    give x; ``unset "$N"`` may unset any name), and a loop header after
+    the assignment (:func:`_shell_context_at`)."""
+    old = ctx["vars"]
+    binds = dict(old)
+    ro = set(ctx.get("readonly") or ())
+
+    def held(name: str) -> list[str] | None:
+        if name in binds:
+            return _binding_alts(binds[name])
+        return list(ctx["fors"][name]) if ctx["fors"].get(name) else None
+
+    def assign(word: str, sure: bool) -> None:
+        m = _APPEND_ASSIGN_RE.match(word)
+        if m:
+            name, alts = m.group(1), _expand_word(word[m.end():], ctx)
+            was = held(name)
+            joined = None if was is None or alts is None else [
+                ("" if w == _UNSET else w) + a for w in was for a in alts]
+            binds[name] = _joined(was, joined)
+            return
+        name, _, value = word.partition("=")
+        alts = _expand_word(value, ctx)
+        if sure and name not in ro and "*" not in ro:
+            binds[name] = _joined(None, alts)
+        else:
+            binds[name] = _joined(held(name), alts)
+
+    lead = 0
+    while lead < len(words) and (_ENV_ASSIGN_RE.match(words[lead])
+                                 or _APPEND_ASSIGN_RE.match(words[lead])):
+        lead += 1
+    rest = words[lead:]
+    if not rest or rest[0] in _SPECIAL_BUILTINS:
+        for w in words[:lead]:
+            assign(w, not rest)
+    cmd = rest[0] if rest else ""
+    args = rest[1:]
+    if cmd in _DECL_BUILTINS:
+        opts = [w for w in args if w.startswith(("-", "+"))]
+        names = [w for w in args if not w.startswith(("-", "+"))]
+        if cmd == "readonly" or any("r" in o for o in opts if o.startswith("-")):
+            for w in names:
+                n = w.partition("=")[0]
+                ro.add(n if _NAME_WORD_RE.fullmatch(n) else "*")
+        sure = not lead and bool(names) and all(_ENV_ASSIGN_RE.match(w) for w in names)
+        for w in names:
+            if _ENV_ASSIGN_RE.match(w) or _APPEND_ASSIGN_RE.match(w):
+                assign(w, sure)
+    elif cmd == "read" and not lead:
+        for w in args:
+            if not w.startswith("-"):
+                binds[w] = None
+    elif cmd == "unset":
+        opts = [w for w in args if w.startswith("-")]
+        if not any("f" in o for o in opts):
+            for w in (w for w in args if not w.startswith("-")):
+                targets = [w] if _NAME_WORD_RE.fullmatch(w) else [
+                    *binds, *(k for k, v in ctx["fors"].items() if v)]
+                for n in targets:
+                    binds[n] = _joined(held(n), [_UNSET])
+    elif cmd == "printf" and args and args[0].startswith("-v"):
+        name = args[0][2:] or (args[1] if len(args) > 1 else "")
+        fmt = args[1:] if args[0][2:] else args[2:]
+        if fmt[:1] == ["--"]:
+            fmt = fmt[1:]
+        if _NAME_WORD_RE.fullmatch(name):
+            binds[name] = _joined(held(name), _printf_value(fmt, ctx))
+    if binds != old:
+        new["vars"] = binds
+    if ro:
+        new["readonly"] = frozenset(ro)
+
+
+def _printf_value(args: list[str], ctx: dict[str, Any]) -> list[str] | None:
+    """What ``printf -v NAME FORMAT ARGS...`` puts in NAME, when FORMAT is
+    literal and holds no directive but ``%s`` (and ``%%``), and each ARG
+    stands for one literal word, no more of them than ``%s``
+    (``printf -v f '%s/%s' "$d" x``); None otherwise."""
+    if not args or _NOT_LITERAL_CHARS & set(args[0]):
+        return None
+    pieces = args[0].split("%%")
+    if any("%" in piece.replace("%s", "") for piece in pieces):
+        return None
+    slots = sum(piece.count("%s") for piece in pieces)
+    if len(args) - 1 > slots:
+        return None
+    values: list[str] = []
+    for a in args[1:]:
+        alts = _expand_word(a, ctx)
+        if alts is None or len(alts) != 1:
+            return None
+        values.append(alts[0])
+    values += [""] * (slots - len(values))
+    out: list[str] = []
+    for piece in pieces:
+        chunks = piece.split("%s")
+        text = chunks[0]
+        for chunk in chunks[1:]:
+            text += values.pop(0) + chunk
+        out.append(text)
+    return ["%".join(out)]
 
 
 def _dir_step(new: dict[str, Any], words: list[str] | None, part: tuple) -> None:
@@ -6480,13 +6684,62 @@ def _home_expand(word: str) -> str:
     return word
 
 
+#: A value a name may hold that is no value: the name may be unset there
+#: (``unset f``), so ``${f:-x}`` may give x (:func:`_var_pick`).
+_UNSET = "\0unset"
+#: The most values the hook keeps for one name (:func:`_joined`).
+_BINDING_ALTS_MAX = 64
+
+
+def _binding_alts(value: str | tuple[str, ...] | list[str] | None) -> list[str] | None:
+    """The values a binding of ``ctx["vars"]`` (or a ``for`` list) stands
+    for: one value, a tuple of the values the name may hold, or None when
+    it is made at run time."""
+    if value is None:
+        return None
+    return [value] if isinstance(value, str) else list(value)
+
+
+def _joined(old: list[str] | None, new: list[str] | None) -> str | tuple[str, ...] | None:
+    """A binding for a name that may hold any of ``old`` (what it held) or
+    ``new`` (what a builtin, a loop or ``unset`` may have put there): each
+    is judged where the name is read, so the hook never judges less than
+    the earlier assignment alone. A side made at run time (None) adds
+    nothing; past :data:`_BINDING_ALTS_MAX` values, the binding is ``old``
+    as it was."""
+    alts = list(dict.fromkeys([*(old or ()), *(new or ())]))
+    if len(alts) > _BINDING_ALTS_MAX:
+        alts = list(old or ())
+    if not alts:
+        return None
+    return alts[0] if len(alts) == 1 else tuple(alts)
+
+
+def _var_pick(value: str, op: str | None, word: str | None) -> str:
+    """What ``${NAME<op>word}`` (or ``$NAME`` with no ``op``) gives when
+    NAME holds ``value`` (:data:`_UNSET`: not set)."""
+    unset = value == _UNSET
+    empty = unset or value == ""
+    word = word or ""
+    if op in (":-", ":="):
+        return word if empty else value
+    if op in ("-", "="):
+        return word if unset else value
+    if op == ":+":
+        return "" if empty else word
+    if op == "+":
+        return "" if unset else word
+    return "" if unset else value
+
+
 def _expand_word(word: str, ctx: dict[str, Any] | None) -> list[str] | None:
     """The literal words ``word`` stands for: the command's own literal
-    assignments and ``for`` lists, ``${v:-default}``/``${v:=default}``
-    defaults, ``$HOME`` (the account's home) and ``$PWD`` (the directory at
-    that point, :func:`_pwd_value`; :data:`_UNPLACED` where the hook cannot
-    name it, and for ``$OLDPWD``). None when anything in it is produced at
-    run time (an unassigned or environment variable, a substitution or its
+    assignments and ``for`` lists (each value a name may hold there,
+    :func:`_joined`), ``${v:-default}``/``${v:=default}`` defaults,
+    ``$HOME`` (the account's home) and ``$PWD`` (the directory at that
+    point, :func:`_pwd_value`; :data:`_UNPLACED` where the hook cannot name
+    it, and for ``$OLDPWD``). None when anything in it is produced at run
+    time (an unassigned or environment variable, a substitution or its
     ``_``)."""
     if "$" not in word and "`" not in word:
         if ctx is not None and ctx.get("subst") and "_" in word.split("/"):
@@ -6509,19 +6762,13 @@ def _expand_word(word: str, ctx: dict[str, Any] | None) -> list[str] | None:
             # by a name made at run time: no directory the hook can name.
             choices = [_pwd_value(ctx) if name == "PWD" and op is None else _UNPLACED]
         elif name in ctx["vars"]:
-            value = ctx["vars"][name]
-            if value is None:
+            values = _binding_alts(ctx["vars"][name])
+            if values is None:
                 return None
-            if op in (":-", ":="):
-                choices = [value if value != "" else word_]
-            elif op == ":+":
-                choices = [word_ if value != "" else ""]
-            elif op == "+":
-                choices = [word_]
-            else:
-                choices = [value]  # plain, `-`, `=`, `?`: set, so its value
-        elif ctx["fors"].get(name) and not op:
-            choices = list(ctx["fors"][name])
+            choices = list(dict.fromkeys(_var_pick(v, op, word_) for v in values))
+        elif ctx["fors"].get(name):
+            # `for f in a b; do cat "${f:-x}"; done`: f holds a word of the list.
+            choices = list(dict.fromkeys(_var_pick(v, op, word_) for v in ctx["fors"][name]))
         elif op in (":-", "-", ":=", "="):
             choices = [word_]  # ${v:-default}: v has no literal value here
         elif op is not None:
@@ -6967,6 +7214,7 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
     # `2>/dev/null bash -c ...`, `cat<f x`), and a file redirected in is
     # read from the shell's directory.
     argv, inputs = _split_redirects(words)
+    typed_argv = argv
     argv, elevated, moved = _unwrap_for_read(argv)
     root = policy.get("_ws_root")
     trusted = policy.get("_trusted")
@@ -7024,6 +7272,19 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
         operands += inputs
     placed_only = [] if reader else inputs
     script_cls: str | None = None
+    # A shell runs the file BASH_ENV names (ENV, when interactive) before
+    # anything else: judged where the shell starts, as a file redirected
+    # into a program that is not a reader is; and where it is assigned,
+    # when a later part runs a shell (_startup_assigned).
+    startup = (_shell_startup_files(argv, typed_argv[:len(typed_argv) - len(argv)], ctx)
+               if argv and _shell_word(argv[0]) else [])
+    assigned = _startup_assigned(typed_argv, ctx)
+    if argv and os.path.basename(argv[0]) == "alias":
+        # `alias ls='cat ../x'` and a later line: that line may run the value.
+        script_cls = _alias_reads(argv, policy, cwd, ctx, _depth)
+        if script_cls == "secret" or not (operands or placed_only or assigned):
+            return script_cls
+        argv = []
     if argv and _shell_word(argv[0]):
         script = _shell_script(argv)
         if script is not None:
@@ -7038,7 +7299,7 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
                      or any(_DIR_NAME_RE.match(w) for w in typed if w != script),
                      "pwd_outer": _pwd_value(ctx)}
             script_cls = _script_read_verdict(script, policy, cwd, start, _depth + 1)
-            if script_cls == "secret" or not (operands or placed_only):
+            if script_cls == "secret" or not (operands or placed_only or startup or assigned):
                 return script_cls
             argv = []  # the rest of the shell's words name no file it reads
     prog = os.path.basename(argv[0]) if argv else ""
@@ -7059,8 +7320,8 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
             unnamed_root = any(_expand_word(r, ctx) is None for r in found[0])
     elif prog in _FILE_READERS and not (prog == "gzip" and not _gzip_prints(argv)):
         own += _reader_operands(prog, argv)
-    if not operands and not own and not execs and not placed_only:
-        return None
+    if not (operands or own or execs or placed_only or startup or assigned):
+        return script_cls
     worst: str | None = script_cls
 
     def note(cls: str | None, nonreader: bool = False) -> None:
@@ -7076,6 +7337,8 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
         note("lost")
     for op, here, here_lost, nonreader in ([(o, base, shell_lost, False) for o in operands]
                                            + [(o, base, shell_lost, True) for o in placed_only]
+                                           + [(o, base, shell_lost, True) for o in assigned]
+                                           + [(o, at, lost, True) for o in startup]
                                            + [(o, at, lost, False) for o in own]
                                            + [(o, exec_at, exec_lost, False) for o in execs]):
         words = _expand_word(op, ctx)
@@ -7128,6 +7391,93 @@ def _read_rule_verdict(command: str, policy: dict[str, Any], cwd: str | None,
                 note(cls, nonreader)
                 if worst == "secret":
                     return worst
+    return worst
+
+
+def _shell_interactive(argv: list[str]) -> bool:
+    """Whether a shell's options before its script or command string ask
+    for an interactive shell (``sh -i``, ``bash -ic``)."""
+    for a in argv[1:]:
+        if a == "--" or not a.startswith("-"):
+            return False
+        if not a.startswith("--") and "i" in a[1:]:
+            return True
+    return False
+
+
+def _shell_startup_files(argv: list[str], lead: list[str], ctx: dict[str, Any]) -> list[str]:
+    """The files a shell ``argv`` runs before its own script: the value of
+    ``BASH_ENV`` (bash, when not interactive) and, for an interactive shell,
+    of ``ENV``, assigned in front of it (``lead``: ``BASH_ENV=f bash``,
+    ``env BASH_ENV=f bash``) or earlier on the line (``export
+    BASH_ENV=f; bash -c ...``). A value made at run time is not judged, as
+    in 1.9.0."""
+    names = ("BASH_ENV", "ENV") if _shell_interactive(argv) else ("BASH_ENV",)
+    out: list[str] = []
+    for name in names:
+        given = [w.partition("=")[2] for w in lead if w.startswith(name + "=")]
+        values = _expand_word(given[-1] if given else "$" + name, ctx)
+        out += [v for v in values or () if v]
+    return out
+
+
+#: ``BASH_ENV=`` or ``ENV=`` as a word.
+_STARTUP_ASSIGN_RE = _LazyRe(r"^(BASH_ENV|ENV)=")
+
+
+def _startup_assigned(typed: list[str], ctx: dict[str, Any]) -> list[str]:
+    """The values a part of only assignments, or a declaring builtin
+    (``export BASH_ENV=f``, ``declare -x BASH_ENV=f``), gives ``BASH_ENV``
+    (or ``ENV``) when a later part of the command runs a shell
+    (``ctx["shells"]``; for ENV, an interactive one): that shell runs the
+    file, read from where the shell starts, which the hook takes to be
+    where the assignment stands (a cd between them is not followed: the
+    name loses the directory, :data:`_DIR_NAME_RE`)."""
+    later = [inter for start, inter in ctx.get("shells") or () if start > ctx.get("at", -1)]
+    if not later or not typed or not (
+            typed[0] in _DECL_BUILTINS or all(_ENV_ASSIGN_RE.match(w) for w in typed)):
+        return []
+    out: list[str] = []
+    for w in typed:
+        m = _STARTUP_ASSIGN_RE.match(w)
+        if m and (m.group(1) == "BASH_ENV" or any(later)):
+            out += [v for v in _expand_word(w[m.end():], ctx) or () if v]
+    return out
+
+
+def _shell_parts(spans: list[tuple[str, int, int]]) -> tuple[tuple[int, bool], ...]:
+    """Where the parts that run a shell start (past redirections,
+    assignments and wrappers: ``env X=1 bash -c ...``), each with whether
+    the shell is interactive (:func:`_shell_interactive`)."""
+    out: list[tuple[int, bool]] = []
+    for seg, start, _end in spans:
+        words = _shell_words(seg)
+        if words is None:
+            continue
+        argv = _unwrap_for_read(_split_redirects(words)[0])[0]
+        if argv and _shell_word(argv[0]):
+            out.append((start, _shell_interactive(argv)))
+    return tuple(out)
+
+
+def _alias_reads(argv: list[str], policy: dict[str, Any], cwd: str | None,
+                 ctx: dict[str, Any], _depth: int) -> str | None:
+    """The strictest Read-rule class over the values of an ``alias``
+    part's definitions (``alias ls='cat ../x'``) when a later line of the
+    command follows it: that line may run one (bash with
+    ``expand_aliases``, dash always). An alias used on its own line only
+    (``alias ll='ls -l'; ll``) is not expanded there, and is not judged."""
+    at = ctx.get("at")
+    if at is None or not any(k > at for k in ctx.get("newlines") or ()):
+        return None
+    worst: str | None = None
+    for w in argv[1:]:
+        name, eq, value = w.partition("=")
+        if not eq or name.startswith("-"):
+            continue
+        cls = _script_read_verdict(value, policy, cwd, ctx, _depth + 1)
+        if cls and _READ_CLASS_RANK[cls] > _READ_CLASS_RANK.get(worst or "", 0):
+            worst = cls
     return worst
 
 
