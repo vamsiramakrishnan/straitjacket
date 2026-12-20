@@ -2621,6 +2621,12 @@ def _body_part_asks(stripped: str, spans: list[tuple[str, int, int]], body: list
     return out
 
 
+#: The keys of a line's walk through its here-document scripts
+#: (:func:`_script_moves`), which a body's own walk does not take.
+_SCRIPT_WALK_KEYS = frozenset({"script_owners", "script_moves", "script_at", "line_dir",
+                               "script_lost"})
+
+
 class _BodyDirs:
     """Where each substitution in a here-document's body runs, for the
     directory: a subshell that starts where the command the body belongs to
@@ -2653,7 +2659,7 @@ class _BodyDirs:
             self.text = self.stripped[group[0]:group[1]]
             spans = [(seg, s - group[0], e - group[0]) for k, (seg, s, e)
                      in enumerate(self.spans) if self.groups[k] == group]
-            ctx = dict(line)
+            ctx = {k: v for k, v in line.items() if k not in _SCRIPT_WALK_KEYS}
             ctx.update(cwd=self.start["cwd"], cwd_log=self.start["cwd_log"],
                        cwd_lost=self.moved, dir_gone=self.start["dir_gone"],
                        pending=False, parts=(), scopes=())
@@ -3036,6 +3042,111 @@ def _plain_part_decision(seg: str, d: dict[str, Any], part: tuple[str, list[str]
     return plain
 
 
+def _silent_part(prog: str, argv: list[str], d: dict[str, Any]) -> bool:
+    """Whether a part that sets the shell's state, asked about alone only
+    for its output bound, prints nothing: ``:``, ``set`` with options or
+    operands (``set -euo pipefail``, not a bare ``set`` or ``set -o``),
+    ``export``, ``readonly``, ``declare``, ``typeset`` and ``local`` with
+    names and no ``-p``, ``-f`` or ``-F``, ``unset`` and ``unalias`` with
+    names, ``shopt -s``/``-u``/``-q`` with names, and ``alias NAME=VALUE``."""
+    if (prog not in _INERT_PARTS or d.get("decision") != "force_ask" or d.get("_rewrite")
+            or "unknown output bound" not in str(d.get("reason") or "")):
+        return False
+    args = argv[1:]
+    opts = [a for a in args if a[:1] in ("-", "+") and len(a) > 1 and a != "--"]
+    names = [a for a in args if a not in opts and a != "--"]
+    letters = "".join(a[1:] for a in opts)
+    if prog == ":":
+        return True
+    if prog == "set":
+        # `-o`/`+o` with no name after it lists the options.
+        tail = args[-1] if args else ""
+        return bool(args) and not (tail[:1] in ("-", "+") and tail.endswith("o"))
+    if prog in ("export", "readonly", "declare", "typeset", "local"):
+        return bool(names) and not set(letters) & set("pfF")
+    if prog in ("unset", "unalias"):
+        return bool(names)
+    if prog == "shopt":
+        return bool(names) and bool(set(letters) & set("suq")) and "p" not in letters
+    if prog == "alias":
+        return bool(names) and all("=" in a for a in names)
+    return False
+
+
+#: bash's ``time`` with ``-p`` or ``--`` in front of a part: 1.9.0 took the
+#: option for the program (:func:`_unread_wrapper`).
+_TIME_OPTION_LEAD_RE = _LazyRe(r"(?<![\w./-])time(?:[ \t]+(?:-p|--))+[ \t]*$")
+
+
+def _unwrap_as_190(argv: list[str]) -> list[str]:
+    """``argv`` past the wrappers 1.9.0 took off (its ``unwrap_argv``):
+    ``sudo``, ``doas``, ``time`` and ``command`` without their options,
+    ``env`` with its options but not their values (``env -C sub cat`` ran
+    ``sub``), and ``nice``, ``nohup``, ``stdbuf``, ``timeout``, ``xvfb-run``
+    and ``bwrap`` with theirs."""
+    i = 0
+    while i < len(argv):
+        prog = os.path.basename(argv[i])
+        if _ENV_ASSIGN_RE.match(argv[i]):
+            i += 1
+            continue
+        if prog not in _WRAPPERS:
+            break
+        i += 1
+        if prog == "bwrap":
+            if "--" in argv[i:]:
+                i = argv.index("--", i) + 1
+                continue
+            while i < len(argv) and argv[i].startswith("-"):
+                i += (3 if argv[i] in _BWRAP_TWO_ARG_FLAGS
+                      else 2 if argv[i] in _BWRAP_ONE_ARG_FLAGS else 1)
+        elif prog == "timeout":
+            while i < len(argv) and argv[i].startswith("-"):
+                i += 2 if argv[i] in ("-k", "-s", "--signal", "--kill-after") else 1
+            i += 1 if i < len(argv) else 0
+        elif prog in ("stdbuf", "nice", "nohup", "xvfb-run"):
+            while i < len(argv) and argv[i].startswith("-"):
+                i += 2 if argv[i] in ("-n", "--adjustment", "-s", "-a") else 1
+        elif prog == "env":
+            while i < len(argv) and (argv[i].startswith("-") or _ENV_ASSIGN_RE.match(argv[i])):
+                i += 1
+    return argv[i:]
+
+
+def _unread_wrapper(stripped: str, start: int, end: int) -> bool:
+    """Whether the part ``stripped[start:end]`` stands behind a wrapper
+    1.9.0 did not read, so that it asked about the part as an unknown
+    program: ``time -p``, ``time --``, ``sudo`` or ``doas`` with an option
+    (``sudo -n``, ``sudo -u root``), ``env -C DIR``, ``command -p``, and
+    any other wrapper this hook takes off and 1.9.0 did not
+    (:func:`_unwrap_as_190`)."""
+    if _TIME_OPTION_LEAD_RE.search(stripped[:start]):
+        return True
+    words = _shell_words(stripped[start:end])
+    if words is None:
+        return False
+    argv = _split_redirects(words)[0]
+    return _unwrap_as_190(argv) != _unwrap(argv)
+
+
+def _runtime_read(text: str, ctx: dict[str, Any]) -> bool:
+    """Whether the part ``text`` (as written, its substitutions in it)
+    hands a reader a file named by a command substitution, which the Read
+    rule leaves unjudged (``cat $(echo f)``, or the same in backquotes). A
+    name in a variable (``cat "$X"``, also one a substitution set) or a
+    file redirected in is not counted: 1.9.0 captured those behind any
+    wrapper."""
+    words = _shell_words(text)
+    if words is None:
+        return False
+    argv = _unwrap_for_read(_split_redirects(words)[0])[0]
+    prog = os.path.basename(argv[0]) if argv else ""
+    if prog not in _FILE_READERS:
+        return False
+    return any(("$(" in op or "`" in op) and _expand_word(op, ctx) is None
+               for op in _reader_operands(prog, argv))
+
+
 def _opaque_script_ask(stripped: str, sh_argv: list[str]) -> dict[str, Any] | None:
     """The ask for a shell (``sh_argv``, unwrapped and without its
     redirections) that runs a command string ctx cannot judge, or None. Its
@@ -3273,7 +3384,9 @@ def _compound_verdict_parts(
     wrapped: list[bool] = []
     groups: list[tuple[int, int] | None] = []
     fed_flags: list[bool] = []
-    spans = split_spans(stripped, body, wrapped, groups, fed_flags)
+    owners: list[int | None] = []
+    substs: list[bool] = []
+    spans = split_spans(stripped, body, wrapped, groups, fed_flags, owners, substs)
     fed = _fed_parts(fed_flags)
     if spans is None:
         # Unsplittable (a here-string, ...): a `$(< f)` in it still reads f.
@@ -3295,11 +3408,19 @@ def _compound_verdict_parts(
     hard: list[tuple[str, dict[str, Any]]] = []
     unvouched: list[str] = []
     decisions = []
+    # Per decision, whether its output reaches the terminal for the
+    # unvouched-part rule below: not a part in a word's substitution, and
+    # not a part that prints nothing (_silent_part).
+    printed: list[bool] = []
+    # Seen per part, as the walk goes: whether the hook judged none of
+    # what a substitution in its here-document's body reads.
+    lost_body: set[int] = set()
+    main: list[tuple[int, dict[str, Any]]] = []  # each part not in a body, with its context
+    ctx = _shell_context_start(stripped, cwd, shctx, spans, fed)
+    dirs = _BodyDirs(stripped, spans, groups, cwd, shctx, fed)
     # Each distinct part is classified and parsed once (a long compound
     # repeats its parts: `cat f | grep x && echo stepN` sixty times).
     seen: dict[Any, tuple[dict[str, Any], Any, Any]] = {}
-    ctx = _shell_context_start(stripped, cwd, shctx, spans, fed)
-    dirs = _BodyDirs(stripped, spans, groups, cwd, shctx, fed)
     for index, (seg, start, _end) in enumerate(spans):
         ctx = _shell_context_at(ctx, index, start)
         here = dirs.at(index, ctx) if body[index] else ctx
@@ -3319,6 +3440,9 @@ def _compound_verdict_parts(
             # safety rules count (_body_part_asks); capture and vouching are
             # the line's other parts' own.
             if _lost_read(d):
+                owner = owners[index]
+                if owner is not None:
+                    lost_body.add(owner)
                 continue
             if d.get("_safety"):
                 return d
@@ -3327,16 +3451,20 @@ def _compound_verdict_parts(
             elif _is_safety_ask(d) or d.get("_opaque_script"):
                 hard.append((seg, d))
             continue
+        main.append((index, here))
         if d.get("_read_rule") and read_asks is not None:
             # Judged at the end over all parts (_compound_verdict); the walk
             # goes on with this part's own base decision. In the script of a
             # shell not named plainly, a read only a lost directory makes
-            # the hook ask about is left unjudged (_lost_read).
-            if not (wrapped[index] and _lost_read(d)):
+            # the hook ask about is left unjudged (_lost_read), unless the
+            # wrapper in front of that shell lost it (`env -C "$X" bash
+            # <<EOF`, `sudo -i bash <<EOF`: _script_dir_at).
+            if not (wrapped[index] and _lost_read(d) and not here.get("script_lost")):
                 read_asks.append(d)
             d = d.get("_base") or dict(DECISION_ALLOW)
         prog, argv = part if part is not None else ("", [])
         decisions.append(d)
+        printed.append(not substs[index] and not _silent_part(prog, argv, d))
         if d.get("_safety"):
             return d  # a rule the repo committed, a secret, an escape: as is
         if part is None:
@@ -3354,11 +3482,25 @@ def _compound_verdict_parts(
             # as `mkdir -p out; cat f`).
             decisions[-1] = plain
             unvouched.append(seg)
-    if unvouched and not hard and any(d.get("decision") != "allow" for d in decisions):
+    for index, here in main:
+        # A read the hook does not judge (a name made at run time, a body's
+        # substitution after a lost directory), behind a wrapper 1.9.0 did
+        # not read (`sudo -n cat $(echo f)`, `cd .. && time -p cat <<EOF`
+        # with `$(cat f)` in the body): asked about as 1.9.0 asked, since
+        # capture would run it unread.
+        seg, start, end = spans[index]
+        if (index in lost_body or _runtime_read(stripped[start:end], here)) and \
+                _unread_wrapper(stripped, start, end):
+            hard.append((seg, {}))
+    if unvouched and not hard and any(d.get("decision") != "allow"
+                                      for d, shown in zip(decisions, printed) if shown):
         # A part ctx cannot vouch for, and another whose output has no
         # proven bound (`sh -c 'x'; grep -m 1 foo big.js`): capture would
         # run the first under the wrapper's approval, and as typed the
-        # second prints what it prints. The whole is put to you.
+        # second prints what it prints. The whole is put to you. A part in
+        # a word's substitution prints into the word (`git commit -m
+        # "$(cat <<'EOF' ...)"`), and a part that only sets the shell's
+        # state prints nothing (`set -e`, `export CI=1`): neither counts.
         hard.append((unvouched[0], {}))
     if hard:
         seg, d = hard[0]
@@ -4416,7 +4558,16 @@ def _unwrap_for_read(argv: list[str]) -> tuple[list[str], bool, list[str]]:
     ``sudo -i``/``--login``: root's, or that of ``-u USER``, ``/`` when the
     account database does not name it). ``command -v`` names a program
     without running it: nothing is read."""
+    inner, elevated, moved, _login = _unwrap_wrappers(argv)
+    return inner, elevated, moved
+
+
+def _unwrap_wrappers(argv: list[str]) -> tuple[list[str], bool, list[str], bool]:
+    """:func:`_unwrap_for_read`, and whether a wrapper runs the program
+    through the target user's login shell (``sudo -i``, ``sudo --login``),
+    which reads that user's profile first."""
     elevated = False
+    any_login = False
     moved: list[str] = []
     i = 0
     while i < len(argv):
@@ -4449,7 +4600,7 @@ def _unwrap_for_read(argv: list[str]) -> tuple[list[str], bool, list[str]]:
             if not a.startswith("-") or a == "-":
                 break
             if prog == "command" and a in ("-v", "-V"):
-                return [], elevated, moved
+                return [], elevated, moved, any_login
             if a.startswith("--"):
                 name, eq, value = a[2:].partition("=")
                 i += 1
@@ -4482,9 +4633,10 @@ def _unwrap_for_read(argv: list[str]) -> tuple[list[str], bool, list[str]]:
             # (`sudo -i head .bash_history` reads /root/.bash_history).
             home = os.path.expanduser("~" + user) if user else ""
             moved.append(home if os.path.isabs(home) else os.sep)
+            any_login = True
         if prog in ("timeout", "chrt", "taskset") and i < len(argv):
             i += 1  # the duration, priority or mask
-    return argv[i:], elevated, moved
+    return argv[i:], elevated, moved, any_login
 
 
 #: A redirection as a word: its descriptor (digits, or bash's ``{name}``),
@@ -4624,6 +4776,8 @@ def _shell_context_start(stripped: str, cwd: str | None, outer: dict[str, Any] |
             ctx["cwd_lost"] = True
         else:
             ctx["parts"] = layout
+        if fed:
+            _script_moves(ctx, stripped, spans, fed)
     for m in _FOR_RE.finditer(stripped):
         try:
             words = shlex.split(m.group(2))
@@ -5129,11 +5283,93 @@ def _own_text(stripped: str, start: int, end: int, holes: tuple | list) -> str:
     return text
 
 
+#: What a here-document script's start replaces in the line's context
+#: while the walk is in that script (:func:`_script_dir_at`).
+_SCRIPT_DIR_KEYS = ("cwd", "cwd_log", "cwd_lost", "pending", "pwd_outer", "script_lost")
+
+
+def _script_moves(ctx: dict[str, Any], stripped: str, spans: list[tuple[str, int, int]],
+                  fed: frozenset[int]) -> None:
+    """Record in ``ctx`` the parts of ``stripped`` that make up the
+    here-document or here-string script of a shell (``fed``), each with
+    the part that runs it (``script_owners``), and for each such shell
+    the directories its wrappers move it to and whether one of them runs
+    it through a login shell (``script_moves``: ``env -C DIR``,
+    ``--chdir``, ``sudo -D DIR``, ``run0 -D DIR``; ``sudo -i``). Read
+    from the shell's part as written, so a directory made by a
+    substitution is one the hook cannot name."""
+    from ctx.shsplit import split_spans
+
+    owners: list[int | None] = []
+    body: list[bool] = []
+    if split_spans(stripped, body, owners=owners) is None or len(owners) != len(spans):
+        return
+    script = {i: k for i, k in enumerate(owners) if k is not None and k in fed and not body[i]}
+    if not script:
+        return
+    moves: dict[int, tuple[list[str], bool, bool]] = {}
+    for k in set(script.values()):
+        words = _shell_words(stripped[spans[k][1]:spans[k][2]])
+        argv = _split_redirects(words)[0] if words is not None else []
+        _inner, _elevated, moved, login = _unwrap_wrappers(argv)
+        moves[k] = (moved, login, words is None)
+    ctx["script_owners"], ctx["script_moves"] = script, moves
+
+
+def _script_dir_at(new: dict[str, Any], index: int) -> None:
+    """Place part ``index`` of a line with here-document scripts
+    (:func:`_script_moves`). A part of the script of a shell behind a
+    wrapper that moves it starts where that wrapper runs the shell (``env
+    -C sub bash <<EOF`` with ``cat ../a.txt`` reads a.txt); lost where the
+    hook cannot follow the move (``env -C "$X"``) or the shell runs behind
+    a login shell, which reads a profile first (``sudo -i``), and then
+    marked ``script_lost`` so its relative reads are asked about. The
+    line's own directory comes back after the script. When part ``index``
+    is such a shell, where its script starts is worked out from what the
+    part itself sees."""
+    owners = new["script_owners"]
+    start = (new.get("script_at") or {}).get(owners.get(index, -1))
+    if start is not None:
+        if "line_dir" not in new:
+            new["line_dir"] = {k: new[k] for k in _SCRIPT_DIR_KEYS if k in new}
+        cwd, cwd_log, lost, pwd_outer, by_wrapper = start
+        new.update(cwd=cwd, cwd_log=cwd_log, cwd_lost=lost, pending=False,
+                   pwd_outer=pwd_outer, script_lost=by_wrapper)
+    elif "line_dir" in new:
+        for k in _SCRIPT_DIR_KEYS:
+            new.pop(k, None)
+        new.update(new.pop("line_dir"))
+    moves = new["script_moves"].get(index)
+    if moves is None:
+        return
+    moved, login, unread = moves
+    here_lost = bool(new.get("cwd_lost"))
+    if not (moved or login or unread):
+        # Behind no move: the script starts where the shell runs, which
+        # is the line's own directory unless the shell is itself in one.
+        at = (new.get("cwd"), new.get("cwd_log"), here_lost, _pwd_value(new),
+              bool(new.get("script_lost"))) if "line_dir" in new else None
+    elif here_lost:
+        at = (new.get("cwd"), new.get("cwd_log"), True, _pwd_value(new),
+              bool(new.get("script_lost")))
+    elif login or unread:
+        at = (new.get("cwd"), new.get("cwd_log"), True, _pwd_value(new), True)
+    else:
+        found = _follow_dirs(new.get("cwd") or "", moved, new)
+        at = (found or new.get("cwd"), found or new.get("cwd_log"), found is None,
+              _pwd_value(new), found is None)
+    new["script_at"] = {**(new.get("script_at") or {}), index: at}
+
+
 def _shell_context_at(ctx: dict[str, Any], index: int, offset: int) -> dict[str, Any]:
     """The context part ``index`` (at ``offset`` in the command) sees: where
     the ``&&`` list a cd that may not have run ends, the directory is lost;
-    each ``for`` variable is bound by the last header before the part."""
+    each ``for`` variable is bound by the last header before the part; a
+    part of a here-document script starts where its shell runs
+    (:func:`_script_dir_at`)."""
     new = dict(ctx)
+    if new.get("script_owners"):
+        _script_dir_at(new, index)
     parts = ctx.get("parts") or ()
     steps = parts[index][6] if index < len(parts) else None
     if steps is not None:
@@ -5570,14 +5806,17 @@ def _glob_class(pattern: str, root: str | None, trusted: dict[str, Any] | None) 
 _READ_CLASS_RANK = {"secret": 3, "not_file": 2, "outside": 2, "lost": 1}
 
 
-_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "mksh", "ash"})
+_SHELLS = frozenset({"bash", "rbash", "sh", "zsh", "dash", "ksh", "mksh", "ash"})
 _FIND_EXEC = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 _SUBST_INPUT_RE = _LazyRe(r"\$\(\s*<\s*([^()\s;|&<>]+)\s*\)")
 
 
 def _shell_restricted(argv: list[str]) -> bool:
-    """Whether a shell's options before its script turn on restricted mode
-    (``bash -r -c``, ``bash -rc``), where every cd fails."""
+    """Whether a shell runs restricted, where every cd fails: named
+    ``rbash``, or with options before its script that turn the mode on
+    (``bash -r -c``, ``bash -rc``)."""
+    if argv and os.path.basename(argv[0]) == "rbash":
+        return True
     for a in argv[1:]:
         if a == "--" or not a.startswith("-") or a.startswith("--"):
             return False

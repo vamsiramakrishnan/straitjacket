@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import re
 
-_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "busybox"})
+_SHELLS = frozenset({"sh", "bash", "rbash", "zsh", "dash", "ksh", "mksh", "ash", "busybox"})
 #: Words that open or continue a compound command; stripped from the front
 #: of a segment so the command behind them is what gets classified.
 _LEAD = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!", "time", "{", "}"})
@@ -479,10 +479,13 @@ _WRAPPER_LONG_VALUES = frozenset({
 })
 #: Paths through which a program opens one of its own descriptors, once
 #: repeated slashes, ``.`` and ``..`` are taken out as text: /dev/stdin, and
-#: descriptor N under /dev/fd or /proc's self, thread-self, a process number
-#: or ``$$`` (:func:`_stdin_path`).
+#: descriptor N under /dev/fd or /proc's self, thread-self, a process number,
+#: ``$$`` or ``$BASHPID`` (also braced), or one of its threads under
+#: ``task/`` (``/proc/self/task/$$/fd/0``) (:func:`_stdin_path`).
+_PROC_ID = r"(?:\d+|\$\$|\$\{\$\}|\$BASHPID|\$\{BASHPID\})"
 _FD_PATH = re.compile(
-    r"/dev/stdin|/dev/fd/(\d+)|/proc/(?:self|thread-self|\d+|\$\$|\$\{\$\})/fd/(\d+)")
+    r"/dev/stdin|/dev/fd/(\d+)"
+    rf"|/proc/(?:self|thread-self|{_PROC_ID})(?:/task/{_PROC_ID})?/fd/(\d+)")
 #: ``$SHELL``, ``$BASH`` and ``$0`` as a program word, also braced and with
 #: an operator (``${SHELL}``, ``${SHELL:-/bin/sh}``): each names a shell
 #: (:func:`shell_variable`).
@@ -603,9 +606,12 @@ def _stdin_script(text: str, fd: str = "0") -> bool:
     (``env``, ``command``, ``exec``, ``nice``, ``time -p``, ``sudo -u
     root``; the string of ``env -S``). For standard input (``fd`` 0) that
     is a shell, under any quotes (``"bash"``) or as a variable that names
-    one (:func:`shell_variable`); for any descriptor, also a shell or
-    ``source`` or ``.`` given a path to it (:func:`_stdin_path`: ``.
-    /dev/stdin``, ``bash /dev/fd/3`` with ``3<<EOF``)."""
+    one (:func:`shell_variable`) that reads its script there
+    (:func:`_shell_reads_stdin`: not one given ``-c`` with a script of
+    programs that only read data, nor one given a script file); for any
+    descriptor, also a shell or ``source`` or ``.`` given a path to it
+    (:func:`_stdin_path`: ``. /dev/stdin``, ``bash /dev/fd/3`` with
+    ``3<<EOF``)."""
     raw = _source_words(text)
     if raw is None:
         raw = text.split()
@@ -641,13 +647,95 @@ def _runs_stdin(words: list[str], k: int, memo: dict[int, bool], fd: str) -> boo
             answer = any(_runs_stdin(words, e, memo, fd)
                          for e in sorted(_past_wrapper(words, k + 1, prog)))
         elif prog in _SHELLS or shell_variable(w):
-            answer = fd == "0" or any(_stdin_path(_unquoted(x), fd) for x in words[k + 1:])
+            answer = (any(_stdin_path(_unquoted(x), fd) for x in words[k + 1:])
+                      or (fd == "0" and _shell_reads_stdin(words, k + 1)))
         elif prog in ("source", "."):
             rest = [x for x in words[k + 1:] if x != "--"]
             answer = bool(rest) and _stdin_path(_unquoted(rest[0]), fd)
         break
     memo[start] = answer
     return answer
+
+
+#: Programs that take their standard input as data, or do not read it: a
+#: ``-c`` script made only of these, named literally, cannot run a
+#: here-document given to its shell as a script (:func:`_shell_reads_stdin`).
+_DATA_PROGRAMS = frozenset({
+    "cat", "tee", "head", "tail", "wc", "tr", "cut", "nl", "fold", "rev", "tac", "sort",
+    "uniq", "grep", "egrep", "fgrep", "jq", "base64", "md5sum", "sha1sum", "sha256sum",
+    "sha512sum", "cksum", "od", "xxd", "true", "false", ":", "echo", "printf", "mkdir",
+    "touch",
+})
+#: A shell's long options that take no value, and those that take the next
+#: word (bash's; the other shells have fewer).
+_SHELL_LONG_FLAGS = frozenset({
+    "--norc", "--noprofile", "--login", "--posix", "--restricted", "--noediting",
+    "--verbose", "--debugger", "--dump-strings", "--dump-po-strings", "--pretty-print"})
+_SHELL_LONG_VALUED = frozenset({"--rcfile", "--init-file"})
+
+
+def _shell_reads_stdin(words: list[str], k: int) -> bool:
+    """Whether a shell whose options start at ``words[k]`` reads its script
+    from its standard input. It does with ``-s``, and with no operand after
+    its options (``bash``, ``bash -l``, ``bash -o pipefail``). It does not
+    with a ``-c`` script made only of :data:`_DATA_PROGRAMS` (``$SHELL -c
+    'cat > out.txt' <<EOF``: the here-document is cat's input), nor with a
+    script file operand (``bash s.sh <<EOF``: it is the script's input; a
+    standard-input path is found by the caller). True for anything it
+    cannot read: an option it does not know, a ``-c`` script that is not
+    literal, that does not split, or that runs any other program (``-c
+    'cat > x.sh; sh x.sh'``, ``-c 'eval "$(cat)"'``)."""
+    script = False
+    while k < len(words):
+        a = _unquoted(words[k])
+        if a in ("--", "-"):
+            k += 1
+            break
+        if a.startswith("--"):
+            if a in _SHELL_LONG_VALUED:
+                k += 2
+            elif a in _SHELL_LONG_FLAGS:
+                k += 1
+            else:
+                return True
+            continue
+        if len(a) < 2 or a[0] not in "-+":
+            break
+        letters = a[1:]
+        if not letters.isalpha():
+            return True
+        if a[0] == "-" and "s" in letters:
+            return True
+        script = script or (a[0] == "-" and "c" in letters)
+        k += 1 + sum(letters.count(o) for o in "oO")  # `-o NAME`, `+O NAME`
+    if k >= len(words):
+        return not script
+    if not script:
+        return False
+    body = _literal_word(words[k])
+    return body is None or not _data_only_script(body)
+
+
+def _data_only_script(script: str) -> bool:
+    """Whether every simple command of the shell script ``script`` runs one
+    of :data:`_DATA_PROGRAMS`, named literally past assignments and
+    redirections (``cat > out.txt``, ``tee notes.md | wc -l``)."""
+    spans = split_spans(script.strip(" \t\n"))
+    if spans is None:
+        return False
+    for seg, _start, _end in spans:
+        words = _source_words(seg)
+        if words is None:
+            return False
+        k = 0
+        while k < len(words) and (REDIRECTION_WORD.fullmatch(words[k]) or _ASSIGN.match(words[k])):
+            k += 2 if REDIRECTION_WORD.fullmatch(words[k]) else 1
+        if k >= len(words):
+            continue
+        program = _literal_word(words[k])
+        if program not in _DATA_PROGRAMS or any("compress" in w for w in words):
+            return False  # `sort --compress-program=sh` runs a program on its data
+    return True
 
 
 def _plain_shell(text: str) -> bool:
@@ -697,6 +785,16 @@ class _Splitter:
         #: Per segment, whether a here-document or here-string of its own is
         #: the script it runs (``bash <<EOF``, ``. /dev/stdin <<EOF``).
         self.fed: list[bool] = []
+        #: Per segment from a here-document's body (its script, or a
+        #: substitution in it), the index of the segment the body belongs
+        #: to; None for the others.
+        self.owners: list[int | None] = []
+        self._owner: int | None = None
+        #: Per segment, whether it comes from a command substitution in a
+        #: word (``$(...)`` or backticks, not ``<(...)``): what it prints
+        #: becomes the word.
+        self.substs: list[bool] = []
+        self._subst_depth = 0
 
     def run(self, cmd: str, depth: int, base: int = 0) -> None:
         """Split ``cmd``, which is ``self.top[base:base + len(cmd)]``."""
@@ -704,12 +802,12 @@ class _Splitter:
             raise _Unsplittable("depth")
         cur: list[str] = []
         at: list[tuple[int, int]] = []  # where each fragment of cur stands in cmd
-        # (delimiter, strip tabs, quoted, fed to a shell): the last is
-        # settled when the command the here-document belongs to ends
-        # (`<<EOF bash`): 0 for data, 1 for a shell named plainly, 2 for
-        # one named otherwise (_plain_shell).
-        heredocs: list[tuple[str, bool, bool, list[int]]] = []
-        unsettled: list[tuple[str, list[int]]] = []  # (descriptor, flag)
+        # (delimiter, strip tabs, quoted, fed to a shell, owner): the last
+        # two are settled when the command the here-document belongs to
+        # ends (`<<EOF bash`): 0 for data, 1 for a shell named plainly, 2
+        # for one named otherwise (_plain_shell); the index of its segment.
+        heredocs: list[tuple[str, bool, bool, list[int], list[int]]] = []
+        unsettled: list[tuple[str, list[int], list[int]]] = []  # (descriptor, flag, owner)
         word_start = True
         i, n = 0, len(cmd)
 
@@ -719,12 +817,13 @@ class _Splitter:
 
         def flush() -> None:
             fed = False
+            owned = [owner for _fd, _flag, owner in unsettled]
             if unsettled:
                 # Read from the source: the splitter's copy holds a blank
                 # where the operator stood (`0<<EOF bash`).
                 source = cmd[at[0][0]:at[-1][1]].replace("\\\n", "") if at else ""
                 plain = _plain_shell(source)
-                for fd, flag in unsettled:
+                for fd, flag, _owner in unsettled:
                     flag.append(0 if not _stdin_script(source, fd) else 1 if plain else 2)
                     fed = fed or flag[-1] > 0
                 unsettled.clear()
@@ -742,15 +841,22 @@ class _Splitter:
             cur.clear()
             at.clear()
             if text:
+                for owner in owned:
+                    owner.append(len(self.segments))
                 self.segments.append(text)
                 self.offsets.append(chars[len(whole) - len(text):])
                 self.in_body.append(self._body_depth > 0)
                 self.wrapped.append(self._wrapped_depth > 0)
                 self.groups.append(self._group if self._body_depth > 0 else None)
                 self.fed.append(fed)
+                self.owners.append(self._owner)
+                self.substs.append(self._subst_depth > 0)
 
-        def sub(inner: str, start: int) -> None:
+        def sub(inner: str, start: int, word: bool = False) -> None:
+            # `word`: a command substitution, whose output becomes a word.
+            self._subst_depth += word
             self.run(inner, depth + 1, base + start)
+            self._subst_depth -= word
 
         def body_sub(inner: str, start: int) -> None:
             # A substitution in a body: a subshell that starts where the
@@ -826,7 +932,7 @@ class _Splitter:
                         continue
                     if body.startswith("$(", k):
                         close = _match_close(body, k + 1)
-                        sub(body[k + 2:close], i + 1 + k + 2)
+                        sub(body[k + 2:close], i + 1 + k + 2, True)
                         kept.append("_")
                         k = close + 1
                         continue
@@ -837,7 +943,7 @@ class _Splitter:
                         continue
                     if body[k] == "`":
                         close = body.find("`", k + 1)
-                        sub(body[k + 1:close], i + 1 + k + 1)
+                        sub(body[k + 1:close], i + 1 + k + 1, True)
                         kept.append("_")
                         k = close + 1
                         continue
@@ -856,7 +962,7 @@ class _Splitter:
                 flush()
                 i += 1
                 word_start = True
-                for delim, strip_tabs, quoted, fed in heredocs:
+                for delim, strip_tabs, quoted, fed, owner in heredocs:
                     body: list[str] = []
                     body_at = i
                     while True:
@@ -868,6 +974,8 @@ class _Splitter:
                         if (line.lstrip("\t") if strip_tabs else line) == delim:
                             break
                         body.append(line)
+                    outer_owner = self._owner
+                    self._owner = owner[0] if owner else None
                     if any(fed):
                         wrapped = 2 in fed
                         self._wrapped_depth += wrapped
@@ -875,6 +983,7 @@ class _Splitter:
                         self._wrapped_depth -= wrapped
                     elif not quoted:
                         expansions("\n".join(body), body_at)
+                    self._owner = outer_owner
                 heredocs = []
                 continue
             if cmd.startswith(("&&", "||", "|&", ";;"), i):
@@ -897,7 +1006,7 @@ class _Splitter:
                 continue
             if cmd.startswith(("$(", "<(", ">("), i):
                 close = _match_close(cmd, i + 1)
-                sub(cmd[i + 2:close], i + 2)
+                sub(cmd[i + 2:close], i + 2, cmd[i] == "$")
                 add("_", i, close + 1)
                 i = close + 1
                 word_start = False
@@ -906,7 +1015,7 @@ class _Splitter:
                 close = cmd.find("`", i + 1)
                 if close < 0:
                     raise _Unsplittable("backtick")
-                sub(cmd[i + 1:close], i + 1)
+                sub(cmd[i + 1:close], i + 1, True)
                 add("_", i, close + 1)
                 i = close + 1
                 word_start = False
@@ -972,15 +1081,16 @@ class _Splitter:
                 if not word or re.search(r"\$[('\"]|`", word):
                     raise _Unsplittable("heredoc")
                 shell_reads: list[int] = []
+                feeder: list[int] = []
                 heredocs.append((_unquoted(word), strip_tabs,
-                                 any(q in word for q in "'\"\\"), shell_reads))
+                                 any(q in word for q in "'\"\\"), shell_reads, feeder))
                 # The descriptor it feeds: the digits that start the word
                 # before the operator (`3<<EOF`), else standard input.
                 d = i
                 while d > 0 and cmd[d - 1].isdigit():
                     d -= 1
                 fd = cmd[d:i] if d < i and (d == 0 or cmd[d - 1] in " \t\n;&|()") else "0"
-                unsettled.append((str(int(fd)), shell_reads))
+                unsettled.append((str(int(fd)), shell_reads, feeder))
                 add(" ", i, end)  # the body is stdin: data, unless a shell reads it
                 i = end
                 word_start = False
@@ -1040,6 +1150,8 @@ def split_spans(command: str, in_body: list[bool] | None = None,
                 wrapped: list[bool] | None = None,
                 groups: list[tuple[int, int] | None] | None = None,
                 fed: list[bool] | None = None,
+                owners: list[int | None] | None = None,
+                substs: list[bool] | None = None,
                 ) -> list[tuple[str, int, int]] | None:
     """The simple commands ``command`` runs, in order, each with the offsets
     in ``command`` where it starts and ends (past its leading keywords), or
@@ -1064,28 +1176,45 @@ def split_spans(command: str, in_body: list[bool] | None = None,
     ``$(cd .. && cat f)``), and None for the others. When ``fed`` is given,
     it receives one flag per span saying whether a here-document or
     here-string of its own is the script it runs (``bash <<EOF``, ``.
-    /dev/stdin <<EOF``): the spans after it are that script."""
+    /dev/stdin <<EOF``): the spans after it are that script. When
+    ``owners`` is given, it receives, per span that comes from the body of a
+    here-document (the script a shell reads, or a substitution in a body),
+    the index of the span the here-document belongs to, and None for the
+    others. When ``substs`` is given, it receives one flag per span saying
+    whether it comes from a command substitution in a word (``$(...)`` or
+    backticks, not ``<(...)``), whose output becomes that word."""
     sp = _Splitter(command)
     try:
         sp.run(command, 0)
-        out = []
+        out: list[tuple[str, int, int]] = []
         flags = []
         wraps = []
         kept: list[tuple[int, int] | None] = []
         scripts: list[bool] = []
-        for seg, chars, body, wrap, group, script in zip(sp.segments, sp.offsets, sp.in_body,
-                                                         sp.wrapped, sp.groups, sp.fed):
+        whose: list[int | None] = []
+        words: list[bool] = []
+        index: dict[int, int] = {}  # segment -> span
+        for k, (seg, chars, body, wrap, group, script) in enumerate(zip(
+                sp.segments, sp.offsets, sp.in_body, sp.wrapped, sp.groups, sp.fed)):
             start = _tidy_start(seg)
             if start is None:
                 continue
             seg = seg[start:]
             if seg.split()[0] in sp.functions:
                 continue
+            index[k] = len(out)
             out.append((seg, chars[start][0], chars[-1][1]))
             flags.append(body)
             wraps.append(wrap)
             kept.append(group)
             scripts.append(script)
+            owner = sp.owners[k]
+            whose.append(None if owner is None else index.get(owner))
+            words.append(sp.substs[k])
+        if owners is not None:
+            owners[:] = whose
+        if substs is not None:
+            substs[:] = words
         if groups is not None:
             groups[:] = kept
         if fed is not None:
