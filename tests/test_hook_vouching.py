@@ -185,9 +185,25 @@ def test_a_part_in_a_word_or_one_that_prints_nothing_does_not_make_a_line_ask(
     _assert_decision(_decide(command, ws, monkeypatch), command, RUN)
 
 
+def _guard(command: str, *rest: object):
+    """A parametrize case that passed before the change that added its test
+    too, so it guards the rule: its id starts with ``guard-``."""
+    return pytest.param(command, *rest, id=f"guard-{command}")
+
+
 #: (line, a rewrite that gets no question): a part ctx does not vouch for
-#: joined to one it would capture, or a shell-state part that prints.
+#: joined to one it would capture, or a shell-state part that prints. The
+#: rule asked about these two only after the change that added this test;
+#: the cases in STILL_ASKED_GUARDS were asked about before it too.
 STILL_ASKED = [
+    ('git commit -m "$(cat VERSION)" && git log -1',
+     'git commit -m "$(cat VERSION)"; ctx run -- git log -1'),
+    ("set -e; git push; git status", "set -e; git push; ctx run -- git status"),
+]
+
+#: Guard: (line, rewrite) pairs that passed before the change that added
+#: STILL_ASKED as well; their test ids start with ``guard-``.
+STILL_ASKED_GUARDS = [
     ("git add -A && git status", "ctx run --shell 'git add -A && git status'"),
     ("git pull && npm install", "git pull && ctx run -- npm install"),
     ("mkdir -p out; cat big.log", "mkdir -p out && ctx run -- cat big.log"),
@@ -196,9 +212,6 @@ STILL_ASKED = [
     ("git fetch && git log --oneline origin/main -5",
      "git fetch && ctx run -- git log --oneline origin/main -5"),
     ("git checkout -b feat && git status", "git checkout -b feat && ctx run -- git status"),
-    ('git commit -m "$(cat VERSION)" && git log -1',
-     'git commit -m "$(cat VERSION)"; ctx run -- git log -1'),
-    ("set -e; git push; git status", "set -e; git push; ctx run -- git status"),
     ("export CI=1; mkdir -p out; cat big.log", "mkdir -p out && ctx run -- cat big.log"),
     ("mkdir -p x; cat <(cat big.log)", "mkdir -p x && ctx run --shell 'cat <(cat big.log)'"),
     # A state part that prints: a bare `set`, `set -o`, `export`,
@@ -211,12 +224,14 @@ STILL_ASKED = [
 ]
 
 
-@pytest.mark.parametrize("command,rewrite", STILL_ASKED)
+@pytest.mark.parametrize("command,rewrite",
+                         STILL_ASKED + [_guard(*case) for case in STILL_ASKED_GUARDS])
 def test_a_write_joined_to_a_captured_part_is_still_asked_about(tmp_path, monkeypatch,
                                                                  command, rewrite):
     """The rule stays for a part that prints: each line is asked about on
     Antigravity and dsh with no decision on Claude Code and Codex, where
-    1.9.0 ran it as typed, and the rewrite gets no question."""
+    1.9.0 ran it as typed, and the rewrite gets no question. Guard: the
+    cases whose id starts with ``guard-`` passed before that change too."""
     ws = _world(tmp_path)
     _assert_decision(_decide(command, ws, monkeypatch), command, ASK_AGY_DSH,
                      "cannot vouch for")
@@ -227,7 +242,11 @@ def test_a_write_joined_to_a_captured_part_is_still_asked_about(tmp_path, monkey
 
 #: A shell with `-c`, or with a script file, given a here-document: the
 #: body is the command's input, not the shell's script. 1.9.0 captured
-#: each; before this fix the body was judged as a script.
+#: nine of these and asked about three: the `bash -c 'cat > out.txt'`
+#: line with `cat ../outside.txt` in the body on every host (refused on
+#: Codex), and the `bash -c 'cat >> notes.md'` and `bash s.sh` lines on
+#: Antigravity and dsh. Capturing those three is a deliberate change from
+#: 1.9.0. Before this fix the body was judged as a script.
 DATA_BODY_LINES = [
     "$SHELL -c 'cat > out.txt' <<EOF\ncat ../outside.txt\nEOF",
     "env bash -c 'cat > out.txt' <<EOF\ncat ../outside.txt\nEOF",
@@ -259,7 +278,11 @@ def test_a_shell_with_c_or_a_script_file_does_not_run_its_here_document(tmp_path
 
 
 def test_a_c_command_that_writes_its_input_writes_the_body(tmp_path):
-    """The body of `bash -c 'cat > out.txt' <<EOF` lands in out.txt as text."""
+    """Oracle for the shell's behaviour, not a test of ctx: it runs only
+    bash. The body of `bash -c 'cat > out.txt' <<EOF` lands in out.txt as
+    text, which is what the rule above (a `-c` script that only copies its
+    input does not run its here-document) assumes. It calls no ctx code, so
+    spec/acceptance-map.json does not map it."""
     ws = _world(tmp_path)
     assert _bash("bash -c 'cat > out.txt' <<EOF\ncat ../outside.txt\nEOF", ws) == ""
     assert (ws / "out.txt").read_text(encoding="utf-8") == "cat ../outside.txt\n"
@@ -349,7 +372,11 @@ def test_a_wrapped_shells_script_is_read_from_the_wrappers_directory(tmp_path, m
 
 
 def test_bash_runs_a_wrapped_shells_script_in_the_wrappers_directory(tmp_path):
-    """What the two lines above and below do under bash."""
+    """Oracle for the shell's behaviour, not a test of ctx: it runs only
+    bash. It shows what the lines of the tests above and below do: a
+    wrapped shell's here-document or here-string script starts in the
+    wrapper's directory, which the rule those tests check assumes. It calls
+    no ctx code, so spec/acceptance-map.json does not map it."""
     ws = _world(tmp_path)
     assert _bash("env -C .. bash <<EOF\nhead -n 3 outside.txt\nEOF", ws) == OUTSIDE
     assert _bash("env -C sub bash <<EOF\ncat ../a.txt\nEOF", ws) == "a\n"
@@ -497,15 +524,15 @@ def test_rbash_and_the_new_paths_keep_reads_inside(tmp_path, monkeypatch, comman
 
 
 @pytest.mark.parametrize("command,reads", [
-    ("bash <<EOF\nx\nEOF", True),
-    ("bash -s <<EOF\nx\nEOF", True),
-    ("bash - <<EOF\nx\nEOF", True),
-    ("bash -o pipefail <<EOF\nx\nEOF", True),
-    ("bash --norc <<EOF\nx\nEOF", True),
+    _guard("bash <<EOF\nx\nEOF", True),
+    _guard("bash -s <<EOF\nx\nEOF", True),
+    _guard("bash - <<EOF\nx\nEOF", True),
+    _guard("bash -o pipefail <<EOF\nx\nEOF", True),
+    _guard("bash --norc <<EOF\nx\nEOF", True),
     ("rbash <<EOF\nx\nEOF", True),
-    ("bash -c \"$X\" <<EOF\nx\nEOF", True),
-    ("bash -c 'cat > x; sh x' <<EOF\nx\nEOF", True),
-    ("bash -c 'eval \"$(cat)\"' <<EOF\nx\nEOF", True),
+    _guard("bash -c \"$X\" <<EOF\nx\nEOF", True),
+    _guard("bash -c 'cat > x; sh x' <<EOF\nx\nEOF", True),
+    _guard("bash -c 'eval \"$(cat)\"' <<EOF\nx\nEOF", True),
     ("bash s.sh <<EOF\nx\nEOF", False),
     ("bash -c 'cat > x' <<EOF\nx\nEOF", False),
     ("bash -lc 'tee a | wc -l' <<EOF\nx\nEOF", False),
@@ -516,7 +543,9 @@ def test_rbash_and_the_new_paths_keep_reads_inside(tmp_path, monkeypatch, comman
     ("bash /proc/$BASHPID/fd/3 <<EOF\nx\nEOF", False),
 ])
 def test_the_splitter_marks_which_here_documents_a_shell_runs(command, reads):
-    """``split_spans`` marks the command whose here-document is a script."""
+    """``split_spans`` marks the command whose here-document is a script.
+    Guard: the cases whose id starts with ``guard-`` passed before the
+    change that added this test too."""
     from ctx.shsplit import split_spans
 
     body: list[bool] = []

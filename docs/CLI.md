@@ -797,11 +797,11 @@ is unchanged. When the engine already returned every access, nothing is added
 and the output is the same, byte for byte, as before. Cost: one parse per Python file that spells
 the name, per call, with no cache across calls. Measured on 2026-12-19 and
 2026-12-20 on fresh clones of the pull request that added the pass, 844 Python
-files as the pass walks them (845 at its head; 4 cores, CPython 3.13), best of
-3 calls of the scan alone, in 24 series, seven on earlier commits of that pull
-request, fifteen on a later one and two at its head: 0.42 to 0.63 s for `refs put_blob` (130 accesses on 128 lines in
-63 files) and 1.9 to 2.8 s for a common name, `get` (about 7,500 accesses on
-about 6,500 lines in about 480 files). The times vary from series to series on
+files as the pass walks them (847 at its head; 4 cores, CPython 3.13), best of
+3 calls of the scan alone, in 26 series, seven on earlier commits of that pull
+request, fifteen on a later one, two on a later one still and two at its head: 0.42 to 0.63 s for `refs put_blob` (130 accesses on 128 lines in
+63 files) and 1.9 to 2.8 s for a common name, `get` (about 7,600 accesses on
+about 6,600 lines in about 490 files). The times vary from series to series on
 the same machine. In the seven earlier series the common names `get`, `append`,
 `name`, `path` and `run` took 1.6 to 2.3 s. The counts are the head's, tests
 included, and move a little with every commit, so the `get` counts are rounded. End to end, warm

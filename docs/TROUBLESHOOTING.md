@@ -264,7 +264,15 @@ glob whose literal directory is outside the workspace is outside, whatever it ma
 in the workspace up to 5,000 directory entries are checked, links resolved; past that
 bound the rest is not judged, but a secret name, a link out or a device seen before the
 bound still counts); literal variables and `for` lists assigned earlier in the same
-command (a `for` list may use such variables), `${v:-d}`, `${v:=d}`, `${v:+d}` with the
+command (a `for` list may use such variables; a name bound again, by a later `for` or
+`select` list, `unset`, `printf -v` with a literal `%s` format, `+=`, or an assignment
+among the words of `export`, `declare` and the like or in front of a special builtin,
+is judged with each value it may hold, so `f=a.txt; unset f; cat "${f:-../outside.txt}"`
+is asked about), the file `BASH_ENV` names (`ENV` for an interactive `sh`) when it
+stands in front of a shell or is assigned before a later part runs one (`export
+BASH_ENV=../outside.txt; bash -c true`), the reads in the value of an alias used on a
+later line,
+`${v:-d}`, `${v:=d}`, `${v:+d}` with the
 shell's own rules when `v` is literal, and otherwise every literal path inside the
 expansion, nested ones too (`${a:-${b:-/etc/x}}`), `$HOME`/`${HOME}`/`~` (the account's home from the system, never a changed
 `$HOME`) and `$PWD` (`~+`); relative paths from the directory the shell is in at that
@@ -322,13 +330,16 @@ Every other change of directory loses it, until a `cd` to an absolute directory:
   here-document, a `cd` in quotes counts too (`echo "cd .."; cat a.txt` after a
   here-document is asked about);
 - a part whose program is a word made at run time, anywhere on the line;
-- `eval`, `source`, `.`, `alias`, `trap` and `enable`, `mapfile` or `readarray` with a
-  `-C` callback (which runs text ctx does not see), and a builtin that sets names
-  (`read`, `mapfile`, `export`, `declare`, `printf -v`, …) when one of its words is not
-  literal, for the parts after them. That last one counts a redirection's target and an
-  option's value as such a word: `read -r x < "$f"; cat a.txt` and `read -p "go? " x;
-  cat a.txt` are asked about, where 1.9.0 captured them (write the read last: `cat
-  a.txt; read -r x < "$f"`).
+- `eval`, `source`, `.`, `alias`, `trap`, `enable` and `declare -n`, `mapfile` or
+  `readarray` with a `-C` callback (which runs text ctx does not see), and a builtin
+  that sets a name ctx cannot read, for the parts after them: `read`, `mapfile` or
+  `readarray` whose name is made at run time (`read "$N"`, `read -r x$i`, `read -$o
+  x`, `mapfile -t "$N"`), and `export`, `declare`, `printf -v` and the like with a name
+  that is not literal (`export C${X}DPATH=/x`, `printf -v "$N" x`). The other words of
+  `read` and `mapfile` are not names: a redirection's target, a here-string's word and
+  an option's value. So `read -r x < "$f"; cat a.txt` and `read -p "go? " x; cat a.txt`
+  are captured, as in 1.9.0, and `read -r "$n" < a.txt; cat a.txt` is asked about
+  (write the read last: `cat a.txt; read -r "$n" < a.txt`).
 
 The shell opens a part's own redirections first, so `mapfile -t L < a.txt; echo
 "${L[0]}"` reads the workspace's `a.txt` and is captured on Antigravity, as in 1.9.0,
@@ -382,10 +393,12 @@ Claude Code and Codex. The same goes for such a shell alone in `( )`, `{ }`, a `
 loop or a here-document body's substitution (`for i in 1; do bash -o pipefail -c …;
 done`, `cat <<EOF` with `$(bash -o pipefail -c …)` in the body); its script is not
 judged against the safety rules there either. Not yet behind `ctx run --` (still run as
-typed), where the shell behind options keeps its earlier decision. 1.9.0 captured a
-shell behind options when its line had a pipe (`bash -o pipefail -c 'make | tee log'`)
-and asked about the others on Antigravity and dsh as an unknown output bound (`bash -o
-pipefail -c 'cat a.txt'`); it captured a script it could not split (`bash -ec 'case
+typed), where the shell behind options keeps its earlier decision. 1.9.0 asked about a
+shell behind options on Antigravity and dsh, as an unknown output bound, only when it
+stood alone with no pipe or redirection (`bash -o pipefail -c 'cat a.txt'`); it
+captured it with a pipe (`bash -o pipefail -c 'make | tee log'`) or a redirection
+(`bash -o pipefail -c 'pytest -q' 2>&1`), and alone in `( )`, `{ }`, a `for` loop or a
+body's substitution. It captured a script it could not split (`bash -ec 'case
 …'`). A shell named `$SHELL`, `${SHELL…}`, `$BASH` or `$0` gets what `bash` gets with
 the same `-c` script or here-document (`$SHELL -c 'cat .env'` is asked about as a
 secret; `$SHELL -c 'rm -rf dist && npm run build'` is asked about on Antigravity and
@@ -404,16 +417,31 @@ the wrappers it unwraps (`env bash`, `env -S bash`, `command`, `exec`, `nice -n 
 `nohup`, `timeout 5`, `time -p`, `sudo -u root`; a long option that may be an
 abbreviation, such as `nice --adj 5`, is read both ways), under quotes (`"bash"`,
 `b\ash`), as `rbash`, and as a variable that names a shell (`$SHELL`, `"$SHELL"`,
-`${SHELL}`, `${SHELL:-bash}`, `$BASH`, `$0`). A shell given a script file, or a `-c`
-script whose commands only read their input as data (`cat`, `tee`, `sort`, `wc`, …),
-does not run its here-document: the body is that command's input, so `bash -c 'cat >
-out.txt' <<EOF` with `cat ../outside.txt` as text in the body is captured (1.9.0 asked
-about it everywhere), while a `$(…)` in such a body is still judged, and a `-c` script
-that runs its input (`bash -c 'python3 -'`, `bash -c 'sh'`) still has the body judged. `source` or `.` of the
+`${SHELL}`, `${SHELL:-bash}`, `$BASH`, `$0`), and as the shells of `busybox` (`busybox
+sh`, `ash`, `bash`, `hush`; a bare `busybox <<EOF` is not a shell: it prints its help).
+Two kinds of shell take the body as input and do not run it: a shell given a script
+file, when the word is one the shell takes as written and names a regular file, found
+from where the command runs without passing through `/dev` or `/proc`; and a `-c`
+script of plain words (no `$`, backquote, glob, brace or `~`) that sets no variable and
+whose programs only copy, sort or count their input (`cat`, `tee`, `sort`, `wc`, …; not
+`jq` or a checksum program). So `bash -c 'cat > out.txt' <<EOF` and `bash s.sh <<EOF`,
+with `cat ../outside.txt` as text in the body, are captured (1.9.0 asked about them
+everywhere), while a `$(…)` in such a body is still judged. Either has its body judged
+as the script after all when a pipe follows it on the line, or when another part of
+the line runs a shell, `source`, `.`, `eval`, a wrapper, a runner or a program named by
+a path, sets a variable, or names a file the shell writes (`bash -c 'cat' <<EOF | bash`,
+`bash -c 'cat > s.sh' <<EOF && bash s.sh`: asked about on every host, as in 1.9.0). Any
+other shell has its body judged as 1.9.0 judged it: a `-c` script that runs its input
+(`bash -c 'python3 -'`, `bash -c 'sh'`) or makes a path from it (`bash -c 'cat
+$(cat)'`), and a script operand that is a glob, a variable, `$'…'` or a link to the
+standard input (`bash /dev/stdi? <<EOF`, `bash "$f" <<EOF`). A line 1.9.0 asked about
+only because of such a body now gets the decision of its other parts (see "Not judged"
+below). `source` or `.` of the
 standard input reads the here-document as a script too: `/dev/stdin`, `/dev/fd/0`,
 `/proc/self/fd/0`, `/proc/thread-self/fd/0`, `/proc/$$/fd/0`, `/proc/$BASHPID/fd/0`,
 `/proc/PID/fd/0` or `/proc/PID/task/TID/fd/0`, also with `//`, `/./` or `fd/../fd` in
-the path; and a shell or `source` given `/dev/fd/N` or `/proc/self/fd/N` reads the
+the path, and any operand that is not a plain word naming a regular file outside `/dev`
+and `/proc` (`. /dev/std[i]n <<EOF`, which 1.9.0 captured); and a shell or `source` given `/dev/fd/N` or `/proc/self/fd/N` reads the
 here-document or here-string on descriptor N (`. /dev/fd/3 3<<EOF`, `bash /dev/fd/3 3<<<
 '…'`). Its delimiter is the word after quote removal (`<<\EOF`, `<<E"O"F`, `<<'E O F'`,
 `<<E\ O` end at `EOF`, `EOF`, `E O F` and `E O`), on a line the splitter can split (a
@@ -509,10 +537,14 @@ directory, so `env -C "$X" cat f.js` with `X` outside the workspace was captured
 Antigravity and read the outside file; two moves were allowed. `sudo -R DIR` (a chroot)
 is not followed: the operands are judged as if it were not there. Outside this rule, an
 option that picks the program keeps the line from being read as that program at all (see
-"unknown output bound" below). A read ctx does not judge (below) behind a wrapper 1.9.0 did not read
-through (`time -p`, `sudo -n`, `env -C DIR`) keeps 1.9.0's question on Antigravity and
-dsh (`sudo -n cat $(echo ../outside.txt)`), except a count and a function that runs a
-shell (below).
+"unknown output bound" below). On a line with a wrapper 1.9.0 did not read through
+(`time -p`, `sudo -n`, `env -C DIR`, `env -u NAME`), wherever it stands (after `!`, `{`,
+`(`, a keyword, another part or a backslash-newline), three things ctx does not judge
+keep 1.9.0's question on Antigravity and dsh: a path made at run time (`sudo -n cat
+$(echo ../outside.txt)`, `ls; time -p cat $(echo ../outside.txt)`), a count of a file
+outside the workspace or of such a path (`time -p wc -l $(echo ../outside.txt)`, `env -u
+X wc -l ../outside.txt`), and a function fed a here-document (`time -p f() { bash; }; f
+<<EOF`). The exceptions are under "Not judged" below.
 
 Not judged, so the decision is the one ctx gave before this rule:
 
@@ -521,9 +553,14 @@ Not judged, so the decision is the one ctx gave before this rule:
   `set --` (`cat $1`, `cat "$@"`, `bash -c 'cat "$1"' x ../outside.txt`). On Antigravity
   and dsh a bounded reader of a command substitution (`head -n 3 $(echo
   ../outside.txt)`, quoted or in backticks) runs as typed, and `cat $X`, `head -n 3
-  "$X"` and `cat "$1"` are captured, as in 1.9.0. Behind `time -p` or `sudo -n` a count
-  of one runs as typed (`time -p wc -l $(echo ../outside.txt)`), where 1.9.0 asked about
-  it on Antigravity and dsh. A `cd` to such a path is different: it loses the directory,
+  "$X"` and `cat "$1"` are captured, as in 1.9.0. Behind a wrapper 1.9.0 did not read
+  through, three kinds of line are looser than 1.9.0, which asked about them on
+  Antigravity and dsh: `du`, `stat` and `ls` of such a path or of `..` (`time -p du -sh
+  $(echo ..)` and `time -p stat $(echo ../outside.txt)` are captured, `time -p ls
+  $(echo ..)` and `time -p ls ..` run as typed), a count in a `-c` script (`time -p bash
+  -c 'wc -l ../outside.txt'` runs as typed), and a count in a here-document body's
+  substitution (`time -p cat a.txt; grep a <<EOF` with `$(wc -l ../outside.txt)` in the
+  body is captured). A `cd` to such a path is different: it loses the directory,
   so a relative read after it is asked about ("ctx cannot tell whether this path
   resolves outside the active workspace" below);
 - shell functions (their arguments, and a `cd` before the call), `xargs <reader>` (its
@@ -531,7 +568,12 @@ Not judged, so the decision is the one ctx gave before this rule:
   about), `env -S`/`--split-string` (env splits one string into the program and its
   arguments), files opened by interpreters and scripts (`python`, `node`, a shell script
   file, a file `source` reads: `source ../outside.txt` is asked about on Antigravity and
-  dsh only, and `. ~/.bashrc 2>/dev/null` is captured), a string `eval` runs (`eval 'cat
+  dsh only, and `. ~/.bashrc 2>/dev/null` and `source "$HOME/.bashrc"` are captured; a
+  shell given a script file does not run its here-document, so `bash c.sh <<EOF` and
+  `busybox sh c.sh <<EOF`, where `c.sh` reads `../outside.txt` itself or runs its
+  standard input, are captured, where 1.9.0 asked about them because it judged the
+  body), the files `find -exec` hands its program (`find . -name '\.env*' -exec cat {}
+  +` runs as typed, as in 1.9.0), a file `git config --file` reads, a string `eval` runs (`eval 'cat
   ../outside.txt'` is asked about on Antigravity and dsh only; with a redirection in the
   string, `eval 'cat link/outside.txt 2>/dev/null'`, it is captured), and the entries of
   a glob past the first 5,000;
@@ -539,7 +581,7 @@ Not judged, so the decision is the one ctx gave before this rule:
   command that holds the redirection: a group or subshell that takes the here-document
   (`{ bash; } <<EOF`, `( bash ) <<EOF`), `eval` of a string that holds one or of words
   (`eval bash <<EOF`, `eval '. /dev/stdin' <<EOF`), a function (`f() { bash; }; f
-  <<EOF`, also behind `time -p`, which 1.9.0 asked about on Antigravity and dsh), and a
+  <<EOF`; behind `time -p` it is asked about on Antigravity and dsh, as in 1.9.0), and a
   shell behind a wrapper ctx does not unwrap (`sudo -s`, `su`, `su -s /bin/bash`, `flock
   F bash`, `unshare bash`, `setpriv bash`, `prlimit bash`, `script -qc bash /dev/null`):
   all captured on Antigravity, refused with a capture on dsh, no decision on Claude Code
@@ -567,18 +609,17 @@ Not judged, so the decision is the one ctx gave before this rule:
   $(( $(wc -c < ../outside.txt) ))` and `echo $((cat ../outside.txt) )` are captured on
   Antigravity, no decision on Claude Code and Codex);
 - where the directory is lost (after anything in the list under "Where the shell is":
-  `cd -`, a `cd` to a directory it cannot name, `pushd`, `source`, a `mapfile -C`
-  callback, a part that names `CDPATH` or `HOME`, a loop that holds a `cd` or sets
-  `CDPATH`, a quoted `cd` on a line with a here-document), these reads, which give
+  `cd -`, a `cd` to a directory it cannot name, a `cd` in a pipeline or a loop, `pushd`,
+  `source`, a `mapfile -C` callback, a part that names `CDPATH` or `HOME`, a quoted `cd`
+  on a line with a here-document), these reads, which give
   the line the decision of its other parts: a
   relative file redirected into a program that is not a reader (`cd "$HOME" && wc -l <
-  .bashrc` and `cd - && wc -l < ../outside.txt` are captured on Antigravity and refused
-  with a capture on dsh; `pushd sub && wc -l < ../../outside.txt` is asked about on
-  Antigravity and dsh, as a line with `pushd` is); one through `$PWD` into `read`,
+  .bashrc`, `cd - && wc -l < ../outside.txt`, `cd -P .. | wc -l < ../outside.txt` and
+  `while read l; do cd -P ..; done < ../outside.txt` are captured on Antigravity and
+  refused with a capture on dsh; `pushd sub && wc -l < ../../outside.txt` is asked about
+  on Antigravity and dsh, as a line with `pushd` is); one through `$PWD` into `read`,
   `mapfile`, a `while` loop or `source` (`read -r x < "$PWD/../outside.txt"; echo "$x"`,
-  `source "$PWD/../outside.txt"`: captured), and any redirection into a program that is
-  not a reader after `read` or `mapfile` with a word that is not literal (`read -r x <
-  "$f"; tr -d z < ../outside.txt`: captured); a relative read in a body's substitution
+  `source "$PWD/../outside.txt"`: captured); a relative read in a body's substitution
   (`cd sub && cat <<EOF` with `$(cat ../../outside.txt)` in the body, or `$(cd "$D" &&
   cat ../outside.txt)`, or `$(cat "$PWD/../outside.txt")`: captured); a relative read in
   a here-string word's substitution (`cd .. && cat <<< "$(cat outside.txt)"`: the line
@@ -588,7 +629,13 @@ Not judged, so the decision is the one ctx gave before this rule:
   as `$SHELL <<EOF` or `b\ash <<EOF`, and so is `$SHELL <<EOF` with `sort
   "$PWD/../outside.txt"`); and a device redirected into a program that is not a reader
   (`tr -dc a-z < /dev/urandom | head -c 8`: captured on Antigravity, refused with a
-  capture on dsh). None of these gets a decision on Claude Code and Codex.
+  capture on dsh). None of these gets a decision on Claude Code and Codex;
+- `BASH_ENV` assigned a value ctx cannot read where it is assigned (`export BASH_ENV;
+  BASH_ENV=../outside.txt bash -c true`, and `export BASH_ENV=a.txt; cd ..; bash -c true`,
+  where the value is judged before the `cd`: both run as typed, as in 1.9.0), the file it
+  names, a shell a program other than a shell starts, and `bash --rcfile FILE` or
+  `--init-file FILE` (`bash --init-file ../outside.txt -i` is asked about on Antigravity
+  and dsh, as in 1.9.0).
 
 The Read tool asks about a FIFO or device inside the workspace (it used to read it, and
 a FIFO may never end). The one other exception is the Read tool's own carve-out for
@@ -629,6 +676,7 @@ about on every host and refused on Codex. What to write instead gets no question
 | `cd sub && cat <<EOF` … `EOF`, then `cat a.txt` | a here-document on a line with a `cd` | the same with `cat sub/a.txt` and no `cd` |
 | `cat > out.txt <<EOF` … `EOF`, then `echo "cd .."; cat a.txt` | on a line with a here-document, a `cd` in quotes counts | the here-document as its own command, then `echo "cd .."; cat a.txt` |
 | `for i in 1; do cd sub; cat a.txt; done` | a `cd` in a loop | `for i in 1; do cat sub/a.txt; done` |
+| `if cd sub; then cat a.txt; fi` | a `cd` in an `if` | `cat sub/a.txt` |
 | `{ cd sub; }; cat a.txt` | a `cd` in a group, read after the group | `cd sub; cat a.txt` |
 | `cd sub/lnk/.. && cat a.txt` | a plain `cd` with `..` after a link | `cd -L sub/lnk/.. && cat a.txt` |
 | `make && cd sub; cat a.txt` | a `cd` after `&&`, which may not have run | `make && env -C sub cat a.txt` |
@@ -636,13 +684,19 @@ about on every host and refused on Codex. What to write instead gets no question
 | `(cd sub && head -n 3 "$PWD/a.txt")` | `$PWD` on a line that is not a flat list | `(cd sub && head -n 3 a.txt)` |
 | `export PATH="$PWD/bin:$PATH"; head -n 3 "$PWD/a.txt"` | `export` with a word that is not literal may set `PWD` | `export PATH="$PWD/bin:$PATH"; head -n 3 a.txt` |
 | `env -C "$X" head -n 3 a.txt` | a directory named by a variable | `env -C sub head -n 3 a.txt` |
+| `env -C "$X" bash <<EOF` with `cat a.txt` in the body | the same, for a wrapped shell's script | `env -C sub cat a.txt` |
 | `find "$DIR" -name '*.txt' -exec head -n 1 {} \;` (ran as typed) | a start point named by a variable | `find sub -name '*.txt' -exec head -n 1 {} \;` |
-| `read -r x < "$f"; cat a.txt` | `read` with a word that is not literal | `cat a.txt; read -r x < "$f"` |
+| `read -r "$n" < a.txt; cat a.txt` | `read` with a name made at run time | `cat a.txt; read -r "$n" < a.txt` |
+| `export C${X}DPATH=/x; cat a.txt` | `export` with a name that is not literal | `cat a.txt; export C${X}DPATH=/x` |
 | `alias ll='ls -l'; cat a.txt` | `alias` | `cat a.txt` as its own command |
+| `declare -n r=f; cat a.txt` | `declare -n` | `cat a.txt; declare -n r=f` |
+| `mapfile -C cb -c 1 L < a.txt; cat a.txt` | a `mapfile -C` callback | `cat a.txt; mapfile -C cb -c 1 L < a.txt` |
+| `BASH_ENV=sub/a.txt bash -c 'cat a.txt'` | a `-c` script behind `BASH_ENV` starts lost | `bash -c 'cat a.txt'` |
 | `unset CDPATH; cd sub && cat a.txt` | a part that names `CDPATH`, `HOME`, `OLDPWD`, `PWD` or `BASH_ENV` outside quotes | `cd sub && cat a.txt` |
 | `HOME=/tmp npm test; cat a.txt` | the same | `cat a.txt; HOME=/tmp npm test` |
 | `grep -n HOME README.md; cat a.txt` | the same | `grep -n "HOME" README.md; cat a.txt` |
 | `git status && ctx run --cwd sub -- head -n 3 a.txt` (ran as typed) | a part that may change ctx's root marker | `ctx run --cwd sub -- head -n 3 a.txt` on its own, or `git status && head -n 3 sub/a.txt` |
+| `ctx run --cwd sub -- cat a.txt && cat big.log` (ran as typed) | the same, after the `ctx run` | `cat sub/a.txt && cat big.log` |
 
 These were asked about on Antigravity and dsh in 1.9.0, with no decision on Claude Code
 and Codex, and are now asked about on every host and refused on Codex:
@@ -661,20 +715,44 @@ and Codex, and are now asked about on every host and refused on Codex:
 ### "part of this command is something ctx cannot vouch for"
 
 **Cause:** on Antigravity and dsh, ctx captures a line's output only when it can vouch
-for every part of the line. A part it cannot vouch for (a git subcommand it does not know
-to be read-only such as `add`, `commit`, `checkout`, `switch`, `stash`, `fetch`, `pull`,
-`push`, `branch` or `tag`; `mkdir`; `touch`; a `sh -c` script; or a part it asks about
-alone, such as `rm`, `cp`, `mv` or `sh c.sh`) joined to a part whose output it would
-capture (`git status`, `git log`, `cat`, `npm install`, `pytest`) puts the whole line to
-you as written. The reason names the part and gives a `ctx run --shell -- '…'` line
-that runs all of it with bounded output. Claude Code and Codex get no decision from the
-hook, since their output gate bounds what a command prints. Two kinds of part do not
-count: a part inside a word's `$(…)` or backticks, whose output becomes the word
-(`git commit -m "$(cat <<'EOF' … EOF)"` alone runs as typed), and a part that prints
-nothing and only sets shell state (`:`, `set -euo pipefail`, `export CI=1`, `unset`,
-`shopt -s`, `alias N=V`). **Fix:** run the parts as two commands, wrap the part to
-capture in `ctx run --`, or run the whole line with the `ctx run --shell` line the reason
-names; or confirm the prompt.
+for every part of the line. A part it cannot vouch for joined to a part whose output it
+would capture (`git status`, `git log`, `cat`, `npm install`, `pytest`) puts the whole
+line to you as written. Such parts are a part ctx asks about alone (`rm`, `cp`, `mv`,
+`sh c.sh`); a git subcommand that changes something or reaches the network (`add`,
+`commit`, `checkout`, `switch`, `fetch`, `pull`, `push`, `stash` other than `list` and
+`show`, and `branch`, `tag`, `remote` or `config` that make, delete or set); `mkdir`;
+`touch`; a `sh -c` script; a `find` that deletes, writes or runs a program that is not a
+reader (`-delete`, `-ok`, `-fprint`, `-exec rm`); and ctx's own commands other than those
+below (`ctx run -- git push`, `ctx job ID --kill`, `ctx plan`). The reason names the part
+and gives a `ctx run --shell -- '…'` line that runs all of it with bounded output.
+Claude Code and Codex get no decision from the hook, since their output gate bounds
+what a command prints. Three kinds of part do not count:
+
+- a part inside a word's `$(…)` or backticks, whose output becomes the word (`git commit
+  -m "$(cat <<'EOF' … EOF)"` alone runs as typed);
+- a part that prints nothing and only sets shell state (`:`, `set -euo pipefail`,
+  `export CI=1`, `unset`, `unalias`, `shopt -s`, `alias N=V`);
+- a part that capture does not take in but that needs no question: a read-only git query
+  (`git branch -a`, `git branch --show-current`, `git stash list`, `git stash show`,
+  `git tag -l`, `git remote -v`, `git remote get-url origin`, `git config --get
+  user.name`, `git worktree list`, `git merge-base`, `git check-ignore`, `git submodule
+  status`, `git clean -n`), `ctx view`, `ctx map`, `ctx job` without `--kill`,
+  `--announce` or `--until`, a `ctx run -- X` whose X alone needs no question (`ctx run
+  -- npm test`), a `find … -exec` of a reader (`wc`, `cat`, `head`, `grep`, `md5sum`,
+  `stat`, …) that meets no secret, link out or file that is not regular, and a runner
+  or workspace script whose output goes to a workspace file (`npm test > test.log 2>&1`,
+  `./scripts/test.sh > out/t.log 2>&1`). Such a part must run in the workspace, behind no
+  wrapper that moves or elevates it, and send its output only to another stream,
+  `/dev/null` or a workspace file that is not a secret, `ctx.toml` or under `.git`. It
+  counts again when another part of the line names a place outside the workspace or a
+  secret, or spells an expansion. Otherwise these lines get 1.9.0's decision: `npm test
+  > test.log 2>&1; grep -n FAIL test.log`, `git branch -a; echo exit=$?` and `ctx view
+  src/app.py && git status` run as typed, and `git tag -l 2>&1 | tee tags.txt` is
+  captured.
+
+**Fix:** run the parts as two commands, wrap the part to capture in `ctx run --`, or
+run the whole line with the `ctx run --shell` line the reason names; or confirm the
+prompt.
 
 Each line below reads only inside the workspace. 1.9.0 captured it on Antigravity, or ran
 it as typed where marked; it is now asked about on Antigravity and dsh, with no decision
@@ -685,20 +763,28 @@ on Claude Code and Codex. What to write instead gets no question.
 | `git add -A && git status` (ran as typed) | `git add -A && ctx run -- git status`, or `git add -A` and then `git status` |
 | `git pull && npm install` (ran as typed) | `git pull && ctx run -- npm install`, or `ctx run --shell -- 'git pull && npm install'` |
 | `mkdir -p out; cat big.log` (ran as typed) | `mkdir -p out && ctx run -- cat big.log` |
-| `git branch -a; echo exit=$?` (ran as typed) | `git branch -a; ctx run -- echo exit=$?` |
 | `git commit -m "$(cat <<'EOF'` … `EOF` `)" && git log --oneline -1` (ran as typed) | the commit alone, then `git log --oneline -1`; or `…; ctx run -- git log --oneline -1` |
 | `mkdir -p src/utils && cat > src/utils/__init__.py <<'EOF'` … (ran as typed) | `mkdir -p src/utils`, then the `cat > …` line |
+| `find . -name '*.pyc' -delete && pytest -q` (ran as typed) | `find . -name '*.pyc' -delete && ctx run -- pytest -q` |
+| `sudo git branch -a && git status` (ran as typed) | `sudo git branch -a && ctx run -- git status` |
+| `ctx run -- git push && git status` (ran as typed) | `git push && ctx run -- git status` |
+| `git branch -a && echo "$HOME"` (ran as typed) | `git branch -a; ctx run -- echo "$HOME"` |
 | `git stash 2>/dev/null; cat a.txt` | `git stash 2>/dev/null; ctx run -- cat a.txt` |
 | `mkdir -p out 2>/dev/null; cat a.txt` | `mkdir -p out 2>/dev/null && ctx run -- cat a.txt` |
-| `git tag -l 2>&1 \| tee tags.txt` | `ctx run --shell -- 'git tag -l 2>&1 \| tee tags.txt'` |
+| `git add -u 2>&1 \| tee build.log` | `ctx run --shell -- 'git add -u 2>&1 \| tee build.log'` |
+| `rm -rf build > x.log 2>&1; cat x.log` (ran as typed) | `rm -rf build > x.log 2>&1; ctx run -- cat x.log` |
 | `cd sub && git status && sh -c 'wc -l a.txt'` (ran as typed) | `cd sub && git status && wc -l a.txt` |
+| `bash -o pipefail -c 'npm test' 2>/dev/null; echo done` | `bash -c 'set -o pipefail; npm test' 2>/dev/null; echo done` |
 | `sudo bash <<'EOF'` with `apt-get update` in the body | `ctx run -- sudo apt-get update` |
 | `env CI=1 bash <<'EOF'` with `npm ci` and `npm test` | `env CI=1 bash -c 'npm ci && npm test'` |
 | `timeout 60 bash <<'EOF'` with `npm test` | `timeout 60 bash -c 'npm test'` |
+| `env busybox sh <<EOF` with `ls` in the body | `ls` |
 | `$SHELL -c 'rm -rf dist && npm run build'` | `ctx run --shell -- 'rm -rf dist && npm run build'` |
 | `$SHELL <<EOF` with `apt-get update` in the body | `ctx run -- apt-get update`, or the `ctx run --shell` line the reason names |
+| `$SHELL -c 'cat $(cat)' <<EOF` with `a.txt` in the body | `cat a.txt` |
 | `source /dev/stdin <<EOF` with `X=1` in the body | `X=1` |
 | `. /dev/fd/3 3<<EOF` with `cat a.txt` in the body | `cat a.txt` |
+| `. /dev/std[i]n <<EOF` with `ls` in the body | `ls` |
 | `rbash <<EOF` with `cat a.txt` in the body | `bash -c 'cat a.txt'` |
 
 The same question comes with its own reason for a shell script ctx cannot read: behind
@@ -708,7 +794,8 @@ shell options ("runs a script behind shell options ctx does not read") or not sp
 | Line | Write instead |
 |---|---|
 | `bash -o pipefail -c 'make \| tee log'` | `bash -c 'set -o pipefail; make \| tee log'` |
-| `(bash -o pipefail -c 'cat a.txt')`, or in a `for` loop or a body's `$(…)` | `(bash -c 'set -o pipefail; cat a.txt')` |
+| `bash -o pipefail -c 'pytest -q' 2>&1` | `bash -c 'set -o pipefail; pytest -q' 2>&1` |
+| `(bash -o pipefail -c 'cat a.txt')`, or in `{ }`, a `for` loop or a body's `$(…)` | `(bash -c 'set -o pipefail; cat a.txt')` |
 | `$SHELL -euo pipefail -c 'npm ci && npm test'` | `$SHELL -c 'set -euo pipefail; npm ci && npm test'` |
 | `bash -ec 'case x in x) cat a.txt;; esac'` | `ctx run -- bash -ec 'case x in x) cat a.txt;; esac'` |
 

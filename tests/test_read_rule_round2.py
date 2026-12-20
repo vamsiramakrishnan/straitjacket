@@ -273,14 +273,17 @@ def test_antigravity_allow_rule_withdraws_the_outside_ask(world):
     "(cd /etc && cat a.txt)", "echo $(cd /etc && cat a.txt)",
     "cd /etc | cat a.txt", "cd /etc & cat a.txt",
 ])
-def test_a_cd_in_a_subshell_pipeline_or_background_loses_the_directory(world, command):
+def test_a_read_after_a_cd_to_etc_in_a_subshell_pipeline_or_background_is_asked_everywhere(
+        world, command):
     # A cd in a subshell or `$( )` moves the parts after it there: a relative
     # read in it is judged in /etc and asked about as outside (refused on
     # Codex), while the parts after the subshell are judged where the shell
     # is (test_scoped_cd_positional_bindings_and_run_time_paths_do_not_ask).
     # A deliberate change: in 1.9.0 the last two were kept-base checks. A cd
     # in a pipeline or a background list loses the directory for the whole
-    # line, and a relative read is asked about as outside.
+    # line, and a relative read is asked about because ctx cannot tell
+    # whether it resolves outside. Both reasons hold the words "resolves
+    # outside", which the second assertion checks.
     for flavor in HOSTS:
         out = _run(world, flavor, command)
         assert _kind(flavor, out) == ASK[flavor], (flavor, command, out)
