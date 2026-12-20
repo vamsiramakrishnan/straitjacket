@@ -16,14 +16,19 @@ confidence (an unterminated quote or substitution, a ``case`` statement,
 nesting past a depth limit, a here-string) gives None, which callers treat
 as needing an ask.
 
-Hot path: imports nothing but ``re``.
+Hot path: imports nothing but ``re``, ``os``, ``stat`` and ``contextvars``.
 """
 
 from __future__ import annotations
 
+import contextvars
+import os
 import re
+import stat
 
-_SHELLS = frozenset({"sh", "bash", "rbash", "zsh", "dash", "ksh", "mksh", "ash", "busybox"})
+_SHELLS = frozenset({"sh", "bash", "rbash", "zsh", "dash", "ksh", "mksh", "ash", "hush"})
+#: busybox applets that are shells: ``busybox sh ARGS`` is ``sh ARGS``.
+_BUSYBOX_SHELLS = frozenset({"sh", "ash", "bash", "hush"})
 #: Words that open or continue a compound command; stripped from the front
 #: of a segment so the command behind them is what gets classified.
 _LEAD = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!", "time", "{", "}"})
@@ -313,7 +318,7 @@ def here_strings_as_documents(text: str,
         value = _literal_word(word_text)
         cmd_start = max((s + 1 for s in stops if s < op), default=0)
         cmd_end = min((s for s in stops if s > op), default=n)
-        if _stdin_script(blanked[cmd_start:cmd_end], str(int(descriptor or "0"))):
+        if _here_string_script(blanked, cmd_start, cmd_end, str(int(descriptor or "0"))):
             quote = "'"
             if value is None:
                 continue
@@ -343,6 +348,40 @@ def here_strings_as_documents(text: str,
         pieces.append("\n")
         pieces.extend(bodies[len(out)])
     return "".join(pieces)
+
+
+def _here_string_script(blanked: str, start: int, end: int, fd: str) -> bool:
+    """Whether the simple command ``blanked[start:end]`` (a line with its
+    here-strings blanked) runs what its descriptor ``fd`` holds as a
+    script (:func:`_stdin_script`), its output followed as for a
+    here-document (:func:`_exempt_flows`)."""
+    source = blanked[start:end]
+    found: list[frozenset[str] | None] = []
+    if _stdin_script(source, fd, found=found, where=_line_dir(blanked, start)):
+        return True
+    if not found:
+        return False
+    sp = _Splitter(blanked)
+    try:
+        sp.run(blanked, 0)
+    except (_Unsplittable, ValueError, IndexError):
+        return True
+    own = next((j for j, offs in enumerate(sp.offsets) if offs and start <= offs[0][0] < end),
+               -1)
+    return _exempt_flows(sp, start, own, _joined_writes(_command_writes(source), found))
+
+
+def _joined_writes(writes: frozenset[str] | None,
+                   found: list[frozenset[str] | None]) -> frozenset[str] | None:
+    """The files a command and the data scripts its shells run write
+    (``writes``, and each of ``found``), or None when any of them is not
+    known (a script file, a target that is not literal)."""
+    if writes is None or any(f is None for f in found):
+        return None
+    out = set(writes)
+    for f in found:
+        out.update(f or ())
+    return frozenset(out)
 
 
 def _expanding_text(word: str) -> str | None:
@@ -500,14 +539,11 @@ def shell_variable(word: str) -> bool:
     return bool(_SHELL_VAR.fullmatch(bare))
 
 
-def _stdin_path(path: str, fd: str) -> bool:
-    """Whether ``path`` names the command's own descriptor ``fd`` (``"0"``
-    for standard input), once repeated slashes, ``.`` and ``..`` are taken
-    out as text: ``/dev/stdin``, ``//dev/stdin``, ``/dev/./stdin``,
-    ``/dev/fd/../fd/0``, ``/proc/thread-self/fd/0`` and ``/proc/$$/fd/0``
-    for 0, ``/dev/fd/3`` and ``/proc/self/fd/3`` for 3."""
+def _descriptor(path: str) -> str | None:
+    """The descriptor ``path`` names (:data:`_FD_PATH`), once repeated
+    slashes, ``.`` and ``..`` are taken out as text, or None."""
     if not path.startswith("/"):
-        return False
+        return None
     parts: list[str] = []
     for part in path.split("/"):
         if part == "..":
@@ -517,9 +553,18 @@ def _stdin_path(path: str, fd: str) -> bool:
             parts.append(part)
     m = _FD_PATH.fullmatch("/" + "/".join(parts))
     if not m:
-        return False
+        return None
     number = m.group(1) or m.group(2)
-    return (str(int(number)) if number else "0") == fd
+    return str(int(number)) if number else "0"
+
+
+def _stdin_path(path: str, fd: str) -> bool:
+    """Whether ``path`` names the command's own descriptor ``fd`` (``"0"``
+    for standard input), once repeated slashes, ``.`` and ``..`` are taken
+    out as text: ``/dev/stdin``, ``//dev/stdin``, ``/dev/./stdin``,
+    ``/dev/fd/../fd/0``, ``/proc/thread-self/fd/0`` and ``/proc/$$/fd/0``
+    for 0, ``/dev/fd/3`` and ``/proc/self/fd/3`` for 3."""
+    return _descriptor(path) == fd
 
 
 def _past_wrapper(words: list[str], k: int, prog: str) -> set[int]:
@@ -597,21 +642,32 @@ def _env_split_string(words: list[str], k: int) -> list[str] | None:
     return None
 
 
-def _stdin_script(text: str, fd: str = "0") -> bool:
+def _stdin_script(text: str, fd: str = "0", *, exempt: bool = True,
+                  found: list[frozenset[str] | None] | None = None,
+                  where: str | None = "") -> bool:
     """Whether the simple command ``text`` (its source) runs what its
     descriptor ``fd`` holds as a shell script. Its program is found past
     assignments (whatever their values hold), leading keywords,
     redirections with their targets (``<<EOF bash``, ``2>/dev/null sh``,
     ``bash<f``) and the wrappers the hook unwraps with their options
     (``env``, ``command``, ``exec``, ``nice``, ``time -p``, ``sudo -u
-    root``; the string of ``env -S``). For standard input (``fd`` 0) that
-    is a shell, under any quotes (``"bash"``) or as a variable that names
-    one (:func:`shell_variable`) that reads its script there
-    (:func:`_shell_reads_stdin`: not one given ``-c`` with a script of
-    programs that only read data, nor one given a script file); for any
+    root``; the string of ``env -S``), and past ``busybox`` in front of a
+    shell or a wrapper applet (``busybox sh``, ``busybox env sh``). For
+    standard input (``fd`` 0) that is a shell, under any quotes
+    (``"bash"``) or as a variable that names one (:func:`shell_variable`)
+    that reads its script there (:func:`_shell_reads_stdin`); for any
     descriptor, also a shell or ``source`` or ``.`` given a path to it
     (:func:`_stdin_path`: ``. /dev/stdin``, ``bash /dev/fd/3`` with
-    ``3<<EOF``)."""
+    ``3<<EOF``), or an operand that may be one (:func:`_script_file`).
+
+    With ``exempt``, two readings say the shell does not run its standard
+    input: a ``-c`` script of programs that only read data
+    (:func:`_data_only_script`), and a script file operand (``bash s.sh``,
+    ``. ./env.sh``). Each such reading adds to ``found`` the files the
+    ``-c`` script writes, or None for a script file; the caller decides
+    whether the shell's output can reach a shell (:func:`split_spans`).
+    ``where`` is the directory a relative operand is found from: ``""``
+    to judge the word alone, None when it is not known."""
     raw = _source_words(text)
     if raw is None:
         raw = text.split()
@@ -623,10 +679,11 @@ def _stdin_script(text: str, fd: str = "0") -> bool:
             continue
         words.append(raw[k])
         k += 1
-    return _runs_stdin(words, 0, {}, fd)
+    return _runs_stdin(words, 0, {}, fd, exempt, [] if found is None else found, where)
 
 
-def _runs_stdin(words: list[str], k: int, memo: dict[int, bool], fd: str) -> bool:
+def _runs_stdin(words: list[str], k: int, memo: dict[int, bool], fd: str, exempt: bool,
+                found: list[frozenset[str] | None], where: str | None) -> bool:
     """:func:`_stdin_script` for the command that starts at ``words[k]``
     (``memo`` holds the answers for this ``words`` so far)."""
     if k in memo:
@@ -642,30 +699,44 @@ def _runs_stdin(words: list[str], k: int, memo: dict[int, bool], fd: str) -> boo
         prog = _unquoted(w).rsplit("/", 1)[-1]
         split = _env_split_string(words, k + 1) if prog == "env" else None
         if split is not None:
-            answer = _runs_stdin(split, 0, {}, fd)
+            answer = _runs_stdin(split, 0, {}, fd, exempt, found, None)
+        elif prog == "busybox":
+            # `busybox APPLET ARGS` runs APPLET with ARGS; bare busybox, or
+            # an applet that is not a shell or a wrapper, runs no script.
+            applet = _unquoted(words[k + 1]).rsplit("/", 1)[-1] if k + 1 < len(words) else ""
+            if applet in _BUSYBOX_SHELLS or applet in _WRAPPERS:
+                answer = _runs_stdin(words, k + 1, memo, fd, exempt, found, where)
         elif prog in _WRAPPERS:
-            answer = any(_runs_stdin(words, e, memo, fd)
-                         for e in sorted(_past_wrapper(words, k + 1, prog)))
+            answer = False
+            for e in sorted(_past_wrapper(words, k + 1, prog)):
+                # A wrapper option may move the program (`env -C sub`,
+                # `sudo -D`, `sudo -i`): a relative operand is then not
+                # found from here.
+                moved = where if all(not _unquoted(x).startswith("-")
+                                     for x in words[k + 1:e]) else None
+                answer = _runs_stdin(words, e, memo, fd, exempt, found, moved) or answer
         elif prog in _SHELLS or shell_variable(w):
             answer = (any(_stdin_path(_unquoted(x), fd) for x in words[k + 1:])
-                      or (fd == "0" and _shell_reads_stdin(words, k + 1)))
+                      or _shell_reads_stdin(words, k + 1, fd, exempt, found, where))
         elif prog in ("source", "."):
             rest = [x for x in words[k + 1:] if x != "--"]
-            answer = bool(rest) and _stdin_path(_unquoted(rest[0]), fd)
+            answer = bool(rest) and _sourced_stdin(rest[0], fd, exempt, found, where)
         break
     memo[start] = answer
     return answer
 
 
-#: Programs that take their standard input as data, or do not read it: a
-#: ``-c`` script made only of these, named literally, cannot run a
-#: here-document given to its shell as a script (:func:`_shell_reads_stdin`).
+#: Programs that take their standard input as data, or do not read it, and
+#: that take no list of files to open from it: a ``-c`` script made only
+#: of these, named literally, cannot run a here-document given to its
+#: shell as a script, nor open a file it names (:func:`_data_only_script`).
 _DATA_PROGRAMS = frozenset({
     "cat", "tee", "head", "tail", "wc", "tr", "cut", "nl", "fold", "rev", "tac", "sort",
-    "uniq", "grep", "egrep", "fgrep", "jq", "base64", "md5sum", "sha1sum", "sha256sum",
-    "sha512sum", "cksum", "od", "xxd", "true", "false", ":", "echo", "printf", "mkdir",
-    "touch",
+    "uniq", "grep", "egrep", "fgrep", "base64", "od", "xxd", "true", "false", ":", "echo",
+    "printf", "mkdir", "touch",
 })
+#: Of those, the ones whose operands may name files they write.
+_DATA_WRITERS = frozenset({"tee", "sort", "uniq", "xxd"})
 #: A shell's long options that take no value, and those that take the next
 #: word (bash's; the other shells have fewer).
 _SHELL_LONG_FLAGS = frozenset({
@@ -674,18 +745,25 @@ _SHELL_LONG_FLAGS = frozenset({
 _SHELL_LONG_VALUED = frozenset({"--rcfile", "--init-file"})
 
 
-def _shell_reads_stdin(words: list[str], k: int) -> bool:
+def _shell_reads_stdin(words: list[str], k: int, fd: str, exempt: bool,
+                       found: list[frozenset[str] | None], where: str | None) -> bool:
     """Whether a shell whose options start at ``words[k]`` reads its script
-    from its standard input. It does with ``-s``, and with no operand after
-    its options (``bash``, ``bash -l``, ``bash -o pipefail``). It does not
-    with a ``-c`` script made only of :data:`_DATA_PROGRAMS` (``$SHELL -c
-    'cat > out.txt' <<EOF``: the here-document is cat's input), nor with a
-    script file operand (``bash s.sh <<EOF``: it is the script's input; a
-    standard-input path is found by the caller). True for anything it
-    cannot read: an option it does not know, a ``-c`` script that is not
-    literal, that does not split, or that runs any other program (``-c
-    'cat > x.sh; sh x.sh'``, ``-c 'eval "$(cat)"'``)."""
+    from descriptor ``fd`` (a standard-input path among its words is found
+    by the caller). For standard input it does with ``-s``, and with no
+    operand after its options (``bash``, ``bash -l``, ``bash -o
+    pipefail``). With ``exempt`` it does not with a ``-c`` script made only
+    of :data:`_DATA_PROGRAMS` (``$SHELL -c 'cat > out.txt' <<EOF``: the
+    here-document is cat's input), nor with a script file operand
+    (:func:`_script_file`: ``bash s.sh <<EOF``, with s.sh a regular file:
+    it is the script's input). For any descriptor it does when the operand
+    in the script's place may be that descriptor: a word that is not
+    literal (``bash "$f"``, ``bash /dev/stdi?``) or that does not name a
+    regular file outside /dev and /proc (a link to /dev/stdin). True for
+    anything it cannot read: an option it does not know, a ``-c`` script
+    that is not literal, that does not split, or that runs any other
+    program (``-c 'cat > x.sh; sh x.sh'``, ``-c 'eval "$(cat)"'``)."""
     script = False
+    stdin = fd == "0"
     while k < len(words):
         a = _unquoted(words[k])
         if a in ("--", "-"):
@@ -697,29 +775,217 @@ def _shell_reads_stdin(words: list[str], k: int) -> bool:
             elif a in _SHELL_LONG_FLAGS:
                 k += 1
             else:
-                return True
+                return stdin
             continue
         if len(a) < 2 or a[0] not in "-+":
             break
         letters = a[1:]
         if not letters.isalpha():
-            return True
+            return stdin
         if a[0] == "-" and "s" in letters:
-            return True
+            return stdin
         script = script or (a[0] == "-" and "c" in letters)
         k += 1 + sum(letters.count(o) for o in "oO")  # `-o NAME`, `+O NAME`
     if k >= len(words):
-        return not script
-    if not script:
+        return stdin and not script
+    if script:
+        if not stdin:
+            return False
+        body = _literal_word(words[k])
+        if not exempt or body is None or not _data_only_script(body):
+            return True
+        found.append(_data_script_writes(body))
         return False
-    body = _literal_word(words[k])
-    return body is None or not _data_only_script(body)
+    if _other_descriptor(words[k], fd):
+        return False  # `bash /proc/$BASHPID/fd/3 <<EOF`: the script is another descriptor
+    if not _script_file(words[k], where):
+        return True
+    if stdin:
+        if not exempt:
+            return True
+        found.append(None)
+    return False
+
+
+def _sourced_stdin(word: str, fd: str, exempt: bool, found: list[frozenset[str] | None],
+                   where: str | None) -> bool:
+    """Whether ``source WORD`` or ``. WORD`` reads its commands from
+    descriptor ``fd``: WORD is a path to it (:func:`_stdin_path`), or may
+    be one, as for a shell's script operand (:func:`_script_file`). A
+    script file is, with ``exempt``, read as the shell's input
+    (``. ./env.sh <<EOF``)."""
+    if _stdin_path(_unquoted(word), fd):
+        return True
+    if _other_descriptor(word, fd):
+        return False
+    if not _script_file(word, where):
+        return True
+    if fd == "0":
+        if not exempt:
+            return True
+        found.append(None)
+    return False
+
+
+def _other_descriptor(word: str, fd: str) -> bool:
+    """Whether ``word`` is, as written, a path to a descriptor other than
+    ``fd`` (``/proc/$BASHPID/fd/3`` for 0), as :data:`_FD_PATH` spells
+    them."""
+    found = _descriptor(_unquoted(word))
+    return found is not None and found != fd
+
+
+#: Characters that make a word, outside quotes, more than its text: an
+#: expansion, a glob, a brace list or a tilde.
+_EXPANDING = frozenset("$`*?[]{}~")
+
+
+def _plain_text(text: str) -> bool:
+    """Whether the shell takes ``text`` as written: no ``$`` or backtick
+    outside single quotes (``$'...'`` included), no process substitution,
+    and no glob, brace or tilde character outside quotes."""
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                return False
+            i = j + 1
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                if text[j] in "$`":
+                    return False
+                j += 2 if text[j] == "\\" else 1
+            if j >= n:
+                return False
+            i = j + 1
+        elif c in _EXPANDING or (c in "<>" and text.startswith("(", i + 1)):
+            return False
+        else:
+            i += 1
+    return True
+
+
+#: The directory the hook decides a command line from, for the operands a
+#: shell or ``source`` takes as a script file (:func:`use_script_dir`).
+#: None outside the hook: such an operand is then judged by its word alone.
+_SCRIPT_DIR: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "ctx_shsplit_script_dir", default=None)
+
+
+def use_script_dir(path: str | None) -> contextvars.Token[str | None]:
+    """Find a relative script operand from ``path`` in what this context
+    splits from now on, until :func:`drop_script_dir` takes the token back.
+    The hook sets it to the directory it decides a line in."""
+    return _SCRIPT_DIR.set(path)
+
+
+def drop_script_dir(token: contextvars.Token[str | None]) -> None:
+    """Undo :func:`use_script_dir`."""
+    _SCRIPT_DIR.reset(token)
+
+
+#: A word on a line that may move the directory a later relative operand
+#: is found from: ``cd``, ``pushd``, ``popd``, ``chdir``, or one that runs
+#: a script of its own in the shell (``source``, ``.``, ``eval``).
+_MOVES_DIR = re.compile(r"(?<![\w./-])(?:cd|pushd|popd|chdir|source|eval|\.)(?![\w./-])")
+
+
+#: A loop or a function definition: a command in it may run after a word
+#: that stands later on the line.
+_REPEATS = re.compile(r"(?<![\w./-])(?:for|while|until|select|function)(?![\w./-])|\w\s*\(\s*\)")
+
+
+def _line_dir(top: str, start: int) -> str | None:
+    """Where a relative script operand of the command at offset ``start``
+    of the line ``top`` is found from: ``""`` outside the hook
+    (:data:`_SCRIPT_DIR`), the hook's directory when nothing that may run
+    before the command may move it (:data:`_MOVES_DIR`; the text before
+    it, or the whole line where a loop or a function may run it later),
+    else None."""
+    base = _SCRIPT_DIR.get()
+    if base is None:
+        return ""
+    before = top if _REPEATS.search(top) else top[:start]
+    return None if _MOVES_DIR.search(before) else base
+
+
+def _script_file(word: str, where: str | None) -> bool:
+    """Whether the operand ``word`` names a script file a shell reads,
+    rather than what may be a descriptor (:func:`_shell_reads_stdin`): a
+    word the shell takes as written (:func:`_plain_text`), not a path to a
+    descriptor, that names a regular file outside /dev and /proc, every
+    link on the way followed from ``where`` (``""``: the word is not looked
+    up; None: a relative word is not known)."""
+    if not _plain_text(word):
+        return False
+    path = _unquoted(word)
+    if not path or path.startswith("-") or _FD_PATH.search(path):
+        return False
+    if where == "":
+        return not re.match(r"/+(?:\./+)*(?:dev|proc)(?:/|$)", path)
+    if not os.path.isabs(path):
+        if not where:
+            return False
+        path = os.path.join(where, path)
+    return _regular_outside_devices(path)
+
+
+def _regular_outside_devices(path: str) -> bool:
+    """Whether the absolute ``path`` is a regular file that no step of its
+    resolution puts under /dev or /proc (a link to /dev/stdin, to
+    /proc/self/fd/0, or through /proc/self/root)."""
+    done = "/"
+    todo = [p for p in path.split("/") if p]
+    hops = 0
+    while todo:
+        part = todo.pop(0)
+        if part == ".":
+            continue
+        if part == "..":
+            done = os.path.dirname(done)
+            continue
+        here = os.path.join(done, part)
+        if here in ("/dev", "/proc") or here.startswith(("/dev/", "/proc/")):
+            return False
+        try:
+            st = os.lstat(here)
+        except (OSError, ValueError):
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            hops += 1
+            if hops > 40:
+                return False
+            try:
+                target = os.readlink(here)
+            except (OSError, ValueError):
+                return False
+            if target.startswith("/"):
+                done = "/"
+            todo[:0] = [p for p in target.split("/") if p]
+            continue
+        done = here
+    try:
+        return stat.S_ISREG(os.lstat(done).st_mode)
+    except (OSError, ValueError):
+        return False
 
 
 def _data_only_script(script: str) -> bool:
-    """Whether every simple command of the shell script ``script`` runs one
-    of :data:`_DATA_PROGRAMS`, named literally past assignments and
-    redirections (``cat > out.txt``, ``tee notes.md | wc -l``)."""
+    """Whether the shell script ``script`` only passes data on: every word
+    of every command in it is taken as written (:func:`_plain_text`: no
+    substitution, variable, glob or tilde to make a path from the input),
+    no command sets a variable, and every simple command runs one of
+    :data:`_DATA_PROGRAMS`, named literally, with no option that takes a
+    program or a list of files (``cat > out.txt``, ``tee notes.md | wc
+    -l``; not ``cat $(cat)``, ``sort --compress-program=sh`` or ``wc
+    --files0-from=-``)."""
+    if not _plain_text(script):
+        return False
     spans = split_spans(script.strip(" \t\n"))
     if spans is None:
         return False
@@ -728,23 +994,111 @@ def _data_only_script(script: str) -> bool:
         if words is None:
             return False
         k = 0
-        while k < len(words) and (REDIRECTION_WORD.fullmatch(words[k]) or _ASSIGN.match(words[k])):
-            k += 2 if REDIRECTION_WORD.fullmatch(words[k]) else 1
+        while k < len(words) and REDIRECTION_WORD.fullmatch(words[k]):
+            k += 2
         if k >= len(words):
             continue
         program = _literal_word(words[k])
-        if program not in _DATA_PROGRAMS or any("compress" in w for w in words):
-            return False  # `sort --compress-program=sh` runs a program on its data
+        if program not in _DATA_PROGRAMS or any(
+                "compress" in w or "files0" in w or "files-from" in w for w in words):
+            return False
     return True
+
+
+def _data_script_writes(script: str) -> frozenset[str]:
+    """The names of the files the data script ``script``
+    (:func:`_data_only_script`) may write, as their last path parts: the
+    targets of its output redirections, and the operands of ``tee``,
+    ``sort``, ``uniq`` and ``xxd``."""
+    out: set[str] = set()
+    for seg, _start, _end in split_spans(script.strip(" \t\n")) or []:
+        words = _source_words(seg) or []
+        out.update(_output_targets(words))
+        k = 0
+        while k < len(words) and REDIRECTION_WORD.fullmatch(words[k]):
+            k += 2
+        if k < len(words) and _unquoted(words[k]) in _DATA_WRITERS:
+            out.update(_name(w) for w in words[k + 1:]
+                       if not REDIRECTION_WORD.fullmatch(w) and not w.startswith("-"))
+    out.discard("")
+    return frozenset(out)
+
+
+def _name(word: str) -> str:
+    """The last path part of ``word`` with its quotes taken out."""
+    return _unquoted(word).rstrip("/").rsplit("/", 1)[-1]
+
+
+def _output_targets(words: list[str]) -> list[str]:
+    """The last path parts of the files the output redirections among
+    ``words`` (:func:`_source_words`) open, not counting a descriptor
+    copied (``>&2``)."""
+    out = []
+    for k, w in enumerate(words[:-1]):
+        if REDIRECTION_WORD.fullmatch(w) and ">" in w:
+            target = _unquoted(words[k + 1])
+            if not (w.endswith("&") and (target.isdigit() or target == "-")):
+                out.append(_name(words[k + 1]))
+    return out
+
+
+#: Programs that may run a file or a string as a script, or that make the
+#: shell run one later; a word naming a shell or one of the first three
+#: anywhere in a part counts too (``find . -exec sh {} ;``).
+_RUNNERS = frozenset({"source", ".", "eval", "exec", "xargs", "trap", "alias", "parallel",
+                      "busybox", "command", "builtin"})
+
+
+def _inert_part(raw: str, writes: frozenset[str]) -> bool:
+    """Whether the simple command ``raw`` (its source) can take nothing
+    from a data shell's output (:func:`split_spans`): every word is taken
+    as written (:func:`_plain_text`), it sets no variable, its program is
+    named by a word without a ``/``, is neither a shell nor a wrapper nor
+    one of :data:`_RUNNERS`, no word names a shell, ``source`` or
+    ``eval``, and it names none of ``writes`` (the files the data shell
+    writes, or that a redirection on the line opens) other than in its
+    own output redirections."""
+    if not _plain_text(raw):
+        return False
+    words = _source_words(raw)
+    if words is None:
+        return False
+    named: list[str] = []
+    program = ""
+    k = 0
+    while k < len(words):
+        w = words[k]
+        if REDIRECTION_WORD.fullmatch(w):
+            if ">" not in w and k + 1 < len(words):
+                named.append(_unquoted(words[k + 1]))
+            k += 2
+            continue
+        if _ASSIGN.match(w):
+            return False
+        bare = _unquoted(w)
+        if not program and (bare in _LEAD or (bare in ("-p", "--") and k and
+                                              _unquoted(words[k - 1]) == "time")):
+            k += 1
+            continue
+        if not program:
+            program = bare
+        named.append(bare)
+        k += 1
+    if "/" in program or program in _SHELLS or program in _WRAPPERS or program in _RUNNERS:
+        return False
+    if any(n.rsplit("/", 1)[-1] in _SHELLS or n in ("source", "eval") for n in named):
+        return False
+    text = " ".join(named)
+    return not any(name in text for name in writes)
 
 
 def _plain_shell(text: str) -> bool:
     """Whether the simple command ``text`` (its source) names a shell, or
     ``source`` or ``.``, as its program word as written, past assignments,
     leading keywords and redirections with their targets (``bash <<EOF``,
-    ``X=1 sh <<EOF``, ``<<EOF /bin/bash``, ``. /dev/stdin <<EOF``), rather
-    than behind a wrapper, a quote or a variable (``env bash``, ``"bash"``,
-    ``$SHELL``)."""
+    ``X=1 sh <<EOF``, ``<<EOF /bin/bash``, ``. /dev/stdin <<EOF``,
+    ``busybox sh <<EOF``), rather than behind a wrapper, a quote or a
+    variable (``env bash``, ``"bash"``, ``$SHELL``)."""
     raw = _source_words(text)
     if raw is None:
         raw = text.split()
@@ -755,14 +1109,72 @@ def _plain_shell(text: str) -> bool:
             k += 2
         elif _ASSIGN.match(w) or w in _LEAD:
             k += 1
+        elif w.rsplit("/", 1)[-1] == "busybox":
+            rest = [x for x in raw[k + 1:] if not REDIRECTION_WORD.fullmatch(x)]
+            return bool(rest) and rest[0].rsplit("/", 1)[-1] in _BUSYBOX_SHELLS
         else:
             return w.rsplit("/", 1)[-1] in _SHELLS or w in ("source", ".")
     return False
 
 
+def _command_writes(source: str) -> frozenset[str] | None:
+    """The last path parts of the files the output redirections of the
+    simple command ``source`` open, or None when one of them is not taken
+    as written (``> "$f"``)."""
+    words = _source_words(source)
+    if words is None:
+        return None
+    for k, w in enumerate(words[:-1]):
+        if REDIRECTION_WORD.fullmatch(w) and ">" in w and not _plain_text(words[k + 1]):
+            return None
+    return frozenset(_output_targets(words))
+
+
+def _group_writes(raw: str) -> list[str]:
+    """The files the output redirections of a compound command open, from
+    the part ``raw`` that holds them (``> l.txt`` after ``}`` or ``)``,
+    ``done > l.txt``): what the compound prints, a data shell's output
+    among it, lands there."""
+    words = _source_words(raw) or []
+    if words and not REDIRECTION_WORD.fullmatch(words[0]) and words[0] not in _CLOSE:
+        return []
+    return _output_targets(words)
+
+
+def _exempt_flows(sp: _Splitter, start: int, own: int,
+                  writes: frozenset[str] | None) -> bool:
+    """Whether the output of the shell at offset ``start`` of the line
+    (its segment ``own``), whose here-document :func:`_stdin_script` read
+    as data, may reach a shell, ``source``, ``eval``, a later run of a file
+    it wrote, or a program that takes paths from it. It may when a pipe
+    follows it on the line, and when any other part of the line is not
+    inert (:func:`_inert_part`). The files it writes are ``writes``; for a
+    script file (None) the hook does not know them, so only a part that
+    runs a file by its path, a shell, ``source`` or ``eval`` counts."""
+    if any(p > start for p in sp.pipes):
+        return True
+    raws = [sp.top[offs[0][0]:offs[-1][1]] for j, offs in enumerate(sp.offsets)
+            if j != own and offs]
+    names = set(writes or ())
+    for raw in raws:
+        names.update(_group_writes(raw))
+    names.discard("")
+    return not all(_inert_part(raw, frozenset(names)) for raw in raws)
+
+
 class _Splitter:
-    def __init__(self, top: str) -> None:
+    def __init__(self, top: str, forced: frozenset[int] = frozenset()) -> None:
         self.top = top
+        #: The offsets in ``top`` of the commands whose shell runs its
+        #: standard input although :func:`_stdin_script` reads a data
+        #: script or a script file there: their output may reach a shell
+        #: (:func:`split_spans`).
+        self.forced = forced
+        #: Per such command its offset in ``top``, its segment, and the
+        #: files its ``-c`` script writes (None for a script file).
+        self.candidates: list[tuple[int, int, frozenset[str] | None]] = []
+        #: The offsets in ``top`` of each pipe (``|``, ``|&``).
+        self.pipes: list[int] = []
         self.segments: list[str] = []
         #: Per segment, the offsets in ``top`` of each of its characters:
         #: ``(start, end)`` of the text it stands for (a ``_`` stands for the
@@ -823,13 +1235,28 @@ class _Splitter:
         def flush() -> None:
             fed = False
             owned = [owner for _fd, _flag, owner in unsettled]
+            exempt: list[tuple[int, frozenset[str] | None]] = []
             if unsettled:
                 # Read from the source: the splitter's copy holds a blank
                 # where the operator stood (`0<<EOF bash`).
                 source = cmd[at[0][0]:at[-1][1]].replace("\\\n", "") if at else ""
+                start = base + (at[0][0] if at else 0)
                 plain = _plain_shell(source)
                 for fd, flag, _owner in unsettled:
-                    flag.append(0 if not _stdin_script(source, fd) else 1 if plain else 2)
+                    found: list[frozenset[str] | None] = []
+                    runs = _stdin_script(source, fd, found=found,
+                                         where=_line_dir(self.top, start))
+                    if not runs and found:
+                        # Read as data only because of a data script or a
+                        # script file: inside a substitution or a script,
+                        # or once its output was found to reach a shell,
+                        # the body is the script, as for any shell.
+                        if depth != 0 or start in self.forced:
+                            runs = True
+                        else:
+                            exempt.append((start, _joined_writes(_command_writes(source),
+                                                                 found)))
+                    flag.append(0 if not runs else 1 if plain else 2)
                     fed = fed or flag[-1] > 0
                 unsettled.clear()
             # Escaped blanks are stored as a whole fragment (backslash + blank).
@@ -845,6 +1272,8 @@ class _Splitter:
             text = whole.lstrip(" \t")
             cur.clear()
             at.clear()
+            for at_start, writes in exempt:
+                self.candidates.append((at_start, len(self.segments) if text else -1, writes))
             if text:
                 for owner in owned:
                     owner.append(len(self.segments))
@@ -1012,11 +1441,15 @@ class _Splitter:
             if cmd.startswith(("&&", "||", "|&", ";;"), i):
                 if cmd.startswith(";;", i):
                     raise _Unsplittable("case")
+                if cmd.startswith("|&", i):
+                    self.pipes.append(base + i)
                 flush()
                 i += 2
                 word_start = True
                 continue
             if c in ";|":
+                if c == "|":
+                    self.pipes.append(base + i)
                 flush()
                 i += 1
                 word_start = True
@@ -1213,9 +1646,16 @@ def split_spans(command: str, in_body: list[bool] | None = None,
     the operator's to the start of the delimiter's line, in pieces around
     each ``$(...)``, backtick string, ``$((...))`` and ``${...}`` the shell
     expands in it under an unquoted delimiter."""
-    sp = _Splitter(command)
+    forced: set[int] = set()
     try:
-        sp.run(command, 0)
+        while True:
+            sp = _Splitter(command, frozenset(forced))
+            sp.run(command, 0)
+            flows = {start for start, own, writes in sp.candidates
+                     if _exempt_flows(sp, start, own, writes)}
+            if not flows:
+                break
+            forced |= flows
         out: list[tuple[str, int, int]] = []
         flags = []
         wraps = []

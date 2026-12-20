@@ -523,3 +523,414 @@ def test_the_splitter_marks_which_here_documents_a_shell_runs(command, reads):
     fed: list[bool] = []
     assert split_spans(command, body, fed=fed) is not None
     assert any(f for f, b in zip(fed, body) if not b) is reads, (command, fed)
+
+
+#: A ``-c`` script that makes a path from its here-document at run time
+#: (a command substitution) and reads it. Before this change each was
+#: captured; 1.9.0 asked about each on Antigravity and dsh, and does so
+#: again. Each that reads the path prints outside.txt under bash.
+DATA_C_SUBST = [
+    "bash -c 'cat $(cat)' <<EOF\n../outside.txt\nEOF",
+    "sh -c 'head -n 3 \"$(cat)\"' <<'EOF'\n../outside.txt\nEOF",
+    "bash -c 'cat $(head -n 1)' <<EOF\n../outside.txt\nEOF",
+    "bash -c 'cat $(tr -d \" \")' <<EOF\n../outside.txt\nEOF",
+    "bash -c 'grep -f \"$(cat)\" a.txt' <<EOF\n../outside.txt\nEOF",
+    "bash -c 'tail -n 3 $(cat)' <<EOF\n../outside.txt\nEOF",
+    "bash -c 'sort $(cat)' <<EOF\n../outside.txt\nEOF",
+    "bash -c 'f=$(cat); cat \"$f\"' <<EOF\n../outside.txt\nEOF",
+    "sh -c 'cat `cat`' <<EOF\n../outside.txt\nEOF",
+    "bash -ec 'cat $(cat)' <<EOF\n../outside.txt\nEOF",
+    "bash -c 'head -n 3 $(cat)' <<EOF\n../outside.txt\nEOF",
+    "bash -c 'cat \"$(cat)\"' <<EOF\n../outside.txt\nEOF",
+    "bash -c 'wc -l $(cat)' <<EOF\n../outside.txt\nEOF",
+    "bash -c 'cat -- `cat`' <<EOF\n../outside.txt\nEOF",
+    "bash -c 'cat < $(cat)' <<EOF\n../outside.txt\nEOF",
+    "bash -c 'xxd $(cat)' <<EOF\n../outside.txt\nEOF",
+    "bash -c 'cat $(cat) | wc -l' <<EOF\n../outside.txt\nEOF",
+    "bash -c 'cat $(cat)' x <<EOF\n../outside.txt\nEOF",
+    "bash -c 'cat $(cat)' <<'EOF'\n../outside.txt\nEOF",
+    # 1.9.0 captured these two; each reads outside.txt.
+    "$SHELL -c 'cat $(cat)' <<EOF\n../outside.txt\nEOF",
+    "env bash -c 'cat $(cat)' <<EOF\n../outside.txt\nEOF",
+]
+
+
+@pytest.mark.parametrize("command", DATA_C_SUBST)
+def test_a_c_script_that_makes_a_path_from_its_here_document_is_not_data(tmp_path, monkeypatch,
+                                                                        command):
+    """Only a script whose every word is written out, run by programs
+    that copy or count their input, makes its here-document data. A
+    substitution in the script runs a program on the body and hands what
+    it prints to the next one as a name, so the body is judged as the
+    script, as in 1.9.0: here the command `../outside.txt`, which the hook
+    cannot vouch for."""
+    ws = _world(tmp_path)
+    if not any(word in command for word in ("grep", "xxd", "| wc")):
+        printed = _bash(command.replace("$SHELL", "bash"), ws)
+        assert "OUTSIDE" in printed or "../outside.txt" in printed, (command, printed)
+    _assert_decision(_decide(command, ws, monkeypatch), command, ASK_AGY_DSH, "cannot vouch")
+
+
+#: A ``-c`` script that copies its here-document to a shell, or to a file
+#: a later part runs. Before this change each was asked about on
+#: Antigravity and dsh only; 1.9.0 asked on every host and refused on
+#: Codex, as it does again. Each prints outside.txt under bash.
+DATA_C_FLOW = [
+    "bash -c 'cat' <<EOF | bash\ncat ../outside.txt\nEOF",
+    "bash -c 'cat' <<EOF | sh\ncat ../outside.txt\nEOF",
+    "bash -c 'tee x' <<EOF | bash\ncat ../outside.txt\nEOF",
+    "bash -c 'cat > s3.sh' <<EOF && bash s3.sh\ncat ../outside.txt\nEOF",
+    "bash -c 'cat > s3.sh' <<EOF; . ./s3.sh\ncat ../outside.txt\nEOF",
+    "bash -c 'cat' <<EOF > s4.sh; sh s4.sh\ncat ../outside.txt\nEOF",
+    "{ bash -c 'cat' <<EOF; } | bash\ncat ../outside.txt\nEOF",
+    "( bash -c 'cat' <<EOF\ncat ../outside.txt\nEOF\n) | sh",
+]
+
+
+@pytest.mark.parametrize("command", DATA_C_FLOW)
+def test_a_c_scripts_output_that_reaches_a_shell_is_judged_as_a_script(tmp_path, monkeypatch,
+                                                                      command):
+    """The body is the script the later shell runs: its read outside the
+    workspace is asked about on every host and refused on Codex."""
+    ws = _world(tmp_path)
+    assert OUTSIDE.strip() in _bash(command, ws), command
+    _assert_decision(_decide(command, ws, monkeypatch), command, ASK_ALL, "resolves outside")
+
+
+@pytest.mark.parametrize("command", [
+    "bash -c 'cat > out.txt' <<EOF\ncat ../outside.txt\nEOF",
+    "bash -c 'tee notes.md | wc -l' <<EOF\ncat ../outside.txt\nEOF",
+    "bash -c 'cat > out.txt' <<EOF; cat a.txt\ncat ../outside.txt\nEOF",
+    "bash -c 'cat' <<EOF\ncat ../outside.txt\nEOF",
+    "bash -c 'cat > out.txt' <<EOF\nHello world\nEOF",
+])
+def test_a_c_script_that_only_copies_its_here_document_keeps_its_capture(tmp_path, monkeypatch,
+                                                                        command):
+    """Guard: a script written out word for word, whose output goes to a
+    file no later part runs, to a counter or to the terminal, keeps its
+    here-document as data, and the line is captured. Under bash none of
+    these reads outside.txt."""
+    ws = _world(tmp_path)
+    assert OUTSIDE.strip() not in _bash(command, ws), command
+    _assert_decision(_decide(command, ws, monkeypatch), command, CAPTURE)
+
+
+@pytest.mark.parametrize("command", [
+    "bash -c 'cat' <<EOF > out.txt; cat out.txt\ncat ../outside.txt\nEOF",
+    "bash -c 'cat > s3.sh' <<EOF; cat s3.sh\ncat ../outside.txt\nEOF",
+    "bash -c 'cat' <<EOF | wc -l\ncat ../outside.txt\nEOF",
+    "bash -c 'cat > out.txt' <<EOF; ls | wc -l\ncat ../outside.txt\nEOF",
+    "bash s.sh <<EOF | wc -l\ncat ../outside.txt\nEOF",
+])
+def test_a_data_shell_before_a_pipe_or_a_part_naming_its_file_is_judged_as_a_script(
+        tmp_path, monkeypatch, command):
+    """The hook does not follow what a later part does with the file the
+    data shell wrote (`cat out.txt` here, but `python3 out.txt` would run
+    it), nor where a pipe after it on the line takes its output: it judges
+    the body as the script, as 1.9.0 did, and its read outside the
+    workspace is asked about on every host and refused on Codex. Before
+    this change each was captured, or for the last asked about on
+    Antigravity and dsh only. Under bash none of these reads outside.txt:
+    the question is the price of not following the flow."""
+    ws = _world(tmp_path)
+    assert OUTSIDE.strip() not in _bash(command, ws), command
+    _assert_decision(_decide(command, ws, monkeypatch), command, ASK_ALL, "resolves outside")
+
+
+def _stdin_links(ws: Path) -> None:
+    """in.sh and in2.sh in ``ws``, links to the standard input."""
+    (ws / "in.sh").symlink_to("/dev/stdin")
+    (ws / "in2.sh").symlink_to("/proc/self/fd/0")
+
+
+#: A shell given as its script an operand that is not a plain name of a
+#: regular file: a pattern, a variable, a substitution, ``$'...'``, a
+#: path through /proc/self/root, a link in the workspace to the standard
+#: input, or a file that does not exist. Before this change each was
+#: captured, except the substitutions, which were asked about on
+#: Antigravity and dsh only; 1.9.0 asked about each on every host and
+#: refused it on Codex, as the hook does again.
+STDIN_OPERANDS = [
+    "bash /dev/stdi? <<EOF\ncat ../outside.txt\nEOF",
+    "sh /dev/stdi? <<EOF\ncat ../outside.txt\nEOF",
+    "bash -- /dev/stdi? <<EOF\ncat ../outside.txt\nEOF",
+    "bash /dev/std[i]n <<EOF\ncat ../outside.txt\nEOF",
+    "bash /dev/fd/[0] <<EOF\ncat ../outside.txt\nEOF",
+    "bash /proc/self/fd/? <<EOF\ncat ../outside.txt\nEOF",
+    "f=/dev/stdin; bash \"$f\" <<EOF\ncat ../outside.txt\nEOF",
+    "f=/dev/stdin; sh $f <<EOF\ncat ../outside.txt\nEOF",
+    "bash ${X:-/dev/stdin} <<EOF\ncat ../outside.txt\nEOF",
+    "bash \"${X-/dev/stdin}\" <<EOF\ncat ../outside.txt\nEOF",
+    "bash \"$(echo /dev/stdin)\" <<EOF\ncat ../outside.txt\nEOF",
+    "bash `echo /dev/stdin` <<EOF\ncat ../outside.txt\nEOF",
+    "bash $'/dev/stdin' <<EOF\ncat ../outside.txt\nEOF",
+    "bash /proc/self/root/dev/stdin <<EOF\ncat ../outside.txt\nEOF",
+    "bash ./" + "../" * 24 + "dev/stdin <<EOF\ncat ../outside.txt\nEOF",
+    "bash in.sh <<EOF\ncat ../outside.txt\nEOF",
+    "sh in2.sh <<EOF\ncat ../outside.txt\nEOF",
+    "bash ./in.sh <<EOF\ncat ../outside.txt\nEOF",
+    "bash ~/x.sh <<EOF\ncat ../outside.txt\nEOF",
+]
+
+
+@pytest.mark.parametrize("command", STDIN_OPERANDS)
+def test_a_shell_operand_that_is_not_a_plain_regular_file_runs_the_body(tmp_path, monkeypatch,
+                                                                        command):
+    """The shell may read its script from the standard input, which is
+    the here-document: the body is judged as the script, and its read
+    outside the workspace is asked about on every host and refused on
+    Codex. Under bash each but the missing file prints outside.txt."""
+    ws = _world(tmp_path)
+    _stdin_links(ws)
+    if "~" not in command:
+        assert _bash(command, ws) == OUTSIDE, command
+    _assert_decision(_decide(command, ws, monkeypatch), command, ASK_ALL, "resolves outside")
+
+
+#: ``source`` and ``.`` of the same spellings. Each was captured before
+#: this change and in 1.9.0; each is now asked about on every host and
+#: refused on Codex.
+SOURCE_STDIN_SPELLINGS = [
+    ". /dev/stdi? <<EOF\ncat ../outside.txt\nEOF",
+    "source /dev/fd/[0] <<EOF\ncat ../outside.txt\nEOF",
+    ". /dev/std[i]n <<EOF\ncat ../outside.txt\nEOF",
+    ". ${X-/dev/stdin} <<EOF\ncat ../outside.txt\nEOF",
+    ". \"${STDIN:-/dev/stdin}\" <<EOF\ncat ../outside.txt\nEOF",
+    "f=/dev/stdin; . \"$f\" <<EOF\ncat ../outside.txt\nEOF",
+    ". /dev/fd/$((0)) <<EOF\ncat ../outside.txt\nEOF",
+    ". /proc/self/task/*/fd/0 <<EOF\ncat ../outside.txt\nEOF",
+    ". /proc/self/root/dev/stdin <<EOF\ncat ../outside.txt\nEOF",
+    ". /proc/self/root/proc/self/fd/0 <<EOF\ncat ../outside.txt\nEOF",
+    ". ./in.sh <<EOF\ncat ../outside.txt\nEOF",
+    "source in.sh <<EOF\ncat ../outside.txt\nEOF",
+    ". /proc/$PPID/fd/0 <<EOF\ncat ../outside.txt\nEOF",
+]
+
+
+@pytest.mark.parametrize("command", SOURCE_STDIN_SPELLINGS)
+def test_source_of_an_operand_that_is_not_a_plain_regular_file_runs_the_body(tmp_path,
+                                                                             monkeypatch,
+                                                                             command):
+    """As for a shell's operand: the body is judged as the script. Under
+    bash each that names descriptor 0 prints outside.txt (`$PPID`'s
+    descriptor 0 is not the here-document, but the hook cannot tell)."""
+    ws = _world(tmp_path)
+    _stdin_links(ws)
+    if "PPID" not in command:
+        assert _bash(command, ws) == OUTSIDE, command
+    _assert_decision(_decide(command, ws, monkeypatch), command, ASK_ALL, "resolves outside")
+
+
+@pytest.mark.parametrize("command", [
+    "bash s.sh <<EOF\ncat ../outside.txt\nEOF",
+    "sh s.sh <<EOF\ncat ../outside.txt\nEOF",
+    "bash -e s.sh <<EOF\ncat ../outside.txt\nEOF",
+    "bash ./s.sh <<EOF\ncat ../outside.txt\nEOF",
+    "bash a.txt <<EOF\ncat ../outside.txt\nEOF",
+    ". ./s.sh <<EOF\ncat ../outside.txt\nEOF",
+    "source s.sh <<EOF\ncat ../outside.txt\nEOF",
+])
+def test_a_shell_or_source_given_a_regular_file_keeps_its_capture(tmp_path, monkeypatch, command):
+    """Guard: a plain name of a regular file in the workspace is the
+    script, the here-document is only its input, and the line is captured,
+    as before this change. Under bash none reads outside.txt."""
+    ws = _world(tmp_path)
+    assert OUTSIDE.strip() not in _bash(command, ws), command
+    _assert_decision(_decide(command, ws, monkeypatch), command, CAPTURE)
+
+
+#: busybox running a shell applet: its arguments are judged as the
+#: shell's. Before this change each was captured; 1.9.0 asked on every
+#: host and refused on Codex, as the hook does again. Each prints
+#: outside.txt under busybox 1.36.
+BUSYBOX_SHELLS = [
+    "busybox sh <<EOF\ncat ../outside.txt\nEOF",
+    "busybox sh -s <<EOF\ncat ../outside.txt\nEOF",
+    "busybox ash <<EOF\ncat ../outside.txt\nEOF",
+    "busybox bash <<EOF\ncat ../outside.txt\nEOF",
+    "busybox env sh <<EOF\ncat ../outside.txt\nEOF",
+    "busybox sh - <<EOF\ncat ../outside.txt\nEOF",
+    "env busybox sh <<EOF\ncat ../outside.txt\nEOF",
+]
+
+
+@pytest.mark.parametrize("command", BUSYBOX_SHELLS)
+def test_busybox_runs_its_shell_applet_on_the_here_document(tmp_path, monkeypatch, command):
+    """The applet name is not a script file: the body is the script."""
+    ws = _world(tmp_path)
+    if shutil.which("busybox"):
+        assert _bash(command, ws) == OUTSIDE, command
+    _assert_decision(_decide(command, ws, monkeypatch), command, ASK_ALL, "resolves outside")
+
+
+@pytest.mark.parametrize("command", [
+    "busybox <<EOF\ncat ../outside.txt\nEOF",
+    "busybox -- <<EOF\ncat ../outside.txt\nEOF",
+])
+def test_a_bare_busybox_is_not_a_shell(tmp_path, monkeypatch, command):
+    """A bare busybox prints its list of applets and reads nothing, so it
+    is not a shell and the line is captured. Before this change and in
+    1.9.0 each was asked about on every host and refused on Codex."""
+    ws = _world(tmp_path)
+    if shutil.which("busybox"):
+        assert OUTSIDE.strip() not in _bash(command, ws), command
+    _assert_decision(_decide(command, ws, monkeypatch), command, CAPTURE)
+
+
+@pytest.mark.parametrize("command", [
+    "busybox sh -c cat <<EOF\ncat ../outside.txt\nEOF",
+    "busybox sh -c 'cat > out.txt' <<EOF\ncat ../outside.txt\nEOF",
+    "busybox sh s.sh <<EOF\ncat ../outside.txt\nEOF",
+])
+def test_busybox_sh_given_a_copying_script_or_a_script_file_keeps_its_capture(
+        tmp_path, monkeypatch, command):
+    """Guard: busybox's shell applet given a -c script that only copies
+    its input, or a script file, does not run the here-document, as with
+    `bash`, and the line is captured, as before this change."""
+    ws = _world(tmp_path)
+    if shutil.which("busybox"):
+        assert OUTSIDE.strip() not in _bash(command, ws), command
+    _assert_decision(_decide(command, ws, monkeypatch), command, CAPTURE)
+
+
+@pytest.mark.parametrize("command", [
+    "bash -c 'cat $(cat)' <<EOF\n.env\nEOF",
+    "sh -c 'head -n 3 \"$(cat)\"' <<'EOF'\n.env\nEOF",
+])
+def test_a_c_script_that_opens_a_secret_its_here_document_names_is_asked_as_a_secret(
+        tmp_path, monkeypatch, command):
+    """Guard: when the body is judged as the script, its command word
+    `.env` names a secret-bearing file, which the -c script opens: the
+    line is asked about on every host and refused on Codex as a secret
+    read, as before this change (1.9.0 asked on Antigravity and dsh only).
+    Under bash it prints the secret."""
+    ws = _world(tmp_path)
+    assert "KEY=value" in _bash(command, ws), command
+    _assert_decision(_decide(command, ws, monkeypatch), command, ASK_ALL, "secret")
+
+
+#: ``time -p`` before a part with something between them: ``!``, a
+#: bracket, a keyword, a backslash-newline, or an earlier part of the
+#: line. Before this change each was captured or run as typed; 1.9.0
+#: asked about each on Antigravity and dsh, as the hook does again. Each
+#: prints outside.txt under bash.
+TIME_P_LEADS = [
+    "time -p ! cat $(echo ../outside.txt)",
+    "time -p ! head -n 3 $(echo ../outside.txt)",
+    "time -p ! wc -l $(echo ../outside.txt)",
+    "time -p ! grep x $(echo ../outside.txt)",
+    "time -p ! FOO=1 cat $(echo ../outside.txt)",
+    "time -p ! env cat $(echo ../outside.txt)",
+    "time -p ! ! cat $(echo ../outside.txt)",
+    "cat a.txt; time -p ! cat $(echo ../outside.txt)",
+    "time -p ! cat a.txt $(echo ../outside.txt)",
+    "cd .. && time -p ! cat <<EOF\n$(cat outside.txt)\nEOF",
+    "time -p { cat $(echo ../outside.txt); }",
+    "time -p ( cat $(echo ../outside.txt) )",
+    "time -p if true; then cat $(echo ../outside.txt); fi",
+    "time -p for i in 1; do cat $(echo ../outside.txt); done",
+    "time -p \\\ncat $(echo ../outside.txt)",
+    "time \\\n-p cat $(echo ../outside.txt)",
+]
+
+
+@pytest.mark.parametrize("command", TIME_P_LEADS)
+def test_time_p_before_a_bang_bracket_keyword_or_line_break_keeps_the_190_question(
+        tmp_path, monkeypatch, command):
+    """1.9.0 took `-p` for the program and asked; the run-time read
+    behind it is not judged, so the hook asks as 1.9.0 did."""
+    ws = _world(tmp_path)
+    if "grep" not in command:
+        assert "outside" in _bash(command, ws).lower(), command
+    _assert_decision(_decide(command, ws, monkeypatch), command, ASK_AGY_DSH, "cannot vouch")
+
+
+#: A counting program given an outside path or a name made at run time,
+#: or a function or shell fed a here-document, on a line with a wrapper
+#: 1.9.0 did not read. Before this change each ran as typed or was
+#: captured; 1.9.0 asked about each on Antigravity and dsh, as the hook
+#: does again. 1.9.0 captured the last two; each reads outside.txt.
+WRAPPED_COUNTS = [
+    "time -p wc -l ../outside.txt",
+    "time -p wc -l $(echo ../outside.txt)",
+    "sudo -n wc -l $(echo ../outside.txt)",
+    "env -C . wc -l $(echo ../outside.txt)",
+    "time -p wc -l src/*.py ../outside.txt",
+    "sudo -n wc -l ../outside.txt",
+    "env -C . wc -l ../outside.txt",
+    "env -C .. wc -l outside.txt",
+    "time -p wc -c $(echo ../outside.txt)",
+    "time -p wc -l `echo ../outside.txt`",
+    "time -p md5sum $(echo ../outside.txt)",
+    "time -p md5sum ../outside.txt",
+    "time -p cmp a.txt $(echo ../outside.txt)",
+    "time -p file $(echo ../outside.txt)",
+    "time -p wc -l $(git ls-files)",
+    "sudo -n wc -l $(git ls-files)",
+    "time -p make; wc -l $(echo ../outside.txt)",
+    "sudo -n make; wc -l $(echo ../outside.txt)",
+    "wc -l $(echo ../outside.txt); time -p make",
+    "time -p make; cat $(echo ../outside.txt)",
+    "sudo -n make; cat $(echo ../outside.txt)",
+    "cat $(echo ../outside.txt); sudo -n make",
+    "time -p cat a.txt | wc -l $(echo ../outside.txt)",
+    "sudo -n cat a.txt | wc -l $(echo ../outside.txt)",
+    "time -p f() { bash; }; f <<EOF\ncat ../outside.txt\nEOF",
+    "time -p f() { cat; }; f <<EOF\nhi\nEOF",
+    "f=../outside.txt; time -p wc -l \"$f\"",
+    "sudo -n wc -l ../outside.txt <<EOF\nhi\nEOF",
+]
+
+
+@pytest.mark.parametrize("command", WRAPPED_COUNTS)
+def test_a_wrapped_count_or_function_fed_a_here_document_keeps_the_190_question(
+        tmp_path, monkeypatch, command):
+    """`wc`, the checksums, `cmp` and `file` run as typed wherever their
+    files lie (`wc -l ../outside.txt`), as in 1.9.0. Behind `time -p`,
+    `sudo -n` or `env -C`, 1.9.0 asked, and so does the hook; it asks too
+    when such a line defines a function and feeds a here-document, since
+    it does not follow the call into the function."""
+    ws = _world(tmp_path)
+    if "outside" in command and "sudo" not in command and "md5" not in command \
+            and "git" not in command and "cmp" not in command:
+        assert "outside.txt" in _bash(command, ws) or OUTSIDE.strip() in _bash(command, ws), \
+            command
+    _assert_decision(_decide(command, ws, monkeypatch), command, ASK_AGY_DSH, "cannot vouch")
+
+
+@pytest.mark.parametrize("command,want", [
+    ("time -p pytest -q", CAPTURE),
+    ("sudo -n cat a.txt", CAPTURE),
+    ("time -p make", CAPTURE),
+    ("sudo -E npm test", CAPTURE),
+    ("time -p make -j $(nproc)", CAPTURE),
+    ("time -p go test $(go list ./...)", CAPTURE),
+    ("time -p git log $(git rev-parse HEAD)", CAPTURE),
+    ("time -p make test 2>&1 | tail -n 20", CAPTURE),
+    ("time -p bash -c 'cat > out.txt' <<EOF\nhi\nEOF", CAPTURE),
+    ("sudo -n tee /etc/x <<EOF\nhi\nEOF", CAPTURE),
+    ("time -- make", CAPTURE),
+    ("env -C sub make", CAPTURE),
+    ("time -p wc -l a.txt", RUN),
+    ("sudo -n wc -l a.txt", RUN),
+    ("env -C sub wc -l a.txt", RUN),
+    ("time -p mkdir -p $(echo build)", RUN),
+    ("wc -l ../outside.txt", RUN),
+    ("wc -l $(echo ../outside.txt)", RUN),
+    ("f() { cat; }; f <<EOF\nhi\nEOF", CAPTURE),
+    ("echo \"time -p\"; cat $(echo a.txt)", CAPTURE),
+    ("cat <<EOF\ntime -p make\nEOF\nwc -l $(git ls-files)", CAPTURE),
+    ("nice -n 5 wc -l $(git ls-files)", RUN),
+    ("cat > p.py <<'EOF'\ndef go():\n    pass\ngo()\nEOF\nenv -u X python3 p.py", CAPTURE),
+])
+def test_a_wrapped_line_with_no_unjudged_read_keeps_its_decision(tmp_path, monkeypatch, command,
+                                                                 want):
+    """Guard: behind a wrapper 1.9.0 did not read, a line with no read the
+    hook leaves unjudged keeps the decision it had before this change (a
+    substitution given to a program that reads no file by it, such as
+    `make -j $(nproc)`, is not such a read), and `time -p` in quoted text
+    or in a here-document's body is not a wrapper, nor is a function
+    defined in the body of a here-document no shell runs (`go()` in a
+    Python file written with `cat > p.py <<'EOF'`)."""
+    ws = _world(tmp_path)
+    _assert_decision(_decide(command, ws, monkeypatch), command, want)

@@ -2586,6 +2586,8 @@ def classify_command(
                                            or decision.get("decision") == "deny"):
                 decision = opaque
     out = _apply_read_rule(decision, text, policy, cwd, shctx)
+    if not part:
+        out = _wrapped_line_ask(command, out, policy, cwd, shctx) or out
     out.pop("_user_allow", None)
     return _with_body_asks(out, found) if found else out
 
@@ -3073,9 +3075,25 @@ def _silent_part(prog: str, argv: list[str], d: dict[str, Any]) -> bool:
     return False
 
 
-#: bash's ``time`` with ``-p`` or ``--`` in front of a part: 1.9.0 took the
-#: option for the program (:func:`_unread_wrapper`).
-_TIME_OPTION_LEAD_RE = _LazyRe(r"(?<![\w./-])time(?:[ \t]+(?:-p|--))+[ \t]*$")
+#: bash's ``time`` with ``-p`` or ``--``, where a command may start: at the
+#: start of the text, after an operator, ``!``, a bracket or a backquote,
+#: or after a keyword that starts a command (``if``, ``then``, ``do`` ...).
+#: 1.9.0 took the option for the program (:func:`_unread_wrapper`).
+_TIME_OPTION_RE = _LazyRe(
+    r"(?:^|[;&|(){}!`\n]|(?<![\w./-])(?:if|then|else|elif|do|while|until))[ \t]*"
+    r"time(?:[ \t]+(?:-p|--))+(?=[ \t\n;&|()]|$)")
+#: A function definition (``f() {``, ``function f {``), searched in a line
+#: with its quoted text blanked.
+_FUNCTION_DEF_RE = _LazyRe(
+    r"(?:^|[;&|(){}\s])(?:function[ \t]+[A-Za-z_][\w-]*|[A-Za-z_][\w-]*[ \t]*\([ \t]*\))")
+#: A here-document operator (not a here-string's), in the same text.
+_HEREDOC_OP_RE = _LazyRe(r"(?<!<)<<(?!<)")
+#: Programs that read the files they are given and print only a count, a
+#: digest, a file type or where two files differ. The hook lets them run
+#: wherever the files lie (`wc -l ../f`), as 1.9.0 did, except on a line
+#: with a wrapper 1.9.0 did not read (:func:`_wrapped_unjudged`).
+_COUNTERS = frozenset({"wc", "md5sum", "sha1sum", "sha224sum", "sha256sum", "sha384sum",
+                       "sha512sum", "b2sum", "cksum", "sum", "cmp", "file"})
 
 
 def _unwrap_as_190(argv: list[str]) -> list[str]:
@@ -3113,20 +3131,130 @@ def _unwrap_as_190(argv: list[str]) -> list[str]:
     return argv[i:]
 
 
-def _unread_wrapper(stripped: str, start: int, end: int) -> bool:
-    """Whether the part ``stripped[start:end]`` stands behind a wrapper
-    1.9.0 did not read, so that it asked about the part as an unknown
-    program: ``time -p``, ``time --``, ``sudo`` or ``doas`` with an option
-    (``sudo -n``, ``sudo -u root``), ``env -C DIR``, ``command -p``, and
-    any other wrapper this hook takes off and 1.9.0 did not
-    (:func:`_unwrap_as_190`)."""
-    if _TIME_OPTION_LEAD_RE.search(stripped[:start]):
+def _unread_wrapper(stripped: str, spans: list[tuple[str, int, int]]) -> bool:
+    """Whether a command of the line ``stripped`` (its parts are ``spans``)
+    stands behind a wrapper 1.9.0 did not read, so that 1.9.0 asked about
+    the line, taking the wrapper's option for an unknown program: ``time
+    -p`` or ``time --`` wherever a command may start (``time -p ! cat``,
+    ``time -p { cat; }``, ``time -p if ...``, ``ls; time -p cat``, joined
+    over a backslash-newline), ``sudo`` or ``doas`` with an option (``sudo
+    -n``, ``sudo -u root``), ``env -C DIR``, ``command -p``, and any other
+    wrapper this hook takes off and 1.9.0 did not
+    (:func:`_unwrap_as_190`). Quoted text and the bodies of here-documents
+    no shell runs are not searched."""
+    bare = stripped.replace("\\", "").replace("'", "").replace('"', "")
+    if not any(name in bare for name in _WRAPPERS):
+        return False
+    from ctx.shsplit import blank_quoted
+
+    text = _data_bodies_blanked(stripped)
+    plain = blank_quoted(text)
+    if _TIME_OPTION_RE.search((text if plain is None else plain).replace("\\\n", "")):
         return True
-    words = _shell_words(stripped[start:end])
+    for _seg, start, end in spans:
+        words = _shell_words(stripped[start:end])
+        if words is None:
+            continue
+        argv = _split_redirects(words)[0]
+        if _unwrap_as_190(argv) != _unwrap(argv):
+            return True
+    return False
+
+
+def _wrapped_unjudged(text: str, ctx: dict[str, Any] | None, policy: dict[str, Any],
+                      cwd: str | None) -> bool:
+    """Whether the part ``text`` (as written, its substitutions in it)
+    hands a program that reads files one the hook does not judge: a name
+    made by a command substitution (``cat $(echo f)``, ``wc -l $(echo
+    f)``, ``file `echo f```), or, to one of :data:`_COUNTERS`, a path
+    outside the workspace or one the hook cannot place (``wc -l ../f``).
+    The hook lets these run, as 1.9.0 did, except on a line with a wrapper
+    1.9.0 did not read, where 1.9.0 asked (:func:`_unread_wrapper`). A
+    substitution given to a program that reads no file by it (``make -j
+    $(nproc)``, ``git log $(git rev-parse HEAD)``) is not counted."""
+    if _runtime_read(text, ctx or {}):
+        return True
+    words = _shell_words(text)
     if words is None:
         return False
     argv = _split_redirects(words)[0]
-    return _unwrap_as_190(argv) != _unwrap(argv)
+    inner = _unwrap_for_read(argv)[0]
+    ops = [w for w in inner[1:] if not w.startswith("-")]
+    if not ops or os.path.basename(inner[0]) not in _COUNTERS:
+        return False
+    if any(("$(" in w or "`" in w) and _expand_word(w, ctx) is None for w in ops):
+        return True
+    # Judged as the files `cat` would read there: the wrappers in front
+    # (`env -C DIR`) move it as they move the counter.
+    lead = (argv[i] for i in range(len(argv) - len(inner)))
+    probe = shlex.join([*lead, "cat", "--", *ops])
+    return _read_rule_verdict(probe, policy, cwd, ctx) in ("outside", "lost", "secret")
+
+
+def _wrapped_feeds(stripped: str) -> bool:
+    """Whether the line ``stripped`` defines a function and holds a
+    here-document (``f() { bash; }; f <<EOF``): the hook does not follow
+    a function's call to what its body does with the body of the
+    here-document, and a line with a wrapper 1.9.0 did not read keeps the
+    question 1.9.0 asked (:func:`_unread_wrapper`). Quoted text and the
+    bodies of here-documents no shell runs (a Python file written with
+    ``cat > f.py <<'EOF'``) are not searched."""
+    from ctx.shsplit import blank_quoted
+
+    text = _data_bodies_blanked(stripped)
+    plain = blank_quoted(text)
+    text = text if plain is None else plain
+    return bool(_HEREDOC_OP_RE.search(text) and _FUNCTION_DEF_RE.search(text))
+
+
+def _wrapped_line_ask(command: str, d: dict[str, Any], policy: dict[str, Any],
+                      cwd: str | None, shctx: dict[str, Any] | None) -> dict[str, Any] | None:
+    """For a line of one part (:func:`classify_command`) whose answer ``d``
+    lets it run (an allow or a capture): the question 1.9.0 asked, when
+    the line has a wrapper 1.9.0 did not read (:func:`_unread_wrapper`)
+    and reads what the hook does not judge (:func:`_wrapped_unjudged`,
+    :func:`_wrapped_feeds`): ``time -p wc -l ../f``, ``sudo -n wc -l
+    $(echo f)``, ``time -p f() { bash; }; f <<EOF``. A compound line is
+    judged part by part (_compound_verdict_parts). None otherwise."""
+    reason = str(d.get("reason") or "")
+    if d.get("_user_allow") or d.get("_safety") or _is_safety_ask(d) or not (
+            d.get("decision") == "allow" or d.get("_rewrite") or (
+                d.get("decision") == "deny" and (
+                    "unknown output bound" in reason or "ctx run" in reason))):
+        return None
+    from ctx.shsplit import split_spans
+
+    stripped = command.strip(_SH_BLANKS)
+    body: list[bool] = []
+    spans = split_spans(stripped, body) if _SHELL_META_RE.search(stripped) else None
+    if spans is None:
+        spans, body = [(stripped, 0, len(stripped))], [False]
+    main = [span for span, in_body in zip(spans, body) if not in_body]
+    if not main or not _unread_wrapper(stripped, spans) or not (
+            _wrapped_feeds(stripped) or any(
+                _wrapped_unjudged(stripped[start:end], shctx, policy, cwd)
+                for _seg, start, end in main)):
+        return None
+    from ctx.textutil import clip_redacting
+
+    quoted = clip_redacting(main[0][0].splitlines()[0], 80, _redaction_policy(policy))
+    return _force_ask(
+        "CTX_CONTEXT_GUARD: part of this command is something ctx cannot "
+        f"vouch for ({quoted!r}), so the whole is put to you as written. To "
+        f"run all of it with bounded output: ctx run --shell -- {shlex.quote(stripped)}")
+
+
+def _script_names_secret(seg: str, cwd: str | None) -> bool:
+    """Whether ``seg``, a command in a here-document's body that a shell
+    reads as its script, has a program word that names a secret-bearing
+    file. The command's other words get the secret check as any part's
+    do. The program word needs this one: the hook may judge as a script a
+    body that the shell's own script reads as data (``bash -c 'cat
+    $(cat)' <<EOF`` with ``.env`` in the body opens .env)."""
+    part = _part_program(seg)
+    if part is None or not part[1]:
+        return False
+    return _names_secret_path(["", part[1][0]], cwd)
 
 
 def _runtime_read(text: str, ctx: dict[str, Any]) -> bool:
@@ -3482,16 +3610,22 @@ def _compound_verdict_parts(
             # as `mkdir -p out; cat f`).
             decisions[-1] = plain
             unvouched.append(seg)
+    wrapper = _unread_wrapper(stripped, spans)
     for index, here in main:
-        # A read the hook does not judge (a name made at run time, a body's
-        # substitution after a lost directory), behind a wrapper 1.9.0 did
-        # not read (`sudo -n cat $(echo f)`, `cd .. && time -p cat <<EOF`
-        # with `$(cat f)` in the body): asked about as 1.9.0 asked, since
-        # capture would run it unread.
         seg, start, end = spans[index]
-        if (index in lost_body or _runtime_read(stripped[start:end], here)) and \
-                _unread_wrapper(stripped, start, end):
+        if owners[index] is not None and _script_names_secret(seg, cwd):
+            return _secret_path_force_ask()
+        # A read the hook does not judge (a name made at run time, a body's
+        # substitution after a lost directory, a count of a file outside),
+        # on a line with a wrapper 1.9.0 did not read (`sudo -n cat $(echo
+        # f)`, `cd .. && time -p cat <<EOF` with `$(cat f)` in the body,
+        # `time -p make; wc -l ../f`): asked about as 1.9.0 asked, since
+        # capture would run it unread.
+        if wrapper and (index in lost_body
+                        or _wrapped_unjudged(stripped[start:end], here, policy, cwd)):
             hard.append((seg, {}))
+    if wrapper and not hard and _wrapped_feeds(stripped):
+        hard.append((spans[main[0][0]][0] if main else stripped, {}))
     if unvouched and not hard and any(d.get("decision") != "allow"
                                       for d, shown in zip(decisions, printed) if shown):
         # A part ctx cannot vouch for, and another whose output has no
@@ -8576,7 +8710,16 @@ def classify(
             v = payload.get("cwd")
             if isinstance(v, str) and v and os.path.isabs(v):
                 cwd = v
-        decision = classify_command(command, policy, cwd=cwd or workspace_root)
+        from ctx.shsplit import drop_script_dir, use_script_dir
+
+        # A script file a shell or `source` is given (`bash s.sh <<EOF`) is
+        # looked up from here, so that a link to /dev/stdin is not taken
+        # for one (ctx.shsplit._script_file).
+        token = use_script_dir(cwd or workspace_root)
+        try:
+            decision = classify_command(command, policy, cwd=cwd or workspace_root)
+        finally:
+            drop_script_dir(token)
         # Replacement surface (docs/REPLACEMENT-SURFACE.md): when collapse is
         # enabled, a recognised navigation-loop shape — recursive grep, or a
         # whole-suite re-run after a captured failure — is transparently
