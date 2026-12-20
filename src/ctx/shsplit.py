@@ -1104,3 +1104,457 @@ def split_segments(command: str) -> list[str] | None:
     be split with confidence (:func:`split_spans` without the offsets)."""
     spans = split_spans(command)
     return None if spans is None else [seg for seg, _start, _end in spans]
+
+
+#: The characters a ``_`` stands in for in :func:`blank_quoted`, where an
+#: escape outside quotes keeps its own character (a letter or digit, which
+#: still spells a word: ``c\d`` is ``cd``).
+_KEEP_ESCAPED = re.compile(r"[A-Za-z0-9_]")
+
+
+def blank_quoted(text: str) -> str | None:
+    """``text`` with its literal quoted text blanked, one ``_`` for each
+    character, so that every offset stays: what is between single quotes,
+    an ANSI-C or locale string (``$'...'``, ``$"..."``, its ``$`` too), and
+    what is between double quotes except each ``$(...)``, backtick string
+    (both blanked the same way inside), ``${...}`` and ``$[`` in it; an
+    escaped character outside quotes that is not a letter, digit or ``_``
+    (``\\(``, ``\\;``) with its backslash; and a ``{}`` word (``find
+    -exec cat {} +``, ``xargs -I {}``), which the shell reads as plain
+    text. The quote characters stay, as do line continuations and a
+    comment (a ``#`` that starts a word, to the end of its line). Quoted
+    text runs nothing and cannot move the shell: what the blanked text
+    still holds is what the directory rule reads as syntax. None when
+    ``text`` holds a here-document or here-string (its body is not quoted
+    the way the rest is), an escaped backtick inside a backtick string, or
+    does not scan (an unterminated quote or substitution)."""
+    out = list(text)
+    try:
+        _blank_into(text, 0, len(text), out)
+    except (_Unsplittable, ValueError, IndexError):
+        return None
+    return "".join(out)
+
+
+def _blank_run(out: list[str], a: int, b: int) -> None:
+    for k in range(a, b):
+        out[k] = "_"
+
+
+def _blank_into(s: str, i: int, end: int, out: list[str]) -> None:
+    """Blank the quoted text of ``s[i:end]`` into ``out`` (:func:`blank_quoted`)."""
+    word_start = True
+    while i < end:
+        c = s[i]
+        if s.startswith("<<", i):
+            raise _Unsplittable("here-document")
+        if c == "\\":
+            if i + 1 >= end:
+                raise _Unsplittable("escape")
+            if s[i + 1] != "\n" and not _KEEP_ESCAPED.match(s[i + 1]):
+                _blank_run(out, i, i + 2)
+            i += 2
+            word_start = False
+            continue
+        if c == "#" and word_start:
+            j = s.find("\n", i, end)
+            i = end if j < 0 else j
+            continue
+        if c == "'":
+            j = s.index("'", i + 1)
+            if j >= end:
+                raise _Unsplittable("quote")
+            _blank_run(out, i + 1, j)
+            i = j + 1
+            word_start = False
+            continue
+        if s.startswith("$'", i):
+            j = i + 2
+            while s[j] != "'":
+                j += 2 if s[j] == "\\" else 1
+            if j >= end:
+                raise _Unsplittable("quote")
+            out[i] = "_"
+            _blank_run(out, i + 2, j)
+            i = j + 1
+            word_start = False
+            continue
+        if c == '"' or s.startswith('$"', i):
+            if c == "$":
+                out[i] = "_"
+                i += 1
+            i = _blank_dquote(s, i, end, out)
+            word_start = False
+            continue
+        if s.startswith("$((", i):
+            i = _match_close(s, i + 1) + 1
+            word_start = False
+            continue
+        if s.startswith(("$(", "<(", ">("), i):
+            close = _match_close(s, i + 1)
+            _blank_into(s, i + 2, close, out)
+            i = close + 1
+            word_start = False
+            continue
+        if s.startswith("${", i):
+            i = _match_brace(s, i + 1) + 1
+            word_start = False
+            continue
+        if c == "`":
+            i = _blank_backticks(s, i, end, out)
+            word_start = False
+            continue
+        if (c == "{" and word_start and s.startswith("{}", i)
+                and (i + 2 >= end or s[i + 2] in " \t\n;&|)")):
+            _blank_run(out, i, i + 2)
+            i += 2
+            word_start = False
+            continue
+        word_start = c in " \t\n;&|()<>"
+        i += 1
+
+
+def _blank_backticks(s: str, i: int, end: int, out: list[str]) -> int:
+    """Blank inside the backtick string at ``s[i]``; one past its end."""
+    close = s.index("`", i + 1)
+    if close >= end or "\\`" in s[i + 1:close]:
+        raise _Unsplittable("backtick")
+    _blank_into(s, i + 1, close, out)
+    return close + 1
+
+
+def _blank_dquote(s: str, i: int, end: int, out: list[str]) -> int:
+    """Blank the double-quoted string at ``s[i]``; one past its end."""
+    j = i + 1
+    while j < end:
+        c = s[j]
+        if c == '"':
+            return j + 1
+        if c == "\\":
+            _blank_run(out, j, j + 2)
+            j += 2
+            continue
+        if s.startswith("$((", j):
+            j = _match_close(s, j + 1) + 1
+            continue
+        if s.startswith("$(", j):
+            close = _match_close(s, j + 1)
+            _blank_into(s, j + 2, close, out)
+            j = close + 1
+            continue
+        if s.startswith("${", j):
+            j = _match_brace(s, j + 1, in_dquote=True) + 1
+            continue
+        if s.startswith("$[", j):
+            j += 2
+            continue
+        if c == "`":
+            j = _blank_backticks(s, j, end, out)
+            continue
+        out[j] = "_"
+        j += 1
+    raise _Unsplittable("dquote")
+
+
+
+class ShellNode:
+    """One command of a list as :func:`shell_tree` reads it. ``kind`` is
+    ``cmd`` (a simple command), ``subshell`` (``( ... )``), ``group``
+    (``{ ...; }``), ``compound`` (``if``, ``while``, ``until`` or ``for``
+    up to its ``fi`` or ``done``) or ``subst`` (the inside of ``$(...)``,
+    a backtick string, ``<(...)`` or ``>(...)``). ``start`` and ``end`` are
+    its offsets in the text (the inside, for a ``subst``); ``joiner`` is
+    the operator before it in its list (None for the first): ``;``,
+    newline, ``&&``, ``||``, ``|`` or ``|&``; ``bang`` says ``!`` or
+    ``time`` stands in front of it. ``lists`` are the lists it runs (one
+    for a subshell, a group or a substitution; the condition and bodies of
+    a compound command); ``substs`` the substitutions of a simple command
+    or of a ``for`` header, and ``tsubsts`` those of the redirections after
+    a subshell, group or compound command; ``header`` the offsets of a
+    ``for`` header; and ``trailer`` those of the redirections after a
+    subshell or group, or of a compound command's ``fi`` or ``done`` with
+    the redirections after it (one part, as :func:`split_spans` gives
+    it), when there are any."""
+
+    __slots__ = ("bang", "end", "header", "joiner", "kind", "lists", "start", "substs",
+                 "trailer", "tsubsts")
+
+    def __init__(self, kind: str, start: int, joiner: str | None = None,
+                 bang: bool = False) -> None:
+        self.kind, self.start, self.end, self.joiner, self.bang = kind, start, start, joiner, bang
+        self.lists: list[list[ShellNode]] = []
+        self.substs: list[ShellNode] = []
+        self.tsubsts: list[ShellNode] = []
+        self.header: tuple[int, int] | None = None
+        self.trailer: tuple[int, int] | None = None
+
+
+#: Words that open a compound command the tree reads.
+_TREE_OPEN = frozenset({"if", "while", "until", "for"})
+#: Reserved words the tree does not read where a command starts.
+_TREE_STOP = frozenset({"case", "esac", "coproc", "function", "select", "in", "then", "elif",
+                        "else", "fi", "do", "done", "}"})
+#: What ends a plain word (a reserved word is one only before one of these).
+_WORD_END = " \t\n;&|()<>"
+_REDIRECT_OP = re.compile(r"\d*(?:>>|>&|>\||<>|<&|<|>)")
+_FOR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+#: bash's ``{name}`` before a redirection operator.
+_FD_WORD = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}[<>]")
+_AND_OR_PIPE = ("&&", "||", "|", "|&")
+
+
+def shell_tree(plain: str) -> list[ShellNode] | None:
+    """The top list of the command ``plain``, a text :func:`blank_quoted`
+    gave, read as the shell reads its structure: simple commands joined by
+    ``;``, a newline, ``&&``, ``||``, ``|`` or ``|&``, each of which may be
+    a subshell, a group or an ``if``, ``while``, ``until`` or ``for``
+    command, and the substitutions in each. A reserved word counts only
+    where a command starts (``echo done`` is a plain word). None for
+    anything else, which the caller reads as a line whose structure it
+    does not know: a background ``&`` or ``&>``, a comment, a here-document,
+    a ``case``, ``select``, ``coproc`` or function definition, an
+    arithmetic command or expansion, a ``(`` that opens nothing here
+    (``a=(1 2)``), a brace alone where no group opens or closes (``echo
+    }``), bash's ``{fd}<f``, whitespace the shell does not split on, and
+    any text that does not read as a whole. A brace inside a word
+    (``{a,b}``) is part of the word."""
+    if re.search(r"[^\S \t\n]", plain):
+        return None
+    try:
+        items, i = _tree_list(plain, 0, frozenset({""}))
+    except (_Unsplittable, ValueError, IndexError):
+        return None
+    return items if i >= len(plain) and items else None
+
+
+def _skip(s: str, i: int, newlines: bool = False) -> int:
+    blanks = " \t\n" if newlines else " \t"
+    while i < len(s):
+        if s[i] in blanks:
+            i += 1
+        elif s.startswith("\\\n", i):
+            i += 2
+        else:
+            break
+    return i
+
+
+def _tree_word(s: str, i: int) -> str:
+    """The word at ``s[i]`` when it could be a reserved word (letters,
+    ``{``, ``}``, ``!``, followed by a blank or an operator), else ""."""
+    j = i
+    while j < len(s) and (s[j].isalpha() or s[j] in "{}!"):
+        j += 1
+    if j == i or (j < len(s) and s[j] not in _WORD_END):
+        return ""
+    return s[i:j]
+
+
+def _tree_list(s: str, i: int, closers: frozenset[str]) -> tuple[list[ShellNode], int]:
+    """The list at ``s[i]`` up to one of ``closers`` (``)`` or a backtick
+    anywhere, ``}`` or a reserved word where a command starts, "" for the
+    end of the text): its commands, and where it stopped."""
+    items: list[ShellNode] = []
+    joiner: str | None = None
+    while True:
+        i = _skip(s, i, newlines=not items or joiner in _AND_OR_PIPE)
+        if i >= len(s):
+            if "" not in closers or joiner in _AND_OR_PIPE:
+                raise _Unsplittable("end")
+            return items, i
+        c = s[i]
+        if c in ";\n":
+            if s.startswith(";;", i) or not items or joiner in _AND_OR_PIPE:
+                raise _Unsplittable("joiner")
+            joiner = c
+            i += 1
+            continue
+        word = _tree_word(s, i)
+        if c in ")`" or (word and word in closers):
+            if c not in closers and word not in closers:
+                raise _Unsplittable("close")
+            if not items or joiner in _AND_OR_PIPE or (word and joiner is None):
+                raise _Unsplittable("close")
+            return items, i
+        if items and joiner is None:
+            raise _Unsplittable("joiner")
+        bang = False
+        while word in ("!", "time"):
+            bang = True
+            i = _skip(s, i + len(word))
+            if word == "time":
+                for opt in ("-p", "--"):
+                    if s.startswith(opt, i) and (i + 2 >= len(s) or s[i + 2] in " \t"):
+                        i = _skip(s, i + 2)
+            word = _tree_word(s, i)
+        if i >= len(s) or s.startswith("((", i) or word in _TREE_STOP:
+            raise _Unsplittable(word or "((")
+        node = ShellNode("cmd", i, joiner, bang)
+        if s[i] == "(":
+            node.kind = "subshell"
+            inner, i = _tree_list(s, i + 1, frozenset({")"}))
+            node.lists.append(inner)
+            i = _tree_trailer(s, i + 1, node, "")
+        elif word == "{":
+            node.kind = "group"
+            inner, i = _tree_list(s, i + 1, frozenset({"}"}))
+            node.lists.append(inner)
+            i = _tree_trailer(s, i + 1, node, "")
+        elif word in _TREE_OPEN:
+            node.kind = "compound"
+            i = _tree_compound(s, i, word, node)
+        else:
+            i = _tree_simple(s, i, closers, node)
+        items.append(node)
+        joiner = None
+        i = _skip(s, i)
+        for op in ("&&", "||", "|&", "|"):
+            if s.startswith(op, i):
+                joiner = op
+                i += len(op)
+                break
+        else:
+            if i < len(s) and s[i] not in ";\n)`":
+                raise _Unsplittable("after")
+
+
+def _tree_compound(s: str, i: int, word: str, node: ShellNode) -> int:
+    """Read the compound command opened by ``word`` at ``s[i]`` into
+    ``node``; where it ends."""
+    i += len(word)
+    if word == "for":
+        m = _FOR_NAME.match(s, _skip(s, i))
+        if not m:
+            raise _Unsplittable("for")
+        i = _skip(s, m.end())
+        if _tree_word(s, i) != "in":
+            raise _Unsplittable("for")
+        i = _tree_simple(s, i + 2, frozenset(), node)
+        i = _skip(s, i)
+        if i >= len(s) or s[i] not in ";\n":
+            raise _Unsplittable("for")
+        node.header = (node.start, i)
+        i = _skip(s, i + 1, newlines=True)
+        if _tree_word(s, i) != "do":
+            raise _Unsplittable("for")
+        body, i = _tree_list(s, i + 2, frozenset({"done"}))
+        node.lists.append(body)
+        return _tree_trailer(s, i, node, "done")
+    if word == "if":
+        while True:
+            cond, i = _tree_list(s, i, frozenset({"then"}))
+            body, i = _tree_list(s, i + 4, frozenset({"elif", "else", "fi"}))
+            node.lists += [cond, body]
+            last = _tree_word(s, i)
+            if last == "elif":
+                i += 4
+                continue
+            if last == "else":
+                body, i = _tree_list(s, i + 4, frozenset({"fi"}))
+                node.lists.append(body)
+            return _tree_trailer(s, i, node, "fi")
+    cond, i = _tree_list(s, i, frozenset({"do"}))
+    body, i = _tree_list(s, i + 2, frozenset({"done"}))
+    node.lists += [cond, body]
+    return _tree_trailer(s, i, node, "done")
+
+
+def _tree_trailer(s: str, i: int, node: ShellNode, closing: str) -> int:
+    """Read the redirections after a subshell's ``)`` or a group's ``}``
+    (``i`` just past it, ``closing`` ""), or after a compound command's
+    ``closing`` word (``i`` at it), into ``node``; where they end."""
+    start = i
+    i += len(closing)
+    node.end = i
+    after = node.end
+    i = _skip(s, i)
+    first = i
+    while i < len(s):
+        m = _REDIRECT_OP.match(s, i)
+        if not m or s.startswith(("<(", ">(", "<<", "&>"), i):
+            break
+        target = ShellNode("cmd", m.end())
+        i = _tree_simple(s, _skip(s, m.end()), frozenset(), target, one_word=True)
+        node.tsubsts += target.substs
+        node.end = i
+        i = _skip(s, i)
+    if node.end > after:
+        node.trailer = (start if closing else first, node.end)
+    return node.end
+
+
+def _tree_simple(s: str, i: int, closers: frozenset[str], node: ShellNode,
+                 one_word: bool = False) -> int:
+    """Read the simple command at ``s[i]`` into ``node`` (its substitutions),
+    or with ``one_word`` only the word there; where it ends."""
+    word_start = True
+    while i < len(s):
+        c = s[i]
+        if c in " \t" or s.startswith("\\\n", i):
+            if one_word:
+                break
+            i = _skip(s, i)
+            word_start = True
+            continue
+        if c in ";\n|)" or (c == "`" and "`" in closers) or s.startswith("&&", i):
+            break
+        if (c in "&(" or (c == "#" and word_start)
+                or s.startswith(("<<", "$((", "<((", ">(("), i) or (c in "{}" and (
+                    word_start and (i + 1 >= len(s) or s[i + 1] in _WORD_END)
+                    or (c == "{" and word_start and _FD_WORD.match(s, i))))):
+            # `{` or `}` alone opens or closes a group the line does not
+            # read here; `{fd}<f` opens a descriptor dash runs as a word.
+            raise _Unsplittable(c)
+        if s.startswith(("$(", "<(", ">("), i) or c == "`":
+            width = 1 if c == "`" else 2
+            sub = ShellNode("subst", i + width)
+            inner, close = _tree_list(s, i + width, frozenset({"`" if width == 1 else ")"}))
+            sub.lists.append(inner)
+            sub.end = close
+            node.substs.append(sub)
+            i = close + 1
+        elif s.startswith("${", i):
+            i = _match_brace(s, i + 1) + 1
+        elif c == "'":
+            i = s.index("'", i + 1) + 1
+        elif c == '"':
+            i = _tree_dquote(s, i, node)
+        elif c == "\\":
+            i += 2
+        elif c in "<>":
+            m = _REDIRECT_OP.match(s, i)
+            i = m.end() if m else i + 1
+            word_start = True
+            continue
+        else:
+            i += 1
+        word_start = False
+    node.end = i
+    return i
+
+
+def _tree_dquote(s: str, i: int, node: ShellNode) -> int:
+    """Read the double-quoted string at ``s[i]`` (its substitutions into
+    ``node``); one past its end."""
+    j = i + 1
+    while j < len(s):
+        c = s[j]
+        if c == '"':
+            return j + 1
+        if c == "\\":
+            j += 2
+        elif s.startswith("$((", j):
+            raise _Unsplittable("arithmetic")
+        elif s.startswith("$(", j) or c == "`":
+            width = 1 if c == "`" else 2
+            sub = ShellNode("subst", j + width)
+            inner, close = _tree_list(s, j + width, frozenset({"`" if width == 1 else ")"}))
+            sub.lists.append(inner)
+            sub.end = close
+            node.substs.append(sub)
+            j = close + 1
+        elif s.startswith("${", j):
+            j = _match_brace(s, j + 1, in_dquote=True) + 1
+        else:
+            j += 1
+    raise _Unsplittable("dquote")

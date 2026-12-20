@@ -2656,7 +2656,7 @@ class _BodyDirs:
             ctx = dict(line)
             ctx.update(cwd=self.start["cwd"], cwd_log=self.start["cwd_log"],
                        cwd_lost=self.moved, dir_gone=self.start["dir_gone"],
-                       pending=False, parts=())
+                       pending=False, parts=(), scopes=())
             layout = _dir_layout(self.text, spans)
             if layout is None:
                 ctx["cwd_lost"] = True
@@ -4615,7 +4615,7 @@ def _shell_context_start(stripped: str, cwd: str | None, outer: dict[str, Any] |
         # A cd in this `&&` list may not have run: the list's end loses the directory.
         "pending": False,
         "subst": bool(o.get("subst")) or "$(" in stripped or "`" in stripped,
-        "parts": (), "fed": fed}
+        "parts": (), "fed": fed, "scopes": ()}
     if "pwd_outer" in o:
         ctx["pwd_outer"] = o["pwd_outer"]  # a script: _pwd_value
     if spans:
@@ -4676,6 +4676,8 @@ _PWD_WORD_RE = _LazyRe(r"(?<!\w)PWD(?!\w)")
 #: name, ``PWD`` too, also through a variable's value (``Y=PWD=0;
 #: : $[Y]``): ``$[...]`` and an array subscript (``a[$N=0]=1``).
 _ARITH_RE = _LazyRe(r"\$\[|\w\[")
+#: ``IFS`` as a word: a line that may set it may split an unquoted ``$PWD``.
+_IFS_WORD_RE = _LazyRe(r"(?<!\w)IFS(?!\w)")
 #: What makes an argument other than a literal word: an expansion, a glob,
 #: a brace, a backslash.
 _NOT_LITERAL_CHARS = frozenset("$`*?[{\\")
@@ -4693,7 +4695,9 @@ def _pwd_may_change(text: str, spans: list[tuple[str, int, int]] | None) -> bool
     * the line is not a flat list (:data:`_NOT_FLAT_RE`: any ``${...}``
       other than a plain ``${NAME}``, so ``${!X}``, ``${PWD:-..}`` and
       ``${X:$N=0}``; ``$((...))``, ``[[...]]``, a subshell, a group, a
-      loop): the hook reads names only in a flat list;
+      loop), read with its quoted text blanked (:func:`ctx.shsplit.blank_quoted`):
+      the hook reads names only in a flat list;
+    * it names ``IFS``, which may split an unquoted ``$PWD`` into words;
     * it holds arithmetic (:data:`_ARITH_RE`, or a part that holds the
       word ``let``), which can assign any name;
     * a part holds one of :data:`_VAR_WRITERS` as a word, wherever it
@@ -4701,8 +4705,12 @@ def _pwd_may_change(text: str, spans: list[tuple[str, int, int]] | None) -> bool
       -p``), and an option or a word that is not literal: the name written
       is made at run time (``unset "$X$Y"``), or a later assignment writes
       another name (``declare -n r``)."""
+    from ctx.shsplit import blank_quoted
+
     text = _shell_text(text)
-    if _NOT_FLAT_RE.search(_PLAIN_BRACE_VAR_RE.sub("$v", text)) or _ARITH_RE.search(text):
+    plain = blank_quoted(text)
+    if (_NOT_FLAT_RE.search(_PLAIN_BRACE_VAR_RE.sub("$v", text if plain is None else plain))
+            or _ARITH_RE.search(text) or _IFS_WORD_RE.search(text)):
         return True
     for t in (text, re.sub(r"[\"'\\]", "", text)):
         for m in _PWD_WORD_RE.finditer(t):
@@ -4730,7 +4738,9 @@ def _pwd_may_change(text: str, spans: list[tuple[str, int, int]] | None) -> bool
 #: words that open or close a compound command, and whitespace other than
 #: space, tab and newline (the shell does not split on a carriage return, a
 #: vertical tab, a form feed or a no-break space, where the hook's splitter
-#: does: ``\vcd sub`` runs no cd). Searched in the raw text, quotes included.
+#: does: ``\vcd sub`` runs no cd). Searched in the text with its quoted
+#: literal text blanked (:func:`ctx.shsplit.blank_quoted`): ``grep -n "for"
+#: f`` and ``awk '{print $1}' f`` are flat lists, and ``"$(cd ..)"`` is not.
 _NOT_FLAT_RE = _LazyRe(
     r"[`(){}]|<<|\$['\"]|(?<![&|<>])&(?!&)|(?:^|(?<=[\s;&|<>]))#|[^\S \t\n]"
     r"|(?<![\w./-])(?:if|fi|while|until|for|case|esac|select|function|coproc|done)(?![\w./-])"
@@ -4745,7 +4755,7 @@ _DIR_WORD_RE = _LazyRe(r"(?<![\w./-])(?:cd|pushd|popd)(?![\w./-])")
 _DIR_NAME_RE = _LazyRe(
     r"(?<![\w$])(?:OLDPWD|CDPATH|HOME|BASH_ENV)(?!\w)|(?<![\w${])PWD(?!\w)")
 #: ``chdir`` is dash's and zsh's other name for ``cd`` (bash has none): it
-#: loses the directory, as ``pushd`` does (:func:`_cd_target` follows only
+#: loses the directory, as ``pushd`` does (:func:`_cd_operand` follows only
 #: ``cd``). In a flat list it counts only as the word a part runs
 #: (:func:`_command_word`; ``grep -c chdir f`` moves nothing); in anything
 #: else, as any word.
@@ -4805,6 +4815,81 @@ def _mentions_dir(text: str, chdir: bool = True) -> bool:
     return False
 
 
+#: Command words that change the shell's directory (a ``cd`` the hook
+#: follows or not, :func:`_dir_step`).
+_DIR_PROGS = frozenset({"cd", "pushd", "popd", "chdir"})
+#: Builtins whose arguments name the variables they set, where a quoted
+#: argument still names one (``export "CDPATH=/x"``), and arithmetic,
+#: which may assign through quoted text (``let "CDPATH=1"``).
+_NAME_WRITERS = _VAR_WRITERS | {"let"}
+
+
+def _part_moves(text: str, word: str | None, raw: bool = False) -> bool:
+    """Whether the part ``text``, whose command word is ``word``
+    (:func:`_command_word`), may change the directory or what a later
+    ``cd`` reads: its word is ``cd``, ``pushd``, ``popd`` or ``chdir``, or
+    it names a directory word or a name ``cd`` reads (:func:`_mentions_dir`)
+    outside its quotes. Quoted text names a variable only as an argument of
+    a builtin that sets the variables it names (:data:`_NAME_WRITERS`), or
+    in ``[[ ]]`` arithmetic (``raw``, for a line that holds ``[[``): there
+    the quotes count as written, and so does a name made at run time or
+    spelled in ``$'...'`` (:func:`_writes_unnamed`). Elsewhere quoted text
+    is plain text to the program (``grep -n "cd" f``, ``echo "HOME"``)."""
+    if word in _DIR_PROGS:
+        return True
+    if raw or (word in _NAME_WRITERS and _sets_names(text, word)):
+        return (_mentions_dir(_PLAIN_BRACE_VAR_RE.sub("$v", text), chdir=False)
+                or _writes_unnamed(text, word))
+    from ctx.shsplit import blank_quoted
+
+    plain = blank_quoted(_shell_text(text))
+    return _mentions_dir(_PLAIN_BRACE_VAR_RE.sub("$v", text if plain is None else plain),
+                         chdir=False)
+
+
+def _sets_names(text: str, word: str | None) -> bool:
+    """Whether the part ``text`` of :data:`_NAME_WRITERS` sets a variable:
+    ``printf`` only with ``-v``, ``wait`` only with ``-p``, any other
+    always."""
+    if word not in ("printf", "wait"):
+        return True
+    try:
+        words = shlex.split(_shell_text(text))
+    except ValueError:
+        return True
+    flag = "-v" if word == "printf" else "-p"
+    return any(w.startswith(flag) for w in words)
+
+
+def _writes_unnamed(text: str, word: str | None) -> bool:
+    """Whether the part ``text`` (a builtin of :data:`_NAME_WRITERS` as
+    ``word``) may set a variable whose name the text does not spell: a
+    ``$'...'`` or ``$"..."`` string, a name made at run time (``export
+    C${X}DPATH=/x``, ``read "$N"``, ``printf -v "$N"``) or a name reference
+    (``declare -n``)."""
+    if "$'" in text or '$"' in text:
+        return True
+    try:
+        words = shlex.split(_shell_text(text))
+    except ValueError:
+        return True
+    if word in words:
+        words = words[words.index(word) + 1:]
+    for k, w in enumerate(words):
+        if w.startswith(("-", "+")) and w not in ("-", "--"):
+            if word in ("export", "declare", "typeset", "readonly", "local") and "n" in w:
+                return True
+            if word in ("printf", "wait") and w in ("-v", "-p") and k + 1 < len(words) and (
+                    _NOT_LITERAL_CHARS & set(words[k + 1])):
+                return True
+            continue
+        if word in ("printf", "wait", "let"):
+            continue
+        if _NOT_LITERAL_CHARS & set(w.partition("=")[0]):
+            return True
+    return False
+
+
 def _command_word(text: str) -> str | None:
     """The word a part runs, past ``NAME=VALUE`` words, redirections (and
     the word each one takes, as the shell reads them: ``>/dev/null eval
@@ -4854,36 +4939,51 @@ def _sets_restricted(seg: str) -> bool:
 
 def _dir_layout(stripped: str, spans: list[tuple[str, int, int]],
                 fed: frozenset[int] = frozenset(),
-                ) -> tuple[tuple[str, int, int, str | None, bool, bool], ...] | None:
+                ) -> tuple[tuple[str, int, int, str | None, bool, bool, tuple | None, tuple],
+                           ...] | None:
     """How each part of ``stripped`` runs, for the directory: ``(text,
-    start, end, joiner, unsure, piped)`` per part of a flat list, or None
+    start, end, joiner, unsure, piped, steps, holes)`` per part, or None
     when the directory is lost for the whole line.
 
-    The hook follows the directory only through a flat list: simple
-    commands joined by ``;``, ``&&``, ``||``, ``|``, ``|&`` or a newline.
-    The whole line is lost when a part runs a word made at run time, and
-    when the line names a directory word (:func:`_mentions_dir`) or runs
-    one of :data:`_DIR_LOST_PROGS` and holds anything the flat list does
-    not (:data:`_NOT_FLAT_RE`, ``exec`` at command position, or a ``set
-    -r`` that makes every later cd fail). In a flat list, one of
-    :data:`_DIR_LOST_PROGS` loses the directory for the parts after it
-    (:func:`_shell_context_step`): the shell opens its own redirections
-    before it runs (``mapfile -t L < a.txt``). ``joiner`` is the one before
-    the part (None for the first), read from the text between the part and
-    the one before it, where the parts' offsets put them; ``unsure`` says
-    ``!`` or ``time`` stands in front of it; ``piped`` that a pipe joins it
-    to a neighbour. Empty for a line that is not a flat list and names no
-    directory word and none of those programs: nothing in it moves the
-    shell."""
+    The hook follows the directory through a flat list: simple commands
+    joined by ``;``, ``&&``, ``||``, ``|``, ``|&`` or a newline. A line
+    that is not one (:data:`_NOT_FLAT_RE`, searched with its quoted text
+    blanked) is followed through the structure :func:`_scoped_layout`
+    reads, where it can: subshells, groups, substitutions and loops. The
+    whole line is lost when a part runs a word made at run time, and when
+    the line names a directory word (:func:`_mentions_dir`) or runs one of
+    :data:`_DIR_LOST_PROGS` and the hook cannot read its structure, or
+    holds ``exec`` at command position or a ``set -r`` that makes every
+    later cd fail. In a list, one of :data:`_DIR_LOST_PROGS` loses the
+    directory for the parts after it (:func:`_shell_context_step`): the
+    shell opens its own redirections before it runs (``mapfile -t L <
+    a.txt``). ``joiner`` is the one before the part (None for the first),
+    read from the text between the part and the one before it, where the
+    parts' offsets put them; ``unsure`` says ``!`` or ``time`` stands in
+    front of it; ``piped`` that a pipe joins it to a neighbour; ``steps``
+    are the scopes the part enters and leaves before it runs (None in a
+    flat list, :func:`_scope_steps`); ``holes`` the substitutions inside
+    it, which are parts of their own (:func:`_own_text`). Empty for a line
+    whose structure the hook cannot read that names no directory word and
+    none of those programs: nothing in it moves the shell."""
+    from ctx.shsplit import blank_quoted
+
     words = [_command_word(stripped[start:end]) for _seg, start, end in spans]
     if any(w is None for w in words):
         return None
-    if (_NOT_FLAT_RE.search(_PLAIN_BRACE_VAR_RE.sub("$v", stripped)) or "exec" in words
-            or any(w == "set" and _sets_restricted(seg) for w, (seg, _s, _e) in zip(words, spans))):
+    plain = blank_quoted(stripped)
+    flat = _PLAIN_BRACE_VAR_RE.sub("$v", stripped if plain is None else plain)
+    exec_or_r = "exec" in words or any(
+        w == "set" and _sets_restricted(seg) for w, (seg, _s, _e) in zip(words, spans))
+    if _NOT_FLAT_RE.search(flat) or exec_or_r:
+        scoped = None if plain is None or exec_or_r else _scoped_layout(
+            stripped, plain, spans, words, fed)
+        if scoped is not None:
+            return scoped
         return None if (_mentions_dir(stripped) or any(
             _runs_unseen(seg, w, k in fed) for k, (w, (seg, _s, _e))
             in enumerate(zip(words, spans)))) else ()
-    out: list[tuple[str, int, int, str | None, bool, bool]] = []
+    out: list[tuple[str, int, int, str | None, bool, bool, tuple | None, tuple]] = []
     prev_end = 0
     for k, (seg, start, end) in enumerate(spans):
         gap = _shell_text(stripped[prev_end:start])  # `cd sub\<newline> | ...`
@@ -4892,12 +4992,141 @@ def _dir_layout(stripped: str, spans: list[tuple[str, int, int]],
         if k and joiner is None:
             return None  # two parts with nothing between them: not a flat list
         unsure = bool(_BANG_TIME_RE.search(gap[m.end():] if m else gap))
-        out.append((seg, start, end, joiner, unsure, joiner in ("|", "|&")))
+        out.append((seg, start, end, joiner, unsure, joiner in ("|", "|&"), None, ()))
         prev_end = end
     for k in range(len(out) - 1):
         if out[k + 1][5]:
-            out[k] = (*out[k][:5], True)
+            out[k] = (*out[k][:5], True, None, ())
     return tuple(out)
+
+
+#: What a scope saves of the context where it opens (:func:`_scoped_layout`).
+_SCOPE_KEYS = ("cwd", "cwd_log", "cwd_lost", "pending", "dir_gone", "vars")
+
+
+def _scoped_layout(stripped: str, plain: str, spans: list[tuple[str, int, int]],
+                   words: list[str | None], fed: frozenset[int],
+                   ) -> tuple[tuple[str, int, int, str | None, bool, bool, tuple, tuple],
+                              ...] | None:
+    """The layout of a line that is not a flat list but whose structure
+    the hook reads (:func:`ctx.shsplit.shell_tree` on ``plain``, the line
+    with its quoted text blanked): one entry per part, as for a flat list,
+    with the steps its context takes before the part runs. Each list is
+    followed as a flat list is (a ``cd`` to a literal directory moves the
+    parts after it in its own list); a substitution, subshell, group or
+    compound command starts where the shell is when it runs, which for a
+    substitution is just before the command it stands in; at its end the
+    directory is back where it started, except after a group in which a
+    part may move the shell, where it is lost (the group runs in the shell
+    itself). A subshell or substitution also takes back the variables its
+    parts set. None when the parts do not fall in the tree one for one, or
+    a part of an ``if``, ``while``, ``until`` or ``for`` command (or its
+    header) may move the shell outside a subshell or substitution: the
+    caller then loses the directory for the whole line."""
+    from ctx.shsplit import ShellNode, shell_tree
+
+    tree = shell_tree(plain)
+    if tree is None:
+        return None
+    slots: list[tuple[int, int, list[tuple[int, int]], str | None, bool, bool,
+                      ShellNode | None, tuple]] = []
+    ops: list[tuple] = []
+    parent: dict[int, ShellNode | None] = {}
+    nodes: dict[int, ShellNode] = {}
+
+    def take() -> tuple:
+        got = tuple(ops)
+        ops.clear()
+        return got
+
+    def scope(node: ShellNode, level: ShellNode | None) -> None:
+        parent[id(node)], nodes[id(node)] = level, node
+        ops.append(("push",))
+        if node.kind == "compound":
+            for sub in node.substs:
+                scope(sub, node)
+        for items in node.lists:
+            walk(items, node)
+        ops.append(("pop", node))
+
+    def walk(items: list[ShellNode], level: ShellNode | None) -> None:
+        for k, item in enumerate(items):
+            piped = item.joiner in ("|", "|&") or (
+                k + 1 < len(items) and items[k + 1].joiner in ("|", "|&"))
+            ops.append(("join", item.joiner))
+            if item.kind == "cmd":
+                for sub in item.substs:
+                    scope(sub, level)
+                slots.append((item.start, item.end, [(x.start, x.end) for x in item.substs],
+                              item.joiner, item.bang, piped, level, take()))
+                continue
+            scope(item, level)
+            for sub in item.tsubsts:
+                scope(sub, level)
+            if item.trailer is not None:
+                slots.append((item.trailer[0], item.trailer[1],
+                              [(x.start, x.end) for x in item.tsubsts], None, False, False,
+                              level, take()))
+
+    walk(tree, None)
+    if len(slots) != len(spans):
+        return None
+    raw = "[[" in stripped
+    moving: set[int] = set()
+    out = []
+    for k, ((seg, start, end), slot) in enumerate(zip(spans, slots)):
+        a, b, holes, joiner, unsure, piped, level, steps = slot
+        if not a <= start < b or any(x <= start < y for x, y in holes):
+            return None
+        text = _own_text(stripped, start, end, holes)
+        if level is not None and (_part_moves(text, words[k], raw)
+                                  or _runs_unseen(text, words[k], k in fed)):
+            moving.add(id(level))
+        out.append((seg, start, end, joiner, unsure, piped, steps, tuple(holes)))
+    # A group or compound command in which a part may move the shell moves
+    # the one around it (where that is a group or compound command too).
+    for node in nodes.values():
+        if node.header is not None and _mentions_dir(plain[node.header[0]:node.header[1]],
+                                                     chdir=False):
+            moving.add(id(node))
+    changed = True
+    while changed:
+        changed = False
+        for key in list(moving):
+            here = nodes.get(key)
+            up = parent.get(key)
+            if here is None or here.kind not in ("group", "compound") or up is None:
+                continue
+            if up.kind in ("group", "compound") and id(up) not in moving:
+                moving.add(id(up))
+                changed = True
+    if any(n.kind == "compound" and key in moving for key, n in nodes.items()):
+        return None
+    done = []
+    for seg, start, end, joiner, unsure, piped, steps, own in out:
+        fixed = []
+        for op in steps:
+            if op[0] == "pop":
+                node = op[1]
+                kind = ("lose" if id(node) in moving else "keep") if node.kind == "group" else (
+                    "keep" if node.kind == "compound" else "sub")
+                op = ("pop", kind)
+            fixed.append(op)
+        done.append((seg, start, end, joiner, unsure, piped, tuple(fixed), own))
+    return tuple(done)
+
+
+def _own_text(stripped: str, start: int, end: int, holes: tuple | list) -> str:
+    """The text of the part at ``start``..``end`` of ``stripped`` with the
+    inside of each substitution in it (``holes``, offsets in ``stripped``)
+    blanked: those are parts of their own, which run in a subshell before
+    it. The ``$(``, backtick or ``<(`` around each stays, so a word that
+    holds one is still made at run time (``cd $(echo sub)``)."""
+    text = stripped[start:end]
+    for a, b in holes:
+        if start <= a <= b <= end:
+            text = text[0:a - start] + "_" * (b - a) + text[b - start:]
+    return text
 
 
 def _shell_context_at(ctx: dict[str, Any], index: int, offset: int) -> dict[str, Any]:
@@ -4906,7 +5135,10 @@ def _shell_context_at(ctx: dict[str, Any], index: int, offset: int) -> dict[str,
     each ``for`` variable is bound by the last header before the part."""
     new = dict(ctx)
     parts = ctx.get("parts") or ()
-    if index < len(parts) and new.get("pending") and parts[index][3] in (";", "\n", "||"):
+    steps = parts[index][6] if index < len(parts) else None
+    if steps is not None:
+        _scope_steps(new, steps)
+    elif index < len(parts) and new.get("pending") and parts[index][3] in (";", "\n", "||"):
         new["cwd_lost"], new["pending"] = True, False
     fors = dict(ctx["fors"])
     for start, name, words in ctx.get("for_headers") or ():
@@ -4924,6 +5156,34 @@ def _shell_context_at(ctx: dict[str, Any], index: int, offset: int) -> dict[str,
     new["fors"] = fors
     new["key"] = _ctx_key(new)
     return new
+
+
+def _scope_steps(new: dict[str, Any], steps: tuple) -> None:
+    """Take the steps :func:`_scoped_layout` gives a part, in order:
+    ``("join", joiner)`` ends a pending ``&&`` list at ``;``, a newline or
+    ``||``, as in a flat list; ``("push",)`` opens a scope (the context is
+    saved, and its own list has no pending ``cd``); ``("pop", kind)`` closes
+    one: ``sub`` takes back the directory and the variables (a subshell or
+    substitution), ``keep`` the directory (a group or compound command in
+    which nothing moves the shell), and ``lose`` loses it."""
+    for op in steps:
+        if op[0] == "join":
+            if new.get("pending") and op[1] in (";", "\n", "||"):
+                new["cwd_lost"], new["pending"] = True, False
+        elif op[0] == "push":
+            new["scopes"] = (*(new.get("scopes") or ()),
+                             tuple(new.get(k) for k in _SCOPE_KEYS))
+            new["pending"] = False
+        else:
+            stack = new.get("scopes") or ()
+            if not stack or op[1] == "lose":
+                new["cwd_lost"], new["pending"] = True, False
+            else:
+                saved = dict(zip(_SCOPE_KEYS, stack[-1]))
+                if op[1] != "sub":
+                    del saved["vars"]
+                new.update(saved)
+            new["scopes"] = stack[:-1]
 
 
 def _shell_dir(shctx: dict[str, Any] | None, cwd: str | None) -> str | None:
@@ -4965,15 +5225,27 @@ def _redirect_may_fail(words: list[str]) -> bool:
     return False
 
 
-def _cd_target(words: list[str]) -> str | None:
+#: ``$PWD`` or ``${PWD}`` at the start of a ``cd`` operand, then nothing
+#: or a literal path from ``/``: the directory the hook followed.
+_PWD_OPERAND_RE = _LazyRe(r"\$(?:PWD|\{PWD\})(?=/|$)")
+
+
+def _cd_operand(words: list[str]) -> tuple[str, str] | None:
     """The one literal operand of a part that is ``cd [--] DIR``, also
-    behind ``NAME=VALUE`` words and ``command`` (none with an option); None
-    for any other part: ``cd -``, ``cd`` alone, ``cd ~...``, an option, a
-    second operand, a name made at run time or holding a glob, ``pushd``,
-    ``popd``, ``builtin cd`` (dash has no ``builtin``: the cd does not
-    run), a redirection that may fail, and a cd behind an assignment to
-    OLDPWD, CDPATH, HOME or PWD (``CDPATH=/x cd sub`` goes to /x/sub) but
-    an empty ``CDPATH=``."""
+    behind ``NAME=VALUE`` words and ``command`` (none with an option), with
+    one ``-P`` or ``-L`` before it, and that option's letter (``""`` for
+    none). bash and dash both read them: ``-P`` goes to the directory with
+    its links resolved, which ``$PWD`` then names; ``-L`` takes ``..``
+    from the name as written, even under ``set -P`` or a ``SHELLOPTS``
+    that holds ``physical``, which a plain ``cd`` in bash obeys. None for
+    any other part: ``cd -``, ``cd`` alone, ``cd ~...``,
+    another option, a second operand, a name made at run time or holding a
+    glob or a brace, ``pushd``, ``popd``, ``builtin cd`` (dash has no
+    ``builtin``: the cd does not run), a redirection that may fail, and a
+    cd behind an assignment to OLDPWD, CDPATH, HOME or PWD (``CDPATH=/x cd
+    sub`` goes to /x/sub) but an empty ``CDPATH=``. An operand that starts
+    with ``$PWD`` or ``${PWD}`` (``cd "$PWD/sub"``) is kept as written:
+    :func:`_dir_step` reads it as the directory the hook followed."""
     plain, _inputs = _split_redirects(words)
     if _redirect_may_fail(words):
         return None
@@ -4986,14 +5258,19 @@ def _cd_target(words: list[str]) -> str | None:
     if rest[:1] != ["cd"]:
         return None
     rest = rest[1:]
+    mode = ""
+    if rest[:1] in (["-P"], ["-L"]):
+        mode, rest = rest[0][1], rest[1:]
     if rest[:1] == ["--"]:
         rest = rest[1:]
     if len(rest) != 1:
         return None
     dest = rest[0]
-    if not dest or dest[0] in "-~" or any(c in dest for c in "$`*?[\\"):
+    pwd = _PWD_OPERAND_RE.match(dest)
+    tail = dest[pwd.end():] if pwd else dest
+    if not dest or dest[0] in "-~" or any(c in tail for c in "$`*?[{\\"):
         return None
-    return dest
+    return dest, mode
 
 
 def _shell_context_step(ctx: dict[str, Any], seg: str, index: int | None = None,
@@ -5024,7 +5301,7 @@ def _shell_context_step(ctx: dict[str, Any], seg: str, index: int | None = None,
                 new["vars"][w] = None
     parts = ctx.get("parts") or ()
     if index is not None and index < len(parts):
-        text = stripped[parts[index][1]:parts[index][2]]
+        text = _own_text(stripped, parts[index][1], parts[index][2], parts[index][7])
         word = _command_word(text)
         if _runs_unseen(text, word, index in (ctx.get("fed") or ())):
             # It runs text ctx does not see (a script, a string, a trap, a
@@ -5032,17 +5309,17 @@ def _shell_context_step(ctx: dict[str, Any], seg: str, index: int | None = None,
             # -n cd`): the directory is lost for the rest of the line, a cd
             # to an absolute directory included.
             new["cwd_lost"], new["pending"], new["dir_gone"] = True, False, True
-        elif _mentions_dir(text, chdir=False) or word == "chdir":
+        elif _part_moves(text, word, "[[" in stripped):
             # Split as the shell reads it: `cd ..<f` goes to `..`.
             _dir_step(new, _shell_words(text), parts[index])
     new["key"] = _ctx_key(new)
     return new
 
 
-def _dir_step(new: dict[str, Any], words: list[str] | None,
-              part: tuple[str, int, int, str | None, bool, bool]) -> None:
-    """Move ``new`` past a part of a flat list that names a directory word.
-    A ``cd`` to one literal directory (:func:`_cd_target`) moves it there
+def _dir_step(new: dict[str, Any], words: list[str] | None, part: tuple) -> None:
+    """Move ``new`` past a part of a list that may move the shell
+    (:func:`_part_moves`). A ``cd`` to one literal directory
+    (:func:`_cd_operand`; ``$PWD`` there is the directory followed) moves it there
     when the part is not behind ``!`` or ``time``, not after ``||``, not in
     a pipeline, and the directory exists, is not reached through a symbolic
     link by ``..``, and is not a name CDPATH may redirect while CDPATH is
@@ -5050,13 +5327,30 @@ def _dir_step(new: dict[str, Any], words: list[str] | None,
     one ends a lost directory. After ``&&`` the cd may not have run: the
     parts of its ``&&`` list see where it went, and the list's end loses the
     directory (:func:`_shell_context_at`). Anything else loses it."""
-    _seg, _start, _end, joiner, unsure, piped = part
-    dest = (_cd_target(words) if words is not None and not (unsure or piped or new.get("dir_gone"))
-            else None)
+    joiner, unsure, piped = part[3], part[4], part[5]
+    got = (_cd_operand(words) if words is not None and not (unsure or piped or new.get("dir_gone"))
+           else None)
+    dest, mode = got if got is not None else (None, "")
+    physical = mode == "P"
+    pwd = _PWD_OPERAND_RE.match(dest) if dest is not None else None
+    if pwd is not None and dest is not None:
+        # `cd "$PWD/sub"`: the directory the hook followed, when it names
+        # one that no word splitting or glob in the shell can change.
+        base = _pwd_value(new)
+        dest = None if base == _UNPLACED or set(base) & set(" \t\n*?[") else (
+            base + dest[pwd.end():])
     lands: str | None = None
     if dest is not None and joiner != "||":
         here = new.get("cwd_log") or ""
-        if os.path.isabs(dest):
+        if physical and (os.path.isabs(dest) or not (
+                new.get("cwd_lost") or not here
+                or (not _cdpath_free(dest) and os.environ.get("CDPATH")))):
+            # `cd -P DIR`: where the kernel opens it, links resolved; `$PWD`
+            # names that directory after it.
+            lands = _physical_path(here or "/", dest)
+        elif physical:
+            lands = None
+        elif os.path.isabs(dest):
             lands = os.path.normpath(dest)
         elif (new.get("cwd_lost") or not here
               or (not _cdpath_free(dest) and os.environ.get("CDPATH"))):
@@ -5065,15 +5359,39 @@ def _dir_step(new: dict[str, Any], words: list[str] | None,
             lands = os.path.normpath(os.path.join(here, dest))
         if lands is not None and not (os.path.isdir(lands) and os.access(lands, os.X_OK)):
             lands = None
-        if lands is not None and ".." in dest.split("/") and (
+        if lands is not None and mode == "L" and not _logical_dirs(here or "/", dest):
+            lands = None  # bash falls back to the kernel's way, dash does not
+        if lands is not None and not mode and ".." in dest.split("/") and (
                 _physical_path(here or "/", dest) != _physical_path(None, lands)):
-            lands = None  # `..` through a symbolic link: bash and set -P part ways
+            # `..` through a symbolic link: a plain cd in bash goes the
+            # physical way under `set -P` or an inherited SHELLOPTS, dash
+            # the logical one. `-L` and `-P` say which.
+            lands = None
     real = _physical_path(None, lands) if lands is not None else None
     if lands is None or real is None:
         new["cwd_lost"], new["pending"] = True, False
         return
     new["cwd_log"], new["cwd"], new["cwd_lost"] = lands, real, False
     new["pending"] = bool(new.get("pending")) or joiner == "&&"
+
+
+def _logical_dirs(here: str, dest: str) -> bool:
+    """Whether every name ``cd -L dest`` takes ``..`` from, read as
+    written from ``here``, is a directory. bash checks them; where one is
+    not, it changes to ``dest`` the kernel's way, through the links, while
+    dash still takes the name as written."""
+    path = dest if os.path.isabs(dest) else os.path.join(here, dest)
+    at = os.sep
+    for name in path.split(os.sep):
+        if name in ("", "."):
+            continue
+        if name == "..":
+            if not os.path.isdir(at):
+                return False
+            at = os.path.dirname(at) or os.sep
+        else:
+            at = os.path.join(at, name)
+    return os.path.isdir(at)
 
 
 _TILDE_DIR_RE = _LazyRe(r"~([+-]?)(\d*)(?=/|$)")

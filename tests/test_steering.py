@@ -1109,7 +1109,7 @@ def test_a_file_too_large_to_scan_is_not_capped(tmp_path):
     ("cd packages/web; grep -m 1 foo index.js", "captured"),
     ("cd packages/web\ngrep -m 1 foo index.js", "captured"),
     ("cd packages && grep -m 1 foo web/index.js", "captured"),
-    ("(cd packages/web && grep -m 1 foo index.js)", "outside"),
+    ("(cd packages/web && grep -m 1 foo index.js)", "captured"),
     ('cd "$X" && grep -m 1 foo index.js', "outside"),
 ])
 def test_a_grep_after_cd_is_measured_where_it_runs(tmp_path, command, outcome):
@@ -1119,10 +1119,11 @@ def test_a_grep_after_cd_is_measured_where_it_runs(tmp_path, command, outcome):
     typed on Antigravity (both payload shapes) and dsh and printed the 3 MB
     one-line bundle in packages/web. Now the bound applies only to a grep that
     is the whole line, so a grep after a cd is captured whole, as in an earlier
-    version of this change. A cd in a subshell, or to a directory the hook
-    cannot name, loses the directory for the whole line: grep's relative file
-    is asked about as outside (refused on Codex), where an earlier version of
-    this change captured the line."""
+    version of this change. A cd in a subshell moves grep in that subshell:
+    the line is captured whole, as in 1.9.0 (the code before this change
+    lost the directory and asked). A cd to a directory the hook cannot name
+    loses the directory for the whole line: grep's relative file is asked
+    about as outside (refused on Codex), where 1.9.0 captured the line."""
     (tmp_path / "index.js").write_text("foo\n", encoding="utf-8")
     web = tmp_path / "packages" / "web"
     web.mkdir(parents=True)

@@ -4,18 +4,22 @@ A review of the shell hook replaced the structural walk (subshell save and
 restore, keyword flow marks, background marking, a directory stack) with
 one conservative rule:
 
-* Directory changes are followed only in a flat list of simple commands
-  joined by ``;``, ``&&``, ``||``, ``|`` or a newline. A line that mentions
-  a directory change (``cd``, ``pushd``, ``popd``, or ``OLDPWD``, ``CDPATH``
-  or ``HOME``) together with anything the flat model does not handle
-  (a backtick, ``$(``, ``(``, ``{``, ``<<``, a lone ``&``, a comment,
-  ``if``/``while``/``for``/``case`` and the other compound words, ``exec``)
-  loses the directory for the whole line, and so does ``eval``, ``source``,
-  ``.``, ``alias``, ``trap``, ``enable`` or a dynamic word in command
-  position anywhere in it.
-* In a flat list a ``cd DIR`` to a literal, existing directory is followed;
-  ``cd -``, ``cd`` alone, ``cd ~``, a cd with an option or a dynamic
-  operand, ``pushd`` and ``popd`` lose it from there.
+* Directory changes are followed in a flat list of simple commands
+  joined by ``;``, ``&&``, ``||``, ``|`` or a newline, read with quoted
+  text blanked. A later change follows them through subshells, groups,
+  substitutions and loops where the hook reads the line's structure: each
+  scope starts where the shell is and gives the directory back at its end
+  (a group or loop whose parts may move the shell loses it). A line that
+  mentions a directory change (``cd``, ``pushd``, ``popd``, or ``OLDPWD``,
+  ``CDPATH`` or ``HOME``) together with anything else the model does not
+  handle (``<<``, a lone ``&``, a comment, ``case``, a function,
+  arithmetic, ``exec``) loses the directory for the whole line, and so
+  does ``eval``, ``source``, ``.``, ``alias``, ``trap``, ``enable`` or a
+  dynamic word in command position anywhere in it.
+* In a list a ``cd DIR`` to a literal, existing directory is followed,
+  with ``-P`` or ``-L`` too, and so is ``cd "$PWD/DIR"``; ``cd -``, ``cd``
+  alone, ``cd ~``, another option or a dynamic operand, ``pushd`` and
+  ``popd`` lose it from there.
 * Where the directory is lost the Read rule judges every relative operand
   as outside: asked about, refused on Codex.
 * The grep byte bound (a grep's own ``-m N`` run as typed) applies only to
@@ -127,7 +131,6 @@ GREP_LINES = [
     # A later part found inside an earlier one lost its subshell,
     # substitution or background.
     ("FOO=1 cd sub; cd sub & grep -m 1 foo f.js", "sub"),
-    ('command cd sub && echo "$(cd sub)" && grep -m 1 foo f.js', "sub"),
     # `fi`, `done` or `}` as an ordinary word closed the block early.
     ("if false; then echo fi; cd sub; fi; grep -m 1 foo f.js", "."),
     ("if false; then fi=1; cd sub; fi; grep -m 1 foo f.js", "."),
@@ -136,9 +139,6 @@ GREP_LINES = [
     ("while false; do echo All done; cd sub; done; grep -m 1 foo f.js", "."),
     ("for i in; do echo done; cd sub; done; grep -m 1 foo f.js", "."),
     ("false && { echo }; cd sub; }; grep -m 1 foo f.js", "."),
-    # A cd inside backticks.
-    ("echo `cd sub`; grep -m 1 foo f.js", "."),
-    ("X=`cd sub`; grep -m 1 foo f.js", "."),
     # `cd -` after an assignment to OLDPWD.
     ("cd .; OLDPWD=sub; cd -; grep -m 1 foo f.js", "sub"),
     ("cd .; OLDPWD=sub cd -; grep -m 1 foo f.js", "sub"),
@@ -929,7 +929,7 @@ def test_chdir_loses_the_directory(tmp_path, monkeypatch, command):
 #: Codex), with their own reason.
 LOST_REASON_LINES = [
     "source .venv/bin/activate && cat a.txt", ". .venv/bin/activate && grep -c foo f.js",
-    "(cd sub && make) && cat a.txt", "cd sub && cat a.txt # show it",
+    "pushd sub && cat a.txt", "cd sub && cat a.txt # show it",
     'cd "$(git rev-parse --show-toplevel)" && cat a.txt', "make && cd sub; cat a.txt",
     "env -C sub sh -c 'head -n 3 a.txt'",
 ]
@@ -2246,7 +2246,7 @@ def test_text_ctx_does_not_see_still_loses_the_directory_for_the_parts_after_it(
 #: and refused it on Codex). Each reads a file outside the workspace.
 LOST_UNJUDGED_LINES = [
     ('cd "$HOME" && wc -l < .bashrc', CAPTURED),
-    ('cd sub && while read l; do echo "$l"; done < ../../outside.txt', CAPTURED),
+    ('cd sub/lnk/.. && while read l; do echo "$l"; done < ../../outside.txt', CAPTURED),
     ("cd sub && cat <<EOF\n$(cat ../../outside.txt)\nEOF", CAPTURED),
     ('cat <<EOF\n$(cd "$D" && cat ../outside.txt)\nEOF', CAPTURED),
     ("cat <<EOF\n$(source s.sh; cat outside.txt)\nEOF", CAPTURED),
@@ -2569,3 +2569,252 @@ def test_a_script_fed_past_what_the_hook_unwraps_is_left_as_in_1_9_0(tmp_path, m
     for these shapes."""
     ws = _lost_world(tmp_path)
     assert _shape(_decide(command, ws, monkeypatch), command) == want, command
+
+
+# ---------------------------------------- quoted text, scopes and $PWD
+def _quoted_world(tmp_path: Path) -> Path:
+    """:func:`_lost_world` plus a README.md that names HOME."""
+    ws = _lost_world(tmp_path)
+    (ws / "README.md").write_text("# x\nHOME\n", encoding="utf-8")
+    return ws
+
+
+#: (line, the decision 1.9.0 gave). Quoted text, an ANSI-C string, a lone
+#: `{}` and escaped characters are words the program gets, not shell
+#: structure or a directory word. The code before this change read them as
+#: written: `"for"` as a loop, `'{print $1}'` as a group, `"HOME"` as the
+#: name cd reads. It lost the directory and asked about each line on every
+#: host (refused on Codex). bash and dash read only inside the workspace.
+QUOTED_TEXT_LINES = [
+    ('cd sub && grep -n "for" a.txt', CAPTURED),
+    ("cd sub && awk '{print $1}' a.txt", CAPTURED),
+    ('cd sub && grep -c "(" a.txt', CAPTURED),
+    ('cd sub && echo "a & b"; cat a.txt', CAPTURED),
+    ("cd sub && echo 'x # y'; cat a.txt", CAPTURED),
+    ("cd sub && printf '%s\\n' \"${HOME}\"; cat a.txt", CAPTURED),
+    ('cd sub && echo "HOME is $HOME"; cat a.txt', CAPTURED),
+    ("cd sub && echo $'tab\\there'; cat a.txt", CAPTURED),
+    ("cd sub && echo \\( \\); cat a.txt", CAPTURED),
+    ("cd sub && find . -name a.txt -exec cat {} +", RUN_AS_TYPED),
+    # No cd at all: a directory word inside quotes.
+    ("grep -n 'cd' s.sh | awk '{print $1}'", CAPTURED),
+    ("awk '/HOME/ {print}' README.md", CAPTURED),
+    ('echo "run: cd sub && make" ; cat a.txt', CAPTURED),
+]
+
+
+@pytest.mark.parametrize("command,want", QUOTED_TEXT_LINES)
+def test_quoted_text_is_not_read_as_shell_structure(tmp_path, monkeypatch, command, want):
+    ws = _quoted_world(tmp_path)
+    for shell in ("bash", "sh"):
+        assert not _read_outside(_run(shell, command, ws)), (shell, command)
+    assert _shape(_decide(command, ws, monkeypatch), command) == want, command
+
+
+#: Guard: (line, the reason's start). Quoted text that hides nothing, next
+#: to a real cd or read outside, and the shapes the flat rule still does not
+#: follow (a `{fd}` redirection, a comment, a CDPATH set through a quoted
+#: word, a brace expansion that spells cd). Asked about on every host
+#: (refused on Codex), as by the code before this change.
+QUOTED_TEXT_GUARD_LINES = [
+    ('cd .. && grep -n "x" outside.txt', OUTSIDE),
+    ("cd .. && awk '{print $1}' outside.txt", OUTSIDE),
+    ('cd sub && echo "$(cd .. && cat ../outside.txt)"', OUTSIDE),
+    ('echo "cd sub"; cat ../outside.txt', OUTSIDE),
+    ("(cd ..; cat a.txt)", OUTSIDE),
+    ("cd sub && {fd}<a.txt cat a.txt", LOST),
+    ("cd sub && cat a.txt # c", LOST),
+    ('export "CDPATH=/tmp"; cd sub; cat a.txt', LOST),
+    ("export $'CDPATH=/tmp'; cd sub; cat a.txt", LOST),
+    ("{cd,..}; cat outside.txt", LOST),
+    ('cd sub && [[ 0 -eq "CDPATH=1" ]]; cat a.txt', LOST),
+]
+
+
+@pytest.mark.parametrize("command,prefix", QUOTED_TEXT_GUARD_LINES)
+def test_quoted_text_next_to_a_real_cd_is_still_judged(tmp_path, monkeypatch, command, prefix):
+    ws = _quoted_world(tmp_path)
+    _assert_asked(_decide(command, ws, monkeypatch), command, prefix)
+
+
+@pytest.mark.parametrize("text,plain", [
+    ("grep -n 'for' f", "grep -n '___' f"),
+    ('echo "a $(cd ..) b"', 'echo "__$(cd ..)__"'),
+    ('echo "${X:-y} `cd sub`"', 'echo "${X:-y}_`cd sub`"'),
+    ("echo $'cd' x", "echo _'__' x"),
+    ("find . -exec cat {} +", "find . -exec cat __ +"),
+    ("echo \\( \\& \\cd", "echo __ __ \\cd"),
+    ("echo 'a' # b 'c", "echo '_' # b 'c"),
+])
+def test_blank_quoted_keeps_offsets_and_blanks_only_literal_text(text, plain):
+    from ctx.shsplit import blank_quoted
+
+    assert blank_quoted(text) == plain
+    assert len(blank_quoted(text) or "") == len(text)
+
+
+@pytest.mark.parametrize("text", ["cat <<EOF\nx\nEOF", "echo 'open", 'echo "open', "echo `a \\` b`"])
+def test_blank_quoted_gives_up_where_it_cannot_tell(text):
+    from ctx.shsplit import blank_quoted
+
+    assert blank_quoted(text) is None
+
+
+@pytest.mark.parametrize("text,kinds", [
+    ("(cd sub && cat a)", ["subshell"]),
+    ("{ cd sub; cat a; }", ["group"]),
+    ("cd sub && for f in a; do cat $f; done", ["cmd", "compound"]),
+    ("echo $(cd sub) `pwd`; cat a", ["cmd", "cmd"]),
+    ("if true; then cat a; elif false; then cat b; else cat c; fi > out", ["compound"]),
+])
+def test_shell_tree_reads_the_structure_the_directory_rule_follows(text, kinds):
+    from ctx.shsplit import shell_tree
+
+    tree = shell_tree(text)
+    assert tree is not None and [n.kind for n in tree] == kinds, text
+
+
+@pytest.mark.parametrize("text", [
+    "cd sub & cat a", "case x in x) cat a;; esac", "f() { cat a; }", "echo $((1+2))",
+    "(( x = 1 ))", "cat a # c", "{fd}<a cat", "cat <<EOF\nx\nEOF", "echo fi; fi", "{ cat a }",
+    "cat a\vb",
+])
+def test_shell_tree_gives_up_on_what_it_does_not_model(text):
+    from ctx.shsplit import shell_tree
+
+    assert shell_tree(text) is None, text
+
+
+#: (line, the decision 1.9.0 gave). A literal cd followed by the parts after
+#: it in its own subshell or group, and an outer cd followed through
+#: substitutions, loops, `if`, process substitutions and subshells beside
+#: it, each judged where it runs: a substitution or subshell starts where
+#: the shell is and gives the directory back at its end. The code before
+#: this change lost the directory on each line and asked on every host
+#: (refused on Codex). bash and dash read only inside the workspace.
+SCOPE_LINES = [
+    ("(cd sub && cat a.txt)", CAPTURED),
+    ("(cd sub; cat a.txt)", CAPTURED),
+    ("(cd sub && head -n 5 a.txt)", RUN_AS_TYPED),
+    ("{ cd sub && cat a.txt; }", CAPTURED),
+    ("(cd sub && ls) && cat a.txt", CAPTURED),
+    ("(cd sub && ls); cat a.txt", CAPTURED),
+    ("echo `cd sub`; cat a.txt", CAPTURED),
+    ('cd sub && for f in *.txt; do head -n 1 "$f"; done', CAPTURED),
+    ("cd sub && if [ -f a.txt ]; then cat a.txt; fi", CAPTURED),
+    ("cd sub && (cat a.txt)", CAPTURED),
+    ("cd sub && { cat; } < a.txt", CAPTURED),
+    ("cd sub && v=$(cat a.txt) && echo \"$v\"", CAPTURED),
+    ('cd sub && echo "now $(date)"; cat a.txt', CAPTURED),
+    ("cd sub && echo `date`; cat a.txt", CAPTURED),
+    ('cd sub && cat a.txt > "out-$(date +%s).txt"', CAPTURED),
+]
+
+
+@pytest.mark.parametrize("command,want", SCOPE_LINES)
+def test_a_cd_is_followed_through_subshells_groups_and_substitutions(tmp_path, monkeypatch,
+                                                                    command, want):
+    ws = _quoted_world(tmp_path)
+    for shell in ("bash", "sh"):
+        assert not _read_outside(_run(shell, command, ws)), (shell, command)
+    assert _shape(_decide(command, ws, monkeypatch), command) == want, command
+
+
+@pytest.mark.parametrize("command,huge", [
+    ('command cd sub && echo "$(cd sub)" && grep -m 1 foo f.js', "sub"),
+    ("echo `cd sub`; grep -m 1 foo f.js", "."),
+    ("X=`cd sub`; grep -m 1 foo f.js", "."),
+])
+def test_a_grep_after_a_cd_in_a_substitution_is_measured_where_it_runs(tmp_path, monkeypatch,
+                                                                      command, huge):
+    """Each line prints the 2 MB f.js under bash and sh. An earlier version
+    of this change measured a small one and let grep's own `-m 1` run as
+    typed; the code before this change lost the directory and asked. The cd
+    in the substitution now moves only the substitution, the grep is judged
+    where it runs, and the line is captured whole, as in 1.9.0."""
+    ws = _world(tmp_path, huge)
+    for shell in ("bash", "sh"):
+        assert len(_shell(shell, command, ws)) > 2_000_000, (shell, command)
+    assert _shape(_decide(command, ws, monkeypatch), command) == CAPTURED, command
+
+
+#: Guard: (line, the reason's start). bash and dash read the file beside
+#: the workspace on each: through a cd in the same subshell, group, loop or
+#: substitution, through the variables a subshell cannot set for the shell
+#: around it, and after a group, loop or `if` whose cd the hook does not
+#: follow past its end.
+SCOPE_GUARD_LINES = [
+    ("(cd .. && cat outside.txt)", OUTSIDE),
+    ('cd .. && for f in outside.txt; do cat "$f"; done', OUTSIDE),
+    ('cd .. && echo "$(cat outside.txt)"', OUTSIDE),
+    ("echo $(cd ..; cat outside.txt)", OUTSIDE),
+    ("cd sub && (cd .. && cat ../outside.txt)", OUTSIDE),
+    ("(cd sub; cd ..; cat ../outside.txt)", OUTSIDE),
+    ('f=../outside.txt; (f=a.txt); cat "$f"', OUTSIDE),
+    ('cd sub && while read l; do echo "$l"; done < ../../outside.txt', OUTSIDE),
+    ("{ cd sub; }; cat ../../outside.txt", LOST),
+    ("cd sub && for f in a.txt; do cd ..; done; cat ../outside.txt", LOST),
+    ("if true; then cd ..; fi; cat outside.txt", LOST),
+]
+
+
+@pytest.mark.parametrize("command,prefix", SCOPE_GUARD_LINES)
+def test_a_read_outside_through_a_scope_is_still_asked_about(tmp_path, monkeypatch, command,
+                                                             prefix):
+    ws = _quoted_world(tmp_path)
+    for shell in ("bash", "sh"):
+        assert _read_outside(_run(shell, command, ws)), (shell, command)
+    _assert_asked(_decide(command, ws, monkeypatch), command, prefix)
+
+
+#: (line, the decision 1.9.0 gave). `cd "$PWD/DIR"` and `cd "$PWD"` name
+#: the directory the hook followed; `cd -P` and `cd -L` go where bash and
+#: dash both go: `-P` through the links, `-L` taking `..` from the name as
+#: written (ws/link points outside, ws/sub/lnk to ../lib). The code before
+#: this change lost the directory and asked on every host (refused on
+#: Codex). bash and dash read only inside the workspace.
+PWD_AND_OPTION_CD_LINES = [
+    ('cd "$PWD/sub" && cat a.txt', CAPTURED),
+    ('cd "$PWD" && cat a.txt', CAPTURED),
+    ('cd "${PWD}/sub" && cat a.txt', CAPTURED),
+    ("cd $PWD/sub && cat a.txt", CAPTURED),
+    ("cd -P sub && cat a.txt", CAPTURED),
+    ("cd -L sub && cat a.txt", CAPTURED),
+    ("cd -P -- sub && cat a.txt", CAPTURED),
+    ("cd -P sub/lnk/.. && cat a.txt", CAPTURED),
+    ("cd -L link/.. && cat a.txt", CAPTURED),
+    ("cd -L link/../sub && cat a.txt", CAPTURED),
+]
+
+
+@pytest.mark.parametrize("command,want", PWD_AND_OPTION_CD_LINES)
+def test_a_pwd_operand_and_a_cd_option_are_followed(tmp_path, monkeypatch, command, want):
+    ws = _quoted_world(tmp_path)
+    for shell in ("bash", "sh"):
+        assert not _read_outside(_run(shell, command, ws)), (shell, command)
+    assert _shape(_decide(command, ws, monkeypatch), command) == want, command
+
+
+#: Guard: (line, the reason's start). bash and dash read the file beside the
+#: workspace on each but the last: a `$PWD` operand or `cd -P` that leads
+#: out, `$PWD` after a cd the hook followed, and a `cd -L` through a name
+#: that is not a directory, where bash changes directory the kernel's way
+#: and dash does not (bash reads the file beside the workspace).
+PWD_AND_OPTION_CD_GUARD_LINES = [
+    ('cd "$PWD/.." && cat outside.txt', OUTSIDE, ("bash", "sh")),
+    ('cd "$PWD" && cat ../outside.txt', OUTSIDE, ("bash", "sh")),
+    ('cd sub; cd "$PWD/.." && cat ../outside.txt', OUTSIDE, ("bash", "sh")),
+    ("cd -P link/.. && cat outside.txt", OUTSIDE, ("bash", "sh")),
+    ("cd -P .. && cat outside.txt", OUTSIDE, ("bash", "sh")),
+    ("cd -L link/../zz/.. && cat outside.txt", LOST, ("bash",)),
+]
+
+
+@pytest.mark.parametrize("command,prefix,shells", PWD_AND_OPTION_CD_GUARD_LINES)
+def test_a_pwd_operand_or_cd_option_that_leads_out_is_asked_about(tmp_path, monkeypatch,
+                                                                  command, prefix, shells):
+    ws = _quoted_world(tmp_path)
+    (tmp_path / "zz").mkdir()
+    for shell in ("bash", "sh"):
+        assert _read_outside(_run(shell, command, ws)) == (shell in shells), (shell, command)
+    _assert_asked(_decide(command, ws, monkeypatch), command, prefix)
