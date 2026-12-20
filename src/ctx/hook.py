@@ -5134,7 +5134,7 @@ def _dir_layout(stripped: str, spans: list[tuple[str, int, int]],
             stripped, plain, spans, words, fed)
         if scoped is not None:
             return scoped
-        return None if (_mentions_dir(stripped) or any(
+        return None if (_mentions_dir(_data_bodies_blanked(stripped)) or any(
             _runs_unseen(seg, w, k in fed) for k, (w, (seg, _s, _e))
             in enumerate(zip(words, spans)))) else ()
     out: list[tuple[str, int, int, str | None, bool, bool, tuple | None, tuple]] = []
@@ -5152,6 +5152,28 @@ def _dir_layout(stripped: str, spans: list[tuple[str, int, int]],
         if out[k + 1][5]:
             out[k] = (*out[k][:5], True, None, ())
     return tuple(out)
+
+
+def _data_bodies_blanked(stripped: str) -> str:
+    """``stripped`` with the text of each here-document body that no shell
+    reads as its script blanked, newlines kept, but for each expansion the
+    shell makes in it (``cat > f <<'EOF'`` or ``bash -c 'cat > f' <<EOF``
+    with ``cd ..`` in the body; ``${CDPATH:=..}`` or ``$(cd ..)`` there
+    stays): the shell runs none of that text, so a directory word in it
+    moves nothing. ``stripped`` as it is when the hook cannot split it."""
+    from ctx.shsplit import split_spans
+
+    if "<<" not in stripped:
+        return stripped
+    ranges: list[tuple[int, int]] = []
+    if split_spans(stripped, data_bodies=ranges) is None or not ranges:
+        return stripped
+    chars = list(stripped)
+    for a, b in ranges:
+        for k in range(a, b):
+            if chars[k] != "\n":
+                chars[k] = " "
+    return "".join(chars)
 
 
 #: What a scope saves of the context where it opens (:func:`_scoped_layout`).

@@ -2818,3 +2818,119 @@ def test_a_pwd_operand_or_cd_option_that_leads_out_is_asked_about(tmp_path, monk
     for shell in ("bash", "sh"):
         assert _read_outside(_run(shell, command, ws)) == (shell in shells), (shell, command)
     _assert_asked(_decide(command, ws, monkeypatch), command, prefix)
+
+
+# ------------------------------- here-document bodies that no shell runs
+#: (line, the decision 1.9.0 gave). The body of a here-document that no
+#: shell reads as its script is text a program gets, but for what the
+#: shell expands in it: a cd in that text moves nothing. The code before
+#: this change searched the text for a directory word on a line it could
+#: not follow and lost the directory for the whole line, so each line was
+#: asked about on every host (refused on Codex). bash and dash read only
+#: inside the workspace.
+DATA_BODY_LINES = [
+    ("cat > out.txt <<'EOF'\ncd ..\nEOF\ncat a.txt", CAPTURED),
+    ("cat > build.sh <<'EOF'\n#!/bin/sh\ncd sub && make\nEOF\ncat build.sh", CAPTURED),
+    ("cat > env.sh <<'EOF'\nexport HOME=/tmp\nEOF\ncat a.txt", CAPTURED),
+    ("cat > out.txt <<EOF\npushd sub\nEOF\ncat a.txt", CAPTURED),
+    ("tee notes.md <<'EOF' >/dev/null\nRun cd .. first\nEOF\ncat a.txt", CAPTURED),
+    ("cat > notes.md <<EOF\nRun cd sub first, then $HOME\nEOF\ncat a.txt", CAPTURED),
+]
+
+
+@pytest.mark.parametrize("command,want", DATA_BODY_LINES)
+def test_a_cd_in_a_here_document_no_shell_runs_moves_nothing(tmp_path, monkeypatch, command,
+                                                             want):
+    ws = _quoted_world(tmp_path)
+    for shell in ("bash", "sh"):
+        assert not _read_outside(_run(shell, command, ws)), (shell, command)
+    assert _shape(_decide(command, ws, monkeypatch), command) == want, command
+
+
+def test_a_cd_in_the_data_body_of_a_shell_given_c_moves_nothing(tmp_path, monkeypatch):
+    """`bash -c 'cat > out.txt' <<EOF` writes its body to out.txt. 1.9.0
+    read the body as bash's script, followed nothing on a line with a
+    here-document, and asked on every host (refused on Codex); so did the
+    code before this change. It is captured now, as `cat > out.txt <<EOF`
+    with that body is."""
+    ws = _quoted_world(tmp_path)
+    command = "bash -c 'cat > out.txt' <<EOF\ncd ..\nEOF\ncat a.txt"
+    for shell in ("bash", "sh"):
+        assert not _read_outside(_run(shell, command, ws)), (shell, command)
+    assert _shape(_decide(command, ws, monkeypatch), command) == CAPTURED
+
+
+#: Guard: (line, the reason's start). bash and dash read the file beside
+#: the workspace on each. The first was captured on Antigravity before this
+#: change and asked about on Antigravity and dsh in 1.9.0: a here-document
+#: body that no shell runs held `pushd`, so the line lost its directory,
+#: and a lost directory leaves a file redirected into `tr` unjudged. The
+#: others were captured on Antigravity in 1.9.0 and before this change.
+#: Asked about on every host now (refused on Codex).
+DATA_BODY_OUTSIDE_LINES = [
+    ("bash -c 'cat > out.txt' <<EOF\npushd sub\nEOF\ntr -d z < ../outside.txt", OUTSIDE),
+    ("cat > out.txt <<EOF\npushd sub\nEOF\ntr -d z < ../outside.txt", OUTSIDE),
+    ("cat > out.txt <<'EOF'\npushd ..\nEOF\nwhile read l; do echo \"$l\"; done < ../outside.txt",
+     OUTSIDE),
+    ("cat > out.txt <<EOF\npushd sub && `echo a.txt`\nEOF\ntr -d z < ../outside.txt", OUTSIDE),
+    ("cat > out.txt <<EOF\ncd $(pwd)/..\nEOF\ntr -d z < ../outside.txt", OUTSIDE),
+]
+
+
+@pytest.mark.parametrize("command,prefix", DATA_BODY_OUTSIDE_LINES)
+def test_a_read_after_a_here_document_no_shell_runs_is_judged(tmp_path, monkeypatch, command,
+                                                              prefix):
+    ws = _quoted_world(tmp_path)
+    for shell in ("bash", "sh"):
+        assert _read_outside(_run(shell, command, ws)), (shell, command)
+    _assert_asked(_decide(command, ws, monkeypatch), command, prefix)
+
+
+#: Guard: (line, the reason's start). A body the shell runs, or expands,
+#: still loses the directory or is judged where it runs: `. /dev/stdin`
+#: reads the body as its script; a substitution in a body runs a cd that
+#: the rest of the substitution follows; `${CDPATH:=..}` in the body of a
+#: builtin's here-document sets CDPATH in the shell, so `cd sub` goes to
+#: the directory beside the workspace. bash and dash read the file beside
+#: the workspace on each. Asked about on every host (refused on Codex), as
+#: before this change.
+DATA_BODY_GUARD_LINES = [
+    (". /dev/stdin <<'EOF'\ncd ..\nEOF\ncat outside.txt", LOST),
+    ("cat <<EOF\n$(cd .. && cat outside.txt)\nEOF\ncat a.txt", OUTSIDE),
+    (": <<EOF\n${CDPATH:=..}\nEOF\ncd sub && cat a.txt", LOST),
+]
+
+
+@pytest.mark.parametrize("command,prefix", DATA_BODY_GUARD_LINES)
+def test_a_here_document_the_shell_runs_or_expands_still_moves_the_shell(
+        tmp_path, monkeypatch, command, prefix):
+    ws = _quoted_world(tmp_path)
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "a.txt").write_text("outside sub\n", encoding="utf-8")
+    for shell in ("bash", "sh"):
+        assert _read_outside(_run(shell, command, ws)), (shell, command)
+    _assert_asked(_decide(command, ws, monkeypatch), command, prefix)
+
+
+@pytest.mark.parametrize("text,bodies", [
+    ("cat > f <<'EOF'\ncd ..\nEOF\ncat a.txt", ["cd ..\n"]),
+    ("bash -c 'cat > f' <<EOF\npushd sub\nEOF", ["pushd sub\n"]),
+    ("cat <<-'EOF'\n\tcd ..\n\tEOF", ["\tcd ..\n"]),
+    ("cat <<'A' > f; cat <<B > g\none\nA\ntwo\nB", ["one\n", "two\n"]),
+    ("x=$(cat <<'EOF'\ncd ..\nEOF\n)", ["cd ..\n"]),
+    ("bash <<EOF\ncd ..\nEOF", []),
+    (". /dev/stdin <<'EOF'\ncd ..\nEOF", []),
+    ("cat <<EOF\n$(cd ..)\nEOF", ["\n"]),
+    ("cat <<EOF\n`cd ..`\nEOF", ["\n"]),
+    (": <<EOF\n${CDPATH:=..}\nEOF", ["\n"]),
+    ("cat <<EOF\nn $((1+2)) cd `pwd` x\nEOF", ["n ", " cd ", " x\n"]),
+    ("cat <<EOF\ncd \\$(pwd) $HOME\nEOF", ["cd \\$(pwd) $HOME\n"]),
+])
+def test_split_spans_names_the_text_of_here_documents_no_shell_runs(text, bodies):
+    """The text of each body no shell reads as its script, in pieces around
+    what the shell expands in it (an escaped `$` is text)."""
+    from ctx.shsplit import split_spans
+
+    ranges: list[tuple[int, int]] = []
+    assert split_spans(text, data_bodies=ranges) is not None
+    assert [text[a:b] for a, b in ranges] == bodies

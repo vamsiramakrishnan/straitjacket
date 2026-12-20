@@ -795,6 +795,11 @@ class _Splitter:
         #: becomes the word.
         self.substs: list[bool] = []
         self._subst_depth = 0
+        #: The offsets in ``top`` of the text of each here-document body
+        #: that no shell reads as its script (``cat > f <<'EOF'``), from the
+        #: line after the operator's to the start of the delimiter's line,
+        #: less each expansion the shell makes in it.
+        self.data_bodies: list[tuple[int, int]] = []
 
     def run(self, cmd: str, depth: int, base: int = 0) -> None:
         """Split ``cmd``, which is ``self.top[base:base + len(cmd)]``."""
@@ -867,16 +872,21 @@ class _Splitter:
             sub(inner, start)
             self._group = outer
 
-        def expansions(body: str, start: int) -> None:
+        def expansions(body: str, start: int) -> list[tuple[int, int]]:
             # A here-document under an unquoted delimiter: the shell runs
             # each substitution in it before the program reads it (quotes
             # are plain text there; a backslash keeps `$` and the backtick).
+            # Gives where each `$((...))`, `$(...)`, backtick string and
+            # `${...}` stands, which the shell expands in the shell itself.
             k, m = 0, len(body)
+            held: list[tuple[int, int]] = []
             self._body_depth += 1
             while k < m:
                 ch = body[k]
+                opens = k
                 if ch == "\\":
                     k += 2
+                    continue
                 elif body.startswith("$((", k):
                     k = _match_close(body, k + 1) + 1
                 elif body.startswith("$(", k):
@@ -893,7 +903,10 @@ class _Splitter:
                     k = _match_brace(body, k + 1, in_dquote=True) + 1
                 else:
                     k += 1
+                    continue
+                held.append((start + opens, start + k))
             self._body_depth -= 1
+            return held
 
         while i < n:
             c = cmd[i]
@@ -968,21 +981,31 @@ class _Splitter:
                     while True:
                         if i >= n:
                             raise _Unsplittable("heredoc")
+                        line_at = i
                         j = cmd.find("\n", i)
                         line = cmd[i:n if j < 0 else j]
                         i = n if j < 0 else j + 1
                         if (line.lstrip("\t") if strip_tabs else line) == delim:
                             break
                         body.append(line)
+                    text = "\n".join(body)
                     outer_owner = self._owner
                     self._owner = owner[0] if owner else None
                     if any(fed):
                         wrapped = 2 in fed
                         self._wrapped_depth += wrapped
-                        sub("\n".join(body), body_at)
+                        sub(text, body_at)
                         self._wrapped_depth -= wrapped
-                    elif not quoted:
-                        expansions("\n".join(body), body_at)
+                    else:
+                        # Data: the text around what the shell expands in
+                        # it, which may assign in the shell (`: <<EOF` with
+                        # `${CDPATH:=..}`) or run a cd in a substitution.
+                        data_at = body_at
+                        for a, b in [*([] if quoted else expansions(text, body_at)),
+                                     (line_at, line_at)]:
+                            if a > data_at:
+                                self.data_bodies.append((base + data_at, base + a))
+                            data_at = b
                     self._owner = outer_owner
                 heredocs = []
                 continue
@@ -1152,6 +1175,7 @@ def split_spans(command: str, in_body: list[bool] | None = None,
                 fed: list[bool] | None = None,
                 owners: list[int | None] | None = None,
                 substs: list[bool] | None = None,
+                data_bodies: list[tuple[int, int]] | None = None,
                 ) -> list[tuple[str, int, int]] | None:
     """The simple commands ``command`` runs, in order, each with the offsets
     in ``command`` where it starts and ends (past its leading keywords), or
@@ -1182,7 +1206,13 @@ def split_spans(command: str, in_body: list[bool] | None = None,
     the index of the span the here-document belongs to, and None for the
     others. When ``substs`` is given, it receives one flag per span saying
     whether it comes from a command substitution in a word (``$(...)`` or
-    backticks, not ``<(...)``), whose output becomes that word."""
+    backticks, not ``<(...)``), whose output becomes that word. When
+    ``data_bodies`` is given, it receives the offsets in ``command`` of the
+    text of each here-document body that no shell reads as its script
+    (``cat > f <<'EOF'``, ``bash -c 'cat > f' <<EOF``), from the line after
+    the operator's to the start of the delimiter's line, in pieces around
+    each ``$(...)``, backtick string, ``$((...))`` and ``${...}`` the shell
+    expands in it under an unquoted delimiter."""
     sp = _Splitter(command)
     try:
         sp.run(command, 0)
@@ -1215,6 +1245,8 @@ def split_spans(command: str, in_body: list[bool] | None = None,
             owners[:] = whose
         if substs is not None:
             substs[:] = words
+        if data_bodies is not None:
+            data_bodies[:] = sp.data_bodies
         if groups is not None:
             groups[:] = kept
         if fed is not None:
