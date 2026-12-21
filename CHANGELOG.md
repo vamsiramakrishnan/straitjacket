@@ -6,6 +6,8 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-21
+
 - **On Antigravity, a command asked about only for its output size runs captured once you approve it.** 1.9.0 asked about `apt-get install -y gcc`, `diff -u a b` or `mkdir -p b && make`, named the `ctx run` line that would bound the output, and then ran the raw command. In 10 metered Terminal-Bench runs (2026-12-21), 47 of 368 commands went that way and returned 235,388 characters, single installs and builds up to 44,151. The question is still asked. The approved line is now `ctx run --bg-after 240 --passthrough --shell -- '<the same command>'`, and the reason says so.
   - Asks about secrets, paths outside the workspace and container escapes are unchanged, and a deny rule of yours that the command could match still refuses it.
   - `ctx run` gives a command no keyboard input, so a line that may want some still runs as typed: `sudo`, a database shell, `… login`, `--interactive`, `apt-get install` without `-y`. So does every asked line with `[jobs] wait_slice_s = 0` or `steering = "deny"`, and on agy before 1.5.4.

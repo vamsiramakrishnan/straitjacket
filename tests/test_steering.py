@@ -1308,6 +1308,10 @@ PROGRAM_PICKED = (
 )
 
 
+PROGRAM_PICKED_NO_INPUT = ("time -p", "time -p env", "env -P ./bin head -n 3 a.txt",
+                           "env -P./bin head -n 3 a.txt")
+
+
 @pytest.mark.parametrize("command", PROGRAM_PICKED)
 def test_a_wrapper_option_that_picks_the_program_is_asked_about(tmp_path, command):
     """An earlier version of this change read sudo, doas and time options
@@ -1324,7 +1328,13 @@ def test_a_wrapper_option_that_picks_the_program_is_asked_about(tmp_path, comman
     assert d["decision"] == "force_ask", (command, d)
     assert "rewrite" not in d, d
     new = _agy_new(command, tmp_path)
-    assert new["decision"] == "force_ask" and "overwrite" not in new, (command, new)
+    assert new["decision"] == "force_ask", (command, new)
+    if command in PROGRAM_PICKED_NO_INPUT:
+        # Nothing here asks for a password: an approval runs this very line, captured.
+        assert shlex.split(new["overwrite"]["CommandLine"]) == [
+            "ctx", "run", "--bg-after", "240", "--passthrough", "--shell", "--", command]
+    else:
+        assert "overwrite" not in new, (command, new)
     blocked = _dsh(command, tmp_path)
     assert blocked["action"] == "ask", (command, blocked)
 

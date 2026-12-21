@@ -228,9 +228,11 @@ AGY_UNCHANGED = {
 @pytest.mark.parametrize("command,want", sorted(AGY_UNCHANGED.items()))
 def test_ordinary_and_dynamic_reads_keep_their_decision(world, command, want):
     out = _emit("antigravity", _payload("antigravity", world, command=command))
-    got = ("captured" if "ctx" in str((out.get("overwrite") or {}).get("CommandLine", ""))
-           else out["decision"])
+    # An ask stays an ask: a capture beside it runs only once the user approves.
+    captured = "ctx" in str((out.get("overwrite") or {}).get("CommandLine", ""))
+    got = "captured" if captured and out["decision"] == "allow" else out["decision"]
     assert got == want, (command, out)
+    assert (captured and got == "force_ask") == (command == "gzip /tmp/x"), (command, out)
     for flavor in ("claude-code", "codex"):
         assert _run(world, flavor, command) == "pass", (flavor, command)
 

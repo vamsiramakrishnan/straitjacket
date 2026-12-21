@@ -787,7 +787,9 @@ BUSYBOX_SHELLS = [
 def test_busybox_runs_its_shell_applet_on_the_here_document(tmp_path, monkeypatch, command):
     """The applet name is not a script file: the body is the script."""
     ws = _world(tmp_path)
-    if shutil.which("busybox"):
+    # Some builds have no `bash` applet (Ubuntu 26.04's): nothing to run there.
+    if shutil.which("busybox") and ("busybox bash" not in command or "bash" in subprocess.run(
+            ["busybox", "--list"], capture_output=True, text=True, check=True).stdout.split()):
         assert _bash(command, ws) == OUTSIDE, command
     _assert_decision(_decide(command, ws, monkeypatch), command, ASK_ALL, "resolves outside")
 

@@ -121,6 +121,7 @@ def _assert_asked_as_outside(got: dict, command: str) -> None:
 def _shell(shell: str, command: str, ws: Path) -> bytes:
     env = {k: v for k, v in os.environ.items()
            if k not in ("CDPATH", "BASH_ENV", "ENV", "X", "Y", "OLDPWD")}
+    env["X"] = "."  # `cd "$X"` stays here; bash 5.3 refuses `cd ""`, which 5.2 took
     return subprocess.run([shell, "-c", command], cwd=ws, capture_output=True, timeout=60,
                           env=env, check=False).stdout
 

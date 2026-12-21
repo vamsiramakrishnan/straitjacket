@@ -209,6 +209,14 @@ def test_replayed_text_reader_and_listing_are_rewritten_not_asked(env, command):
     assert shlex.split(out["overwrite"]["CommandLine"])[-1] == command
 
 
+def _assert_asked_then_captured(out, command):
+    """Asked about only for its output size: the question is put to the user,
+    and what an approval runs is this very command, through ctx run."""
+    assert out["decision"] == "force_ask" and "If you approve" in out["reason"], out
+    argv = shlex.split(out["overwrite"]["CommandLine"])
+    assert argv == ["ctx", "run", "--bg-after", "240", "--passthrough", "--shell", "--", command]
+
+
 @pytest.mark.parametrize("command,decision", [
     ("git rev-list --count HEAD", "allow"), ("git ls-tree HEAD", "allow"), ("ls -la", "allow"),
     ("git ls-files | wc -l", "allow"),           # a pipeline keeps its verdict
@@ -218,7 +226,15 @@ def test_replayed_text_reader_and_listing_are_rewritten_not_asked(env, command):
 ])
 def test_replayed_bounded_writing_and_piped_forms(env, command, decision):
     out = _replay("pre-tool-use", _flood(env, command), env)
-    assert out["decision"] == decision and "overwrite" not in out, out
+    if decision == "force_ask":
+        _assert_asked_then_captured(out, command)
+    else:
+        assert out["decision"] == decision and "overwrite" not in out, out
+
+
+#: Asked about for what they read, so an approval runs them as typed.
+READS_OUTSIDE = ("sort ~/.netrc", "cut -c1 /proc/1/environ", "base64 /dev/urandom",
+                 "fold -w1 /dev/zero")
 
 
 @pytest.mark.parametrize("command", [
@@ -231,8 +247,10 @@ def test_replayed_reader_that_writes_runs_or_reads_outside_is_asked(env, command
     out = _replay("pre-tool-use", _flood(env, command), env)
     if command.startswith("git"):
         assert out["decision"] == "allow" and "overwrite" in out, out  # 0 = unlimited
-    else:
+    elif command in READS_OUTSIDE:
         assert out["decision"] == "force_ask" and "overwrite" not in out, out
+    else:
+        _assert_asked_then_captured(out, command)
 
 
 @pytest.mark.parametrize("command,kind", [("seq 1 5", "native"), ("seq 1 5000", "captured"),
@@ -261,6 +279,8 @@ def test_replayed_reader_captured_only_when_its_inputs_are_visible(env, command,
     out = _replay("pre-tool-use", _flood(env, command), env)
     if captured:
         assert out["decision"] == "allow" and "overwrite" in out, out
+    elif command in ("sort *.txt", "sort ~user/x", "sort -T/etc a.txt", "seq -s xx 1 400"):
+        _assert_asked_then_captured(out, command)
     else:
         assert out["decision"] == "force_ask" and "overwrite" not in out, out
 
