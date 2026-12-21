@@ -4310,10 +4310,12 @@ def _compound_verdict_parts(
         from ctx.textutil import clip_redacting
 
         quoted = clip_redacting(seg.splitlines()[0], 80, _redaction_policy(policy))
-        return _force_ask(
+        fa: dict[str, Any] = _force_ask(
             "CTX_CONTEXT_GUARD: part of this command is something ctx cannot "
             f"vouch for ({quoted!r}), so the whole is put to you "
             f"as written. To run all of it with bounded output: ctx run --shell -- {whole}")
+        fa["_volume_ask"] = True
+        return fa
     if unvouched:
         # Capture would run these parts under the wrapper's approval, and
         # every other part is allowed as it is: leave the command untouched
@@ -4731,10 +4733,12 @@ def _unknown_command(prog: str, argv: list[str], policy: dict[str, Any],
     if unknown == "deny":
         return _deny_cmd(argv, policy, original=stripped, has_meta=has_meta)
     words = _remediation_words(argv, stripped)
-    return _force_ask(
+    fa: dict[str, Any] = _force_ask(
         f"CTX_CONTEXT_GUARD: unknown output bound for {prog!r}. "
         f"If output may be large, run: {_ctx_run_line(words)}"
     )
+    fa["_volume_ask"] = True
+    return fa
 
 
 def _short_cluster_has(arg: str, letter: str) -> bool:
@@ -9219,6 +9223,68 @@ def _steer_capture(decision: dict[str, Any], command: str, patience: int,
         rw["timeout"] = _host_field_ms(patience)
 
 
+#: Programs that talk to a person, and subcommands that do. ``ctx run`` gives a
+#: command no input, so a line that names one runs as typed once approved.
+_PROMPTING_WORDS = _NO_REWRITE_PROGS | frozenset({
+    "sudo", "doas", "su", "passwd", "sftp", "ftp", "telnet", "tmux", "screen", "gdb", "lldb",
+    "psql", "mysql", "sqlite3", "redis-cli", "mongosh", "read", "select", "ctx",
+    "login", "auth", "init", "configure", "attach"})
+#: Package managers that ask before installing, unless told yes.
+_ASKS_FIRST = frozenset({"apt", "apt-get", "aptitude", "dnf", "yum", "zypper"})
+_ASSUME_YES_RE = re.compile(r"^(?:-[A-Za-z]*y[A-Za-z]*|--yes|--assume-?yes|-qq)$")
+
+
+def _may_prompt(command: str) -> bool:
+    """Might this line want keyboard input? Read generously: a word that is
+    one of :data:`_PROMPTING_WORDS` anywhere counts, as does a line that does
+    not split. ``./configure`` is a script, not a ``configure`` subcommand."""
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        lex.commenters = ""
+        words = list(lex)
+    except ValueError:
+        return True
+    if any((w if w.endswith("configure") else os.path.basename(w)) in _PROMPTING_WORDS
+           for w in words):
+        return True
+    if any(w in ("-i", "--interactive", "-it", "-ti") for w in words):
+        return True
+    return (any(os.path.basename(w) in _ASKS_FIRST for w in words)
+            and not any(_ASSUME_YES_RE.match(w) for w in words))
+
+
+def _attach_ask_capture(decision: dict[str, Any], command: str, policy: dict[str, Any],
+                        tool_input: dict[str, Any]) -> None:
+    """Give an ask that is only about output size (``_volume_ask``) the
+    capture that answers it, as ``_ask_capture``. The question is still put
+    to the user; only what runs once they say yes changes. Antigravity alone
+    reads the key (:func:`_agy_ask_overwrite`): the call used to run raw
+    there, and that host has no way to shrink an output afterwards.
+
+    A line that may want input runs as typed (:func:`_may_prompt`), and so
+    does one whose wait ctx cannot background: with no slice, or with a
+    timeout of the call's own, ``ctx run`` could stop a command that the
+    host would have let finish."""
+    base = decision.get("_base")
+    if isinstance(base, dict):
+        base.pop("_volume_ask", None)
+    if not decision.pop("_volume_ask", False):
+        return
+    if (decision.get("decision") != "force_ask" or str(policy.get("_flavor") or "") != "antigravity"
+            or not _steering_allows(policy) or tool_input.get("timeout") is not None):
+        return
+    slice_s = _job_wait_slice(policy)
+    if slice_s <= 0 or _may_prompt(command):
+        return
+    try:
+        forever = _follows_forever(_unwrap(shlex.split(command)))
+    except ValueError:
+        return
+    decision["_ask_capture"] = _capture_command(
+        command, " --bg" if forever else f" --bg-after {slice_s}")
+
+
 def _ctx_call(command: str, cwd: str | None, verb: str) -> tuple[list[str], list[str]] | None:
     """``(raw words, words)`` of exactly one plain ``ctx <verb> …`` call
     (:func:`_ctx_words`, :func:`_is_ctx_invocation`), else None. The raw
@@ -9896,6 +9962,7 @@ def classify(
         # slice, ctx's own waits stay within it, a poll loop becomes one wait.
         decision = _wait_steer(decision, command, command_key, tool_name, tool_input,
                                policy, payload, workspace_root, cwd or workspace_root)
+        _attach_ask_capture(decision, command, policy, tool_input)
         if isinstance(decision.get("_base"), dict):
             # The decision a host allow rule may restore (_host_allow_keeps_base)
             # is emitted like any other: its capture rewrite converted too.
@@ -11080,6 +11147,36 @@ def _agy_overwrite(decision: dict[str, Any], payload: dict[str, Any] | None,
     return out
 
 
+def _agy_ask_overwrite(decision: dict[str, Any],
+                       payload: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The ask of :func:`_attach_ask_capture` with its capture as the
+    overwrite, else None. Never an allow: the user is asked as before. A
+    deny rule of theirs that the original could match is answered here,
+    because the host would judge it on the rewritten line."""
+    command = decision.get("_ask_capture")
+    p = payload or {}
+    name = str(p.get("tool_name") or p.get("toolName") or "")
+    if not isinstance(command, str) or not can_rewrite_call("antigravity", name, p):
+        return None
+    original = p.get("tool_input") or p.get("toolInput") or {}
+    key = next((k for k in ("CommandLine", "command", "cmd")
+                if isinstance(original, dict) and isinstance(original.get(k), str)), None)
+    if key is None:
+        return None
+    from ctx.agyperm import rewrite_verdict
+
+    verdict, why = rewrite_verdict(original[key], command)
+    if verdict == "deny":
+        decision["_agy_sent"] = "deny"
+        return {"decision": "deny", "reason": why}
+    decision["_agy_sent"] = "force_ask"
+    reason = str(decision.get("reason") or "")
+    reason = reason.split(", so the whole is put to you")[0].split(" If output may be large")[0]
+    return {"decision": "force_ask", "overwrite": {key: command},
+            "reason": f"{reason.rstrip('.')}. If you approve, the same command runs through ctx, "
+                      "which bounds its output and gives it no keyboard input."}
+
+
 def _apply_rewrite_bin(emitted: dict[str, Any]) -> dict[str, Any]:
     """Substitute bare leading ``ctx `` with ``CTX_REWRITE_BIN`` when set."""
     rewrite_bin = os.environ.get("CTX_REWRITE_BIN", "").strip()
@@ -11133,6 +11230,9 @@ def _to_antigravity_schema(decision: dict[str, Any], payload: dict[str, Any] | N
             reason = (f"{reason} Not applied: this host cannot rewrite this tool's "
                       f"arguments; re-issue the call with {caps or 'a bound'}.").strip()
         return _apply_rewrite_bin({"decision": "deny", "reason": reason or "run this through ctx"})
+    asked = _agy_ask_overwrite(decision, payload)
+    if asked is not None:
+        return _apply_rewrite_bin(asked)
     raw = decision.get("decision", "allow")
     out: dict[str, Any] = {
         "decision": raw if raw in _AGY_PRE_DECISIONS else "allow",
@@ -12791,6 +12891,8 @@ def _pre_decision_label(decision: dict[str, Any] | None, flavor: str,
                 str(d.get("_agy_sent", "")), "denied")
         name = str((payload or {}).get("tool_name") or (payload or {}).get("toolName") or "")
         return "rewritten" if can_rewrite_call(flavor, name or None, payload) else "denied"
+    if d.get("_ask_capture") and d.get("_agy_sent") in ("force_ask", "deny"):
+        return "rewritten_asked" if d["_agy_sent"] == "force_ask" else "denied"
     return {"deny": "denied", "force_ask": "asked", "ask": "asked"}.get(
         str(d.get("decision", "allow")), "allowed")
 
