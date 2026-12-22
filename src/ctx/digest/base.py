@@ -215,6 +215,12 @@ class DigestContext:
             path = store.blob_path(store.resolve_id(blob_hash, kinds=("blob",)))
             with path.open("rb") as stream:
                 data = stream.read(MAX_PARSE_BYTES + 1)
+            # A capped stream's bytes beside its cuts are blanked here, so
+            # no profile shows a secret whose start the cut dropped.
+            from ctx.capture import CapMap, cut_masked_read, file_reader
+
+            data = cut_masked_read(
+                CapMap.of(meta), file_reader(path, data), ws.config.redaction)(0, len(data))
             head = data[:64]
             parsed_fully = len(data) <= MAX_PARSE_BYTES
             if not parsed_fully:

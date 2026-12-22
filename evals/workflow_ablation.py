@@ -125,6 +125,18 @@ def summarize(lock, rows):
         "claim": "internal_matched_repeats_not_billed_cost_or_a_public_resolve_rate"}
 
 
+def agent_argv(python, prompt, lock, arm):
+    """The headless ctx-agy launch for one trial.
+
+    ``--approve-commands``: the tasks need run_command and ctx_repair, and a
+    print-mode run refuses them without it (nobody is there to confirm).
+    """
+    return [str(python), "-m", "ctx.data.ctx_agy", "-p", prompt, "--json",
+        "--tool-profile", "full", "--approve-commands", "--model", lock["model"],
+        "--timeout", str(lock["timeout_seconds"]), "--usage-input-semantics", lock["input_semantics"],
+        *lock["profiles"][arm]]
+
+
 def run_live(lock, python, out, work_root):
     verify_runtime(lock, python)
     if not os.environ.get("GEMINI_API_KEY"):
@@ -151,10 +163,7 @@ def run_live(lock, python, out, work_root):
                     prompt = adapter.prepare(task, workdir)
                     env = {**os.environ, **adapter.session_env(task, workdir),
                            "CTX_STATE_HOME": str((out / "state" / tag).resolve())}
-                    argv = [str(python), "-m", "ctx.data.ctx_agy", "-p", prompt, "--json",
-                        "--tool-profile", "full", "--model", lock["model"],
-                        "--timeout", str(lock["timeout_seconds"]), "--usage-input-semantics", lock["input_semantics"],
-                        *lock["profiles"][arm]]
+                    argv = agent_argv(python, prompt, lock, arm)
                     started = time.monotonic()
                     proc = subprocess.run(argv, cwd=workdir, env=env, capture_output=True, text=True,
                                           timeout=lock["timeout_seconds"] + 30)

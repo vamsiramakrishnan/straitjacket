@@ -10,7 +10,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-from ctx.capture import CapMap
+from ctx.capture import CapMap, blanked_read
 from ctx.execution import snapshot_file
 from ctx.store import Store
 from ctx.textutil import index_lines, decode_exact, encode_exact, fmt_int, short_id
@@ -19,6 +19,7 @@ from ctx.workspace import Workspace
 from .common import (
     RetrievalError,
     _emit,
+    _emitted,
     _parse,
     _peek_blob,
     _read_bytes_range,
@@ -209,9 +210,13 @@ def _byte_window(ref_text, a: int, b: int, total: int, budget, result_tokens: in
         result_tokens if result_tokens is not None else getattr(budget, "result_tokens", 0)
     )
     room = bounds.budget_bytes(rtok) - _HEADER_RESERVE
+    # A reserve that leaves the body less room than itself sizes nothing
+    # useful: MCP maxTokens 65 left 4 bytes, and a 7,920-byte read took
+    # 1,980 pages. Under that the window is the request, and the caller fits it
+    # to what its page emits (`_fit_emitted`), as it does every window.
     cap = min(
         bounds.count(getattr(budget, "max_inline_bytes", 0)) or (b - a + 1),
-        room if room > 0 else (b - a + 1),
+        room if room >= _HEADER_RESERVE else (b - a + 1),
     )
     slack = min(2400, int(cap * 0.40)) if rtok >= _DEFAULT_RESULT_TOKENS else 0
     if b - a + 1 <= cap + slack:
@@ -283,11 +288,142 @@ def _fit_window(
     # and the continuation strictly advances. That is the invariant the whole
     # helper exists to hold, and it is why the trimming branch may never
     # return None -- a cut with no forward address is the loop itself.
+    # The next window is as wide as this one was asked, not as the part that
+    # fit: one long line narrowed a page to it, and every page after it was
+    # then one line wide (282 pages for 300 lines).
     new_b = a + kept - 1
-    span = new_b - a + 1
-    nxt_a, nxt_b = new_b + 1, min(total, new_b + span)
+    nxt_a, nxt_b = new_b + 1, min(total, new_b + (b - a + 1))
     value = addr(nxt_a, nxt_b) if addr else f"{nxt_a}:{nxt_b}"
     return new_b, f"ctx get {ref_text} {flag} {value}"
+
+
+def _next_lines(ref_text, start: int, width: int, total: int, addr=None) -> str | None:
+    """The ``ctx get`` of the ``width`` lines from line ``start`` (clamped to
+    ``total``), or None when ``start`` is past the end: the window after a
+    page that was not cut. Such a page named no next one, so following a
+    chain of continuations stopped at the first page that fit whole
+    (``--lines 109:216 of 300``), and the default page of a 300-line output
+    (``--lines 1:240``) named none at all; ``--bytes`` has always named the
+    window after an uncut one."""
+    if start > total:
+        return None
+    end = min(total, start + width - 1)
+    value = addr(start, end) if addr else f"{start}:{end}"
+    return f"ctx get {ref_text} --lines {value}"
+
+
+class _Window:
+    """A ``--lines`` or ``--bytes`` window a ``get`` sized, which
+    :func:`_fit_emitted` narrows to what the answer EMITS.
+
+    The window was sized on the raw bytes it reads, and a ``_HEADER_RESERVE``
+    for the rest: redaction that lengthens a page (an AWS key becomes its
+    longer marker), a header longer than the reserve, or a budget under it
+    (MCP ``maxTokens`` 64 leaves no room at all) made ``bounded()`` cut the
+    page after all. That cut belongs to nobody: ``--bytes`` named its own
+    selector as ``next:`` (a loop), and ``--lines`` named the window after
+    the one it was cut inside, skipping every line it did not show.
+
+    ``render(b2)`` gives the window ``a..b2`` as its selector line, the
+    header notes that depend on it, and its body; ``header[sel_at]`` is the
+    selector line, and ``header[notes_at:notes_at + n_notes]`` those notes.
+    ``next_item(x)`` is the item after ``x`` (None past the end); for
+    ``--lines``, ``line_span(x)`` is line ``x``'s 1-based inclusive byte
+    span, and ``addr`` spells a ``--lines`` value (anchored for ``repo:``).
+    ``bare(b2)``, when given, renders the page without the notes it can go
+    without (a capped capture's ``redacted (*)`` note), for a budget that
+    cannot hold them and one byte.
+    """
+
+    __slots__ = ("a", "addr", "b", "bare", "end_of", "flag", "line_span", "n_notes",
+                 "next_item", "notes_at", "render", "sel_at", "total", "width")
+
+    def __init__(self, flag, a, b, total, sel_at, render, next_item, *,
+                 line_span=None, addr=None, notes_at=None, n_notes=0, width=None,
+                 end_of=None, bare=None):
+        self.flag, self.a, self.b, self.total = flag, a, b, total
+        self.sel_at, self.render, self.next_item = sel_at, render, next_item
+        self.bare = bare
+        self.line_span, self.addr = line_span, addr
+        self.notes_at = notes_at if notes_at is not None else sel_at + 1
+        self.n_notes = n_notes
+        #: How wide the window after a narrowed page is: for ``--lines`` the
+        #: width this page was asked at (None: as wide as the part shown).
+        self.width = width
+        #: The last item a named window starting at ``x`` may reach: a capped
+        #: capture's head window stops at the head's end, short of the lines
+        #: that were not stored (None: ``total``).
+        self.end_of = end_of
+
+    def value(self, x: int, y: int) -> str:
+        return self.addr(x, y) if self.addr else f"{x}:{y}"
+
+    def after(self, ref_text, b2: int, width: int) -> str | None:
+        """The ``ctx get`` of the ``width`` items after ``b2``."""
+        x = self.next_item(b2)
+        if x is None:
+            return None
+        end = self.end_of(x) if self.end_of else self.total
+        return f"ctx get {ref_text} {self.flag} {self.value(x, min(end, x + width - 1))}"
+
+
+def _fit_emitted(ref_text, win: _Window, header: list[str], body: str, text_of, fits,
+                 continuation=None):
+    """Narrow ``win`` until the answer it renders fits the budget AS EMITTED,
+    and name what follows the window it shows. Returns ``(header, body,
+    continuation)``, or None when the window fits as it is; ``continuation``
+    is the one named after the whole window.
+
+    ``header`` and ``body`` are the window ``a..b`` as rendered;
+    ``text_of(header, body)`` is the full text; ``fits(text)`` says whether
+    :func:`_emit` would hand it back uncut. When not even one item fits: a
+    ``--lines`` page shows its first line (the budget cuts it) and names a
+    ``--bytes`` read of all of that line, then the ``--lines`` window after
+    it, so no line is skipped and none is named twice in a row; a
+    ``--bytes`` page has no smaller window to show: it goes without the
+    notes ``win.bare`` leaves out when that lets it show one byte, and a
+    header the budget cannot hold even so is an error that says so, not a
+    ``next:`` naming itself."""
+
+    def page(b2: int, render=win.render) -> tuple[list[str], str]:
+        sel, notes, body = render(b2)
+        hdr = list(header)
+        hdr[win.sel_at] = sel
+        hdr[win.notes_at:win.notes_at + win.n_notes] = notes
+        return hdr, body
+
+    if fits(text_of(header, body)):  # the window as rendered, ``a..b``
+        return None
+    width = win.b - win.a + 1
+    for render in (win.render, win.bare):
+        if render is None or not fits(text_of(*page(win.a, render))):
+            continue
+        if render is win.bare:  # the whole window, if it fits without the notes
+            whole = page(win.b, render)
+            if fits(text_of(*whole)):
+                return (*whole, continuation)
+        lo, hi = win.a, win.b  # lo fits, hi does not
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if fits(text_of(*page(mid, render))):
+                lo = mid
+            else:
+                hi = mid
+        hdr, body = page(lo, render)
+        return hdr, body, win.after(ref_text, lo, win.width or (lo - win.a + 1))
+    hdr, body = page(win.a, win.bare or win.render)  # the least it needs, for the error
+    if win.line_span is None:
+        need = len(encode_exact(text_of(hdr, "")))
+        raise RetrievalError(
+            f"{ref_text} {win.flag} {win.a}:{win.b}: the result budget cannot hold this "
+            f"answer's header and one byte ({fmt_int(need)} bytes before any); ask with a "
+            "larger budget (MCP maxTokens, [budgets] result_tokens)")
+    p, q = win.line_span(win.a)
+    continuation = f"ctx get {ref_text} --bytes {p}:{q} (all of L{win.a})"
+    then = win.after(ref_text, win.a, win.width or width)
+    if then:
+        continuation += f", then {then}"
+    return hdr, body, continuation
 
 
 def _edge_masked_lines(data: bytes, all_lines: list[str], a: int, b: int, policy) -> list[str]:
@@ -470,6 +606,7 @@ def _get_routed(
     body: str
     continuation: str | None = None
     lines_handle: str | None = None
+    win: _Window | None = None  # a --lines/--bytes window, fitted to its emission
 
     if selector.snapcompact and selector.span is not None:
         # Declared, not silent (same house rule the --symbol/anchor
@@ -650,35 +787,38 @@ def _get_routed(
     elif selector.bytes is not None:
         a, b = selector.bytes
         if fast_bytes is not None and capmap is not None:
-            a, b, body, continuation = _capped_bytes(
+            a, b, body, continuation, win = _capped_bytes(
                 store, ws, ref_text, fast_bytes[0], capmap, a, b, budget, eff_rtok, header)
-        elif fast_bytes is not None:
-            blob_hash_b, total_b = fast_bytes
+        else:
+            if fast_bytes is not None:
+                total_b = fast_bytes[1]
+                read = blob_reader(store, fast_bytes[0])
+            else:
+                total_b = len(data)
+                read = lambda x, y: data[x:y]  # the in-memory door, same contract
             a, b = _window("bytes", a, b, total_b, "bytes")
             a, b, continuation = _byte_window(
                 ref_text, a, b, total_b, budget, result_tokens=eff_rtok
             )
-            header.append(f"selector: --bytes {a}:{b} of {fmt_int(total_b)}")
-            # decode_exact, not errors="replace": --bytes is THE exact-bytes
-            # escape hatch (it is what this module tells callers to use for
-            # binary content), and "replace" turned every undecodable byte
-            # into a 3-byte U+FFFD -- neither the same bytes nor even the same
-            # LENGTH, through the tool's own exactness interface. A secret
-            # crossing either edge is blanked at the same width.
-            body = edge_masked_bytes(blob_reader(store, blob_hash_b), a - 1, b, total_b,
-                                     ws.config.redaction, exact=True)
-        else:
-            a, b = _window("bytes", a, b, len(data), "bytes")
-            a, b, continuation = _byte_window(
-                ref_text, a, b, len(data), budget, result_tokens=eff_rtok
-            )
-            header.append(f"selector: --bytes {a}:{b} of {fmt_int(len(data))}")
-            # second door onto the same contract
-            body = edge_masked_bytes(lambda x, y: data[x:y], a - 1, b, len(data),
-                                     ws.config.redaction, exact=True)
+
+            def render_bytes(b2: int, a=a, total_b=total_b, read=read):
+                # decode_exact, not errors="replace": --bytes is THE exact-bytes
+                # escape hatch (it is what this module tells callers to use for
+                # binary content), and "replace" turned every undecodable byte
+                # into a 3-byte U+FFFD -- neither the same bytes nor even the
+                # same LENGTH, through the tool's own exactness interface. A
+                # secret crossing either edge is blanked at the same width.
+                return (f"selector: --bytes {a}:{b2} of {fmt_int(total_b)}", [],
+                        edge_masked_bytes(read, a - 1, b2, total_b, ws.config.redaction,
+                                          exact=True))
+
+            sel, _, body = render_bytes(b)
+            header.append(sel)
+            win = _Window("--bytes", a, b, total_b, len(header) - 1, render_bytes,
+                          lambda x, n=total_b: x + 1 if x < n else None)
     else:
         if fast_lines is not None and capmap is not None:
-            body, continuation = _capped_lines(
+            body, continuation, win = _capped_lines(
                 store, ws, ref_text, fast_lines[0], capmap, selector, budget, eff_rtok, header)
         elif fast_lines is not None:
             blob_hash, total = fast_lines
@@ -701,6 +841,7 @@ def _get_routed(
                 if b - a + 1 > budget.max_inline_lines:
                     b = a + budget.max_inline_lines - 1
                     continuation = f"ctx get {ref_text} --lines {b + 1}:{min(total, b + budget.max_inline_lines)}"
+                asked = b - a + 1
                 idx = store.line_index(blob_hash)
                 # Edge-aware: a secret crossing the window's first or last
                 # line boundary (a private-key block) is blanked, same width.
@@ -714,8 +855,19 @@ def _get_routed(
                 if fit_next:
                     continuation = fit_next
                     rendered = rendered[: b - a + 1]
-                header.append(f"selector: --lines {a}:{b} of {fmt_int(total)}")
-                body = "\n".join(rendered)
+                elif continuation is None:
+                    continuation = _next_lines(ref_text, b + 1, b - a + 1, total)
+
+                def render_fast(b2: int, a=a, total=total, rendered=rendered):
+                    return (f"selector: --lines {a}:{b2} of {fmt_int(total)}", [],
+                            "\n".join(rendered[: b2 - a + 1]))
+
+                sel, _, body = render_fast(b)
+                header.append(sel)
+                win = _Window("--lines", a, b, total, len(header) - 1, render_fast,
+                              lambda x, n=total: x + 1 if x < n else None,
+                              line_span=lambda x, idx=idx: (int(idx[x - 1]) + 1, int(idx[x])),
+                              width=asked)
         else:
             if b"\x00" in data[:8192]:
                 raise RetrievalError("binary content: use --bytes A:B for exact slices")
@@ -761,6 +913,7 @@ def _get_routed(
                     b = a + budget.max_inline_lines - 1
                     nxt_b = min(len(all_lines), b + budget.max_inline_lines)
                     continuation = f"ctx get {ref_text} --lines {_addr(b + 1, nxt_b)}"
+                asked = b - a + 1
                 rendered = anchors.render_window(
                     _edge_masked_lines(data, all_lines, a, b, ws.config.redaction),
                     a, tagged=selector.hashlines,
@@ -772,9 +925,28 @@ def _get_routed(
                 if fit_next:
                     continuation = fit_next
                     rendered = rendered[: b - a + 1]
-                header.append(
-                    f"selector: --lines {_addr(a, b)} of {fmt_int(len(all_lines))}"
-                )
+                elif continuation is None:
+                    continuation = _next_lines(
+                        ref_text, b + 1, b - a + 1, len(all_lines), addr=_addr
+                    )
+
+                n_all = len(all_lines)
+
+                def render_mem(b2: int, a=a, rendered=rendered, n=n_all):
+                    return (f"selector: --lines {_addr(a, b2)} of {fmt_int(n)}", [],
+                            "\n".join(rendered[: b2 - a + 1]))
+
+                def line_span(x: int) -> tuple[int, int]:
+                    start = 0
+                    for _ in range(x - 1):
+                        start = data.find(b"\n", start) + 1
+                    nl = data.find(b"\n", start)
+                    return start + 1, len(data) if nl < 0 else nl + 1
+
+                header.append(render_mem(b)[0])
+                win = _Window("--lines", a, b, n_all, len(header) - 1, render_mem,
+                              lambda x, n=n_all: x + 1 if x < n else None,
+                              line_span=line_span, addr=_addr, width=asked)
                 # The budget-truncation fallback address, resolved. `selector.lines`
                 # holds what the CALLER asked for, which after a relocation is the
                 # range the content has just been shown to have left -- so the one
@@ -842,14 +1014,34 @@ def _get_routed(
         # an address that re-reads the stream from line 1. The continuation
         # offering to reach the rest sent the reader back to the start.
         handle = f"{ref_text} --lines {selector.lines[0]}:{selector.lines[1]}"
-    full_text = "\n".join(header) + "\n" + body
-    emit_tokens = eff_rtok
-    if eff_rtok >= _DEFAULT_RESULT_TOKENS and selector.json_pointer is None and not selector.snapcompact:
-        raw_bytes = len(encode_exact(full_text))
-        if raw_bytes <= bounds.budget_bytes(eff_rtok) + 2464:
-            emit_tokens = max(eff_rtok, (raw_bytes + 67) // 4)
-    result = _emit(ws, full_text, emit_tokens, continuation,
-                   handle=handle, exact=selector.bytes is not None)
+    def text_of(hdr: list[str], bdy: str) -> str:
+        return "\n".join(hdr) + "\n" + bdy
+
+    def tokens_of(text: str) -> int:
+        """The budget the answer is emitted under: past the default, a page
+        a little over it is let through whole rather than cut."""
+        if eff_rtok >= _DEFAULT_RESULT_TOKENS and selector.json_pointer is None and not selector.snapcompact:
+            raw_bytes = len(encode_exact(text))
+            if raw_bytes <= bounds.budget_bytes(eff_rtok) + 2464:
+                return max(eff_rtok, (raw_bytes + 67) // 4)
+        return eff_rtok
+
+    exact = selector.bytes is not None
+    if win is not None and not selector.snapcompact:
+        # The window was sized on the raw bytes it reads; the budget applies
+        # to what it emits (redacted, with its redaction line). Narrowed
+        # here to that, the selector owns the cut and `next:` advances.
+        fitted = _fit_emitted(
+            ref_text, win, header, body, text_of,
+            lambda text: len(encode_exact(_emitted(ws, text, exact=exact)))
+            <= bounds.budget_bytes(tokens_of(text)),
+            continuation,
+        )
+        if fitted is not None:
+            header, body, continuation = fitted
+    full_text = text_of(header, body)
+    result = _emit(ws, full_text, tokens_of(full_text), continuation,
+                   handle=handle, exact=exact)
     if fast_lines is not None:
         raw_len = fast_lines_raw
     elif fast_bytes is not None:
@@ -866,7 +1058,7 @@ def _capped_note(cm: CapMap) -> str:
 
 
 def _capped_lines(store, ws, ref_text, blob_hash, cm: CapMap, selector, budget, eff_rtok,
-                  header: list[str]) -> tuple[str, str | None]:
+                  header: list[str]) -> tuple[str, str | None, _Window]:
     """``--lines`` on a capped run stream, in the ORIGINAL stream's line
     numbers. One stored segment (head or tail) per answer: a range that
     starts in the dropped middle starts at the tail and says so; a range
@@ -891,35 +1083,84 @@ def _capped_lines(store, ws, ref_text, blob_hash, cm: CapMap, selector, budget, 
                       f"showing from L{cm.tail_first}")
         a = cm.tail_first
     in_head = a <= cm.head_lines
-    continuation = None
     seg_end = cm.head_lines if in_head else cm.last_line
+    # The width the page was asked at, before the head's end clamps it: the
+    # window after the head is the tail's, as wide as the request.
+    asked = min(b, a + budget.max_inline_lines - 1) - a + 1
     if b > seg_end:
-        if in_head and cm.tail_lines and b >= cm.tail_first:
-            nxt = cm.tail_first
-            continuation = (f"ctx get {ref_text} --lines {nxt}:"
-                            f"{min(b, nxt + budget.max_inline_lines - 1)}")
         if in_head and gap_b >= gap_a:
             header.append(f"note: lines {gap_a}:{min(b, gap_b)} were not stored")
         b = seg_end
-    if b - a + 1 > budget.max_inline_lines:
-        b = a + budget.max_inline_lines - 1
-        continuation = f"ctx get {ref_text} --lines {b + 1}:{min(total, b + budget.max_inline_lines)}"
+    b = min(b, a + budget.max_inline_lines - 1)
+    # The head's last line when the capture cut it and its end is stored at
+    # the tail's start: a head page shows only its head part.
+    cut = cm.head_lines if in_head and cm.tail_lines and cm.tail_first == cm.head_lines else None
     blob_a = cm.blob_line(a, prefer_tail=not in_head)
-    blob_b = blob_a + (b - a)
+    blob_b, b0 = blob_a + (b - a), b  # stored line blob_b is original line b0
     idx = store.line_index(blob_hash)
+    raw = blob_reader(store, blob_hash)
+    spans = cm.cut_spans(raw, ws.config.redaction)
+    first_byte = int(idx[blob_a - 1])  # the window's first stored byte
     all_lines = index_lines(edge_masked_bytes(
-        blob_reader(store, blob_hash), int(idx[blob_a - 1]), int(idx[blob_b]),
+        blanked_read(raw, spans), first_byte, int(idx[blob_b]),
         int(idx[-1]) if len(idx) else 0, ws.config.redaction))
     rendered = anchors.render_window(all_lines, a, tagged=selector.hashlines)
-    b, fit_next = _fit_window(
-        "--lines", ref_text, a, b, total, rendered, budget, result_tokens=eff_rtok)
-    if fit_next:
-        continuation = fit_next
-        rendered = rendered[: b - a + 1]
-    header.insert(1, f"selector: --lines {a}:{b} of {fmt_int(total)}")
-    for note in _cut_line_notes(cm, a, b, in_head, ref_text):
-        header.append(note)
-    return "\n".join(rendered), continuation
+    # A window named inside the head stops at the head's end: past it the
+    # lines were not stored, and a window running into them carries the gap's
+    # note on every page.
+    b, continuation = _fit_window(
+        "--lines", ref_text, a, b, seg_end, rendered, budget, result_tokens=eff_rtok)
+    rendered = rendered[: b - a + 1]
+
+    def render(b2: int) -> tuple[str, list[str], str]:
+        notes = _cut_line_notes(cm, a, b2, in_head, ref_text)
+        blanked = cm.blanked_note(spans, first_byte, int(idx[blob_b - (b0 - b2)]))
+        return (f"selector: --lines {a}:{b2} of {fmt_int(total)}",
+                notes + ([blanked] if blanked else []), "\n".join(rendered[: b2 - a + 1]))
+
+    def next_line(x: int) -> int | None:
+        if cm.blob_line(x + 1) is not None:
+            return x + 1
+        return cm.tail_first if cm.tail_lines and x < cm.tail_first else None
+
+    def line_span(x: int) -> tuple[int, int]:
+        """Line ``x``'s bytes in the ORIGINAL stream's offsets, which
+        ``--bytes`` on a capped capture takes: for the line the head's cut
+        fell in, from its start in the head to its end in the tail (the
+        ``--bytes`` pages skip the dropped middle and say so)."""
+        bl = cm.blob_line(x, prefer_tail=not in_head or x == cut)
+        if bl is None:  # the window's lines are stored ones: not reached
+            raise RetrievalError(f"L{x} of {ref_text} was not stored: {cm.gap_text()}")
+        p, q = int(idx[bl - 1]) + 1, int(idx[bl])
+        if bl <= cm.head_lines:
+            return p, min(q, cm.head_bytes)
+        shift = cm.tail_start - cm.head_bytes - cm.added - 1
+        return (1 + int(idx[x - 1]) if x == cut else p + shift), q + shift
+
+    sel, notes, body = render(b)
+    header.insert(1, sel)
+    notes_at = len(header)
+    header.extend(notes)
+    if in_head and b == cm.head_lines:
+        # A window named in the head stops at its end, so a page that ends
+        # there may have been asked narrower than it was first named: the
+        # tail's window after it is a whole page at least.
+        asked = max(asked, budget.max_inline_lines)
+    win = _Window("--lines", a, b, total, 1, render, next_line, line_span=line_span,
+                  notes_at=notes_at, n_notes=len(notes), width=asked,
+                  end_of=lambda x: cm.head_lines if x < cm.tail_first else cm.last_line)
+    if continuation is None and b == cut:
+        # A page that ends at the cut line has shown only its head part: it
+        # names a read of all of that line, then the window after it, as a
+        # page whose line is too long to show does.
+        p, q = line_span(b)
+        continuation = f"ctx get {ref_text} --bytes {p}:{q} (all of L{b})"
+        then = win.after(ref_text, b, asked)
+        if then:
+            continuation += f", then {then}"
+    elif continuation is None:
+        continuation = win.after(ref_text, b, asked)
+    return body, continuation, win
 
 
 def _cut_line_notes(cm: CapMap, a: int, b: int, in_head: bool, ref_text: str) -> list[str]:
@@ -947,7 +1188,20 @@ def _cut_line_notes(cm: CapMap, a: int, b: int, in_head: bool, ref_text: str) ->
 def _capped_bytes(store, ws, ref_text, blob_hash, cm: CapMap, a, b, budget, eff_rtok,
                   header: list[str]):
     """``--bytes`` on a capped run stream, in the original stream's byte
-    offsets; the same one-segment rule as :func:`_capped_lines`."""
+    offsets; the same one-segment rule as :func:`_capped_lines`.
+
+    ``next:`` is always the window after the last byte the page shows, as
+    wide as the page was asked, where the byte after the head's last is the
+    tail's first (``next_byte``); a window named inside the head stops at
+    its last stored byte. After a page that ends at the head's last byte,
+    the tail's window reaches as far as the request asked and is
+    ``[budgets] max_inline_bytes`` wide at least: ``1:8144`` named
+    ``8144:8144`` when only the request's end counted, and the tail was read
+    a byte a page. The page that ended at the head's last byte used to name
+    the tail only when its own request ran past it, so once a small budget
+    had narrowed the first page (MCP ``maxTokens`` 64: ``--bytes 1:52``,
+    then ``53:104`` ...), the chain stopped at the head's end and never
+    reached the tail."""
     total = cm.total_bytes
     a, b = _window("bytes", a, b, total, "bytes")
     header.append(_capped_note(cm))
@@ -961,24 +1215,60 @@ def _capped_bytes(store, ws, ref_text, blob_hash, cm: CapMap, a, b, budget, eff_
         a = cm.tail_start
     in_head = a <= cm.head_bytes
     seg_end = cm.head_bytes if in_head else total
+    to_tail = in_head and bool(cm.tail_bytes)
+
+    def next_byte(x: int) -> int | None:
+        if x < seg_end:
+            return x + 1
+        return cm.tail_start if to_tail else None
+
+    asked_b = b
+    # Said on the page that reaches the head's end, not on one the budget
+    # narrowed short of it, which names the rest of the head as its next.
+    gap_note = (f"note: bytes {seg_end + 1}:{min(b, cm.tail_start - 1)} were not stored"
+                if in_head and b > seg_end else None)
+    b = min(b, seg_end)
+    a, b, _ = _byte_window(ref_text, a, b, total, budget, result_tokens=eff_rtok)
+    # The width this page was asked at, which the window after a page the
+    # budget narrows keeps (the first page of a read across the dropped
+    # middle carries its note, and every page after it was that narrow).
+    asked = b - a + 1
     continuation = None
-    if b > seg_end:
-        if in_head and cm.tail_bytes and b >= cm.tail_start:
-            continuation = f"ctx get {ref_text} --bytes {cm.tail_start}:{b}"
-        if in_head:
-            header.append(f"note: bytes {seg_end + 1}:{min(b, cm.tail_start - 1)} "
-                          "were not stored")
-        b = seg_end
-    clipped = continuation is not None or b == seg_end < total
-    a, b, fit_next = _byte_window(ref_text, a, b, total, budget, result_tokens=eff_rtok)
-    if fit_next and (b < seg_end or not clipped):
-        continuation = fit_next
+    width = asked
+    if b == seg_end and to_tail:
+        # The tail's window after the head reaches as far as the request
+        # asked, and is a whole inline page at least: the head's last page is
+        # often a remainder a few bytes wide, and the tail went that many
+        # bytes a page.
+        width = max(width, bounds.count(getattr(budget, "max_inline_bytes", 0)))
+    nxt = next_byte(b)
+    if nxt is not None:
+        end = max(asked_b, nxt + width - 1)
+        if nxt <= cm.head_bytes:
+            end = min(end, cm.head_bytes)  # a window named in the head stops at its end
+        continuation = f"ctx get {ref_text} --bytes {nxt}:{min(total, end)}"
     off = cm.orig_byte_to_blob(a) - a
     stored = int(store.blob_path(store.resolve_id(blob_hash, kinds=("blob",))).stat().st_size)
-    body = edge_masked_bytes(blob_reader(store, blob_hash), a - 1 + off, b + off, stored,
-                             ws.config.redaction, exact=True)
-    header.insert(1, f"selector: --bytes {a}:{b} of {fmt_int(total)}")
-    return a, b, body, continuation
+    raw = blob_reader(store, blob_hash)
+    spans = cm.cut_spans(raw, ws.config.redaction)
+    read = blanked_read(raw, spans)
+
+    def render(b2: int, say_blanked: bool = True) -> tuple[str, list[str], str]:
+        notes = [gap_note] if gap_note and b2 == seg_end else []
+        blanked = cm.blanked_note(spans, a - 1 + off, b2 + off) if say_blanked else None
+        return (f"selector: --bytes {a}:{b2} of {fmt_int(total)}", notes + ([blanked] if blanked else []),
+                edge_masked_bytes(read, a - 1 + off, b2 + off, stored,
+                                  ws.config.redaction, exact=True))
+
+    sel, notes, body = render(b)
+    header.insert(1, sel)
+    notes_at = len(header)
+    header.extend(notes)
+    return a, b, body, continuation, _Window(
+        "--bytes", a, b, total, 1, render, next_byte, width=asked,
+        notes_at=notes_at, n_notes=len(notes),
+        end_of=lambda x: cm.head_bytes if x <= cm.head_bytes else total,
+        bare=lambda b2: render(b2, say_blanked=False))
 
 
 def _python_symbol_span(source: str, dotted: str) -> tuple[int, int] | None:

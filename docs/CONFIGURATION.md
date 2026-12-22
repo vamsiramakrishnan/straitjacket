@@ -72,7 +72,7 @@ ceiling is captured and shown as a bounded digest instead.
 | `digest_tokens` | `480` | Token budget for a digest. A digest that carries an evidence map gets `digest_tokens` plus exactly the map's own bytes (at most `evidence_map_bytes` plus its accounting and closing lines, so at most about 480 + 450 tokens at the defaults), on success and failure alike; `failure_budget_factor` applies only to digests without a map. |
 | `result_tokens` | `1200` | Token budget for a single retrieval (`ctx get`). |
 | `turn_retrieval_tokens` | `2800` | Cumulative retrieval budget per turn. |
-| `max_inline_bytes` | `16384` | Native-read size (input side) above which a read is bounded rather than pasted whole. |
+| `max_inline_bytes` | `16384` | Native-read size (input side) above which a read is bounded rather than pasted whole. Also the most a single-file grep that the hook caps at 25 matching lines, or lets run under its own `-m`, may print: where those lines could be longer, the grep is captured whole instead ([HOST-CAPABILITIES](HOST-CAPABILITIES.md)). |
 | `max_inline_lines` | `240` | Line cap injected when an oversized read is rewritten to a bounded window. |
 | `max_matches` | `80` | Maximum match count returned by a search. |
 | `session_read_budget_bytes` | `262144` (256 KiB) | Cumulative native-read budget per session before graduated pressure kicks in. |
@@ -359,7 +359,10 @@ range flags `--lines`, `--bytes`, `--records`, `--json-pointer`, `--span`), `sea
 deny or ask rule and no outside-directory block is visible in any settings source and
 nothing leaves the workspace: `view <file>`, `get`, `search` and `stats` on paths and
 `repo:` references, `q`, `map`, `def`, `refs`, and the `blob:`, `snapshot:`, `search:`
-and `checkpoint:` handles. **Never approved:** `run`, the other forms of `intake` (a
+and `checkpoint:` handles. **Never approved:** `run`; a `q` whose `fails` stage is not
+`fails run:<id>` (`ctx q 'fails last'`: with no captured test run it runs the workspace's
+test suite, which is repository code, so it gets the prompt `pytest` would; the MCP `q`
+op never runs the suite and stays approved); the other forms of `intake` (a
 path, stdin, the clipboard, `--copy`), `--snapcompact`, `stats --session`, and anything
 that writes; these go through the host's own prompts. A token that looks like a handle
 but is not one (for example `run:../../etc/passwd`) is never approved. A `Read` rule in a source ctx cannot read (managed policy, `--settings`)
@@ -606,6 +609,27 @@ false`, or a pattern removed from `patterns`, nothing is blanked for it.
   first signal stdout:L3001: ERROR: deploy step failed with xxxx…xxxx ***************
 ```
 
+A capped capture's cuts (the end of its stored head and the start of its stored tail,
+see [Output that never stops](CLI.md#output-that-never-stops)) have nothing stored
+past them, so a secret cut there may have lost the part its pattern needs (`AKIA`
+plus sixteen characters, `ghp_` plus twenty). So a reader blanks, one `*` per byte,
+the run that ends at the head's last stored byte and the one that starts at the tail's
+first stored byte when the tail starts inside a line, whatever they hold. A run goes
+up to the nearest space, tab, line break, quote or `<`/`>`: no pattern's secret part
+holds one of those, so a URL password with `$` in it or a bearer token with `~` lies
+inside its run. The stored tail is also blanked up to the end of its first `-----END
+... PRIVATE KEY-----` line when no BEGIN line comes before it. Then each blanked span
+grows over every match of an enabled pattern, judged on the bytes as stored, that
+crosses or touches it, so blanking never takes from a pattern the words it needs
+(`Bearer`, a URL's scheme, `aws_secret_access_key`, a BEGIN line) and leaves the
+rest of the secret to be shown: a tail that starts `Bearer <token>` is blanked
+whole. The readers that blank are `ctx get` of a `run:` stream (it says so on a
+page with room for it: `note: bytes 2035:2048 redacted (*)`), the digest and
+`ctx search` (which name the blanked bytes), `ctx q`, `ctx compress` (its text, and the
+`blob:` it stores for `retrieve`), an inline `ctx run --json` result and a semantic
+map's model view. A `blob:` read of the stream's own blob shows what is stored, as
+for any blob.
+
 That is a real line from `ctx run -- cat` on a file whose line holds a synthetic
 `ghp_` token (36 random characters) that crosses the digest's display width: the
 visible part of the token is blanked at the same width, and no prefix of it is shown.
@@ -619,7 +643,14 @@ useful.
 
 - A run of token characters longer than 64 KiB is not judged at a cut, so a byte piece
   inside a token that long shows raw token characters. Unbounded tokens (JWT, `sk-`,
-  `ghp_` and similar) up to 60 KiB are fully masked.
+  `ghp_` and similar) up to 60 KiB are fully masked. At a capped capture's cut, only
+  the 64 KiB of the run nearest the cut are blanked, and a span grows only over the
+  matches found within 64 KiB more.
+- At a capped capture's cut, benign text is blanked too: a stored head or tail that is
+  one run (a long base64, hex or minified line) is all `*`, up to 64 KiB of it.
+- At a capped capture's cut, a secret whose value does not touch the cut is not
+  blanked when the words that identify it were not stored: a tail that starts
+  `rer <token>` (the rest of `Bearer`) or `_key = <value>` shows the value.
 - A window inside a private-key block is masked only when its BEGIN line is at most
   16 KiB behind the window.
 - Fixed-shape secrets are judged on 1,024 characters around a cut: the second half of a

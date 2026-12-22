@@ -556,6 +556,101 @@ def test_search_never_reads_the_session_ledger(ws_store):
     assert "rows (census): 0" in out  # the ledger file itself never matches
 
 
+def test_search_stage_declares_the_files_its_capped_walk_did_not_read(
+    state_home, workspace_dir
+):
+    """The stage walks the files when the text index cannot narrow them
+    (here it is not built, and the tree is over the size the index is built
+    at implicitly), and the walk reads the first 5,000 files in path order.
+    On a 5,002-file tree `search '\\.charge\\b' lang:python` returned 0 rows
+    with no word of the cap, and the empty diagnosis blamed the source ("the
+    evidence it reads may not exist yet") for accesses in the two files past
+    it. The census now carries how many files the walk read of how many and
+    `ctx search`'s capped line, through later stages and on the MCP and plan
+    surfaces, and the search that line names finds the accesses."""
+    import json
+    import shlex
+
+    from _cli_harness import run_ctx_inproc
+    from conftest import make_store, make_ws
+
+    from ctx.mcp import _dispatch
+    from ctx.plan_ops import OPS, PlanContext
+    from ctx.query import run_query
+
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    (workspace_dir / "aaa").mkdir()
+    for i in range(5000):
+        (workspace_dir / "aaa" / f"f{i:04}.py").write_text(f"X{i} = {i}\n", encoding="utf-8")
+    for rel, text in (("billing/use.py", "def settle(gw):\n    return gw.charge(1)\n"),
+                      ("zzz/late.py", "def late(gw):\n    return gw.charge(9)\n")):
+        (workspace_dir / rel).parent.mkdir()
+        (workspace_dir / rel).write_text(text, encoding="utf-8")
+
+    def search(cmd: str) -> list[str]:
+        done = run_ctx_inproc(shlex.split(cmd)[1:], cwd=workspace_dir)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.splitlines()
+
+    named = "ctx search repo:billing '\\.charge\\b' lang:python"
+    capped = (
+        "search scanned: 5,000 of 5,002 files · capped: the walk reads the first 5,000 "
+        "files in path order; 2 files were not searched, in billing and zzz "
+        f"({named} searches billing under a cap of its own, and repo:zzz in its place "
+        "each of the others)"
+    )
+    out, code = run_query(ws, store, "search '\\.charge\\b' lang:python")
+    lines = out.splitlines()
+    assert code == 0
+    assert lines[1:4] == [
+        "rows (census): 0 · shown: 0",
+        capped,
+        (
+            "0 rows after stage 1 (search): no match in the 5,000 files the walk read; "
+            "the 2 past its cap were not searched (the search scanned line under the "
+            "census names the search that reads them)"
+        ),
+    ], out
+    assert "may not exist yet" not in out
+    blob = re.search(r"blob:([0-9a-f]{12})", lines[0]).group(1)
+    assert json.loads(store.get_blob(store.resolve_id(blob, kinds=("blob",))))["disclosure"] == capped
+    assert "  L2:     return gw.charge(1)" in search(named)
+    assert "  L2:     return gw.charge(9)" in search(named.replace("repo:billing", "repo:zzz"))
+
+    # A count of 0 is no answer either: the line rides every later stage,
+    # and the MCP op and the plan's q.pipe carry it.
+    pipeline = "search '\\.charge\\b' lang:python | count"
+    out, _ = run_query(ws, store, pipeline)
+    assert out.splitlines()[1:4] == ["rows (census): 1 · shown: 1", capped, "n=0"], out
+    mcp = _dispatch({"op": "q", "workspace": str(workspace_dir), "options": {"pipeline": pipeline}})
+    assert capped in mcp.splitlines()
+    piped = OPS["q.pipe"].fn(PlanContext(ws=ws, store=store), {"query": pipeline}, None)
+    assert piped["meta"]["engine"] == f"q · {capped}"
+
+    # The search it names keeps the stage's glob and filters (`--` before a
+    # dash-leading one) and only its first pattern, the one it searches; a
+    # result with rows carries the line as well.
+    out, _ = run_query(ws, store, "search '\\.charge\\b' unused -file:^aaa/f0001 lang:python "
+                                  "--glob '*/*.py'")
+    lines = out.splitlines()
+    named = "ctx search --glob '*/*.py' -- repo:zzz '\\.charge\\b' '-file:^aaa/f0001' lang:python"
+    assert lines[1:4] == [
+        "rows (census): 1 · shown: 1",
+        (
+            "search scanned: 5,000 of 5,001 files · capped: the walk reads the first "
+            f"5,000 files in path order; 1 file was not searched, in zzz ({named} "
+            "searches zzz under a cap of its own)"
+        ),
+        "repo:billing/use.py:L2: return gw.charge(1)",
+    ], out
+    assert "  L2:     return gw.charge(9)" in search(named)
+    # Under the cap the output is what it was.
+    out, _ = run_query(ws, store, "search '\\.charge\\b' lang:python --glob 'zzz/*'")
+    assert out.splitlines()[1:3] == ["rows (census): 1 · shown: 1",
+                                     "repo:zzz/late.py:L2: return gw.charge(9)"], out
+
+
 # --------------------------------------- emission: teaching is evidence
 def test_empty_teaching_survives_engagement_filter(ws_store):
     """Teaching-on-emptiness is evidence, not a suggestion: the engagement
@@ -610,3 +705,387 @@ def test_register_stage_empty_hint_additive():
     for name in ("name", "fn", "input_kinds", "output_kind", "doc"):
         assert name in params  # original surface intact
     assert STAGES["search"].empty_hint is None
+
+
+def test_stream_disclosure_additive_backcompat():
+    """``disclosure`` is appended last, like ``omitted_reason``: the
+    positional shapes in use keep their meaning and it defaults to None."""
+    from ctx.query import Stream
+
+    s = Stream("sites", [], 3, [("k", 3)])
+    assert s.disclosure is None and s.omitted == 3 and s.groups == [("k", 3)]
+    assert Stream("sites", [], disclosure="d").disclosure == "d"
+
+
+# ------------------------------------- refs census with unresolved receivers
+# The renderer printed `rows (census): 1` with no engine at all when a
+# semantic rung missed every untyped-receiver call site. Rows the ladder adds
+# outside the engine's own answer now carry `via`, the census line counts
+# them, and the engine label rides the stream through every later stage.
+_MIXED_LABEL = (
+    "lsp (fake) · 2 .fold member accesses not returned by the engine added "
+    "via ast (receiver type unchecked)"
+)
+
+
+def _candidate(rel: str, line: int, text: str) -> tuple:
+    """A site the ladder added outside its engine's answer. On code without
+    `UnresolvedSite` (before the member pass) it is a plain site, so a test
+    built on it fails there on what it asserts, not on a missing name."""
+    from ctx import codeverbs
+
+    cls = getattr(codeverbs, "UnresolvedSite", None)
+    return cls(rel, line, text) if cls is not None else (rel, line, text)
+
+
+@pytest.fixture()
+def mixed_refs(ws_store, monkeypatch):
+    from ctx import codeverbs
+
+    sites = [
+        ("mod/helper.py", 1, "def fold(xs):"),
+        _candidate("tests/test_02.py", 5, "    assert acc.fold([1, 2, 3]) == 6"),
+        _candidate("tests/test_05.py", 5, "    assert acc.fold([1, 2, 3]) == 10"),
+    ]
+    monkeypatch.setattr(codeverbs, "resolve_refs", lambda _s, _w, _sym: (list(sites), _MIXED_LABEL))
+    return ws_store
+
+
+def test_refs_census_discloses_rows_the_engine_did_not_resolve(mixed_refs):
+    import json
+
+    out, code = run_q(mixed_refs, "refs fold")
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[1] == (
+        "rows (census): 3 · shown: 3 · 2 of them via ast: candidates the engine "
+        "did not resolve (where via!=ast drops them)"
+    )
+    assert lines[2] == f"refs engine: {_MIXED_LABEL}"
+    assert lines[3] == "repo:mod/helper.py:L1: def fold(xs):"
+    assert lines[4] == "repo:tests/test_02.py:L5: assert acc.fold([1, 2, 3]) == 6 · via ast"
+    # The stored result set says the same: `via` only on the added rows.
+    _ws, store = mixed_refs
+    blob = re.search(r"blob:([0-9a-f]{12})", lines[0]).group(1)
+    doc = json.loads(store.get_blob(store.resolve_id(blob, kinds=("blob",))))
+    assert [r.get("via") for r in doc["rows"]] == [None, "ast", "ast"]
+    assert doc["disclosure"] == f"refs engine: {_MIXED_LABEL}"
+
+
+@pytest.mark.parametrize(
+    "pipeline, census, body",
+    [
+        ("refs fold | where via!=ast", "rows (census): 1 · shown: 1",
+         "repo:mod/helper.py:L1: def fold(xs):"),
+        ("refs fold | where via=ast | top 1",
+         ("rows (census): 1 · shown: 1 · capped: 1 rows omitted upstream (declared; "
+          "narrow with where/top) · 1 of them via ast: candidates the engine did not "
+          "resolve (where via!=ast drops them)"),
+         "repo:tests/test_02.py:L5: assert acc.fold([1, 2, 3]) == 6 · via ast"),
+        ("refs fold | group file | top 1",
+         ("rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream (declared; "
+          "narrow with where/top)"), "repo:mod/helper.py:L1: def fold(xs):"),
+        ("refs fold | count", "rows (census): 1 · shown: 1", "n=3"),
+        ("refs fold | files", "rows (census): 3 · shown: 3", "mod/helper.py · 1 sites"),
+        ("refs fold | get --context 0",
+         ("rows (census): 3 · shown: 3 · 2 of them via ast: candidates the engine did "
+          "not resolve (where via!=ast drops them)"), None),
+    ],
+)
+def test_refs_disclosure_survives_every_later_stage(mixed_refs, pipeline, census, body):
+    """A stage that sheds the marked rows' identity (count, files) cannot
+    shed the caveat: the source's engine label is printed under the census
+    whatever follows it, and the count on the census line is the final
+    stream's own."""
+    out, code = run_q(mixed_refs, pipeline)
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[1] == census
+    assert lines[2] == f"refs engine: {_MIXED_LABEL}"
+    if body is not None:
+        assert body in lines
+
+
+def test_refs_without_added_rows_renders_as_before(ws_store, monkeypatch):
+    """No `via` row and an unannotated label: no disclosure line, no census
+    segment, no payload key -- the exact answers' bytes do not move."""
+    from ctx import codeverbs
+
+    sites = [("mod/helper.py", 1, "def fold(xs):")]
+    monkeypatch.setattr(codeverbs, "resolve_refs", lambda _s, _w, _sym: (list(sites), "lsp (fake)"))
+    out, code = run_q(ws_store, "refs fold | group file")
+    assert code == 0
+    assert out.splitlines()[1:] == [
+        "rows (census): 1 · shown: 1",
+        "groups (census): mod/helper.py:1",
+        "repo:mod/helper.py:L1: def fold(xs):",
+    ]
+    # A skipped-file note alone still reaches the reader.
+    noted = "lsp (fake) · member-access pass skipped 1 python file naming fold that did not parse"
+    monkeypatch.setattr(codeverbs, "resolve_refs", lambda _s, _w, _sym: (list(sites), noted))
+    out2, _ = run_q(ws_store, "refs fold")
+    assert out2.splitlines()[1:3] == ["rows (census): 1 · shown: 1", f"refs engine: {noted}"]
+
+
+def test_a_records_field_named_via_is_not_a_refs_disclosure(mixed_refs):
+    """The census counts `via` rows, and `group` ranks the engine's rows
+    first, only under a source's disclosure: refs' candidates are counted
+    and ranked last, while a stored artifact with its own `via` field is
+    data, not provenance, and keeps the plain census and size order."""
+    out, _ = run_q(mixed_refs, "refs fold")
+    assert out.splitlines()[1].endswith(" · 2 of them via ast: candidates the engine did "
+                                         "not resolve (where via!=ast drops them)")
+    _ws, store = mixed_refs
+    blob = store.put_blob(
+        b'{"via": "proxy", "k": "a"}\n{"via": "proxy", "k": "a"}\n{"k": "b"}\n'
+    )
+    out, code = run_q(mixed_refs, f"records blob:{blob[:12]} --jsonl")
+    assert code == 0
+    assert out.splitlines()[1] == "rows (census): 3 · shown: 3"
+    grouped, _ = run_q(mixed_refs, f"records blob:{blob[:12]} --jsonl | group k")
+    assert grouped.splitlines()[1:4] == [
+        "rows (census): 3 · shown: 3", "groups (census): a:2 · b:1", "k=a · via=proxy",
+    ]
+
+
+def test_group_puts_every_engine_row_before_any_candidate(ws_store, monkeypatch):
+    """Ranked by size, a file of candidates led a grouped refs stream, and a
+    file holding an engine row and candidates kept them together: the
+    engine's rows of later groups sat past rows a render cap or `get`'s site
+    cap cuts. Groups holding engine rows rank first, by how many (then by
+    key, the order they had before candidates existed); every engine row
+    precedes every candidate; `top` keeps whole groups."""
+    from ctx import codeverbs
+
+    U = _candidate
+    sites = [
+        ("a.py", 1, "def get(self):"),
+        ("b.py", 3, "s.get()"),
+        U("a.py", 5, "d.get(1)"), U("a.py", 6, "d.get(2)"), U("a.py", 7, "d.get(3)"),
+        *(U("c.py", i, f"m.get({i})") for i in range(1, 6)),
+    ]
+    monkeypatch.setattr(codeverbs, "resolve_refs", lambda _s, _w, _sym: (list(sites), "lsp (fake) · …"))
+    out, _ = run_q(ws_store, "refs get | group file")
+    body = out.splitlines()[3:]
+    assert body[0] == "groups (census, engine rows first): a.py:4 · b.py:1 · c.py:5"
+    assert [ln.split(": ", 1)[0] for ln in body[1:]] == [
+        "repo:a.py:L1", "repo:b.py:L3",
+        "repo:a.py:L5", "repo:a.py:L6", "repo:a.py:L7",
+        "repo:c.py:L1", "repo:c.py:L2", "repo:c.py:L3", "repo:c.py:L4", "repo:c.py:L5",
+    ]
+    top, _ = run_q(ws_store, "refs get | group file | top 1")
+    assert [ln.split(": ", 1)[0] for ln in top.splitlines()[4:]] == [
+        "repo:a.py:L1", "repo:a.py:L5", "repo:a.py:L6", "repo:a.py:L7",
+    ]
+    assert top.splitlines()[1].startswith(
+        "rows (census): 4 · shown: 4 · capped: 6 rows omitted upstream (1 engine row and "
+        "5 via ast candidates past top 1 group; raise N to keep them)"
+    )
+
+
+_DEFAULT_CUT = "declared; narrow with where/top"
+
+
+@pytest.mark.parametrize(
+    "pipeline, census",
+    [
+        ("refs fold | files | top 1",
+         f"rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream ({_DEFAULT_CUT})"),
+        ("refs fold | where via=ast | files | top 1",
+         f"rows (census): 1 · shown: 1 · capped: 1 rows omitted upstream ({_DEFAULT_CUT})"),
+        ("refs fold | group file | count | top 1",
+         f"rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream ({_DEFAULT_CUT})"),
+        ("refs fold | distinct file | top 1",
+         f"rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream ({_DEFAULT_CUT})"),
+        ("refs fold | histogram file | top 1",
+         f"rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream ({_DEFAULT_CUT})"),
+        ("refs fold | files | outline | top 1",
+         f"rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream ({_DEFAULT_CUT})"),
+        # Rows that are still the engine's are counted, after `get` too.
+        ("refs fold | get --context 0 | top 0",
+         ("rows (census): 0 · shown: 0 · capped: 3 rows omitted upstream (1 engine row and "
+          "2 via ast candidates past top 0; raise N to keep them)")),
+    ],
+)
+def test_top_counts_only_rows_that_are_still_the_engines(mixed_refs, pipeline, census):
+    """`top` counted every dropped row without `via` as an engine row under
+    a refs disclosure, and `files`, `count`, `distinct`, `histogram` and
+    `outline` rows never carry `via`: `refs fold | files | top 1` cut two
+    candidate-only files and declared "2 engine rows past top 1", the
+    engine's single answer twice over. Only the engine's own rows, which
+    say so, are counted as its rows."""
+    out, code = run_q(mixed_refs, pipeline)
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[1] == census
+    assert lines[2] == f"refs engine: {_MIXED_LABEL}"
+
+
+def test_where_after_group_reranks_by_the_rows_left(ws_store, monkeypatch):
+    """`group` ranks the engine's groups first while engine rows exist; the
+    rank survived a `where` that removed them, so `refs get | group file |
+    where via=ast | top 1` kept a.py (3 candidates) over c.py (5), under a
+    census still saying "engine rows first"."""
+    from ctx import codeverbs
+
+    U = _candidate
+    sites = [
+        ("a.py", 1, "def get(self):"),
+        ("b.py", 3, "s.get()"),
+        U("a.py", 5, "d.get(1)"), U("a.py", 6, "d.get(2)"), U("a.py", 7, "d.get(3)"),
+        *(U("c.py", i, f"m.get({i})") for i in range(1, 6)),
+    ]
+    monkeypatch.setattr(codeverbs, "resolve_refs", lambda _s, _w, _sym: (list(sites), "lsp (fake) · …"))
+
+    def body(pipeline):
+        out, code = run_q(ws_store, pipeline)
+        assert code == 0
+        lines = out.splitlines()
+        groups = next(ln for ln in lines if ln.startswith("groups (census"))
+        return groups, [ln.split(": ", 1)[0] for ln in lines[lines.index(groups) + 1:]]
+
+    assert body("refs get | group file | where via=ast") == (
+        "groups (census): c.py:5 · a.py:3",
+        ["repo:c.py:L1", "repo:c.py:L2", "repo:c.py:L3", "repo:c.py:L4", "repo:c.py:L5",
+         "repo:a.py:L5", "repo:a.py:L6", "repo:a.py:L7"],
+    )
+    assert body("refs get | group file | where via=ast | top 1") == (
+        "groups (census): c.py:5",
+        ["repo:c.py:L1", "repo:c.py:L2", "repo:c.py:L3", "repo:c.py:L4", "repo:c.py:L5"],
+    )
+    # a.py lost its engine row: b.py leads, the candidate groups follow by size.
+    assert body("refs get | group file | where line!=1") == (
+        "groups (census, engine rows first): b.py:1 · c.py:4 · a.py:3",
+        ["repo:b.py:L3", "repo:c.py:L2", "repo:c.py:L3", "repo:c.py:L4", "repo:c.py:L5",
+         "repo:a.py:L5", "repo:a.py:L6", "repo:a.py:L7"],
+    )
+    assert body("refs get | group file | where via!=ast") == (
+        "groups (census): a.py:1 · b.py:1", ["repo:a.py:L1", "repo:b.py:L3"],
+    )
+
+
+def test_each_stage_declares_only_the_rows_it_dropped(state_home, tmp_path):
+    """`callers` declares the unscoped edges it hides; a `top` after it
+    dropped rows of its own and the census called them all unscoped, with a
+    remedy (`--unscoped`) that does not bring back a row `top` cut."""
+    from conftest import make_store, make_ws
+
+    from ctx.query import run_query
+
+    (tmp_path / "ctx.toml").write_text("version = 1\n", encoding="utf-8")
+    (tmp_path / "a.py").write_text(
+        "def shared():\n    return 1\n\n\ndef c1():\n    return shared()\n\n\n"
+        "def c2():\n    return shared()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "b.py").write_text("def caller():\n    return shared()\n", encoding="utf-8")
+    ws = make_ws(tmp_path)
+    store = make_store(ws)
+
+    alone, _ = run_query(ws, store, "callers shared")
+    unscoped = alone.splitlines()[1].split("upstream (", 1)[1][:-1]
+    assert unscoped.startswith("unscoped:") and unscoped.endswith("resolve with --unscoped")
+    out, _ = run_query(ws, store, "callers shared | top 1")
+    assert out.splitlines()[1] == (
+        "rows (census): 1 · shown: 1 · capped: 2 rows omitted upstream "
+        f"(1 at callers: {unscoped} + 1 at top: declared; narrow with where/top)"
+    )
+
+
+_NOTE_ONLY_LABEL = (
+    "lsp (fake) · member-access pass skipped 1 python file naming fold that did not "
+    "parse (zz/broken.py; ctx search repo: '\\.fold\\b' lang:python finds the accesses as text)"
+)
+_FIVE_ENGINE_SITES = [
+    ("a.py", 1, "def fold(self):"), ("a.py", 2, "self.fold()"),
+    ("b.py", 1, "x.fold()"), ("b.py", 2, "y.fold()"), ("b.py", 3, "z.fold()"),
+]
+
+
+def _rows_and_groups(out: str) -> list[str]:
+    """The groups census and the rows: what a pipeline kept, and in which
+    order, without the census line or the disclosure under it."""
+    lines = out.splitlines()
+    return [ln for ln in lines if ln.startswith(("groups (census", "repo:"))]
+
+
+@pytest.mark.parametrize("pipeline", [
+    "refs fold | group file | where line!=3",
+    "refs fold | group file | where line!=3 | top 1",
+])
+def test_where_keeps_the_rank_when_the_disclosure_is_only_a_note(ws_store, monkeypatch, pipeline):
+    """`where` re-ranked the groups whenever the source carried a disclosure.
+    One that is only a note (a file that did not parse, no candidate added)
+    ranked nothing engine-first, yet `where` re-sorted the groups by size and
+    key, so tied groups swapped and `top 1` kept a.py where the same pipeline
+    without the note (and 1.9.0, before the pass) kept b.py. The order is
+    the note-free one again; only the disclosure line differs."""
+    from ctx import codeverbs
+
+    def run(label):
+        monkeypatch.setattr(codeverbs, "resolve_refs",
+                            lambda _s, _w, _sym: (list(_FIVE_ENGINE_SITES), label))
+        out, code = run_q(ws_store, pipeline)
+        assert code == 0
+        return out
+
+    noted, plain = run(_NOTE_ONLY_LABEL), run("lsp (fake)")
+    assert f"refs engine: {_NOTE_ONLY_LABEL}" in noted.splitlines()
+    assert _rows_and_groups(noted) == _rows_and_groups(plain)
+    assert _rows_and_groups(noted)[:3] == [
+        "groups (census): b.py:2" + ("" if pipeline.endswith("top 1") else " · a.py:2"),
+        "repo:b.py:L1: x.fold()", "repo:b.py:L2: y.fold()",
+    ]
+
+
+@pytest.mark.parametrize("stage", [
+    "group {f}", "group {f} | count", "where {f}=True", "where {f}!=True", "where {f}~T",
+    "distinct {f}", "histogram {f}",
+])
+def test_the_private_engine_mark_is_absent_to_named_fields(mixed_refs, stage):
+    """The `_engine` mark that tells `top` which rows the engine returned is
+    the executor's, not data, yet a user could name it: `refs fold | group
+    _engine` printed `True:1 · ∅:2`, `histogram _engine` a `True` bucket and
+    `where _engine=True` filtered on it. Named, it reads as a field no row
+    has."""
+    import re
+
+    def run(field):
+        out, code = run_q(mixed_refs, "refs fold | " + stage.format(f=field))
+        assert code == 0
+        return re.sub(r"blob:[0-9a-f]{12}", "blob:…", out)
+
+    assert run("_engine") == run("_absent")
+
+
+def test_count_after_an_engine_first_group_carries_the_engine_rows(ws_store, monkeypatch):
+    """`refs get | group file | count` listed `a.py n=4`, `b.py n=1`, then
+    `c.py n=5`: ranked engine-first, with no census line to say so, a group
+    of 1 above a group of 5 read as a mis-sort. Each group row now carries
+    the engine rows it is ranked by; without candidates nothing changes."""
+    from ctx import codeverbs
+
+    U = _candidate
+    engine = [("a.py", 1, "def get(self):"), ("b.py", 3, "s.get()")]
+    cands = [U("a.py", 5, "d.get(1)"), U("a.py", 6, "d.get(2)"), U("a.py", 7, "d.get(3)"),
+             *(U("c.py", i, f"m.get({i})") for i in range(1, 6))]
+
+    def body(sites, pipeline):
+        monkeypatch.setattr(codeverbs, "resolve_refs",
+                            lambda _s, _w, _sym: (list(sites), "lsp (fake) · …"))
+        out, code = run_q(ws_store, pipeline)
+        assert code == 0
+        return [ln for ln in out.splitlines() if ln.startswith(("group=", "engine_rows="))]
+
+    assert body(engine + cands, "refs get | group file | count") == [
+        "engine_rows=1 · group=a.py · n=4",
+        "engine_rows=1 · group=b.py · n=1",
+        "engine_rows=0 · group=c.py · n=5",
+    ]
+    # Ranked by size (no engine row left, or no candidate): no new field.
+    assert body(engine + cands, "refs get | group file | where via=ast | count") == [
+        "group=c.py · n=5", "group=a.py · n=3",
+    ]
+    assert body(engine, "refs get | group file | count") == [
+        "group=a.py · n=1", "group=b.py · n=1",
+    ]

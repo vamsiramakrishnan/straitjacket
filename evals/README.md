@@ -58,6 +58,8 @@ python evals/workflow_replay.py        # compact views, navigation and epoch reu
 python evals/anchor_drift.py           # how often a repo: address goes silently stale
 python evals/edit_repair.py            # how much of a failed host edit is recoverable
 python evals/task_ledger_replay.py     # resume, typed recovery, budget-against-actuals
+python evals/agy_code_profile.py       # replay the ctx-agy code-profile comparison from its record (receipt: evals/agy-code-profile-2026-12-18.md)
+python evals/agy_code_profile.py --live  # replay both live checks of the shipped ctx-agy launcher (receipt: evals/agy-code-profile-live-2026-12-19.md)
 python evals/contextbench.py --workdir /scratch/cb --limit 12  # search-lane retrieval vs human gold context
 python evals/contextbench.py --workdir /scratch/cb --limit 40 --stratify --emit-gold /scratch/gold
 ctx replay --gold /scratch/gold/<instance>.json <transcript.jsonl>  # score a real agent trajectory
@@ -206,6 +208,8 @@ number in the docs, link its receipt here.
 - [`v17-perf-2026-12-10.md`](v17-perf-2026-12-10.md) ([`JSON`](v17-perf-2026-12-10.json)) — `N = 10` local latency & fidelity microbenchmark (`3.635 ms` p50 `PostToolUse` Read, `5.13×–23.75×` daemon CLI speedups, exact 800-row JSON digest, `SessionStart` Pyright warmup & caller-impact delta).
 - [`antigravity-v17-ab-2026-12-10.md`](antigravity-v17-ab-2026-12-10.md) ([`JSON`](antigravity-v17-ab-2026-12-10.json)) — 6-scenario live Antigravity SDK (`gemini-4-hydrogen`) A/B evaluation (`large_repo_bugfix`, `code_review`, `json_audit`, `lsp_refactor`, `quiet_flood`, `small_surgical`).
 - [`antigravity-v16-ab-2026-12-10.md`](antigravity-v16-ab-2026-12-10.md) ([`JSON`](antigravity-v16-ab-2026-12-10.json)) — 4-scenario live Antigravity SDK `v1.6.0` A/B baseline.
+- [`agy-code-profile-2026-12-18.md`](agy-code-profile-2026-12-18.md) ([`JSON`](agy-code-profile-2026-12-18.json)) — pre-registered live comparison (`gemini-4-hydrogen`, 12 runs, `n = 2` per cell) of grep against a code tool on the Antigravity SDK worker; its criteria were not met, so the ctx-agy `code` profile is opt-in. Model-free replay: `python evals/agy_code_profile.py`.
+- [`agy-code-profile-live-2026-12-19.md`](agy-code-profile-live-2026-12-19.md) ([`JSON`](agy-code-profile-live-2026-12-19.json)) — live check of the shipped ctx-agy launcher (`gemini-4-hydrogen`, 4 runs, one per case, no comparison): the default policy refuses commands with a reason the model quotes, `--approve-commands` runs them, the `code` profile answered T1 exactly once, and the launcher refuses `code` without approval. Its second check ([`JSON`](agy-code-profile-live-2026-12-19-second.json), 7 runs at the pull request's head) repeats those, answers T1 exactly again after the `--timeout` fix, and shows `--timeout 40` stopping a code-profile turn at 41 s. Model-free replay of both: `python evals/agy_code_profile.py --live`.
 
 ## Adding an eval for a new claim
 

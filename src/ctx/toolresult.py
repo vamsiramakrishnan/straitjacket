@@ -404,12 +404,16 @@ def _inline_thresholds(ws, cmd_str: str, dense: bool) -> tuple[int, int]:
     return dec.threshold_bytes, dec.threshold_lines
 
 
-def render_command_result(ws, store, capture, *, focus=None, delivery="auto") -> CommandResult:
+def render_command_result(ws, store, capture, *, focus=None, delivery="auto", reflex_arc=True) -> CommandResult:
     """Complete small/break-even text streams inline; otherwise use the profile/resolver.
 
     Check serialized size after sanitization: control characters and escaping
     can make even a small raw stream expensive. Stream identity is retained in
     JSON, including empty output and output without a final newline.
+
+    ``reflex_arc=False`` leaves the re-run detector out, as ``ctx py`` does:
+    every script records the same argv (``python3 -I -``), so two different
+    scripts would otherwise read as a re-run and densify the second.
     """
     from ctx import bounds
 
@@ -433,7 +437,7 @@ def render_command_result(ws, store, capture, *, focus=None, delivery="auto") ->
 
         argv = manifest.get("argv") or []
         cmd_str = str(argv[0]) if manifest.get("shell") and argv else shlex.join([str(a) for a in argv])
-        sig = reflex.command_signature(cmd_str)
+        sig = reflex.command_signature(cmd_str) if reflex_arc else None
         if sig:
             dense = reflex.check_command(ws.root, cmd_str) == "densify" or (
                 reflex.densify_latched(ws.root, sig)
@@ -450,8 +454,14 @@ def render_command_result(ws, store, capture, *, focus=None, delivery="auto") ->
         for s in streams.values())
     if inline:
         views, redactions = {}, set()
+        from ctx.capture import CapMap, cut_masked_read
+
         for name in ("stdout", "stderr"):
             data = store.get_blob(streams[name]["blob"].removeprefix("sha256:"))
+            # A capped stream (a small [store] max_capture_bytes) can be this
+            # small: the bytes beside its cuts are blanked, as in its digest.
+            data = cut_masked_read(CapMap.of(streams[name]), lambda a, b, d=data: d[a:b],
+                                   ws.config.redaction)(0, len(data))
             views[name], removed = sanitize_for_model(data.decode("utf-8", "replace"), ws.config.redaction)
             redactions.update(removed)
         candidate = CommandResult(**values, delivery="inline", **views, redactions=tuple(sorted(redactions)))

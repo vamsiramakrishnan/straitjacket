@@ -137,3 +137,20 @@ def test_conflicting_native_plugin_refuses_before_mcp_write(workspace_dir):
         mcp_hosts.install("opencode", make_ws(workspace_dir))
     assert not (workspace_dir / "opencode.json").exists()
     assert path.read_text() == "user-owned plugin"
+
+
+def test_hosts_whose_rewrite_carries_no_note_are_the_ones_decision_for_strips():
+    """ctx.hook makes no grep cap on a host whose rewrite carries no text to
+    the model (the cap is honest only with its note). That set is what
+    decision_for drops a rewrite's reason and context for, and no other."""
+    from ctx.hook import _REWRITE_CARRIES_NO_NOTE
+    from ctx.native_hooks import HOSTS
+
+    decision = {"decision": "deny", "reason": "base-reason", "context": "cap-note",
+                "rewrite": {"updatedInput": {"command": "grep -m 25 x f"}, "reason": "cap-reason"}}
+    silent = set()
+    for host in HOSTS:
+        sent = json.dumps(decision_for(host, decision))
+        if "-m 25" in sent and not any(t in sent for t in ("cap-note", "cap-reason")):
+            silent.add(host)
+    assert silent == _REWRITE_CARRIES_NO_NOTE

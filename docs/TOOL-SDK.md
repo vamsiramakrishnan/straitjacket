@@ -98,11 +98,13 @@ view = await session.query("refs Foo | group file | top 3 | get --context 5")
 `retrieve(op, ref=..., selector=..., patterns=..., options=...)` exposes the typed
 observe operations used by MCP. It cannot run commands, edit files, send messages
 or change the workspace. `query` uses the existing finite query grammar; a quoted
-pattern remains one pattern. Large reads and searches declare omissions and
-continuations. Each worker owns its SQLite connection; concurrent calls never
-mutate process-wide cwd, environment or another call's budgets. Use `env={...}`
-for child-only environment overlays. Values are not recorded in manifests or
-telemetry.
+pattern remains one pattern. `fails last` with no captured test run returns the
+command to run instead of running it: only the CLI's `ctx q` runs the suite
+itself, because that runs the repository's own `conftest.py` and tests. Large
+reads and searches declare omissions and continuations. Each worker owns its
+SQLite connection; concurrent calls never mutate process-wide cwd, environment
+or another call's budgets. Use `env={...}` for child-only environment overlays.
+Values are not recorded in manifests or telemetry.
 
 ## Cancel and move evidence
 
@@ -146,6 +148,127 @@ Rendering a returned object yourself does not retroactively change telemetry.
 Both views are sanitized and budgeted. Any further body cut declares omitted
 bytes and a continuation. The model view has the same 512-byte metadata floor
 as the JSON view. Complete captured streams remain available at the run address.
+
+## Run a Python script
+
+```python
+result = await session.eval("print(len(ws.files('**/*.py')))")
+view = await session.eval_model(script, timeout_seconds=120)
+```
+
+`eval` and `eval_model` mirror `run` and `run_model`: the same `CommandResult`,
+termination fields, delivery, working-directory confinement, cancellation,
+durable operation keys and telemetry. A large output becomes a digest whose
+`run:` address `get` and `search` read. The script runs in a fresh
+`python -I` process (`sys.executable`), fed on stdin and stored as a blob. The
+manifest records `python3 -I -` and an `eval` section with `script`
+(`sha256:` of the script blob), `lines` and `files` (`sha256:` of the list of
+files the script could see), as `ctx py` records its scripts. No host path
+reaches the manifest or the digest. Telemetry and `metrics` count an eval as a
+call, not a retrieval.
+
+The script finds `ws` in its globals:
+
+| Call | Returns |
+|---|---|
+| `ws.files(glob="**/*")` | Sorted repository-relative paths that match `glob` |
+| `ws.read(path, start=1, end=None)` | Lines `start..end` of one file, as a string |
+| `ws.search(pattern, path="", glob=None)` | `[{"path", "line", "text"}]`, one per line the regex matches; `glob` filters the paths below `path` |
+| `ws.skipped` | `[{"path", "reason"}]`: the files `ws.search` skipped so far, by path |
+
+The file set is computed in the calling process with ctx's rules: the corpus
+files (`.gitignore` in a git workspace, `.ctxignore`, the built-in deny list),
+without credential files and without `.ctx-session-reads/` or `.agdata/`. The
+child never imports ctx; it receives the list in a temporary file outside the
+workspace, which is deleted after the run. `ws.read` and `ws.search` refuse a
+path outside that set with a `PermissionError`, also one no file can have (a
+NUL byte, or a surrogate that escapes no byte, such as `\ud800`, in a part that
+a later `..` does not cancel: `ws` reads `.` and `..` lexically, so
+`src/\x00/../a.py` is `src/a.py`); a surrogate escape that names a non-UTF-8
+file (`caf\udce9.py`) reads it, as below. A path
+is repository-relative, or absolute inside the workspace (`os.getcwd()` is the
+root, so `ws.search(p, os.getcwd())` searches every file). The root may be
+spelled as `os.getcwd()` gives it, as the session was opened, or through a
+symlink to it, with `repo:` before it, extra leading slashes (`//` reads as
+`/`, as the OS reads it), `.` or `x/..` on the way; an error quotes the root as
+`<ws>` in each of those spellings, never the host path. It also quotes as
+`<ws>` any of those spellings where the parts before it lead to `/`, by `..`
+parts that climb there or through a symlink to `/` (`../..<ws>/x`, whether
+the root follows as `os.getcwd()` gives it, through a symlink, or with `.`,
+`//` or `x/..` inside it), or after a repeated `repo:` tag
+(`repo:repo:<ws>/x`). The parts are read as `ws` reads an absolute path:
+lexically, so `..` undoes the name before it even where that name is a
+symlink, and a climb after the root counts from the root as it was spelled
+(`/proc/self/cwd/../../../<root>/x` is `<root>/x` to `ws`, and is quoted
+`<ws>/../../..<ws>/x`). Anywhere else the root's spelling names another path
+and is quoted as given: with the root at `/srv`, `srv/x.py`, `lib/srvutil.py`,
+`../srvdata` and `/srv-old` are quoted as typed, and `/srv/srv/x.py` as
+`<ws>/srv/x.py`; so is a path that only the OS would resolve to the root
+(`/a/S/../srv/x.py`, with `/a/S` a symlink to `/opt`, a sibling of the root,
+is outside the workspace to `ws`, which reads it as `/a/srv/x.py`). Three
+limits, all `ws`'s own and the same on every platform, bound what one path
+can cost. Two take their numbers from Linux: a path longer than 4095 bytes
+(Linux's PATH_MAX, 4096, counts the terminating NUL) is refused, and so is an
+absolute path whose reading follows more than 40 symbolic links (Linux's ELOOP
+count; a link that a later `..` cancels still counts), as in
+`ws.read(<a path of 5000 bytes>): longer than 4095 bytes, ws's limit (Linux's PATH_MAX)`.
+The third: `ws` looks each name up by its whole resolved path, one
+lookup per part, so a symbolic link into a very deep directory, followed again
+and again, costs that depth for every name below it; an absolute path whose
+reading would take more than 262,144 lookups is refused when it gets there
+(`… takes more than 262144 name lookups to resolve, ws's limit`). Such a
+refusal, and any other whose quote would cross the second or third limit,
+quotes the path by its length only, never its text; within them a path is
+read and quoted in one pass over its parts. On POSIX
+a backslash is part of a file name, not a separator, so every name
+`ws.files()` lists can be read. A traceback shows only
+the script's own `<stdin>` frames, and quotes the source line the compiler
+numbered. A file name that is not UTF-8 (`caf\xe9.py` on disk) is listed the
+way `os.walk` returns it, with surrogate escapes (`'caf\udce9.py'`), and that
+string reads the file; the stored file list keeps the bytes on disk. That
+holds where ctx walks the tree itself (no git, no `fd`). The `fd` listing names
+the file with a replacement character, so `ws.search` declares it unreadable,
+and the git listing drops it; `search` and `corpus` read the same listings.
+
+`ws.read` and `ws.search` number lines as `get`, `search` and `grep -n` do:
+only a newline ends a line, and one trailing carriage return is dropped from
+each. A form feed, `\x1c`, U+2028 or a lone carriage return inside a line does
+not start a new one, so a `line` from `ws.search` is the line `get` returns.
+
+`ws` opens a file non-blocking and reads it only if it is a regular file, so a
+FIFO or a device in the tree cannot stall a script; the file list leaves such
+files out, and a file that becomes one during the run is refused. An `OSError`
+from `ws.read` names the repository-relative path, never the host path.
+`ws.search` decodes a file as `ws.read` does (UTF-8, undecodable bytes
+replaced), so it finds what `search` finds in a legacy-encoded file. A binary
+file (a NUL byte in its first 8 KiB, the test `search` uses) or a file that
+cannot be read is skipped, never silently: it is listed in `ws.skipped` with
+its reason (`binary`, `not a regular file`, `unreadable: <error>`), and when
+the script ends one stderr line gives the count and the first five paths, for
+example `ws.search skipped 1 file (1 binary): blob.bin; ws.skipped lists each
+with its reason`. That line and the traceback go to the stderr the child
+started with, so a script that replaces `sys.stderr` (to silence warnings, say)
+does not hide them.
+
+A glob is read in ctx's one dialect (`ctx.pathglob`), as `ctx search --glob`
+and `corpus --glob` read it: `*` and `?` stay within one directory, `**`
+crosses directories, and a pattern without `/` matches a file name at any
+depth, so `ws.files("*.py")` lists every Python file. The child runs that
+module's source, which is stdlib only, in a private namespace.
+
+The child's environment drops every variable whose name looks like a
+credential, by ctx's existing rule (`*API_KEY*`, `*TOKEN*`, `*SECRET*`,
+`*PASSWORD*`, `*CREDENTIAL*`, `*_KEY` and the like). Values are never read for
+anything else or logged. The session's `env` overlay is applied afterwards, so
+a variable passed on purpose is kept. `run` is unchanged and still passes the
+caller's environment.
+
+The scrub keeps a script from printing a key by accident; it is not a security
+boundary. The child runs as the caller's user, so it can read the caller's own
+environment (on Linux, `/proc/<parent pid>/environ`). In the ctx-agy worker,
+`--approve-commands` also approves `run_command`, whose commands get the full
+environment. The script has the caller's OS authority, as a command does: `ws`
+confines what the script reads through it, not what `open` reaches.
 
 ## Navigate and compose
 
@@ -194,6 +317,11 @@ names identify new calls; they cannot establish exact replay after a host restar
 Limits are immutable on resume. Default `ExecutionLimits` allow 128 steps,
 300 seconds total, 60 seconds per call and 256 KiB of capture per command.
 Capture-limit, timeout and cancellation flags remain visible.
+`session.call_timeout` is the longest one call can run: the session `timeout`,
+capped by the task's `call_seconds`. A `timeout_seconds` above it (up to
+`timeout`) is accepted and stopped at `call_timeout`, typed `timed_out`; the
+remaining wall budget can stop a call sooner. A tool surface that states a
+timeout should state this number.
 
 Commands and edit applications have mutation authority. An interrupted operation
 with unknown outcome blocks further mutations, even with `retry_failed=True`.
@@ -242,9 +370,26 @@ has the same local mutation/command authority as `run_command`.
 
 The Antigravity shim uses compact delivery by default. Its `command-output`
 profile replaces command execution and adds `ctx_get`, `ctx_search`, `ctx_repair`,
-`ctx_navigate`, `ctx_query` and `ctx_investigate`; native file tools stay available.
-`--tool-profile full` also replaces file discovery and viewing.
+`ctx_navigate` (not with `--no-navigation`), `ctx_query` and `ctx_investigate`
+(not with `--no-composition`); the native `view_file` stays.
+`--tool-profile full` also replaces file discovery and viewing (`view_file`,
+`search_dir`, `list_dir`, `find_file`). A contained run
+keeps only the native `create_file`, `edit_file` and `finish` (and `view_file` in
+`command-output`), passed to the SDK as `enabled_tools`: every other builtin is
+off, among them `search_web`, `read_url_content`, `invoke_subagent`,
+`run_workflow`, `schedule` and `generate_image` in google-antigravity 0.1.24, and
+any a later SDK adds. `--no-contain` keeps the SDK's default builtins as the
+native baseline.
+`--tool-profile code` (opt-in) drops `view_file` and `search_dir` from `full` and
+adds `ctx_code`, which runs a script through `eval_model`; the launcher refuses
+it without `--approve-commands` or with `--no-contain`. The
+[ctx-agy README](../contrib/ctx-agy/README.md#the-code-profile-opt-in) gives the
+evidence and what is unmeasured.
 `find_file` uses the corpus file-set operator so empty files are discoverable.
+Without `--approve-commands`, `run_command`, `ctx_repair` and `ctx_code` are
+refused by the SDK policy with a reason the model sees, because a print-mode
+run has nobody to confirm them; see
+[Commands and the safety policy](../contrib/ctx-agy/README.md#commands-and-the-safety-policy).
 `--evidence-output` exports the session capsule. `--usage-input-semantics` labels
 usage assumptions; default `unknown` preserves raw reports.
 

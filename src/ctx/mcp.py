@@ -369,7 +369,10 @@ def dispatch_bounded(ws, store, args: dict[str, Any], *, runtime=None) -> str:
         # we have was reachable only by shelling out. Totality is what makes
         # this safe here: no loops, no recursion, hard 8-stage cap, every
         # stage's cost statically boundable -- the property `ctx py` can never
-        # have, which is why py stays CLI-only and this does not.
+        # have, which is why py stays CLI-only and this does not. run_query's
+        # default may_execute=False keeps it observe-only: `fails last` with
+        # no captured run teaches the test command instead of running the
+        # repository's suite (ToolSession.query reaches this op too).
         from ctx.query import run_query
 
         pipeline = opts.get("pipeline")

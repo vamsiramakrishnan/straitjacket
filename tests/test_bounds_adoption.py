@@ -97,6 +97,10 @@ ALLOWED: dict[str, str] = {
         "per-file hunk budget floor (an edited file always needs at least 1 hunk)"
     ),
     "explore_lsp.py": "1-indexed line arithmetic (clamp read start_line >= 1)",
+    "codeverbs.py": (
+        "1-indexed byte-offset clamp of the `ctx get --bytes` span the refs NUL "
+        "note names around a match; `ctx get` bounds what it emits"
+    ),
 }
 
 #: file -> why a ``x or DEFAULT`` on a bound-ish name is correct there.

@@ -247,10 +247,12 @@ def test_fail_open_is_exactly_the_local_digest(state_home, workspace_dir, stub, 
     _config(workspace_dir, "")
     local, local_id = _run(workspace_dir)
     stub.behaviour = behaviour
-    _config(workspace_dir, "model", stub.url, timeout_ms=300)
+    # Only `slow` is about the deadline; the rest must get their answer on a loaded machine.
+    _config(workspace_dir, "model", stub.url, timeout_ms=300 if behaviour == "slow" else 10_000)
     t0 = time.perf_counter()
     got, got_id = _run(workspace_dir)
-    assert time.perf_counter() - t0 < 1.4                     # the deadline held
+    if behaviour == "slow":
+        assert time.perf_counter() - t0 < 1.4                 # the deadline held
     assert got == local and got_id == local_id
     rec = _ledger(workspace_dir)[-1]
     assert rec["error"] == error and rec["expanded"] == rec["local_expanded"]

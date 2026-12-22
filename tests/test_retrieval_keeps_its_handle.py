@@ -31,6 +31,14 @@ def _big_file(root, name="big.txt", lines=400):
 
 
 def test_budget_truncated_get_still_carries_a_handle(state_home, git_workspace):
+    """A `--lines` page is fitted to the budget as it is emitted now, so the
+    budget no longer cuts it: it shows the lines that fit and its last line
+    names the window that starts right after them. This test required the
+    cut, and a handle after it, before; the cut is what the change removes
+    (a cut page named the window after the one it was cut in, skipping
+    lines), and the way to the rest is still the answer's last line."""
+    import re
+
     from ctx._retrieval.get import get
 
     ws = _tiny_budget(git_workspace)
@@ -39,12 +47,14 @@ def test_budget_truncated_get_still_carries_a_handle(state_home, git_workspace):
 
     out = get(store, ws, "repo:big.txt", Selector())
 
-    assert "ctx:truncated" in out, "expected the budget to actually cut; test is not exercising it"
-    # The address must come AFTER the cut. Asserting on the whole body would be
-    # vacuous: every digest opens with a `[ctx get <ref>]` header, so the verb
-    # is present whether or not a usable handle survived the truncation.
-    tail = out.split("[ctx:truncated", 1)[1]
-    assert "ctx get" in tail, f"nothing after the truncation note points at the rest:\n{out}"
+    assert "ctx:truncated" not in out, out
+    lines = out.splitlines()
+    shown = [int(m.group(1)) for m in map(re.compile(r"L(\d+): ").match, lines) if m]
+    assert shown == list(range(1, len(shown) + 1)) and shown, out
+    # The address is the LAST line: every answer opens with a `[ctx get
+    # <ref>]` header, so the verb alone proves nothing.
+    nxt = re.fullmatch(r"next: ctx get repo:big\.txt --lines (\d+):\d+@[0-9a-f]{8}", lines[-1])
+    assert nxt and int(nxt.group(1)) == shown[-1] + 1, f"no way to the rest after the page:\n{out}"
 
 
 def test_budget_truncated_search_still_carries_a_handle(state_home, git_workspace):

@@ -11,9 +11,13 @@ span-tagged, so evidence stays resolvable after the worktree changes.
 from __future__ import annotations
 
 from ctx.textutil import clip_redacting  # redaction-aware clips
+import ast
 import os
 import re
+import shlex
+import warnings
 from pathlib import Path
+from typing import Self
 
 from ctx import anchors
 from ctx.execution import snapshot_file
@@ -25,7 +29,15 @@ from ctx.retrieval import (
     record_telemetry,
 )
 from ctx.store import Store
-from ctx.textutil import EVIDENCE_LINE_CHARS, fmt_bytes, fmt_int, short_id
+from ctx.textutil import (
+    EVIDENCE_LINE_CHARS,
+    encode_exact,
+    fmt_bytes,
+    fmt_int,
+    index_lines,
+    sanitize_for_model,
+    short_id,
+)
 from ctx.workspace import Workspace
 
 _ENGINE_JEDI = "jedi"
@@ -488,14 +500,664 @@ def _stale_index_note(ws: Workspace, store: Store) -> str:
     return ""
 
 
+class UnresolvedSite(tuple):
+    """A ``(path, line, text)`` reference site that the semantic rung did NOT
+    return: a Python member access ``<expr>.name`` found by ``ast``, whose
+    receiver nobody resolved to the symbol.
+
+    Still a plain 3-tuple to every caller that unpacks sites, so adding the
+    class changed no call shape; ``isinstance`` is how a renderer tells these
+    apart from the engine's own answer and marks them (``via ast``).
+    """
+
+    __slots__ = ()
+
+    def __new__(cls, rel: str, line: int, text: str) -> Self:
+        return super().__new__(cls, (rel, line, text))
+
+
+class RefsLabel(str):
+    """An engine label that carries a note to print AFTER the answer.
+
+    Compared, hashed and printed as the label alone, so every caller that
+    treats the label as a string (the header line, ``ctx q``'s disclosure,
+    equality in tests) is unchanged. ``trailer`` is the member pass's notes
+    that name files, joined by `` · ``: the files that did not parse, then
+    the NUL note (:func:`_nul_note`); or None. :func:`cmd_refs` and
+    ``ctx q`` print it after the sites, the coverage block and the
+    redaction line, so a budget cut reaches it before any of them. In the
+    label's line it grew with the files' paths, which redaction can
+    lengthen, and pushed the engine's own sites out of the budget. A plain ``str`` label (a stand-in rung) has no trailer:
+    ``getattr(label, "trailer", None)``.
+    """
+
+    trailer: str | None
+
+    def __new__(cls, label: str, trailer: str | None = None) -> Self:
+        obj = super().__new__(cls, label)
+        obj.trailer = trailer
+        return obj
+
+
+#: How a row added by the member-access pass is marked downstream (the ``via``
+#: field of a ``ctx q`` row, the ``· via ast`` suffix of a ``ctx refs`` line).
+MEMBER_VIA = "ast"
+#: Python files the member-access pass reads at most per call (the retrieval
+#: walk's own default cap, applied to Python files only).
+_MEMBER_SCAN_MAX_FILES = 5000
+
+
+def member_search_command(name: str, *, bare: bool = False, path: str | None = None) -> str:
+    """The ``ctx search`` that lists every textual ``.name`` (or, ``bare``,
+    every ``name``) in Python files: the remedy each member-pass note names.
+
+    ``path`` scopes it to the subtree the pass scanned (`ctx refs --path`).
+    The search walks the same first 5,000 Python files the pass does, so a
+    repo-wide search named under ``--path`` could miss a subtree that lies
+    past them, which the pass itself reads."""
+    rx = rf"\b{name}\b" if bare else rf"\.{name}\b"
+    return f"ctx search {shlex.quote('repo:' + (path or ''))} {shlex.quote(rx)} lang:python"
+
+
+def member_grep_command(name: str, rel: str) -> str:
+    """The ``ctx run -- grep`` that lists every textual ``.name`` in one
+    file, ``rel``: the remedy for a Python file `ctx search` skips as binary
+    (a NUL byte in its first 8 KiB), which ``grep -a`` reads as text. The
+    NUL note's listing (:func:`_nul_note`) names one per file, so no
+    command grows with the number of files or the length of their paths.
+
+    ``-o`` with ``[^[:cntrl:]]*`` on either side of the pattern prints each
+    match up to the control bytes around it, never a NUL byte: a printed
+    NUL made the output binary, and ``ctx run`` then showed a digest with no
+    line in it. A file saved with CR-only line ends, which grep reads as one
+    line, prints each access on a line of its own; a tab ends a match too.
+    ``--cwd .`` runs it at the workspace root, where the repo-relative path
+    resolves; the pattern goes after ``-e`` and the file after ``--``, so a
+    file named ``-n.py`` is a file to grep. ``--passthrough`` prints grep's
+    own lines while they fit the inline budget; past it the run prints a
+    digest and ``ctx get run:<id>#stdout`` pages every line."""
+    rx = rf"[^[:cntrl:]]*\.{name}\b[^[:cntrl:]]*"
+    # `run + [...]`, not `[*run, ...]`: a list whose head is starred reads,
+    # to the source scan in tests/test_no_cwd_shadowing.py, as an
+    # interpreter's argv.
+    run = ["ctx", "run", "--passthrough", "--cwd", ".", "--", "grep"]
+    return shlex.join(run + ["-ano", "-e", rx, "--", rel])
+
+
+#: The longest member-pass note, in bytes, that names its files: past it a
+#: note gives their count and the command that reads them, so its length does
+#: not grow with the files' number or their paths', and the label that holds
+#: the notes needs no cutting to leave the engine's sites in the budget.
+_NOTE_NAMED_MAX = 512
+#: Bytes on each side of the middle of a NUL file's first match in the
+#: ``ctx get --bytes`` span the note names with that file: about 1 KiB of
+#: text around the line, where a span from byte 1 paged a large file from
+#: its start (a 577 KB file's access was ~127 pages away over MCP).
+_NUL_SPAN_HALF = 512
+
+
+def _first_match_span(text: str, name: str, size: int) -> tuple[int, int, int] | None:
+    """Where ``name`` first occurs in a NUL-holding file of ``size`` bytes:
+    its line as ``grep -n`` and ``ctx get`` count lines (``\\n`` ends one),
+    and a 1-based inclusive byte span centred on the match, clamped to the
+    file, that ``ctx get --bytes A:B`` reads. A member access (``.name``) is
+    preferred to any other spelling of the name; None when neither occurs.
+
+    ``text`` is the file decoded with ``surrogateescape``, so an invalid
+    UTF-8 byte stays one character and re-encodes to the one byte it was:
+    the offsets are the file's own bytes."""
+    m = re.search(rf"\.{re.escape(name)}\b", text) or re.search(
+        rf"\b{re.escape(name)}\b", text
+    )
+    if m is None:
+        return None
+    first = len(text[: m.start()].encode("utf-8", "surrogateescape")) + 1
+    last = first + len(m.group().encode("utf-8", "surrogateescape")) - 1
+    mid = (first + last) // 2
+    line = text.count("\n", 0, m.start()) + 1
+    return line, max(1, mid - _NUL_SPAN_HALF), min(size, mid + _NUL_SPAN_HALF)
+
+
+class _MemberScan:
+    """What one pass over the workspace's Python files found for a name."""
+
+    __slots__ = (
+        "accesses", "binary", "binary_at", "considered", "counts", "defined",
+        "read", "unparsed",
+    )
+
+    def __init__(self) -> None:
+        # One entry per (file, line) holding an access: a row cites a line.
+        self.accesses: dict[tuple[str, int], str] = {}
+        # How many ``Attribute`` nodes each of those lines holds
+        # (``gw.charge(1) + alt.charge(2)`` is two accesses on one line).
+        self.counts: dict[tuple[str, int], int] = {}
+        # A Python def/class of this name, or a member assignment to it (a
+        # class attribute, ``self.name = …``): evidence the name is a Python
+        # member when the engine's own answer cites no file to tell.
+        self.defined = False
+        # Files naming it that Python cannot parse, sorted: a syntax error,
+        # syntax newer than this interpreter, source too deeply nested for
+        # the parser (``MemoryError``), or a NUL byte past the first 8 KiB.
+        self.unparsed: list[str] = []
+        # Files naming it with a NUL byte in their first 8 KiB, sorted: the
+        # walk sets them aside as binary, Python does not parse them either,
+        # and `ctx search` skips them too, so they need a remedy of their own.
+        self.binary: list[str] = []
+        # Where the name first occurs in each of those files: its line (as
+        # grep counts lines) and a byte span around it that `ctx get --bytes`
+        # reads (it refuses binary content without `--bytes`, and over MCP,
+        # which has no `run`, it is the only way to read one).
+        self.binary_at: dict[str, tuple[int, int, int]] = {}
+        self.considered = 0  # Python files in the scanned tree
+        self.read = 0  # Python files actually read (<= the cap)
+
+    def may_hold_member(self) -> bool:
+        """True when the scan found the name defined or assigned as a Python
+        member, or could not rule that out (a file it could not parse, or
+        files past its cap)."""
+        return bool(
+            self.defined or self.unparsed or self.binary or self.considered > self.read
+        )
+
+
+def _assigns_name(body: list, name: str) -> bool:
+    """True when a statement directly in ``body`` (a class or module body)
+    binds ``name``: ``name = …``, ``name: T = …``, ``name += …``."""
+    for stmt in body:
+        if isinstance(stmt, ast.Assign):
+            targets = list(stmt.targets)
+        elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+            targets = [stmt.target]
+        else:
+            continue
+        while targets:
+            tgt = targets.pop()
+            if isinstance(tgt, (ast.Tuple, ast.List)):
+                targets.extend(tgt.elts)
+            elif isinstance(tgt, ast.Name) and tgt.id == name:
+                return True
+    return False
+
+
+def _python_member_scan(
+    store: Store, ws: Workspace, name: str, path: str | None = None
+) -> _MemberScan:
+    """Every ``<expr>.name`` in the workspace's Python files, via ``ast``.
+
+    ``path`` narrows the walk to that subtree (or file), so the file cap and
+    the read/considered counts are the subtree's: walked repo-wide and
+    filtered after, a subtree past the first 5,000 Python files was never
+    read, and ``--path`` could not reach it. A path that does not exist, or
+    leaves the workspace, holds no file.
+
+    The file set is the retrieval walk's (``.gitignore``/``.ctxignore``
+    honoured, the session ledger excluded) minus credential files, so the
+    pass can never cite a file `ctx refs` would refuse. A substring and
+    word-boundary prefilter means only files that spell the name are parsed — one parse
+    per such file per call; there is no per-blob tree cache to reuse (the
+    skeleton caches symbols and the call graph caches call edges keyed on
+    the call expression's first line, neither of which is a member access).
+
+    Parsing is what keeps comments, strings and docstrings out: they are
+    not ``Attribute`` nodes. The line cited is the attribute's END line,
+    where the name token sits — the line a language server reports — so a
+    site the engine did return is recognised as already present.
+
+    Lines are counted as the parser and the language servers count them:
+    ``\\r\\n``, ``\\r`` and ``\\n`` each end one (LSP 3.17 §3.16.1, which
+    :func:`ctx.lsp.lsp_splitlines` implements and the engine's own rows
+    use). The store's ``\\n``-only index disagrees after a bare ``\\r``; the
+    walk pruned by that index's line numbers dropped every access after a
+    docstring holding one, and all of a file saved with CR-only line ends,
+    with nothing counted. A leading byte-order mark is not source either:
+    Python skips it, and parsing it made a valid file "did not parse".
+
+    A file Python cannot parse is recorded in ``unparsed`` when it spells
+    the name, whatever the reason: a ``SyntaxError``, the parser's own
+    ``MemoryError`` for source nested too deeply, or a NUL byte past the
+    first 8 KiB. A file with a NUL byte inside them is recorded in
+    ``binary`` instead: the walk sets it aside before any parse is tried,
+    and `ctx search`, which shares the walk, skips it as well.
+    """
+    from ctx.refs import RefError, parse_ref
+    from ctx.secretpaths import is_credential_file
+    from ctx.skeleton import language_for
+    from ctx.workspace import WorkspaceError
+
+    scan = _MemberScan()
+    binary: list[str] = []
+    try:
+        targets, considered, _ = _resolve_repo_targets(
+            store,
+            ws,
+            parse_ref("repo:" + (path or "")),
+            glob=None,
+            scope=None,
+            max_files=_MEMBER_SCAN_MAX_FILES,
+            keep=lambda rel: language_for(rel) == "python" and not is_credential_file(rel),
+            binary=binary,
+        )
+    except (WorkspaceError, RefError):
+        if path is None:
+            raise
+        # `--path` named nothing in the workspace: no file there to scan, as
+        # no engine site there survives the caller's filter.
+        return scan
+    scan.considered = considered
+    scan.read = min(considered, _MEMBER_SCAN_MAX_FILES)
+    rx = re.compile(rf"\b{re.escape(name)}\b")
+    unparsed: set[str] = set()
+    # The walk skips a file with a NUL byte in its first 8 KiB as binary.
+    # Python refuses NUL anywhere in source ("source code string cannot
+    # contain null bytes"), so such a .py file is one that does not parse;
+    # dropped with the binaries it was neither read nor counted. It is not
+    # "unparsed": that note's remedy, `ctx search`, skips it too.
+    nul: set[str] = set()
+    for rel in binary:
+        try:
+            data = (ws.root / rel).read_bytes()
+        except OSError:
+            continue
+        text = data.decode("utf-8", "surrogateescape")
+        at = _first_match_span(text, name, len(data)) if name in text else None
+        if at is not None:
+            nul.add(rel)
+            scan.binary_at[rel] = at
+    scan.binary = sorted(nul)
+    for t in targets:
+        # Substring first (C speed over every file), the word boundary only
+        # on what survives: the regex over the whole corpus was half the cost.
+        if name not in t.text or not rx.search(t.text):
+            continue
+        # A UTF-8 byte-order mark decodes to U+FEFF, which `ast.parse` of a
+        # str rejects; Python skips it when it reads the file. No line moves.
+        src = t.text.removeprefix("\ufeff")
+        try:
+            # The parser warns (to stderr) about an invalid escape in any
+            # string it reads; that is the file's business, not this answer's.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                warnings.simplefilter("ignore", DeprecationWarning)
+                tree = ast.parse(src)
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            # MemoryError is the parser's own limit, not exhaustion: CPython
+            # raises "Parser stack overflowed - Python source too complex to
+            # parse" for a file Python itself cannot load (about 6,000
+            # chained `elif`s, nested conditionals or unary `not`s, as
+            # generated dispatch tables have). It escaped this handler and
+            # took the engine's whole answer down with it.
+            unparsed.add(t.label)
+            continue
+        # The parser's line geometry, in which node positions, the pruning
+        # below and the engine's own rows all count (see the docstring).
+        if "\r" in src:
+            from ctx.lsp import lsp_splitlines
+
+            lines = lsp_splitlines(src, keepends=False)
+        else:
+            lines = index_lines(src)  # the same lines, split faster
+        want = [i for i, ln in enumerate(lines, start=1) if name in ln]
+        for node in _nodes_on_lines(tree, want):
+            if isinstance(node, ast.Attribute) and node.attr == name:
+                ln = int(node.end_lineno or node.lineno)
+                text = lines[ln - 1].rstrip() if 0 < ln <= len(lines) else ""
+                scan.accesses.setdefault((t.label, ln), text)
+                scan.counts[(t.label, ln)] = scan.counts.get((t.label, ln), 0) + 1
+                if isinstance(node.ctx, ast.Store):
+                    scan.defined = True
+            elif (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and node.name == name
+            ):
+                scan.defined = True
+            if (
+                not scan.defined
+                and isinstance(node, (ast.Module, ast.ClassDef))
+                and _assigns_name(node.body, name)
+            ):
+                scan.defined = True
+    scan.unparsed = sorted(unparsed)
+    return scan
+
+
+def _nodes_on_lines(tree: ast.AST, want: list[int]):
+    """``ast.walk`` restricted to subtrees whose line span holds a wanted line.
+
+    Every node this pass looks for spells the name on a line inside its own
+    span (an attribute's name token is on its end line; a definition's name
+    on its first), so a subtree that touches no line containing the name
+    cannot hold one and is skipped whole. On this repository that cut the
+    walk over `put_blob`'s 65 files by most of its cost. Nodes without a
+    position (``arguments``, ``comprehension``) are always descended, and
+    so is everything inside an f-string, whose inner positions older
+    parsers report loosely. A decorated definition's span starts at its
+    ``def``/``class`` line, so its decorators widen it upwards.
+    """
+    import bisect
+
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        yield node
+        whole = isinstance(node, ast.JoinedStr)
+        for child in ast.iter_child_nodes(node):
+            a = getattr(child, "lineno", None)
+            if a is not None and not whole:
+                b = getattr(child, "end_lineno", None) or a
+                for dec in getattr(child, "decorator_list", None) or ():
+                    a = min(a, int(getattr(dec, "lineno", a)))
+                i = bisect.bisect_left(want, a)
+                if i == len(want) or want[i] > b:
+                    continue
+            stack.append(child)
+
+
+def _add_unresolved_members(
+    store: Store,
+    ws: Workspace,
+    symbol: str,
+    sites: list[tuple[str, int, str]],
+    label: str,
+    exact: list[tuple[str, int, str]] | None = None,
+    path: str | None = None,
+) -> tuple[list[tuple[str, int, str]], str]:
+    """Add the Python member accesses a semantic rung did not return.
+
+    pyright, jedi and scip-python resolve a member access through the
+    receiver's TYPE. An untyped parameter (``def settle(gateway):
+    gateway.charge(...)``) has no declared one, so the access can be
+    invisible to them (measured with pyright), and the rung answers with a
+    short list that looks complete: `ctx q 'refs charge'` printed ``rows (census): 1`` — the
+    definition alone — on a fixture that accesses ``.charge`` 24 times, 2 of
+    2 times. A confident wrong census is worse than a labelled approximation.
+
+    So after a semantic rung answers, every ``<expr>.<last name component>``
+    in the workspace's Python files that it did not return is added as an
+    :class:`UnresolvedSite`, and the label says how many. These are
+    candidates: the receiver is unchecked, so a same-named member of an
+    unrelated class lands here too (``d.get`` on a dict, for ``Store.get``)
+    — the label and the ``via`` mark exist so the reader can tell, and drop
+    them, rather than never see them. The engine's own sites come FIRST, in
+    the order the engine gave them, and the added ones after, sorted: a
+    renderer that caps its output keeps the exact answer whole. A name used
+    bare (``charge(x)`` through a parameter bound to the method) is not a
+    member access and is not searched; the note says so and names the
+    search that lists those.
+
+    Which symbols: the engine's answer decides. When it cites a Python file
+    the symbol is Python's — a method, a class, or an attribute (a class
+    attribute or ``self.name = …`` field: SCIP and jedi answer for those
+    too). When it cites only files of other languages, a server for that
+    language answered (gopls for a Go method), the receiver was typed from
+    its declaration, and the answer is left exactly as given, even if an
+    unrelated Python class shares the name. When it cites nothing at all,
+    the pass runs if a Python file defines or assigns the name, or if the
+    pass could not rule that out (a file that did not parse, a capped
+    scan). "The engine's answer" is ``exact`` when the rung passes it: the
+    stale-SCIP rung's ``sites`` also hold textual matches from changed files,
+    comments included, and one changed Python file mentioning a Go method's
+    name in a comment must not turn gopls's answer into a Python one.
+
+    Nothing is ever skipped silently: a Python file that names the symbol
+    and does not parse (syntax newer than this interpreter's ``ast``,
+    broken, too deeply nested for the parser, or holding a NUL byte past
+    its first 8 KiB) is counted and named (the first
+    :data:`_UNPARSED_NAMED`, then how many more, while the note is at most
+    :data:`_NOTE_NAMED_MAX` bytes) with the search that reads it as text.
+    A file with a NUL byte inside its first 8 KiB is counted in
+    a note of its own, :func:`_nul_note`: `ctx search` skips it as binary,
+    so the note names a listing that reads each such file another way.
+    Neither note is part of the label's line: the two ride the returned
+    label as :attr:`RefsLabel.trailer`, which a renderer prints after the
+    answer (its sites, coverage and redaction line), so a budget cut reaches
+    them first. A scan capped at ``_MEMBER_SCAN_MAX_FILES`` names ``--path``,
+    which scans a subtree on its own (the searches share the cap, and the
+    bare-name one says so), and a scan that failed names the search. Each
+    note appears whether or not anything was added. Nothing to add and
+    nothing skipped leaves sites and label byte-identical.
+
+    The count is exact on both axes a reader sees: a row cites a line, and a
+    line can hold several accesses (``gw.charge(1) + alt.charge(2)``), so the
+    label counts the accesses and, when the two differ, the lines they are
+    on, which is what a census of rows counts.
+
+    ``path`` is the subtree the caller narrows the answer to (`ctx refs
+    --path`): the pass walks that subtree alone, so its file cap, the added
+    sites, every count in the label and the searches it names are the
+    subtree's, and the header agrees with the coverage line under it.
+    Whether the pass runs at all is still decided by the whole answer and
+    the whole tree (an empty answer with no definition in the subtree
+    consults a repo-wide scan); the engine's own sites are returned whole,
+    for the caller to filter as it always has.
+    """
+    from ctx.skeleton import language_for
+
+    name = symbol.split(".")[-1]
+    if not name.isidentifier():
+        return sites, label  # no member access can spell it
+    answer = sites if exact is None else exact
+    if answer and not any(language_for(str(s[0])) == "python" for s in answer):
+        return sites, label
+    try:
+        # Unscoped, the call keeps its three-argument shape, which stand-ins
+        # for the scan (tests, embedders) are written against.
+        scan = (
+            _python_member_scan(store, ws, name)
+            if path is None
+            else _python_member_scan(store, ws, name, path)
+        )
+        # Whether the pass runs is the whole tree's question: under `--path`
+        # the name may be defined outside the subtree and accessed inside it.
+        if (
+            not answer
+            and not scan.may_hold_member()
+            and (path is None or not _python_member_scan(store, ws, name).may_hold_member())
+        ):
+            return sites, label
+    except (RetrievalError, OSError, MemoryError, RecursionError) as exc:
+        return sites, (
+            f"{label} · member-access pass unavailable ({type(exc).__name__}; "
+            f"{member_search_command(name, path=path)} finds the accesses)"
+        )
+    have = {(s[0], int(s[1])) for s in sites}
+    added = [
+        UnresolvedSite(rel, ln, text)
+        for (rel, ln), text in sorted(scan.accesses.items())
+        if (rel, ln) not in have and _under(rel, path)
+    ]
+    unparsed = [rel for rel in scan.unparsed if _under(rel, path)]
+    binary = [rel for rel in scan.binary if _under(rel, path)]
+    notes: list[str] = []
+    after: list[str] = []
+    capped = scan.considered > scan.read
+    if added:
+        n = len(added)
+        k = sum(scan.counts.get((s[0], s[1]), 1) for s in added)
+        on = f" on {fmt_int(n)} line{'s' if n != 1 else ''}" if k != n else ""
+        # Past the cap the search reads the same first files the pass did
+        # (the retrieval walk's cap), so it lists no bare use in the rest;
+        # the cap note below names the `--path` that scopes it.
+        shares = ", which shares this pass's file cap" if capped else ""
+        notes.append(
+            f"{fmt_int(k)} .{name} member access{'es' if k != 1 else ''}{on} not returned "
+            f"by the engine added via {MEMBER_VIA} (receiver type unchecked; "
+            f"bare-name uses not searched: "
+            f"{member_search_command(name, bare=True, path=path)}{shares})"
+        )
+    if unparsed:
+        k = len(unparsed)
+        # The search reads every one of them as text, the named and the
+        # rest; `ctx diag`, named here before, checks `.py` files only, the
+        # first 200 of them, so a stub or a file past the 200th was "none".
+        # The files are named only while the note stays short: three paths
+        # of 1,500 characters filled the result budget, and the engine's
+        # site under the label was what a cut took.
+        head = (
+            f"member-access pass skipped {fmt_int(k)} python file{'s' if k != 1 else ''} "
+            f"naming {name} that did not parse ("
+        )
+        tail = f"{member_search_command(name, path=path)} finds the accesses as text)"
+        note = f"{head}{_named(unparsed)}; {tail}"
+        after.append(note if len(encode_exact(note)) <= _NOTE_NAMED_MAX else head + tail)
+    if binary:
+        after.append(_nul_note(store, ws, name, binary, scan.binary_at))
+    # The notes that name files grow with their paths, which redaction can
+    # lengthen further: they ride the label as its trailer, printed after
+    # the answer, so a budget cut takes them before any site.
+    trailer = " · ".join(after) or None
+    if capped:
+        # The searches share this cap (the first 5,000 Python files in path
+        # order), so "ctx search ... for the rest" found none of the rest.
+        # `--path` walks the subtree alone, under a cap of its own.
+        notes.append(
+            f"member-access pass read {fmt_int(scan.read)} of "
+            f"{fmt_int(scan.considered)} python files (the first in path order; "
+            f"ctx refs {symbol} --path <subtree> scans a subtree alone)"
+        )
+    if not notes and trailer is None:
+        return sites, label
+    return [*sites, *added], RefsLabel(label + "".join(f" · {n}" for n in notes), trailer)
+
+
+def _named(rels: list[str]) -> str:
+    """The first :data:`_UNPARSED_NAMED` of ``rels``, then how many more."""
+    named = ", ".join(rels[:_UNPARSED_NAMED])
+    if len(rels) > _UNPARSED_NAMED:
+        named += f" and {fmt_int(len(rels) - _UNPARSED_NAMED)} more"
+    return named
+
+
+#: How many unparsed files the member pass's note names before "and N more".
+_UNPARSED_NAMED = 3
+
+
+def _nul_note(
+    store: Store, ws: Workspace, name: str, rels: list[str],
+    at: dict[str, tuple[int, int, int]],
+) -> str:
+    """The note for Python files naming ``name`` that hold a NUL byte in
+    their first 8 KiB (``rels``, sorted), which the member pass cannot parse
+    and `ctx search` skips as binary.
+
+    Bounded by construction: the count of files, their names and lines only
+    when the whole note is at most :data:`_NOTE_NAMED_MAX` bytes, and
+    one short command, ``ctx get blob:<id>``, which reads a stored listing
+    over the CLI and the MCP ``get`` op alike (redacted when read, as every
+    answer is). For each file the listing gives the line where the name
+    first occurs (a ``.name`` access first), a ``ctx get blob:<id> --bytes
+    A:B`` of the 1 KiB around it, and the grep that lists every ``.name`` in
+    the file (:func:`member_grep_command`; ``ctx run`` is a CLI verb). The
+    read names the file's content by its blob, not its path, so a long or
+    secret-shaped path leaves it short and runnable. The listing is redacted
+    when read, so a grep that redaction would change (a key-shaped path)
+    names no file and is not listed: the line says why, and the blob read,
+    which holds the whole file, is the way in. A file ``ctx get`` would
+    refuse (excluded by policy, gone since the scan) is listed with its grep
+    alone.
+
+    It used to carry a grep naming every file, which grew with their paths
+    (20 files at 200-character paths made a 4 KB command) and filled the
+    result budget alone; cut to fit, the cut had to be redaction-aware, and
+    a recursive form for long paths printed other files' binary output and
+    missed upper-case suffixes."""
+    from ctx.execution import ExecutionError
+    from ctx.workspace import WorkspaceError
+
+    k = len(rels)
+    listing = [(
+        f"member-access pass: {fmt_int(k)} python file{'s' if k != 1 else ''} naming "
+        f"{name} {'hold' if k != 1 else 'holds'} a NUL byte, which ctx search skips as "
+        f"binary. For each: the line {name} first occurs on (a .{name} access first); "
+        "ctx get of the bytes around it, over the CLI or the MCP get op; and a grep that "
+        f"lists every .{name} in it as text (ctx run, a CLI verb: past the inline budget "
+        "it prints a digest, and ctx get run:<id>#stdout pages every line)."
+    )]
+    for rel in rels:
+        line, a, b = at[rel]
+        listing.append(f"{rel} L{line}")
+        read = None
+        try:
+            blob = str(snapshot_file(store, ws, rel)["blob"]).removeprefix("sha256:")
+            read = f"ctx get blob:{short_id(blob)} --bytes {a}:{b}"
+            listing.append(f"  {read}")
+        except (ExecutionError, WorkspaceError, OSError):
+            pass  # ctx get refuses it; the grep below still reads it
+        grep = member_grep_command(name, rel)
+        # The listing is redacted (and its control bytes dropped) when read:
+        # a grep whose text that changes (a key-shaped path) names a file that
+        # does not exist, so it is not listed. The read above names the
+        # content by its blob, not its path.
+        if sanitize_for_model(grep, ws.config.redaction)[0] == grep:
+            listing.append(f"  {grep}")
+        elif read is not None:
+            listing.append(
+                "  (no grep: its path is masked when this listing is read, so a "
+                "command naming it would not run; the ctx get above reads the "
+                "whole file, by a wider range or by following next:)")
+        else:
+            listing.append(
+                "  (no command: its path is masked when this listing is read, so a "
+                "command naming it would not run, and ctx get refuses the file)")
+    short = short_id(store.put_blob(encode_exact("\n".join(listing) + "\n")))
+    head = (
+        f"member-access pass skipped {fmt_int(k)} python file{'s' if k != 1 else ''} "
+        f"naming {name} that {'hold' if k != 1 else 'holds'} a NUL byte, which ctx "
+        "search skips as binary"
+    )
+    tail = (f"; ctx get blob:{short} lists {'it' if k == 1 else 'them'} with the "
+            f"commands that read {'it' if k == 1 else 'each'}")
+    named = f"{head} ({', '.join(f'{rel} L{at[rel][0]}' for rel in rels)}){tail}"
+    return named if len(encode_exact(named)) <= _NOTE_NAMED_MAX else head + tail
+
+
+def _under(rel: str, path: str | None) -> bool:
+    """True when ``rel`` is ``path`` or inside it (``None``: everything) --
+    the test `ctx refs --path` filters its sites with."""
+    return path is None or rel == path or rel.startswith(path + "/")
+
+
+def member_pass_noted(label: str) -> bool:
+    """True when :func:`resolve_refs` appended member-access notes to an
+    engine label (rows added, files skipped, the scan capped or unavailable).
+    Renderers that do not print the label on every answer (``ctx q``) use it
+    to decide that this one must be printed."""
+    return " member access" in label or "member-access pass" in label
+
+
 def resolve_refs(
-    store: Store, ws: Workspace, symbol: str
+    store: Store, ws: Workspace, symbol: str, *, path: str | None = None
 ) -> tuple[list[tuple[str, int, str]], str]:
     """The reference-resolution engine ladder, one place: SCIP (precise,
     compiler-backed — when an ``index.scip`` and the protobuf runtime are
-    present) → jedi (semantic) → ast (textual approximation). Returns
-    ``(sites, engine_label)``; the label is disclosed by callers so a
-    fallback is never anonymous (CONTRIBUTING rule)."""
+    present) → language server → jedi (semantic) → ast (textual
+    approximation). Returns ``(sites, engine_label)``; the label is
+    disclosed by callers so a fallback is never anonymous (CONTRIBUTING
+    rule).
+
+    When a semantic rung answers for a Python symbol, the Python member
+    accesses it did not return follow its own sites as
+    :class:`UnresolvedSite` rows and the label counts them
+    (:func:`_add_unresolved_members`). The textual floor already matches
+    every occurrence of the name, so it is left as it was.
+
+    ``path``: the subtree a caller will narrow the answer to. The member
+    pass then adds and counts only what lies inside it, so the label
+    describes the narrowed answer; the engine's own sites are returned
+    whole either way."""
+    sites, label, exact = _refs_ladder(store, ws, symbol)
+    if exact is not None:
+        return _add_unresolved_members(store, ws, symbol, sites, label, exact, path)
+    return sites, label
+
+
+def _refs_ladder(
+    store: Store, ws: Workspace, symbol: str
+) -> tuple[list[tuple[str, int, str]], str, list[tuple[str, int, str]] | None]:
+    """The rungs themselves: ``(sites, label, exact)``, where ``exact`` is the
+    part of ``sites`` a semantic engine returned (all of it, except on the
+    stale-SCIP rung, which adds textual matches from changed files), or None
+    when the textual floor answered."""
     try:
         from ctx import scip_ingest
 
@@ -506,7 +1168,7 @@ def resolve_refs(
         # matches in comments and strings as references — replacing an exact
         # answer with a wrong one, the failure this ladder exists to avoid.
         if scip_sites is not None:
-            return scip_sites, "scip (exact)"
+            return scip_sites, "scip (exact)", scip_sites
         # Per-file currency: an index built by `ctx index` knows which files
         # it described. The unchanged ones are still answered exactly; the
         # changed ones by the textual rung, restricted to those files, and
@@ -522,7 +1184,8 @@ def resolve_refs(
                     merged.setdefault((f, ln), t)
             sites = sorted((f, ln, t) for (f, ln), t in merged.items())
             n = len(stale)
-            return sites, f"scip (exact) · {n} changed file{'s' if n != 1 else ''} via ast (textual)"
+            label = f"scip (exact) · {n} changed file{'s' if n != 1 else ''} via ast (textual)"
+            return sites, label, list(exact_sites)
     except Exception:
         pass
     # Whichever lower rung answers, say if the exact one was skipped because
@@ -536,17 +1199,17 @@ def resolve_refs(
             hit = _lsp_refs(store, ws, symbol)
             if hit is not None:
                 sites, server = hit
-                return sites, f"lsp ({server}){note}"
+                return sites, f"lsp ({server}){note}", sites
         except Exception:
             pass
     if _select_engine() == _ENGINE_JEDI:
         try:
             sites, _ = _jedi_refs(ws, symbol)
-            return sites, f"{_ENGINE_JEDI}{note}"
+            return sites, f"{_ENGINE_JEDI}{note}", sites
         except Exception:
             pass
     sites, _ = _ast_refs(store, ws, symbol, None)
-    return sites, f"ast (textual){note}"
+    return sites, f"ast (textual){note}", None
 
 
 def _lsp_refs(
@@ -606,72 +1269,175 @@ def _check_refs_symbol(symbol: str) -> None:
 def cmd_refs(
     store: Store, ws: Workspace, symbol: str, scope_path: str | None = None
 ) -> str:
-    """Reference sites as coordinates: deterministic (path, line) order,
-    budget-capped with continuation, snapshot-on-first-cite per file."""
+    """Reference sites as coordinates: deterministic order (the engine's
+    sites by path and line, then any added candidates the same way),
+    budget-capped with continuation, snapshot-on-first-cite per file.
+
+    The engine's own sites come first; the Python member accesses the
+    ladder added (:class:`UnresolvedSite`, marked ``· via ast``) follow, so
+    no number of candidates can push the exact answer out of the cap. The
+    candidates also get only the room the budget has left after the engine's
+    lines and the coverage block, so the coverage line that counts them is
+    never what the budget cuts. The engine's sites get the room the header
+    leaves, at least one, so the coverage block and the ``next:`` count
+    describe the sites printed.
+
+    The member pass's notes that name files (``label.trailer``,
+    :class:`RefsLabel`: the files that did not parse, the NUL note) are
+    printed last, after the redaction line, as ``note: ...``: the budget
+    cuts it before any site, the coverage block or the redaction line, and
+    no fitting of it is needed. It takes room from no site: the sites are
+    sized as if it were not there, and it gets what they leave. When the
+    answer does not fit whole (the note, or even one site under a small
+    budget), the cut answer ends at a ``ctx get blob:<id> --bytes`` read of
+    all of it."""
     _check_refs_symbol(symbol)
     budget = ws.config.budgets
     cap = budget.max_matches
 
-    sites, label = resolve_refs(store, ws, symbol)
+    # The label is computed for the same subtree the sites are narrowed to:
+    # computed repo-wide, a `--path` answer's header counted 31 candidates
+    # over a coverage line counting 1.
+    # Unscoped, the call keeps its three-argument shape, which stand-ins for
+    # the ladder (tests, embedders) are written against.
+    pfx = scope_path.strip("/") if scope_path else None
+    sites, label = (
+        resolve_refs(store, ws, symbol) if pfx is None else resolve_refs(store, ws, symbol, path=pfx)
+    )
     sites = [s for s in sites if _allowed_ref_path(ws, s[0])]
 
-    if scope_path:
-        pfx = scope_path.strip("/")
-        sites = [s for s in sites if s[0] == pfx or s[0].startswith(pfx + "/")]
+    if pfx is not None:
+        sites = [s for s in sites if _under(s[0], pfx)]
 
     uniq: dict[tuple[str, int], str] = {}
-    for rel, line, text in sites:
-        uniq.setdefault((rel, line), text)
+    added: dict[tuple[str, int], str] = {}
+    for site in sites:
+        rel, line, text = site
+        (added if isinstance(site, UnresolvedSite) else uniq).setdefault((rel, line), text)
+    for key in uniq:
+        added.pop(key, None)
     ordered = sorted(uniq.items())
+    ordered_added = sorted(added.items())
 
     # Snapshot every candidate file BEFORE emitting source lines so policy-
     # excluded or unreadable files are dropped rather than leaked unredacted.
-    shown_candidates = ordered[:cap]
-    verified_rels: set[str] = set()
+    shown_engine = ordered[:cap]
+    shown_added = ordered_added[: cap - len(shown_engine)]
+    snap_ids: dict[str, str] = {}
     rejected_rels: set[str] = set()
-    snapshot_note: list[str] = []
-    for rel in sorted({rel for (rel, _), _ in shown_candidates}):
+    for rel in sorted({rel for (rel, _), _ in [*shown_engine, *shown_added]}):
         try:
-            snap = snapshot_file(store, ws, rel)
-            verified_rels.add(rel)
-            snapshot_note.append(
-                f"  {rel} → snapshot:{short_id(snap['id'])}"
-            )
+            snap_ids[rel] = short_id(snapshot_file(store, ws, rel)["id"])
         except Exception:
             rejected_rels.add(rel)
 
     if rejected_rels:
         ordered = [item for item in ordered if item[0][0] not in rejected_rels]
-        shown = [item for item in shown_candidates if item[0][0] in verified_rels]
-    else:
-        shown = shown_candidates
-    truncated = len(ordered) > len(shown)
-
+        ordered_added = [item for item in ordered_added if item[0][0] not in rejected_rels]
+        shown_engine = [item for item in shown_engine if item[0][0] in snap_ids]
+        shown_added = [item for item in shown_added if item[0][0] in snap_ids]
+    n_sites = len(ordered) + len(ordered_added)
     scope_note = f" · path {scope_path}" if scope_path else ""
-    out = [f"[ctx refs {symbol}{scope_note} · engine {label}]"]
-    for (rel, line), text in shown:
-        out.append(f"repo:{rel}:L{line}: {clip_redacting(text, EVIDENCE_LINE_CHARS, ws.config.redaction)}")
-    out.append("coverage:")
-    out.append(
-        f"  sites: {fmt_int(len(ordered))} · shown: {fmt_int(len(shown))}"
-        + (" · truncated" if truncated else "")
-    )
 
-    if snapshot_note:
-        out.append("snapshots:")
-        out.extend(snapshot_note)
-
-    continuation = None
-    if truncated:
-        continuation = (
-            f"ctx refs {symbol} --path <subtree> "
-            f"(narrow scope; {fmt_int(len(ordered) - len(shown))} sites omitted)"
+    def render(n_engine: int, n_added: int) -> tuple[str, str | None]:
+        shown = [*shown_engine[:n_engine], *shown_added[:n_added]]
+        truncated = n_sites > len(shown)
+        out = [f"[ctx refs {symbol}{scope_note} · engine {label}]"]
+        for i, ((rel, line), text) in enumerate(shown):
+            mark = f" · via {MEMBER_VIA}" if i >= n_engine else ""
+            out.append(
+                f"repo:{rel}:L{line}: "
+                f"{clip_redacting(text, EVIDENCE_LINE_CHARS, ws.config.redaction)}{mark}"
+            )
+        via = ""
+        if ordered_added:
+            via = f" · via {MEMBER_VIA} (receiver unchecked): {fmt_int(len(ordered_added))}"
+            if n_added < len(ordered_added):
+                via += f", {fmt_int(n_added)} shown"
+        out.append("coverage:")
+        out.append(
+            f"  sites: {fmt_int(n_sites)} · shown: {fmt_int(len(shown))}"
+            + (" · truncated" if truncated else "")
+            + via
         )
-    result = _emit(ws, "\n".join(out), budget.result_tokens, continuation)
+        cited = sorted({rel for (rel, _), _ in shown})
+        if cited:
+            out.append("snapshots:")
+            out.extend(f"  {rel} → snapshot:{snap_ids[rel]}" for rel in cited)
+        continuation = None
+        if truncated:
+            omitted = n_sites - len(shown)
+            omitted_added = len(ordered_added) - n_added
+            tail = ""
+            if omitted_added:
+                share = "all" if omitted_added == omitted else fmt_int(omitted_added)
+                tail = f", {share} of them via {MEMBER_VIA} candidates"
+            continuation = (
+                f"ctx refs {symbol} --path <subtree> "
+                f"(narrow scope; {fmt_int(omitted)} sites omitted{tail})"
+            )
+        return "\n".join(out), continuation
+
+    from ctx.bounds import budget_bytes
+    from ctx.textutil import sanitize_with_trailer
+
+    limit = budget_bytes(budget.result_tokens)
+    note = getattr(label, "trailer", None)
+    trailer = f"note: {note}" if note else None
+    # The note's bytes as emitted, after the redaction line.
+    after = len(encode_exact(sanitize_with_trailer("", ws.config.redaction, trailer)[1]))
+
+    def size(text: str) -> int:
+        """The answer's bytes as emitted, up to and including its redaction
+        line, which names what the note's redaction fired too."""
+        return len(encode_exact(sanitize_with_trailer(text, ws.config.redaction, trailer)[0]))
+
+    def largest(lo: int, hi: int, fits) -> int:
+        """The largest k in [lo, hi] for which ``fits(k)``; ``lo`` if none."""
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fits(mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    # The engine's sites take what the header and the coverage block leave,
+    # at least one: past it, the coverage block says how many were shown
+    # and `next:` how many were not. The budget used to cut them, and the
+    # coverage block under them, while `next:` counted only what the site
+    # cap left out.
+    n_engine = largest(
+        min(1, len(shown_engine)), len(shown_engine),
+        lambda k: size(render(k, 0)[0]) <= limit,
+    )
+    # The candidates take what is left after them: the most that keep the
+    # answer (engine lines, coverage, snapshots, redaction line) inside it.
+    # The note is not counted: it gets what the sites leave, and a cut takes
+    # it first. With no candidates this is the one render the command always
+    # made.
+    n_added = 0
+    if n_engine == len(shown_engine) and shown_added:
+        n_added = largest(
+            0, len(shown_added), lambda k: size(render(n_engine, k)[0]) <= limit
+        )
+    text, continuation = render(n_engine, n_added)
+    handle = None
+    if size(text) + after > limit:
+        # The note does not fit, or not even one site does (a budget under
+        # the header): the cut answer ends at a read of the whole of it,
+        # which `--bytes` pages with `next:` under any budget, whatever line
+        # the cut fell in. The note and `next:` are in it, in that order.
+        whole = encode_exact("\n".join(
+            [text, *([trailer] if trailer else []),
+             *([f"next: {continuation}"] if continuation else [])]))
+        short = short_id(store.put_blob(whole))
+        handle, continuation = f"blob:{short} --bytes 1:{len(whole)}", None
+    result = _emit(ws, text, budget.result_tokens, continuation, handle=handle, trailer=trailer)
     # Input-bytes proxy for telemetry: the resolved sites' text (the engine
     # ladder abstracts away per-engine scan volume).
     scanned = sum(len(t) for _, _, t in sites)
-    record_telemetry(store, "code", scanned, len(result.encode("utf-8")))
+    record_telemetry(store, "code", scanned, len(encode_exact(result)))
     return result
 
 
@@ -720,11 +1486,16 @@ def _pyflakes_diags(
 
 def _py_compile_diags(ws: Workspace, rels: list[str]) -> list[tuple[str, int, str, str]]:
     """Syntax-only fallback: the same check ``py_compile`` performs, run
-    in-process so no ``.pyc`` files land in the worktree."""
+    in-process so no ``.pyc`` files land in the worktree.
+
+    The file's bytes are compiled, as ``py_compile`` compiles them, so the
+    source encoding is Python's own decision (a byte-order mark, a coding
+    cookie). Compiling a UTF-8 decode of them reported a valid file saved
+    with a BOM as ``invalid non-printable character U+FEFF``."""
     diags: list[tuple[str, int, str, str]] = []
     for rel in rels:
         try:
-            source = (ws.root / rel).read_bytes().decode("utf-8", "replace")
+            source = (ws.root / rel).read_bytes()
         except OSError:
             continue
         try:

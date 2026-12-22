@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 import hashlib
 import math
@@ -32,6 +32,10 @@ READ_OPS: frozenset[str] = frozenset({
     "get", "search", "stats", "map", "def", "refs", "diag",
     "callers", "callees", "impact", "diff", "q", "pack", "repo", "investigate",
 })
+
+
+#: Operations that execute something: counted as calls, never as retrievals.
+_CALL_OPS: frozenset[str] = frozenset({"run", "eval", "repair"})
 
 
 def _timeout(value: Any) -> float:
@@ -105,6 +109,7 @@ class ToolSession:
         # Hosts that cannot signal context loss must receive full reads.
         self.reuse: bool = context_epoch is not None
         self.task_id: str | None = None
+        self._call_seconds: float | None = None
         self.retry_failed: bool = retry_failed
         if durable or task_id is not None or limits is not None:
             from ctx.task_runtime import TaskRuntime
@@ -122,6 +127,9 @@ class ToolSession:
                     runtime = TaskRuntime.create(ws, store, task_id=task_id,
                         goal="ToolSession evidence and repair", limits=limits)
                 self.task_id = runtime.task_id
+                # Limits are immutable for the task's life (checked above on
+                # resume), so the per-call cap can be read once.
+                self._call_seconds = runtime.limits.call_seconds
                 state = runtime.checkpoint_value("tools.session", {})
                 self._admit(" ".join(state.get("handles", [])))
                 if state.get("epoch") == self.context_epoch:
@@ -138,6 +146,16 @@ class ToolSession:
                 self._delivery = {}
             self.context_epoch = epoch
             self.reuse = True
+
+    @property
+    def call_timeout(self) -> float:
+        """The longest one call can run: ``timeout``, capped by a durable task's
+        ``call_seconds``. A larger ``timeout_seconds`` is accepted up to
+        ``timeout`` but stopped here (typed ``timed_out``); the task's
+        remaining wall budget can stop a call sooner."""
+        if self._call_seconds is None:
+            return self.timeout
+        return min(self.timeout, self._call_seconds)
 
     @property
     def workspace_id(self) -> str:
@@ -228,7 +246,7 @@ class ToolSession:
         with self._lock:
             self._metrics["custom_tool_calls"] += 1
             self._metrics["delivered_bytes"] += row["delivered_bytes"]
-            self._metrics["retrieval_calls"] += row["op"] not in {"run", "repair"}
+            self._metrics["retrieval_calls"] += row["op"] not in _CALL_OPS
         record_tool_call(store, **row)
 
     def _admit(self, text: str) -> None:
@@ -309,22 +327,76 @@ class ToolSession:
         operation_key: str | None,
         model_view: bool,
     ) -> Any:
-        timeout = self.timeout if timeout_seconds is None else _timeout(timeout_seconds)
-        if timeout > self.timeout:
-            raise ValueError("command timeout exceeds the session timeout")
+        timeout = self._launch_timeout(timeout_seconds, delivery)
         if isinstance(command, str) and not command.strip():
             raise ValueError("command must not be empty")
         argv = ["bash", "-lc", command] if isinstance(command, str) else list(command)
         if not argv or not all(isinstance(a, str) for a in argv) or not argv[0] or "\x00" in "".join(argv):
             raise ValueError("command needs nonempty argv or a shell string")
+        return await self._worker(self._run, ("run", argv), working_directory, timeout, focus, delivery, operation_key, model_view)
+
+    def _launch_timeout(self, timeout_seconds: float | None, delivery: str) -> float:
+        timeout = self.timeout if timeout_seconds is None else _timeout(timeout_seconds)
+        if timeout > self.timeout:
+            raise ValueError("command timeout exceeds the session timeout")
         if delivery not in {"auto", "digest"}:
             raise ValueError("delivery must be auto or digest")
-        return await self._worker(self._run, argv, working_directory, timeout, focus, delivery, operation_key, model_view)
+        return timeout
+
+    async def eval(
+        self,
+        script: str,
+        *,
+        working_directory: str = "",
+        timeout_seconds: float | None = None,
+        focus: str | None = None,
+        delivery: str = "auto",
+        operation_key: str | None = None,
+    ) -> CommandResult:
+        """Run a Python script in a fresh ``python -I`` child, with typed status.
+
+        The script is fed on stdin and stored as a blob; the manifest records
+        ``python3 -I -`` and an ``eval`` section. The script finds ``ws``
+        (``files``, ``read``, ``search`` over the files ctx exposes) in its
+        globals. Credential-like environment variables are not passed, so a
+        script does not print one by accident; that is not a security
+        boundary (the child can read this process's environment). The
+        session's ``env`` overlay is passed. See :mod:`ctx.codeeval`.
+        """
+        return await self._script(script, working_directory, timeout_seconds, focus, delivery, operation_key, False)
+
+    async def eval_model(
+        self,
+        script: str,
+        *,
+        working_directory: str = "",
+        timeout_seconds: float | None = None,
+        focus: str | None = None,
+        delivery: str = "auto",
+        operation_key: str | None = None,
+    ) -> str:
+        """Run a script with compact model delivery and measure the actual view bytes."""
+        return await self._script(script, working_directory, timeout_seconds, focus, delivery, operation_key, True)
+
+    async def _script(
+        self,
+        script: str,
+        working_directory: str,
+        timeout_seconds: float | None,
+        focus: str | None,
+        delivery: str,
+        operation_key: str | None,
+        model_view: bool,
+    ) -> Any:
+        timeout = self._launch_timeout(timeout_seconds, delivery)
+        if not isinstance(script, str) or not script.strip():
+            raise ValueError("script must be a non-empty string")
+        return await self._worker(self._run, ("eval", script), working_directory, timeout, focus, delivery, operation_key, model_view)
 
     def _run(
         self,
         stop: threading.Event,
-        argv: list[str],
+        launch: tuple[str, Any],
         cwd: str,
         timeout: float,
         focus: str | None,
@@ -332,7 +404,14 @@ class ToolSession:
         operation_key: str | None,
         model_view: bool,
     ) -> Any:
+        """One captured child process: ``("run", argv)`` or ``("eval", script)``.
+
+        Both share confinement, cancellation, the durable operation journal,
+        rendering, handle admission and telemetry; an eval differs only in
+        what is launched (:func:`ctx.codeeval.prepare`) and its environment.
+        """
         from ctx.retrieval import record_telemetry
+        op, payload = launch
         started = time.monotonic()
         if stop.is_set():
             from ctx.execution import ExecutionError
@@ -343,18 +422,32 @@ class ToolSession:
             raise ValueError("working_directory must be a directory")
         store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
         try:
-            with self._scope(ws, store, stop) as runtime:
-                env = {**os.environ, **self.env}
+            with ExitStack() as stack, self._scope(ws, store, stop) as runtime:
+                if op == "eval":
+                    from ctx import codeeval
+                    spec = stack.enter_context(codeeval.prepare(ws, store, payload))
+                    argv, stdin, record_argv = spec.argv, spec.stdin, spec.record_argv
+                    extra: dict[str, Any] = {"eval": spec.eval_section}
+                    identity: dict[str, Any] = spec.identity
+                    env = codeeval.child_environment(os.environ, self.env)
+                else:
+                    argv, stdin, record_argv, extra = payload, None, None, {}
+                    identity = {"argv": payload}
+                    env = {**os.environ, **self.env}
                 def capture_command(allowance):
                     from ctx.task_runtime import OperationResult
                     capture = run_capture(ws, argv, cwd=ws.relativize(workdir) or ".", timeout=allowance,
                         store=store, cancelled=lambda: stop.is_set() or bool(runtime and runtime.cancelled()), env=env,
-                        output_bytes=runtime.limits.capture_bytes if runtime else None)
-                    result = render_command_result(ws, store, capture, focus=focus, delivery=delivery)
+                        output_bytes=runtime.limits.capture_bytes if runtime else None,
+                        stdin_bytes=stdin, record_argv=record_argv)
+                    # Provenance rides in the final manifest, as `ctx py` does it.
+                    capture.manifest.update(extra)
+                    result = render_command_result(ws, store, capture, focus=focus, delivery=delivery,
+                                                   reflex_arc=op == "run")
                     self._admit(result.ref)
                     value = {"result": result.as_dict(), "raw_bytes": sum(s["bytes"] for s in capture.manifest["streams"].values())}
                     return OperationResult(value, succeeded=not (result.timed_out or result.cancelled or result.output_limited)) if runtime else value
-                value = self._perform(runtime, operation_key, "tool.run", {"argv": argv,
+                value = self._perform(runtime, operation_key, "tool." + op, {**identity,
                     "cwd": ws.relativize(workdir) or ".", "focus": focus, "delivery": delivery,
                     "environmentHash": hashlib.sha256(canonical_json(env)).hexdigest(),
                     "budget": ws.config.budgets.result_tokens}, capture_command, kind="mutate", timeout=timeout)
@@ -363,13 +456,13 @@ class ToolSession:
             text = result.to_model(max_bytes=ws.config.budgets.result_tokens * 4) if model_view else result.to_json()
             delivered = 0 if stop.is_set() else len(text.encode())
             raw = value["raw_bytes"]
-            record_telemetry(store, "run", raw, delivered)
-            self._record(store, op="run", delivered_bytes=delivered,
+            record_telemetry(store, op, raw, delivered)
+            self._record(store, op=op, delivered_bytes=delivered,
                 elapsed_seconds=time.monotonic()-started, captured_bytes=raw, result=result,
                 producer=self.producer)
             return text if model_view else result
         except Exception as exc:
-            self._record(store, op="run", delivered_bytes=0, elapsed_seconds=time.monotonic()-started,
+            self._record(store, op=op, delivered_bytes=0, elapsed_seconds=time.monotonic()-started,
                 error=type(exc).__name__, producer=self.producer)
             raise
         finally:

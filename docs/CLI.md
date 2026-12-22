@@ -160,6 +160,34 @@ real line numbers. `ctx get --lines`/`--bytes` and `ctx search` use the original
 stream's line numbers and byte offsets; a range wholly inside the dropped middle
 is refused, a range that runs into it stops at the edge and says so, and
 `--records`, `--json-pointer`, spans and `ctx diff` refuse a capped stream.
+A `--lines` or `--bytes` page that ends at the head's last stored line or
+byte names the tail's first as `next:`, at any budget, so following `next:`
+reads the head and then the tail. The window after a page the budget narrowed
+is as wide as that page was asked. A window named inside the head stops at its
+last stored line or byte, so a head page carries no note about what was not
+stored (a `--bytes` request that runs past the head says so on the page that
+reaches its end), and the tail's window after the head reaches as far as that
+page's request asked and is at least `[budgets] max_inline_lines` (240) lines or
+`max_inline_bytes` (16,384) bytes wide. When the head's last line goes on in the
+tail (a line longer than the cap), the page that shows its head part names
+a read of all of it, from its start in the head to its end in the tail
+(`next: ctx get run:<id>#stdout --bytes 1:20480 (all of L1)` for a one-line
+output of 20,480 bytes); that read's pages skip the dropped middle and say so.
+`--bytes 2048:2118` shows byte 2,048, says bytes 2,049-2,118 were not stored,
+and names `--bytes 3044:19427` when the tail starts at byte 3,044 (or up to the
+last byte, if that comes first).
+The bytes beside a cut are blanked, one `*` per byte: the run up to the nearest
+blank, quote or `<`/`>` that ends at the head's last stored byte or starts the tail
+inside a line, a private key's body when its BEGIN line was not stored, and the whole
+of any secret such a run is part of (`Bearer <token>`, a URL with its password). The
+part of a secret that says what it is may be in the dropped middle, so these runs are
+blanked whatever they hold ([redaction](CONFIGURATION.md#redaction-secret-redaction)).
+A `ctx get` page that shows blanked bytes says which, in the stream's offsets
+(`note: bytes 2035:2048 redacted (*)`), except a `--bytes` page whose budget has no
+room for that note and one byte (MCP `maxTokens` 64-70 on a capture of one long
+line), which shows its bytes without it rather than fail; `ctx search` names them on
+a `blanked:` line and counts the matches there it did not show, and the digest names
+them on a `blanked (*) by redaction:` line under the stream's `not stored:` line.
 
 Past the cap the command keeps running: its output is read and counted but not
 stored, until it exits or `--timeout` stops it, so a large build is never cut
@@ -337,7 +365,32 @@ ctx get 0f44195122
 Small requests select exact stored coordinates. Model-visible bytes remain
 subject to the current redaction policy; an exact-byte request declares when
 redaction changed it. A region too large for the retrieval budget returns a
-bounded zoom digest with further spans. A span id printed in a digest is honoured
+bounded zoom digest with further spans. A `--lines` or `--bytes` page that
+ends before the last line or byte names the next window, as wide as itself,
+with `next:`, whether the budget cut it or it fit whole (`ctx get
+run:<id>#stdout --lines 109:216` of a 300-line output names `--lines
+217:300`; past the stored head of a capped capture, the next page is its
+tail). A `--lines` page the budget narrowed names a window as wide as the
+page was asked, not as the part that fit, so one long line does not leave
+every page after it one line wide. A page is sized by the bytes it prints, after redaction (an AKIA
+key's marker is longer than the key), so its `next:` starts after the last
+line or byte it showed and never names the page itself. A `--bytes` window
+is fitted the same way at a small budget, not cut to a fixed header reserve:
+at MCP `maxTokens` 65 a 7,920-byte read takes 76 pages, not 1,980 pages of
+4 bytes. When not even one
+line of a `--lines` window fits, the page shows that line cut by the budget
+and names a `--bytes` read of all of it, then the window after it:
+`next: ctx get run:<id>#stdout --bytes 1:10001 (all of L1), then ctx get run:<id>#stdout --lines 2:241`.
+That read is an ordinary `--bytes` read: it shows the line's raw bytes, terminal
+control sequences included (a `--lines` page strips them), and its own `next:` goes
+on past the line's end like any `--bytes` page, so to keep reading by lines, stop
+at byte 10,001 and take the `--lines` window after it.
+Following `next:` from the first page reaches every stored line and byte
+(of a capped capture, the head and then the tail). A
+`--bytes` read whose header leaves the budget no room for one byte is
+refused with the size of that header (`the result budget cannot hold this
+answer's header and one byte`), and names the budgets to raise.
+A span id printed in a digest is honoured
 only on the artifact the reference names: `ctx get run:A#stdout --span <id from run B>`
 is refused with "span … does not belong to …; use the reference the digest printed with
 it". Retrieval cannot recursively re-flood the transcript.
@@ -447,6 +500,29 @@ the Python scan) and, for the index, how many of the corpus's files were read
 to verify. `CTX_SEARCH_ENGINE=rg|python` bypasses the index for one call;
 `CTX_SEARCH_INDEX=off` disables it.
 
+The Python scan, which answers when the index cannot (not built and over its
+size guard, bypassed, or a pattern with no three literal bytes and no
+filter) and ripgrep cannot (not installed, or a filter such as `lang:` in the
+query), reads at most the first 5,000 files of the corpus in path order. Past them it says so:
+`scanned: 5,000 of 5,003 targets`, then a `capped:` line that counts the files
+it did not search, names the subtrees one level below the searched path that
+hold them (the first three, then how many more after the third in path
+order), and gives the same search of the first subtree, with its patterns,
+filters, `--fixed`, `--all`, `--glob`, `--context` (above 0) and
+`--max-matches` (when given; a `--scope` is spelled as the subtree itself):
+
+```text
+  capped: the walk reads the first 5,000 files in path order; 3 files were not searched, in billing and zzz (ctx search repo:billing '\.charge\b' lang:python searches billing under a cap of its own, and repo:zzz in its place each of the others)
+```
+
+A subtree that is still over the cap names the subtrees below it in turn.
+Past three subtrees the others are counted, not named. A search through a
+workspace alias (`ws:<alias>/repo:`) names each subtree with the same
+`ws:<alias>/` prefix, so the search it names runs from the same workspace.
+The index and ripgrep have no file cap: once `ctx index --text` has built the
+index, the default engine answers from it, over every file, a pattern with
+three literal bytes and any query with a filter.
+
 ## Answer exactly, not approximately: `ctx index`
 
 ```bash
@@ -528,6 +604,217 @@ Nothing about this is required. With no index the ladder keeps its lower rungs
 and every answer still discloses which engine produced it. `ctx doctor` carries
 an `exact index` row saying whether one exists, whether it is still current,
 and what to run if not, so the difference is visible rather than inferred.
+
+### Python receivers no engine can type
+
+A semantic engine (SCIP, a language server, jedi) finds `gateway.charge(...)`
+by working out the type of `gateway`. When `gateway` is an untyped parameter it
+has no declared type, so the engine can leave the call out (measured with
+pyright; jedi and scip-python also resolve a member through its receiver's
+type), and the answer looks complete when it is not. In the
+Antigravity experiment `ctx q 'refs charge'` printed `rows (census): 1`, the
+definition alone, in 2 of 2 runs, on a fixture where `.charge` is accessed 24
+times outside comments and strings (the example below is that fixture).
+
+So when a semantic rung answers for a Python symbol, `ctx refs`, `ctx q 'refs …'`
+and the MCP `refs`/`q` ops add every Python member access of the name's last
+component (`<expr>.charge`, called or not) that the rung did not return. The
+accesses come from Python's `ast`, so comments, strings and docstrings never
+count. They are candidates, not resolved references: the receiver's type is not
+checked, so a same-named member of another class is among them, including one
+the engine did type and rightly left out (`d.get` on a `dict` for `refs
+Store.get`). The header counts the accesses, and also the lines they are on
+when a line holds more than one (`3 .charge member accesses on 1 line`), since a
+row, a marked line and the coverage count are per line. Each added line is
+marked, and the engine's own sites come first. With `--path` the pass scans
+that subtree alone, so every count in the header is the subtree's, as the
+coverage line's is, and so are its file cap and the searches it names
+(`ctx search repo:billing '\bcharge\b' lang:python`):
+
+```
+[ctx refs charge · engine lsp (pyright-langserver) · 24 .charge member accesses not returned by the engine added via ast (receiver type unchecked; bare-name uses not searched: ctx search repo: '\bcharge\b' lang:python)]
+repo:billing/gateway.py:L24:     def charge(self, amount, currency="EUR", **options):
+repo:billing/invoices.py:L21:         gateway.charge(invoice.total) · via ast
+…
+coverage:
+  sites: 25 · shown: 25 · via ast (receiver unchecked): 24
+```
+
+Candidates never displace the engine's answer. `ctx refs` prints the engine's
+sites first and gives the candidates only the lines and output budget left
+after them and the coverage block; when that is not all of them the coverage
+line says how many were shown (`via ast (receiver unchecked): 250, 65 shown`)
+and the `next:` line says the omitted sites are candidates. The engine's own
+sites are held to the budget the same way, under the site cap (`[budgets]
+max_matches`, 80): the coverage line says `shown: 62 · truncated` and `next:`
+counts the sites left out, where the budget used to cut them and the coverage
+block with them. In `ctx q` the
+added rows carry `via: ast` and follow the engine's rows, the census line counts
+them, and the engine label is printed under the census whatever stages follow,
+including `count` and `files`, which drop the rows themselves. `group` keeps
+that order: groups holding engine rows rank first, by how many (then by name,
+the order they had before candidates existed), candidate-only groups follow by
+size, and every engine row comes before every candidate, so `refs Store.get |
+group file | top 3 | get --context 5` reads pyright's sites, not the file of
+197 `d.get` calls (the census then says `groups (census, engine rows first)`).
+`files` is a count per file and still orders by it, candidates included; `where
+via!=ast` before it counts the engine's sites alone. A `where` whose input still
+holds both engine rows and candidates, after a `group` that ranked engine rows
+first, ranks the groups again by the same rule over the rows it keeps: once no
+engine row is left (`where via=ast`), the candidates' groups rank by size and
+the census no longer says `engine rows first`. Any other `where` keeps the order
+the groups had, as it did before the pass: one whose input holds only
+candidates (a second `where` after `where via=ast`) or only engine rows, and
+any `where` under a label that only notes a file the pass could not read,
+which therefore changes no order and no group a later `top` keeps. `count`
+after an engine-first `group` gives each group the engine rows it was ranked
+by, since its records carry no census line to say so
+(`engine_rows=1 · group=billing/gateway.py · n=2` above
+`engine_rows=0 · group=billing/settle.py · n=3`).
+The `refs` source keeps every engine row inside its 200-row cap and drops
+candidates first, declaring them (`capped: 53 rows omitted upstream (all via
+ast candidates, after every row the engine returned; …)`), so `where via!=ast`
+returns the engine's whole answer. A stage that declares no omission of its
+own (`where`, `files`, `count`) keeps that declaration rather than the generic
+"narrow with where/top", which no later stage can act on. Each declaration
+covers only the rows its stage dropped: once a later stage drops more, the
+census lists every drop with its count, and `top` counts the engine rows it
+cut (`capped: 251 rows omitted upstream (53 at refs: all via ast candidates, …
++ 198 at top: 1 engine row and 197 via ast candidates past top 2; raise N to
+keep them)`). Only rows `refs` took from the engine count as engine rows, through
+`where`, `group`, `top`, `history` and `get`; the rows `files`, `count`,
+`distinct`, `histogram` and `outline` derive from them are summaries, and a `top`
+cut of those keeps the default declaration. The mark that tells them apart is
+internal: `group`, `where`, `distinct` and `histogram` read a field named
+`_engine` as one no row has.
+
+Which symbols: the engine's answer decides. When it cites a Python file the
+pass runs, for a method or class and also for an attribute (a class attribute
+or a `self.timeout = …` field, which SCIP and jedi answer for). When it cites
+only files in other languages, a server for that language answered (gopls for
+a Go method), typed the receiver from its declaration, and its answer is left
+as the server gave it, even when an unrelated Python class has a member of the
+same name. When the engine names no site at all, the pass runs if a Python file
+defines or assigns the name as a member, or if it could not rule that out. With
+a stale SCIP index the answer is what SCIP returned for the unchanged files; the
+textual matches added for changed files do not count, since one may be a Python
+comment that names a Go method.
+
+Nothing is skipped silently. A Python file that names the symbol but does not
+parse is skipped, counted and named (the first three, then how many more), with
+`ctx search repo: '\.charge\b' lang:python`, which reads every one of them as
+text: syntax newer than the running interpreter (a t-string under 3.13), a
+broken file, source nested too deeply for CPython's parser (about 6,000 chained
+`elif`s, nested conditional expressions or unary `not`s, as generated dispatch
+tables can have; the parser raises `MemoryError` and Python itself cannot load
+the file), or a file holding a NUL byte after its first 8 KiB. A file with a
+NUL byte inside its first 8 KiB gets a note of its own, because `ctx search`
+skips it as binary (`1 binary skipped`) and that search lists none of its
+accesses. Neither note is part of the label: `ctx refs` and `ctx q` print
+them after the sites, the coverage block and the redaction line, on one line
+(the files that did not parse, ` · `, then the NUL note), their
+last line but for a `next:` line (`ctx refs` past its site cap ends with
+`next: ctx refs charge --path <subtree> (narrow scope; 41 sites omitted)`;
+`ctx plan`'s `code.refs` and `q` nodes add the notes to the engine they
+print):
+`note: member-access pass skipped 2 python files naming charge that hold a NUL byte, which ctx search skips as binary (gen/a.py L2, gen/big.py L40003); ctx get blob:<id> lists them with the commands that read each`.
+It names the files, each with the line the name first occurs on, only while
+the whole note is at most 512 bytes; past that it gives their count and the
+listing, so its length does not grow with their number or their paths.
+`ctx get blob:<id>` reads the listing over the CLI or the MCP `get` op,
+redacted like every answer and paged with `next:`. For each file it gives
+the line the name first occurs on (a member access in preference to any
+other spelling, counted as grep and `ctx get` count lines); a
+`ctx get blob:<id> --bytes A:B` of about 1 KiB of the file's own bytes,
+centred on that match and clamped to the file, which shows the line at once
+(a span from byte 1 paged a large file from its start); and
+`ctx run --passthrough --cwd . -- grep -ano -e '[^[:cntrl:]]*\.charge\b[^[:cntrl:]]*' -- <file>`,
+which lists every `.charge` in that file. `-o` with `[^[:cntrl:]]*` on each
+side prints each access up to the control bytes around it and never the NUL
+byte, so grep's output is text even when an access shares the NUL's line,
+and a file with CR-only line ends, which grep reads as one line, prints each
+access on a line of its own (a tab ends a match too). `-e` and `--` keep a
+file named `-n.py` an operand, and `--cwd .` runs grep at the workspace
+root, where the path resolves. `--passthrough` prints grep's own lines,
+whole, while they fit the inline budget (16 KiB and 240 lines by default,
+adjusted to the context window: lower when it is under pressure, higher
+when it has room, from the base `[budgets]` sets); past it the run prints
+its digest, and `ctx get run:<id>#stdout`, with the id from the run's
+header, pages every line with `next:`. `ctx run` needs the CLI: the MCP tool
+has no `run` op, and the `ctx get` of each file is its way there. That read
+names the file's content by its blob, so a long path, or one shaped like a
+key, leaves it short and runnable. The listing is redacted when read, so a
+grep naming a key-shaped path would name a file that does not exist: such a
+file gets no grep, and a line in its place says so and that its `ctx get`
+reads the whole file (a wider `--bytes` range, or `next:`). A file `ctx get`
+would refuse (excluded by policy) is listed with its grep alone. A file
+saved with a UTF-8 byte-order mark parses, as it does for Python. `ctx diag`
+is not the way to find them: it checks the first 200 `.py` files and no `.pyi` stub. A scan
+that stopped at its 5,000-file cap says how many Python files it read of how
+many (the first in path order) and names `ctx refs charge --path <subtree>`,
+which scans a subtree alone, under a cap of its own; `ctx search`'s Python
+scan reads the same first 5,000 Python files, so it is no remedy for the rest
+(its own coverage says so and names the subtrees it did not read), and the
+bare-name search the label names then says it `shares this pass's file cap`
+(under `--path` it is scoped to the subtree as well). A scan that failed says
+so with the search, scoped the same way and under the same cap. Each note
+appears whether or not anything was added, so a census of 1 from a definition
+the scan could not read still carries its caveat. The unparsed note, too,
+names its files only while it is at most 512 bytes, and it is printed after
+the answer with the NUL note, so a path that redaction lengthens takes no
+site's room. Under a small result budget, such as an MCP client's
+`maxTokens`, the sites come first: the engine's sites take what the header
+leaves, at least one, and the added rows what is left after all of the
+engine's, the coverage block and the snapshots; the coverage block says how
+many were shown and `next: ctx refs charge --path <subtree>` counts the
+rest. The NUL note takes no site's room: it gets what the answer above it
+leaves, so a cut reaches it first. When it does not fit, or not even one
+site does (the 64-token `maxTokens` minimum), the cut answer ends at
+`next: ctx get blob:<id> --bytes 1:<n>`, which pages the whole answer, the
+note included, at any budget from the 64-token MCP minimum up. A
+`[budgets] result_tokens` under about 20 cannot hold a `--bytes` page's
+header, and that read is refused with the header's size (`the result budget
+cannot hold this answer's header and one byte`). `ctx q` prints the note last the same way,
+after its rows, the more-rows line, the `--trace` lines and the redaction
+line, and ends a cut answer at the same kind of read, over the CLI as over the
+MCP `q` op: the answer is bounded once, to `[budgets] result_tokens` (or
+`maxTokens`), and not cut again on its way out. The stored answer its
+header names (`blob:<id>`, a `ctx.q/v1` document) keeps the note as its
+`note` field, beside `disclosure`.
+
+Limits: the pass is Python-only, and it looks for member accesses only. A name
+used bare is not searched: `charge(subscription.amount)` through a parameter
+bound to the method is a call of the method that neither the engine nor the
+pass returns, and the experiment's fixture has two (12 of its 14 call sites
+come back). The label names the search that lists every spelling of the name,
+`ctx search repo: '\bcharge\b' lang:python`. Lines are counted as Python's
+parser and the language servers count them, where a bare carriage return also
+ends a line, so an added row and the engine's row for the same access agree;
+`ctx get` counts `\n` only, so in a file with a bare `\r` both cite a line
+number higher than `ctx get` shows, by one for each bare `\r` above it. The
+textual floor (`ast (textual)`) already matches every spelling of the name and
+is unchanged. When the engine already returned every access, nothing is added
+and the output is the same, byte for byte, as before. Cost: one parse per Python file that spells
+the name, per call, with no cache across calls. Measured on 2026-12-19 and
+2026-12-20 on fresh clones of the pull request that added the pass, 844 Python
+files as the pass walks them (847 at its head; 4 cores, CPython 3.13), best of
+3 calls of the scan alone, in 26 series, seven on earlier commits of that pull
+request, fifteen on a later one, two on a later one still and two at its head: 0.42 to 0.63 s for `refs put_blob` (130 accesses on 128 lines in
+63 files) and 1.9 to 2.8 s for a common name, `get` (about 7,600 accesses on
+about 6,600 lines in about 490 files). The times vary from series to series on
+the same machine. In the seven earlier series the common names `get`, `append`,
+`name`, `path` and `run` took 1.6 to 2.3 s. The counts are the head's, tests
+included, and move a little with every commit, so the `get` counts are rounded. End to end, warm
+(runs 2 to 6 of 6, pyright-langserver 1.1.414 on `PATH` answering each run),
+`ctx q 'refs append'` took 3.1 to 4.3 s, against 1.5 to 3.1 s for the code
+before the pass (1.9.0's `src`, on main) on the same files. For `refs put_blob`
+pyright, resolving this repository's own `ctx` package, returned 88 sites; the
+pass adds the 39 accesses (on 38 lines in 25 files) it did not return, such as
+`store.put_blob(text.encode())` in `compress_stored(store, …)`, whose `store`
+parameter has no annotation. Run from a second checkout whose environment had
+`ctx` installed from the first, pyright resolved the imports to that one and
+answered with the definition alone, which is what an earlier version of this
+paragraph reported.
 
 ## Walk the call graph: `ctx callers` / `callees` / `impact` / `impls`
 
@@ -656,8 +943,39 @@ and `history` annotates sites or files with their last commit (docs/CODE-SEARCH.
 `corpus` selects a bounded eligible file set with a coverage receipt (`--changed` binds
 to worktree generations, never mtime); `records` opens a stored JSON/JSONL artifact as a
 record stream; `distinct` and `histogram` summarize any field.
+`refs` marks the Python member accesses its engine did not resolve with `via: ast`,
+puts them after the engine's own rows (so its row cap drops them first, and
+`group` ranks the engine's groups first), and prints the engine label under the
+census for the rest of the pipeline (see "Python receivers no engine can type"
+above). When several stages drop rows, the census declares each drop with its
+own count and reason.
+The `search` stage reads the text index's candidates when the index can narrow
+the files; otherwise (the index off, or not built and over the size it is built
+at implicitly, or a pattern with no three literal bytes and no `sym:`) it walks
+them, and the walk reads the first 5,000 files in path order, as `ctx search`'s
+Python scan does. Past them it says so under the census, whatever stages follow,
+with `ctx search`'s own `capped:` line (see `ctx search` above), which names the
+`ctx search` of the first subtree it did not read with the stage's pattern and
+filters:
+
+```text
+rows (census): 0 · shown: 0
+search scanned: 5,000 of 5,002 files · capped: the walk reads the first 5,000 files in path order; 2 files were not searched, in billing and zzz (ctx search repo:billing '\.charge\b' lang:python searches billing under a cap of its own, and repo:zzz in its place each of the others)
+0 rows after stage 1 (search): no match in the 5,000 files the walk read; the 2 past its cap were not searched (the search scanned line under the census names the search that reads them)
+```
+
+A 0-row result then says no match was found in the files the walk read, where it
+used to say the evidence might not exist yet. The MCP `q` op prints the same
+line, and the plan's `q.pipe` node carries it in its engine.
 The algebra is deliberately total: bounded stages, no loops, no recursion. This makes
 costs statically boundable and every stage’s result addressable.
+
+`fails last` reads the newest captured test run. When there is none in a
+pytest-shaped workspace, `ctx q` runs `python -m pytest tests -q` (or `.`) under
+the birth gate first and says so in the result. The MCP `q` op and
+`ToolSession.query` never run it: running the suite runs the repository's own
+`conftest.py` and tests, and those surfaces are observe-only, so they name the
+command instead.
 
 Use `ctx py` when the control flow is genuinely computational. Use `ctx q` when the
 intent is a bounded composition of repository and evidence facts.

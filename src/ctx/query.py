@@ -132,7 +132,28 @@ class Stream:
     # wrong for everything else: callers/callees/impact drop UNSCOPED edges,
     # which no narrowing recovers. A drop declared with the wrong remedy is
     # only half-declared.
+    #
+    # A stage sets it for the rows IT dropped; the executor (``_advance``)
+    # keeps a ledger and rewrites it to cover all of ``omitted``, each drop
+    # with its own count once there are several.
     omitted_reason: str | None = None
+    # A statement about how the SOURCE produced these rows that the reader
+    # must see whatever stages follow (appended last, like omitted_reason).
+    # `refs` sets it when Python member accesses the semantic engine did not
+    # return were added (rows marked ``via``): a later `count` or `files`
+    # sheds the marked rows' identity, so the executor carries this through
+    # every stage and the renderer prints it under the census. `search` sets
+    # it when its walk stopped at the file cap (``_declare_unread``). None
+    # for an answer that needs no caveat, which keeps those outputs
+    # byte-identical.
+    disclosure: str | None = None
+    # A note the renderer prints LAST, after the redaction line, carried
+    # through every stage like ``disclosure``: `refs` sets it to the member
+    # pass's notes that name files (``codeverbs.RefsLabel.trailer``: the
+    # files that did not parse, the NUL note), whose length a
+    # budget cut must never take from the rows above it; the stored
+    # ``ctx.q/v1`` answer keeps it as ``note``. None otherwise.
+    trailer: str | None = None
 
 
 @dataclass(frozen=True)
@@ -234,6 +255,17 @@ class _Ctx:
     ws: Workspace
     store: Store
     trace: list[str] = field(default_factory=list)
+    #: May a stage run a command? Only the CLI's ``ctx q`` says yes (the
+    #: ``fails`` stage's auto-capture runs the repository's test suite). The
+    #: MCP ``q`` op, ``ToolSession.query`` and plan nodes are observe-only
+    #: surfaces, so the default is no: a stage reads it with
+    #: ``getattr(qc, "may_execute", False)``.
+    may_execute: bool = False
+    #: Is this a plan node whose plan may run commands (``ctx plan run``)?
+    #: The node still runs none, but ``fails last`` with no captured run
+    #: then names a ``test.run`` node to put before it rather than calling
+    #: the surface read-only.
+    plan_runs_tests: bool = False
 
 
 # ------------------------------------------------------------- teaching aid
@@ -467,15 +499,73 @@ def _stage_refs(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
     # §M-K4). The engine label rides the stream note so the code.refs op and
     # the digest can disclose which tier answered.
     sites, engine = codeverbs.resolve_refs(qc.store, qc.ws, symbol)
+    # Python member accesses the semantic rung did not return (untyped
+    # receivers) arrive marked; their rows carry ``via`` so `where via!=ast`
+    # can separate them, and the stream carries the engine label as a
+    # disclosure so no later stage can present the mixed set as resolved.
     uniq: dict[tuple[str, int], str] = {}
-    for rel, line, text in sites:
-        uniq.setdefault((rel, line), text)
-    rows = [
-        {"file": rel, "line": line, "text": clip_redacting(text.strip(), EVIDENCE_LINE_CHARS), "symbol": symbol}
-        for (rel, line), text in sorted(uniq.items())
-    ]
+    added: dict[tuple[str, int], str] = {}
+    for site in sites:
+        rel, line, text = site
+        bucket = added if isinstance(site, codeverbs.UnresolvedSite) else uniq
+        bucket.setdefault((rel, line), text)
+    for key in uniq:
+        added.pop(key, None)
+
+    def row(rel: str, line: int, text: str) -> dict:
+        return {"file": rel, "line": line, "text": clip_redacting(text.strip(), EVIDENCE_LINE_CHARS), "symbol": symbol}
+
+    rows = [row(rel, line, text) for (rel, line), text in sorted(uniq.items())]
     out = Stream("sites", rows)
-    out.note = f"engine: {engine}"
+    # The member pass's notes that name files: printed after the answer, not on the
+    # disclosure line (see Stream.trailer); the note channel, which the plan
+    # surfaces print as the engine, keeps the whole label.
+    trailer = getattr(engine, "trailer", None)
+    out.note = f"engine: {engine}" + (f" · {trailer}" if trailer else "")
+    if trailer:
+        out.trailer = f"note: {trailer}"
+    if added or codeverbs.member_pass_noted(engine) or trailer:
+        out.disclosure = f"refs engine: {engine}"
+        # Under a disclosure each of the engine's rows says so (a private
+        # field: never rendered, never stored), so a later stage can count
+        # them. Lacking `via` does not make a row the engine's: the file,
+        # count and distinct rows later stages derive lack it too.
+        for r in rows:
+            r[ENGINE_ROW] = True
+    if not added:
+        return out
+    # The engine's own rows first, the candidates after: the source cap is
+    # applied here, before any `where` runs, so candidates sorted in among
+    # the engine's rows used to fill it -- `refs Store.get | where via!=ast`
+    # (the census line's own remedy) returned 0 rows where the engine had
+    # answered 3, because 250 `d.get` calls filled the 200 slots first.
+    cand = [
+        {**row(rel, line, text), "via": codeverbs.MEMBER_VIA}
+        for (rel, line), text in sorted(added.items())
+    ]
+    cap = STAGES["refs"].row_cap if "refs" in STAGES else DEFAULT_ROW_CAP
+    if len(rows) + len(cand) <= cap:
+        out.rows = rows + cand
+        return out
+    # Declared here, with the remedy that works: a later `where` cannot bring
+    # back rows the source never emitted, so "narrow with where/top" (the
+    # executor's default) would send the reader the wrong way.
+    engine_kept = rows[:cap]
+    cand_kept = cand[: cap - len(engine_kept)]
+    dropped_engine = len(rows) - len(engine_kept)
+    dropped_cand = len(cand) - len(cand_kept)
+    out.rows = engine_kept + cand_kept
+    out.omitted = dropped_engine + dropped_cand
+    via = f"via {codeverbs.MEMBER_VIA} candidates"
+    what = (
+        f"{fmt_int(dropped_engine)} engine rows and {fmt_int(dropped_cand)} {via}"
+        if dropped_engine
+        else f"all {via}, after every row the engine returned"
+    )
+    out.omitted_reason = (
+        f"{what}; the source cap is {fmt_int(cap)} rows; "
+        f"ctx refs {symbol} --path <subtree> narrows them"
+    )
     return out
 
 
@@ -594,7 +684,8 @@ def _stage_search(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
         rx = re.compile(pattern, flags)
     except re.error as e:
         raise QueryError(f"ctx q: invalid search pattern {pattern!r} ({e})") from e
-    targets = _search_targets(qc, sq, pattern, glob)
+    unread: list[str] = []
+    targets = _search_targets(qc, sq, pattern, glob, unread=unread)
     rows = []
     for t in targets:  # targets arrive path-sorted
         for i, ln in enumerate(index_lines(t.text), start=1):  # \n-only split to match store's line_index geometry
@@ -611,13 +702,66 @@ def _stage_search(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
                         "text": clip_redacting(ln.strip(), EVIDENCE_LINE_CHARS),
                     }
                 )
-    return Stream("sites", rows)
+    out = Stream("sites", rows)
+    if unread:
+        _declare_unread(out, pos, sq, glob, unread)
+    return out
 
 
-def _search_targets(qc: _Ctx, sq, pattern: str, glob: str | None):
+def _declare_unread(
+    out: Stream, pos: list[str], sq, glob: str | None, unread: list[str]
+) -> None:
+    """Say what a search stage whose walk stopped at its file cap did not
+    read. The walk reads the first ``REPO_SCAN_MAX_FILES`` files in path
+    order, as ``ctx search``'s Python scan does, and said nothing of the
+    rest: `search '\\.charge\\b' lang:python` on a 5,007-file tree returned
+    0 rows, and the empty diagnosis told the reader the evidence "may not
+    exist yet", for an access in a file past the cap.
+
+    The statement rides ``disclosure``, so it is printed under the census
+    whatever stages follow (a `count` of 0 is no answer either): how many
+    files the walk read of how many, then ``ctx search``'s own capped line,
+    which counts the files it did not read, names the subtrees holding them
+    and gives the ``ctx search`` of the first, with the stage's pattern and
+    filters (only the first pattern: it is the only one the stage
+    searches). ``note`` makes a 0-row result say so instead of blaming the
+    source."""
+    from ctx._retrieval.search import _unread_note
+    from ctx._retrieval.targets import REPO_SCAN_MAX_FILES
+    from ctx.refs import parse_ref
+
+    tokens: list[str] = []
+    first = True
+    for tok in pos:
+        if tok in sq.patterns:  # a token is a filter or a pattern by itself
+            if not first:
+                continue
+            first = False
+        tokens.append(tok)
+    capped = _unread_note(
+        parse_ref("repo:"), unread, tokens, fixed=False, mode_all=False, glob=glob, roots=None
+    ).strip()
+    read = REPO_SCAN_MAX_FILES
+    k = len(unread)
+    out.disclosure = (
+        f"search scanned: {fmt_int(read)} of {fmt_int(read + k)} files · {capped}"
+    )
+    out.note = (
+        f"no match in the {fmt_int(read)} files the walk read; the {fmt_int(k)} "
+        f"past its cap {'were' if k != 1 else 'was'} not searched (the search scanned "
+        "line under the census names the search that reads them)"
+    )
+
+
+def _search_targets(
+    qc: _Ctx, sq, pattern: str, glob: str | None, *, unread: list[str] | None = None
+):
     """The files a search stage reads: index candidates when the index can
-    narrow, else the whole (filtered) corpus."""
+    narrow, else the whole (filtered) corpus, of which the walk reads the
+    first ``REPO_SCAN_MAX_FILES`` in path order. ``unread``, when given,
+    receives the paths past that cap (the index path has none)."""
     from ctx import codeindex, searchq
+    from ctx._retrieval.targets import REPO_SCAN_MAX_FILES
     from ctx.refs import parse_ref
     from ctx.retrieval import _resolve_repo_targets
 
@@ -631,7 +775,8 @@ def _search_targets(qc: _Ctx, sq, pattern: str, glob: str | None):
             idx = None
     if idx is None:
         targets, _, _ = _resolve_repo_targets(
-            qc.store, qc.ws, parse_ref("repo:"), glob=glob, scope=None, keep=keep
+            qc.store, qc.ws, parse_ref("repo:"), glob=glob, scope=None, keep=keep,
+            max_files=REPO_SCAN_MAX_FILES, unread=unread,
         )
         # The session ledger is bookkeeping, never evidence (hook.py rule;
         # execution.py excludes it from generation hashing likewise) — and
@@ -932,28 +1077,76 @@ def _stage_get(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
         except Exception:
             omitted += 1
             continue
-        rows.append({"file": rel, "line": line, "text": text})
+        row = {"file": rel, "line": line, "text": text}
+        if r.get("via"):
+            row["via"] = r["via"]  # the census still counts what is unresolved
+        if r.get(ENGINE_ROW):
+            row[ENGINE_ROW] = True  # and `top` what the engine returned
+        rows.append(row)
     return Stream("text", rows, omitted=omitted)
 
 
 # ------------------------------------------------------------- combinators
 def _stage_group(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
+    """Order rows by group size and mint the group census.
+
+    Under a source's disclosure with ``via`` rows (refs' candidates), the
+    engine's answer leads instead: groups holding engine rows rank first, by
+    how many they hold (then by key, which is the order they had before any
+    candidate existed), candidate-only groups follow by size, and every
+    engine row precedes every candidate, each class in group order. Ranked
+    by size, the 197 `d.get` candidates of one file outranked the 3 sites
+    pyright returned for `Store.get`, so `refs Store.get | group file`
+    printed 68 candidate lines and none of the engine's, and `| top 3`
+    dropped the engine's files outright. A `records` field named `via` is
+    data: without a disclosure the order is size, as it always was.
+    """
     fld = _need_arg(args, "group", "a <field>")
-    sizes: dict[str, int] = {}
     for r in stream.rows:
-        k = str(r.get(fld, ""))
-        sizes[k] = sizes.get(k, 0) + 1
-    order = sorted(sizes.items(), key=lambda kv: (-kv[1], kv[0]))
-    rank = {k: i for i, (k, _) in enumerate(order)}
-    rows = sorted(
-        enumerate(stream.rows), key=lambda ir: (rank[str(ir[1].get(fld, ""))], ir[0])
-    )
-    out = Stream(stream.kind, [r for _, r in rows], omitted=stream.omitted, omitted_reason=stream.omitted_reason)  # was dropping the specific omission remedy
+        r["_group"] = str(_field(r, fld))
+    rows, order = _rank_groups(stream, stream.rows)
+    out = Stream(stream.kind, rows, omitted=stream.omitted, omitted_reason=stream.omitted_reason)  # was dropping the specific omission remedy
     out.groups = order
-    out_rows = out.rows
-    for r in out_rows:
-        r["_group"] = str(r.get(fld, ""))
     return out
+
+
+def _rank_groups(stream: Stream, rows: list[dict]) -> tuple[list[dict], list[tuple[str, int]]]:
+    """``rows`` (each carrying its ``_group`` key) in group order, and the
+    group census: by size, or, under ``stream``'s disclosure with ``via``
+    rows among ``rows``, the engine's groups first (see :func:`_stage_group`).
+
+    The rule is applied to the rows given, so `where` re-ranks with it: a
+    rank fixed while engine rows existed outlived them, and after `where
+    via=ast` removed every one, `top 1` kept a former engine group holding
+    one candidate over the group holding five, under a census still saying
+    "engine rows first"."""
+    marked = stream.disclosure is not None and any(r.get("via") for r in rows)
+    sizes: dict[str, int] = {}
+    engine: dict[str, int] = {}
+    for r in rows:
+        k = str(r.get("_group", ""))
+        sizes[k] = sizes.get(k, 0) + 1
+        if not r.get("via"):
+            engine[k] = engine.get(k, 0) + 1
+
+    def group_key(kv: tuple[str, int]) -> tuple:
+        k, n = kv
+        if not marked:
+            return (-n, k)
+        e = engine.get(k, 0)
+        return (0, -e, k) if e else (1, -n, k)
+
+    order = sorted(sizes.items(), key=group_key)
+    rank = {k: i for i, (k, _) in enumerate(order)}
+    ranked = sorted(
+        enumerate(rows),
+        key=lambda ir: (
+            1 if marked and ir[1].get("via") else 0,
+            rank[str(ir[1].get("_group", ""))],
+            ir[0],
+        ),
+    )
+    return [r for _, r in ranked], order
 
 
 def _stage_top(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
@@ -964,23 +1157,75 @@ def _stage_top(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
         n = bounds.count(int(raw))
     except ValueError as e:
         raise QueryError(f"ctx q: top needs an integer, got {raw!r}") from e
+    # The reason set here is for top's OWN drops; the executor keeps the
+    # upstream declaration for the rows dropped upstream (``_advance``).
+    # Carrying the upstream reason over both put `refs`' "all via ast
+    # candidates" on the engine rows `top` cut.
     if stream.groups is not None:
         keep = {k for k, _ in stream.groups[:n]}
         rows = [r for r in stream.rows if r.get("_group") in keep]
+        dropped = [r for r in stream.rows if r.get("_group") not in keep]
         out = Stream(
-            stream.kind, rows, omitted=stream.omitted + (len(stream.rows) - len(rows)),
-            omitted_reason=stream.omitted_reason,  # was dropping the specific omission remedy
+            stream.kind, rows, omitted=stream.omitted + len(dropped),
+            omitted_reason=_top_drop_reason(stream, dropped, n, grouped=True),
         )
         out.groups = stream.groups[:n]
         return out
     rows = stream.rows[:n]
     return Stream(
         stream.kind, rows, omitted=stream.omitted + (len(stream.rows) - len(rows)),
-        omitted_reason=stream.omitted_reason,  # was dropping the specific omission remedy
+        omitted_reason=_top_drop_reason(stream, stream.rows[n:], n, grouped=False),
     )
 
 
+def _top_drop_reason(stream: Stream, dropped: list[dict], n: int, *, grouped: bool) -> str | None:
+    """What `top` cut, when it cut rows a source's engine returned.
+
+    Under a source's disclosure, the engine's own rows are marked
+    (:data:`ENGINE_ROW`, carried by `where`, `group`, `top`, `history` and
+    `get`); when `top` drops any, the declaration counts them, so a result
+    showing only candidates cannot read as an engine that returned nothing.
+    Otherwise None: the default ("narrow with where/top") is right for a cut
+    of candidates or of any other stream, and keeps those outputs as they
+    were. A row a later stage derived (a `files`, `count`, `distinct`,
+    `histogram` or `outline` row) is neither: it was counted as an engine
+    row for lacking ``via``, and `refs charge | files | top 3` declared 11
+    "engine rows" where the engine had returned 1."""
+    if stream.disclosure is None:
+        return None
+    n_engine = sum(1 for r in dropped if r.get(ENGINE_ROW))
+    if not n_engine:
+        return None
+    what = f"{fmt_int(n_engine)} engine row{'s' if n_engine != 1 else ''}"
+    n_cand = sum(1 for r in dropped if r.get("via"))
+    if n_cand:
+        vias = "/".join(sorted({str(r["via"]) for r in dropped if r.get("via")}))
+        what += f" and {fmt_int(n_cand)} via {vias} candidate{'s' if n_cand != 1 else ''}"
+    unit = f" group{'s' if n != 1 else ''}" if grouped else ""
+    return f"{what} past top {fmt_int(n)}{unit}; raise N to keep them"
+
+
 _WHERE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(!=|=|~)(.*)$")
+
+
+def _field(r: dict, fld: str):
+    """A row's value for a field a user named (`group`, `where`, `distinct`,
+    `histogram`). :data:`ENGINE_ROW` is the executor's mark, not data: it is
+    absent here, so naming it neither shows nor filters on it."""
+    return "" if fld == ENGINE_ROW else r.get(fld, "")
+
+
+def _engine_first(stream: Stream) -> bool:
+    """True when ``stream``'s groups are ranked with the engine's rows first
+    (:func:`_rank_groups`): a source's disclosure, and both the engine's own
+    rows and ``via`` candidates among the rows. A disclosure that is only a
+    note (no candidate added) leaves the rank by size."""
+    return (
+        stream.groups is not None
+        and stream.disclosure is not None
+        and any(r.get("via") for r in stream.rows)
+        and any(r.get(ENGINE_ROW) for r in stream.rows)
+    )
 
 
 def _regroup(groups, rows):
@@ -1013,21 +1258,46 @@ def _stage_where(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
         )
     fld, op, val = m.group(1), m.group(2), m.group(3)
     if op == "=":
-        keep = lambda r: str(r.get(fld, "")) == val  # noqa: E731
+        keep = lambda r: str(_field(r, fld)) == val  # noqa: E731
     elif op == "!=":
-        keep = lambda r: str(r.get(fld, "")) != val  # noqa: E731
+        keep = lambda r: str(_field(r, fld)) != val  # noqa: E731
     else:
-        keep = lambda r: val in str(r.get(fld, ""))  # noqa: E731
+        keep = lambda r: val in str(_field(r, fld))  # noqa: E731
     rows = [r for r in stream.rows if keep(r)]
     out = Stream(stream.kind, rows, omitted=stream.omitted)
-    # Derived state must not outlive its source (see _regroup).
-    out.groups = _regroup(stream.groups, rows)
+    # Derived state must not outlive its source (see _regroup). When the
+    # groups were ranked engine-first, the rank itself depends on which rows
+    # are left (the engine's groups lead only while engine rows remain), so
+    # it is redone. Any other rank is kept, as it always was: redone under a
+    # disclosure that was only a note (a file that did not parse, no row
+    # added), it re-sorted tied groups and `top` kept a different one than
+    # the same pipeline without the note.
+    if _engine_first(stream):
+        out.rows, out.groups = _rank_groups(stream, rows)
+    else:
+        out.groups = _regroup(stream.groups, rows)
     return out
 
 
 def _stage_count(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
+    """One row of ``n``, or one per group in group order. When the groups
+    are ranked engine-first, each also counts its engine rows
+    (``engine_rows``), the key they are ranked by: without it a group of 2
+    listed above a group of 3 read as a mis-sort, since the census line
+    that says "engine rows first" is not printed for these records."""
     if stream.groups is not None:
-        rows = [{"group": k, "n": n} for k, n in stream.groups]
+        if _engine_first(stream):
+            engine: dict[str, int] = {}
+            for r in stream.rows:
+                if not r.get("via"):
+                    k = str(r.get("_group", ""))
+                    engine[k] = engine.get(k, 0) + 1
+            rows = [
+                {"group": k, "n": n, "engine_rows": engine.get(k, 0)}
+                for k, n in stream.groups
+            ]
+        else:
+            rows = [{"group": k, "n": n} for k, n in stream.groups]
     else:
         rows = [{"n": len(stream.rows)}]
     return Stream("records", rows, omitted=stream.omitted)
@@ -1037,7 +1307,7 @@ def _stage_distinct(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
     """M-K3: the unique values of one field, sorted — ``sort -u`` as a
     typed, closed stage."""
     fld = _need_arg(args, "distinct", "a <field>")
-    vals = sorted({str(r.get(fld, "")) for r in stream.rows})
+    vals = sorted({str(_field(r, fld)) for r in stream.rows})
     return Stream("records", [{fld: v} for v in vals], omitted=stream.omitted)
 
 
@@ -1057,7 +1327,7 @@ def _stage_histogram(qc: _Ctx, stream: Stream, args: list[str]) -> Stream:
         # the zero real and exposed that the arithmetic below divides by this
         # value -- a defensive floor doing load-bearing work by accident.
         return Stream("records", [], omitted=stream.omitted)
-    raw = [str(r.get(fld, "")) for r in stream.rows]
+    raw = [str(_field(r, fld)) for r in stream.rows]
     nums: list[float] | None
     try:
         nums = [float(v) for v in raw] if raw else None
@@ -1137,13 +1407,15 @@ register_stage("outline", _stage_outline, input_kinds=("files",), output_kind="t
 register_stage("get", _stage_get, input_kinds=("sites",), output_kind="text",
                doc=f"get [--context N] — bounded slice per site (cap {GET_SITE_CAP})")
 register_stage("group", _stage_group, input_kinds=KINDS, output_kind=SAME,
-               doc="group <field> — order rows by group size, mint group census")
+               doc="group <field> — order rows by group size (an engine's rows "
+                   "first after refs), mint group census")
 register_stage("top", _stage_top, input_kinds=KINDS, output_kind=SAME,
                doc="top <N> — keep top N groups (after group) or first N rows")
 register_stage("where", _stage_where, input_kinds=KINDS, output_kind=SAME,
                doc="where <field><op><value> — filter rows (= != ~substring)")
 register_stage("count", _stage_count, input_kinds=KINDS, output_kind="records",
-               doc="count — row count, or per-group counts after group")
+               doc="count — row count, or per-group counts after group (with "
+                   "each group's engine_rows when the engine's rows rank first)")
 register_stage("distinct", _stage_distinct, input_kinds=REPRESENTATION_KINDS,
                output_kind="records",
                doc="distinct <field> — unique values of a field, sorted")
@@ -1282,7 +1554,8 @@ def _row_line(kind: str, r: dict) -> str:
     if kind == "sites":
         what = str(r.get("text") or r.get("symbol") or "")
         depth = f" · depth {r['depth']}" if "depth" in r else ""
-        return f"repo:{r.get('file','')}:L{r.get('line','?')}: {what}{depth}{hist}"
+        via = f" · via {r['via']}" if r.get("via") else ""
+        return f"repo:{r.get('file','')}:L{r.get('line','?')}: {what}{depth}{via}{hist}"
     if kind == "files":
         if "commits" in r:
             return f"{r.get('file','')} · {fmt_int(int(r.get('commits', 0)))} commits{hist}"
@@ -1323,6 +1596,12 @@ def _render(
     }
     if out.coverage:
         payload["coverage"] = out.coverage
+    if out.disclosure:
+        payload["disclosure"] = out.disclosure
+    if out.trailer:
+        # Printed after the answer, not on the disclosure line; the stored
+        # answer keeps it, or a reader of the blob loses the caveat.
+        payload["note"] = out.trailer
     blob_id = store.put_blob(canonical_json(payload))
     short = short_id(blob_id)
 
@@ -1331,9 +1610,27 @@ def _render(
     shown_rows = out.rows[:RENDER_CAP]
     census = f"rows (census): {fmt_int(total)} · shown: {fmt_int(len(shown_rows))}"
     if out.omitted:
-        why = out.omitted_reason or "declared; narrow with where/top"
+        why = out.omitted_reason or _DEFAULT_OMISSION
         census += f" · capped: {fmt_int(out.omitted)} rows omitted upstream ({why})"
+    # A census of mixed provenance says so on the census line itself: rows a
+    # source added outside its engine's own answer carry ``via`` (refs'
+    # unresolved-receiver candidates), and counting them as resolved is the
+    # confident wrong census this exists to prevent. Only under a source's
+    # disclosure: a `records` artifact may well have a field named `via`.
+    vias = (
+        sorted({str(r["via"]) for r in out.rows if r.get("via")})
+        if out.disclosure
+        else []
+    )
+    if vias:
+        n_via = sum(1 for r in out.rows if r.get("via"))
+        census += (
+            f" · {fmt_int(n_via)} of them via {'/'.join(vias)}: candidates the "
+            f"engine did not resolve (where via!={vias[0]} drops them)"
+        )
     lines.append(census)
+    if out.disclosure:
+        lines.append(out.disclosure)
     if out.coverage:
         cov = out.coverage
         seg = (
@@ -1355,7 +1652,13 @@ def _render(
         lines.append(dry_banner)
     if out.groups is not None:
         head = out.groups[:10]
-        gline = "groups (census): " + " · ".join(f"{k or '∅'}:{n}" for k, n in head)
+        # `group` ranks the engine's groups first under a disclosure with
+        # candidates; say so, or a 2-row group above a 197-row one reads
+        # as a mis-sort. Only while engine rows are left to lead: with none
+        # (`where via=ast`) the rank is by size and the census says nothing.
+        engine_led = vias and any(r.get(ENGINE_ROW) for r in out.rows)
+        ranked = ", engine rows first" if engine_led else ""
+        gline = f"groups (census{ranked}): " + " · ".join(f"{k or '∅'}:{n}" for k, n in head)
         if len(out.groups) > len(head):
             gline += f" · … +{fmt_int(len(out.groups) - len(head))} more groups"
         lines.append(gline)
@@ -1377,33 +1680,125 @@ def _render(
     return "\n".join(lines)
 
 
+#: The private row field that marks a row as the source engine's own answer
+#: when the source carries a disclosure (refs with candidates added). Private
+#: fields are never rendered or stored (``_render``, the plan ops).
+ENGINE_ROW = "_engine"
+
+#: The declaration of a drop that names no reason: right for a row cap, whose
+#: rows a narrower stream brings back.
+_DEFAULT_OMISSION = "declared; narrow with where/top"
+
+
+def _advance(
+    qc: _Ctx,
+    name: str,
+    args: list[str],
+    stream: Stream,
+    drops: list[tuple[str, int, str | None]],
+) -> Stream:
+    """Run one stage and carry what the executor owns across it.
+
+    The selection receipt (``coverage``) and the source caveat
+    (``disclosure``) survive any stage that sets none of its own. The
+    stage's row cap is applied. And ``drops``, the pipeline's omission
+    ledger ``[(stage, rows, reason)]``, gains an entry for every row this
+    stage dropped, so ``omitted_reason`` always accounts for ``omitted``
+    as a whole: a stage's reason covers only the rows that stage dropped.
+    A reason used to describe the running total, and a later stage that
+    carried it while adding drops of its own put the source's statement on
+    rows it never made: `refs Store.get | top 2` declared 251 rows "all
+    via ast candidates" when one was an engine row `top` cut. One reason
+    stays as it reads; several are listed with their counts
+    (:func:`_omission_reason`). `run_query` and the ``q.pipe`` plan op
+    both execute through here."""
+    st = STAGES[name]
+    prev_coverage, prev_disclosure = stream.coverage, stream.disclosure
+    prev_trailer = stream.trailer
+    prev_omitted, prev_reason = stream.omitted, stream.omitted_reason
+    out = st.fn(qc, stream, args)
+    if out.coverage is None and prev_coverage is not None:
+        out.coverage = prev_coverage  # selection receipt survives
+    if out.disclosure is None and prev_disclosure is not None:
+        out.disclosure = prev_disclosure  # and so does a source caveat
+    if out.trailer is None and prev_trailer is not None:
+        out.trailer = prev_trailer  # and the note printed after the answer
+    added = out.omitted - prev_omitted
+    if added > 0:
+        # A stage that handed the upstream reason back declared nothing of
+        # its own for the rows it added.
+        own = out.omitted_reason if out.omitted_reason != prev_reason else None
+        _note_drop(drops, name, added, own)
+    elif added < 0:  # a stage that restarted the count (none in tree does)
+        drops.clear()
+        if out.omitted:
+            _note_drop(drops, name, out.omitted, out.omitted_reason)
+    if len(out.rows) > st.row_cap:
+        _note_drop(drops, name, len(out.rows) - st.row_cap, None)
+        out.omitted += len(out.rows) - st.row_cap
+        out.rows = out.rows[: st.row_cap]
+    if drops:
+        # Also for a stage that dropped nothing (where, files, count…): it
+        # cannot change why rows were dropped upstream, and without this the
+        # census after `refs X | where via!=ast` named the generic "narrow
+        # with where/top" for rows no `where` can recover.
+        out.omitted_reason = _omission_reason(drops)
+    return out
+
+
+def _note_drop(
+    drops: list[tuple[str, int, str | None]], stage: str, n: int, reason: str | None
+) -> None:
+    if drops and drops[-1][0] == stage and drops[-1][2] == reason:
+        drops[-1] = (stage, drops[-1][1] + n, reason)
+    else:
+        drops.append((stage, n, reason))
+
+
+def _omission_reason(drops: list[tuple[str, int, str | None]]) -> str | None:
+    """One declaration for every drop in the ledger. None when no drop named
+    a reason (the renderer's default then covers them all, as before); a
+    single drop's reason as it reads; otherwise each drop with its count and
+    stage: ``53 at refs: all via ast candidates… + 1 at top: 1 engine row
+    past top 2; raise N to keep them``."""
+    if all(reason is None for _, _, reason in drops):
+        return None
+    if len(drops) == 1:
+        return drops[0][2]
+    return " + ".join(
+        f"{fmt_int(n)} at {stage}: {reason or _DEFAULT_OMISSION}" for stage, n, reason in drops
+    )
+
+
 def run_query(
-    ws: Workspace, store: Store, text: str, *, trace: bool = False
+    ws: Workspace, store: Store, text: str, *, trace: bool = False,
+    may_execute: bool = False,
 ) -> tuple[str, int]:
     """Execute one total pipeline. Returns (rendered, exit_code): 0 on
-    success, 2 on a query error (the rendered text IS the teaching line)."""
+    success, 2 on a query error (the rendered text IS the teaching line).
+
+    ``may_execute`` lets a stage run a command: today only ``fails last``,
+    which runs the test suite when no captured run exists. Only the CLI
+    (``ctx q``) passes True; on the observe-only surfaces (the MCP ``q`` op,
+    ``ToolSession.query``) the stage teaches the command instead, because
+    running the suite runs the repository's own code (``conftest.py``, the
+    tests, a ``pytest.py`` next to them)."""
     _load_registered_extensions()
     try:
         parsed = parse_query(text)
     except QueryError as e:
         return str(e), 2
 
-    qc = _Ctx(ws, store)
+    qc = _Ctx(ws, store, may_execute=may_execute)
     stream = Stream("start", [])
     # Per-stage trace, ALWAYS recorded (the --trace flag only prints it):
     # the empty-result diagnosis walks this unconditionally.
     stage_stats: list[tuple[str, int, int, str | None]] = []
     try:
+        drops: list[tuple[str, int, str | None]] = []
         for i, (name, args) in enumerate(parsed, start=1):
-            st = STAGES[name]
             n_in = len(stream.rows)
-            prev_coverage = stream.coverage
-            stream = st.fn(qc, stream, args)
-            if stream.coverage is None and prev_coverage is not None:
-                stream.coverage = prev_coverage  # selection receipt survives
-            if len(stream.rows) > st.row_cap:
-                stream.omitted += len(stream.rows) - st.row_cap
-                stream.rows = stream.rows[: st.row_cap]
+            stream = _advance(qc, name, args, stream, drops)
             stage_stats.append((name, n_in, len(stream.rows), stream.note))
             qc.trace.append(
                 f"{i} {' '.join([name, *args])} · in {n_in} → out {len(stream.rows)}"
@@ -1434,9 +1829,16 @@ def run_query(
     # library callers get a bounded digest either way.
     # The model-visible pipeline, once, for the CLI and the MCP op alike:
     # stages quote repository lines, commit subjects and run output.
-    from ctx.textutil import sanitize_for_model
+    from ctx.textutil import encode_exact, sanitize_with_trailer
 
-    rendered, redactions = sanitize_for_model(rendered, ws.config.redaction)
-    if redactions:
-        rendered += "\nredaction: applied [" + ", ".join(redactions) + "]"
-    return bounded(rendered, ws.config.budgets.result_tokens), 0
+    # A source's trailer (refs' NUL note) is printed last, after the
+    # redaction line, so a budget cut reaches it before the rows and that
+    # line. When it does not fit, the cut answer ends at a read of the whole
+    # of it, which `--bytes` pages with `next:` under any budget.
+    head, tail = sanitize_with_trailer(rendered, ws.config.redaction, stream.trailer)
+    handle = None
+    if tail and len(encode_exact(head + tail)) > bounds.budget_bytes(ws.config.budgets.result_tokens):
+        whole = encode_exact(f"{rendered}\n{stream.trailer}")
+        handle = f"ctx get blob:{short_id(store.put_blob(whole))} --bytes 1:{len(whole)}"
+    return bounded(head + tail, ws.config.budgets.result_tokens,
+                   truncation_continuation=handle), 0

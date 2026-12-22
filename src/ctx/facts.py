@@ -54,6 +54,16 @@ impossible the empty stream carries a teaching note naming the
 precondition and the exact next command. Every path where a run exists
 is unchanged and byte-identical. See :func:`_auto_capture_fails` and
 ``last_stage_note``.
+
+The capture happens only where the query context says it may run a
+command (``qc.may_execute``): the CLI's ``ctx q``. Running the suite runs
+the repository's own code (``conftest.py``, the tests, and with ``-m`` a
+``pytest.py`` in the workspace shadows the installed one), so the
+observe-only surfaces (the MCP ``q`` op, ``ToolSession.query``, plan
+nodes) teach the command instead (:func:`teach_no_run` with
+``read_only=True``). A ``q.pipe`` node in a plan that may run commands
+(``ctx plan run``) still runs nothing, and its line names the
+``test.run`` node to put before it (``plan=True``).
 """
 
 from __future__ import annotations
@@ -434,12 +444,15 @@ def _deepest_locus(out_lines: list[str], item: Any, store: Store) -> str | None:
 def derive_run(
     store: Store, ws: Workspace, run_ref_or_manifest: str | dict[str, Any]
 ) -> dict[str, Any]:
-    """Upsert fail facts from one captured run's pytest evidence graph.
+    """Upsert fail facts from one captured run's evidence graph.
 
     Accepts a run reference (``run:<id>`` / short id / full id) or an
-    invocation manifest dict. Extraction is the REAL extractor
-    (``ctx.digest.pytestprof.extract_pytest``) over the run's stored
-    stream blobs; failure locations come from ``item.location``
+    invocation manifest dict. Extraction is the extractor of the profile the
+    digest detects for the run (a test runner's: pytest, unittest, go test,
+    cargo test, jest), and under a profile with none (text/v1, capped/v1,
+    any other) ``ctx.digest.pytestprof.extract_pytest``, over the run's
+    stored stream blobs; ``outcome`` is the graph's (``unknown`` where it
+    read no result). Failure locations come from ``item.location``
     (``file:line`` traceback locus). Items without a file:line location
     are counted in ``no_location`` and skipped — never invented.
 
@@ -482,6 +495,9 @@ def derive_run(
             result["fail"] = conn.execute(
                 "SELECT COUNT(*) FROM fail WHERE run_id=?", (run_id,)
             ).fetchone()[0]
+            # The outcome the extraction found, kept beside the fingerprint:
+            # a re-derived passing run is still a run the fact tier read.
+            result["outcome"] = _meta_get(conn, f"outcome:{run_id}") or "unknown"
             result["ok"] = True
             return result
 
@@ -552,6 +568,7 @@ def derive_run(
                 rows,
             )
             _meta_put(conn, key, cache_fingerprint)
+            _meta_put(conn, f"outcome:{run_id}", str(graph.outcome))
             _meta_put(conn, "latest_run", run_id)
         result.update(ok=True, fail=len(rows))
         return result
@@ -1146,15 +1163,28 @@ def render_census(
 
 
 # ---------------------------------------------- self-healing fails (auto-capture)
-def teach_no_run(path: str = "<path>") -> str:
+#: How :func:`teach_no_run` opens: a consumer (the plan's conclusion line)
+#: tells "no run to read" from "a run with no failures" by it.
+NO_RUN = "no captured test run"
+
+
+def teach_no_run(path: str = "<path>", *, read_only: bool = False, plan: bool = False) -> str:
     """The teaching line for irreducible emptiness: names the missing
     precondition (no captured test run) and the exact next command. With a
     detected pytest layout ``path`` is the concrete target (``tests`` or
-    ``.``); undetectable layouts keep the honest ``<path>`` placeholder."""
-    return (
-        f"no captured test run — run: ctx run -- python -m pytest {path} -q, "
-        "then re-run this query"
-    )
+    ``.``); undetectable layouts keep the honest ``<path>`` placeholder.
+    ``read_only`` says why nothing ran: the surface may not run commands.
+    ``plan`` is a plan that may run commands (``ctx plan run``): its
+    ``q.pipe`` node runs no tests, but a ``test.run`` node before it can, so
+    the line names that node as well as ``ctx run``."""
+    command = f"python -m pytest {path} -q"
+    if plan:
+        return (
+            f"{NO_RUN} (a q.pipe node does not run tests) — add a test.run node before "
+            f"it (command: {command}), or run: ctx run -- {command}, then re-run this plan"
+        )
+    lead = NO_RUN + (" (this read-only surface does not run tests)" if read_only else "")
+    return f"{lead} — run: ctx run -- {command}, then re-run this query"
 
 
 def _pytest_layout(ws: Workspace) -> list[str] | None:
@@ -1219,7 +1249,8 @@ def _auto_capture_fails(store: Store, ws: Workspace) -> tuple[list[dict[str, Any
     precondition-COMPLETING capture, run only when ``fails last`` has no
     derivable run at all, so the verb's first contact teaches instead of
     returning an empty stream that teaches nothing (the measured spec3
-    live-A/B defect). Safety: single attempt per invocation, never
+    live-A/B defect). Safety: only when the query context may execute
+    (the CLI's ``ctx q``), single attempt per invocation, never
     recursive (module latch), never when any pytest-family run exists,
     fail-open to the teaching note on any error.
 
@@ -1264,25 +1295,33 @@ def _auto_capture_fails(store: Store, ws: Workspace) -> tuple[list[dict[str, Any
 
 
 def _self_heal_empty_fails(
-    store: Store, ws: Workspace
+    store: Store, ws: Workspace, *, may_execute: bool = False, plan: bool = False
 ) -> tuple[list[dict[str, Any]], str | None]:
     """``fails last`` came back empty: decide truthful-empty vs missing
     precondition. A pytest-family run already exists → the emptiness is
     real evidence (no failing tests) — declare it, capture NOTHING. No
-    derivable pytest run anywhere → auto-capture once (or teach when the
-    workspace is not pytest-shaped / the capture fails). Never raises."""
+    derivable pytest run anywhere → auto-capture once when ``may_execute``
+    (or teach when the workspace is not pytest-shaped / the capture fails);
+    without ``may_execute`` teach the command and run nothing. ``plan``
+    (a ``q.pipe`` node in a plan that may run a ``test.run`` node) picks
+    :func:`teach_no_run`'s plan wording. Never raises."""
     try:
         if _pytest_family_run_exists(store):
             return [], "no failing tests in the latest captured pytest run"
+        if not may_execute:
+            cmd = _pytest_layout(ws)
+            return [], teach_no_run(cmd[3] if cmd else "<path>", read_only=not plan, plan=plan)
         return _auto_capture_fails(store, ws)
     except Exception as e:
         _note_error("facts._self_heal_empty_fails", e)
-        return [], teach_no_run()
+        return [], teach_no_run(read_only=not may_execute and not plan,
+                                plan=plan and not may_execute)
 
 
 # ------------------------------------------------------------- q stages (M-H)
 # Stage functions follow the FROZEN ctx.query convention:
-# fn(qc, stream, args) -> Stream, with qc carrying .ws/.store. ctx.query is
+# fn(qc, stream, args) -> Stream, with qc carrying .ws/.store (and
+# .may_execute, read with a False default). ctx.query is
 # imported lazily inside each stage — the stages only ever run when the
 # query engine itself invoked them, so the import cannot fail there; the
 # library API above never touches ctx.query.
@@ -1306,7 +1345,13 @@ def _stage_fails(qc, stream, args: list[str]):
     rows = fails_sites(qc.ws, qc.store, run=run)
     if run is not None or rows:
         return Stream("sites", rows)
-    rows, note = _self_heal_empty_fails(qc.store, qc.ws)
+    # Only a context that says so may run the suite (the CLI's ``ctx q``);
+    # anything else, a duck-typed context included, is observe-only. A plan
+    # node whose plan may run a test.run node is told so (``plan_runs_tests``)
+    # and names that node instead of calling itself a read-only surface.
+    may_execute = getattr(qc, "may_execute", False) is True
+    plan = getattr(qc, "plan_runs_tests", False) is True
+    rows, note = _self_heal_empty_fails(qc.store, qc.ws, may_execute=may_execute, plan=plan)
     last_stage_note = note
     out = Stream("sites", rows)
     if note is not None:
@@ -1428,6 +1473,7 @@ __all__ = [
     "symbol_neighbors",
     "fails_sites",
     "teach_no_run",
+    "NO_RUN",
     "last_stage_note",
     "sites_in_changed",
     "decls_rows",

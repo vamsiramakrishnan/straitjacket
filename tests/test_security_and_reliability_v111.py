@@ -7,7 +7,6 @@ import importlib.util
 import io
 import json
 import os
-import sys
 import types
 from pathlib import Path
 
@@ -25,70 +24,50 @@ def _load_ctx_agy():
 
 # ------------------------------------------------------------------ 1. ctx_agy
 def test_ctx_agy_does_not_enable_allow_all_policy_by_default(tmp_path, monkeypatch):
+    """1.1.1 kept shell tools behind confirmation by passing ``policies=[]``,
+    which google-antigravity 0.1.24 refuses outright (no launch ever started).
+    The intent stays: no ``allow_all``; the command tools are refused with a
+    reason the model sees; the rest is allowed; approval is explicit."""
+    import _fake_antigravity as sdk
+
     mod = _load_ctx_agy()
-    captured_cfg = {}
-
-    class FakeBuiltinTools:
-        RUN_COMMAND = "RUN_COMMAND"
-        VIEW_FILE = "VIEW_FILE"
-        SEARCH_DIR = "SEARCH_DIR"
-        LIST_DIR = "LIST_DIR"
-        FIND_FILE = "FIND_FILE"
-
-    class FakeCapabilitiesConfig:
-        def __init__(self, **kw):
-            self.kw = kw
-
-    class FakeLocalAgentConfig:
-        def __init__(self, **kw):
-            captured_cfg.update(kw)
-
-    class FakeResp:
-        async def text(self):
-            return "done"
-
-    class FakeAgent:
-        def __init__(self, cfg):
-            self.cfg = cfg
-            self.conversation = types.SimpleNamespace(
-                total_usage=types.SimpleNamespace(
-                    prompt_token_count=10,
-                    candidates_token_count=5,
-                    total_token_count=15,
-                )
-            )
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return None
-
-        async def chat(self, prompt):
-            return FakeResp()
-
-    fake_google = types.ModuleType("google")
-    fake_ag = types.ModuleType("google.antigravity")
-    fake_ag.Agent = FakeAgent
-    fake_ag.CapabilitiesConfig = FakeCapabilitiesConfig
-    fake_ag.LocalAgentConfig = FakeLocalAgentConfig
-    fake_types = types.ModuleType("google.antigravity.types")
-    fake_types.BuiltinTools = FakeBuiltinTools
-    monkeypatch.setitem(sys.modules, "google", fake_google)
-    monkeypatch.setitem(sys.modules, "google.antigravity", fake_ag)
-    monkeypatch.setitem(sys.modules, "google.antigravity.types", fake_types)
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    captured: dict = {}
+    sdk.install(monkeypatch, captured)
     (tmp_path / "ctx.toml").write_text("version = 1\n", encoding="utf-8")
 
     res = asyncio.run(mod.run("hello", tmp_path, "gemini-test", 30.0, contain=True))
-    assert res["text"] == "done"
-    assert captured_cfg["policies"] == []
+    assert res["text"] == "done" and res["policy"] == "confirm-commands"
+    policies = captured["policies"]
+    assert policies, "an empty policy list is refused by the SDK"
+    assert not any(p.name == "allow_all" for p in policies)
+    assert not sdk.containment_disabled(policies)
+    assert mod.COMMAND_TOOLS == ("run_command", "ctx_repair", "ctx_code")
+    for tool in mod.COMMAND_TOOLS:
+        allowed, message = sdk.decide(policies, tool)
+        assert not allowed
+        assert message == mod.command_refusal(tool)
+        assert tool in message and "--approve-commands" in message and "read-only tools" in message
+    for tool in ("ctx_get", "ctx_search", "ctx_navigate", "ctx_query", "list_dir", "find_file",
+                 "view_file", "create_file", "edit_file", "finish"):
+        assert sdk.decide(policies, tool) == (True, "")
 
-    sentinel = object()
-    asyncio.run(
+    res = asyncio.run(mod.run("hello", tmp_path, "gemini-test", 30.0, contain=True, approve_commands=True))
+    assert res["policy"] == "approve-commands"
+    policies = captured["policies"]
+    assert not any(p.name == "allow_all" for p in policies)
+    assert not sdk.containment_disabled(policies)
+    for tool in mod.COMMAND_TOOLS:
+        assert sdk.decide(policies, tool) == (True, "")
+        assert any(p.tool == tool and p.decision is sdk.Decision.APPROVE for p in policies)
+
+    sentinel = sdk.allow("ctx_get", name="caller-rule")
+    res = asyncio.run(
         mod.run("hello", tmp_path, "gemini-test", 30.0, contain=True, policies=[sentinel])
     )
-    assert captured_cfg["policies"] == [sentinel]
+    assert captured["policies"] == [sentinel] and res["policy"] == "caller"
+    with pytest.raises(ValueError, match="not both"):
+        asyncio.run(mod.run("hello", tmp_path, "gemini-test", 30.0, contain=True,
+                            policies=[sentinel], approve_commands=True))
 
 
 # ------------------------------------------------------- 2. _ctx_self_approved

@@ -218,6 +218,40 @@ Notes binding the table:
   **observe-class plans only** — the read-only investigation is the
   TokenSave-shaped voluntary tier's biggest capability gain, and it gains
   it without gaining code execution.
+- **`q.pipe` reads a pipeline as `ctx q` does.** The validator loads the
+  stages `ctx.facts` registers (`fails`, `in-changed`, `decls`,
+  `shared-cause`) before it checks a pipeline, so a plan gets the same
+  answer in a fresh process as after a query. A node that returns 0 rows
+  says in its coverage row where the stream went empty and why, in the line
+  `ctx q` prints (the stored node keeps it as `meta.empty`). `q.pipe` never
+  runs the test suite (the execute-class `test.run` does), so `fails last`
+  with no captured run reads, on the observe-only MCP tier
+  (`ctx_investigate`, the MCP `investigate` op, `ToolSession.investigate`),
+  `f · q.pipe · engine q · 0 rows after stage 1 (fails): no captured test
+  run (this read-only surface does not run tests) — run: ctx run -- python
+  -m pytest tests -q, then re-run this query`. Under `ctx plan run`, where
+  the plan itself may run tests, it reads `… no captured test run (a q.pipe
+  node does not run tests) — add a test.run node before it (command: python
+  -m pytest tests -q), or run: ctx run -- python -m pytest tests -q, then
+  re-run this plan`. When no candidate comes out, the conclusion line then
+  names that node and repeats the note (`none — f: no captured test run …`)
+  instead of `none — no failing test locates in a changed symbol this
+  generation`, which would read as "no failing tests" with no run to read.
+  The census is the `failing_in_changed` join, so when such a join ran after
+  a `test.run` node of the plan captured a test run (`[f, t, j]`), an empty
+  census is that run's answer and the line stays `none — no failing test
+  locates …`; the node's own coverage row keeps its note. A test run is one
+  the fact tier read a result from: failing tests (the node's rows), or a
+  pass, fail or error. It reads one with the extractor of the profile that
+  digested the output: pytest, unittest, go test, cargo test or jest, each
+  detected by its command or by its output's shape, so a wrapper script
+  whose output has that shape counts. Under any other profile (plain text,
+  or `capped/v1` for a run capped at `max_capture_bytes`) it reads pytest's
+  result lines only. So a capped or wrapped pytest run counts, while a
+  capped unittest run, a wrapper around a passing `go test` that prints only
+  its `ok` lines, and a command whose output holds no test result (`exit 3`,
+  `true`, a mistyped command) captured no test run, and the line keeps the
+  node's note.
 
 ## The ast-grep tier
 

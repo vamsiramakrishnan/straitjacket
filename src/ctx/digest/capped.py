@@ -13,7 +13,13 @@ work on the stored part. Nothing here claims coverage of the dropped middle.
 from __future__ import annotations
 
 from ctx import bounds
-from ctx.capture import RUNAWAY_FACTOR, CapMap, command_cap
+from ctx.capture import (
+    RUNAWAY_FACTOR,
+    CapMap,
+    command_cap,
+    cut_masked_read,
+    file_reader,
+)
 from ctx.digest.base import DigestContext, Profile, result_status
 from ctx.textutil import (
     EVIDENCE_LINE_CHARS,
@@ -42,6 +48,16 @@ class CappedProfile(Profile):
     def detect(self, ctx: DigestContext) -> str | None:
         return "capture capped" if capped_streams(ctx.manifest) else None
 
+    def _blanked(self, ctx: DigestContext, name: str, cm: CapMap) -> str:
+        """The bytes beside the stream's cuts that every reader blanks
+        (``bytes 1:2048 and 9953:9989``), or ""."""
+        store = ctx.store
+        if store is None:
+            return ""
+        blob = str(ctx.manifest["streams"][name]["blob"]).removeprefix("sha256:")
+        path = store.blob_path(store.resolve_id(blob, kinds=("blob",)))
+        return cm.blanked_text(cm.cut_spans(file_reader(path), ctx.ws.config.redaction))
+
     def _tail_lines(self, ctx: DigestContext, name: str, n: int) -> list[str]:
         meta = ctx.manifest["streams"][name]
         store = ctx.store
@@ -50,9 +66,9 @@ class CappedProfile(Profile):
         blob = str(meta["blob"]).removeprefix("sha256:")
         path = store.blob_path(store.resolve_id(blob, kinds=("blob",)))
         size = int(meta["bytes"])
-        with path.open("rb") as fh:
-            fh.seek(max(0, size - _TAIL_READ))
-            data = fh.read()
+        # The bytes beside a cut blanked, as everywhere a capped stream is read.
+        data = cut_masked_read(CapMap.of(meta), file_reader(path),
+                               ctx.ws.config.redaction)(max(0, size - _TAIL_READ), size)
         lines = index_lines(data.decode("utf-8", "replace"))
         if size > _TAIL_READ and lines:
             lines = lines[1:]  # the first may be a fragment of a longer line
@@ -92,6 +108,9 @@ class CappedProfile(Profile):
             out.append(f"  kept: {cm.kept_text()} (first {fmt_int(cm.head_bytes)} and "
                        f"last {fmt_int(cm.tail_bytes)} bytes)")
             out.append(f"  not stored: {cm.gap_text()}")
+            blanked = self._blanked(ctx, view.name, cm)
+            if blanked:
+                out.append(f"  blanked (*) by redaction: {blanked} beside the cuts")
         for view in (ctx.stdout, ctx.stderr):
             if not view.bytes:
                 continue

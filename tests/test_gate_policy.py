@@ -316,3 +316,125 @@ def test_gate_telemetry_report_joins_fetches_and_reruns(tmp_path: Path) -> None:
     rendered = replay.render_gate_report(rep)
     assert "gate telemetry (1 events)" in rendered
     assert "standard" in rendered
+
+
+@pytest.mark.parametrize("command,program", [
+    ("env -C sub grep -n x f", ["grep", "-n", "x", "f"]),
+    ("env -Csub grep -n x f", ["grep", "-n", "x", "f"]),
+    ("env -iC sub grep x f", ["grep", "x", "f"]),
+    ("env -u FOO cat f", ["cat", "f"]),
+    ("env -uFOO cat f", ["cat", "f"]),
+    ("env --unset FOO cat f", ["cat", "f"]),
+    ("env --unset=FOO cat f", ["cat", "f"]),
+    ("env --chdir sub cat f", ["cat", "f"]),
+    ("env --ch sub cat f", ["cat", "f"]),
+    ("env -a name cat f", ["cat", "f"]),
+    ("env FOO=1 -u BAR BAZ=2 cat f", ["cat", "f"]),
+    ("env -i -0 cat f", ["cat", "f"]),
+    ("env - cat f", ["cat", "f"]),
+    ("env -- cat f", ["cat", "f"]),
+    ("env --block-signal cat f", ["cat", "f"]),
+    ("env -S 'cat f'", ["env", "-S", "cat f"]),
+    ("env -S'cat f'", ["env", "-Scat f"]),
+    ("env -iS 'cat f' g", ["env", "-iS", "cat f", "g"]),
+    ("env --split-string='cat f'", ["env", "--split-string=cat f"]),
+    ("env --sp 'cat f'", ["env", "--sp", "cat f"]),
+    ("timeout 5 env -C sub cat f", ["cat", "f"]),
+    ("env -C sub", []),
+])
+def test_unwrap_takes_the_value_of_env_options_with_them(command, program):
+    """env's -C, -u and -a take a value (the rest of the word or
+    the next one, as getopt does): `env -C sub grep ...` was unwrapped to the
+    program `sub`. With -S env takes the program from a string, so no word
+    names it: unwrapping stops at env."""
+    import shlex
+
+    assert gate_policy.unwrap_argv(shlex.split(command)) == program
+
+
+@pytest.mark.parametrize("command,program", [
+    ("sudo -n cat f", ["cat", "f"]),
+    ("sudo -u root cat f", ["cat", "f"]),
+    ("sudo -uroot cat f", ["cat", "f"]),
+    ("sudo --user root cat f", ["cat", "f"]),
+    ("sudo --user=root cat f", ["cat", "f"]),
+    ("sudo --us root cat f", ["cat", "f"]),
+    ("sudo -nu root -g wheel cat f", ["cat", "f"]),
+    ("sudo -E -H cat f", ["cat", "f"]),
+    ("sudo --preserve-env cat f", ["cat", "f"]),
+    ("sudo -- cat f", ["cat", "f"]),
+    ("doas -n cat f", ["cat", "f"]),
+    ("doas -u root cat f", ["cat", "f"]),
+    ("time -p cat f", ["cat", "f"]),
+    ("time -f %e cat f", ["cat", "f"]),
+    ("time --format %e cat f", ["cat", "f"]),
+    ("time -q --verbose cat f", ["cat", "f"]),
+    # (`time -o out.txt -a cat f` was here, read through to cat: time
+    # writes out.txt, so it keeps time as the program now, A below)
+    ("sudo -n env -C sub cat f", ["cat", "f"]),
+    ("sudo -N --no-up cat f", ["cat", "f"]),
+    ("env -L root cat f", ["cat", "f"]),
+])
+def test_unwrap_reads_sudo_doas_and_time_options(command, program):
+    """sudo, doas and time options were read as the program
+    (`sudo -n cat f` was the program `-n`, and the advice named `ctx run --
+    -n cat f`); BSD env's `-L USER` lost its value to the program. Each is
+    read as getopt reads it, value included. (BSD env's `-P ALTPATH` was
+    here too, read through to the program; it picks the program, so it now
+    keeps env in front: see the test below.)"""
+    import shlex
+
+    assert gate_policy.unwrap_argv(shlex.split(command)) == program
+
+
+@pytest.mark.parametrize("command", [
+    # a root shell, a login shell from the target user's home, an editor
+    "sudo -s", "sudo -i", "sudo -n -s", "sudo -u root -s", "sudo -u root -i", "doas -s",
+    "sudo -i head -n 3 .bash_history", "sudo --login head -n 3 notes.txt",
+    "sudo -iu root head -n 3 notes.txt", "sudo -ni cat f", "sudo --shell cat f", "sudo -e f",
+    # a program another option names: SUDO_ASKPASS, one inside a chroot, one in ALTPATH
+    "sudo -A -k head -n 3 a.txt", "sudo --askpass head -n 3 a.txt", "sudo -A ls",
+    "sudo -R ./jail ls", "sudo --chroot ./jail ls", "sudo -R./jail head -n 3 a.txt",
+    "env -P ./bin head -n 3 a.txt", "env -P./bin head -n 3 a.txt", "env -iP ./bin head a.txt",
+    "env -P /usr/bin cat f",
+    # list, validate, help, background, an unknown or ambiguous option
+    "sudo -l", "sudo -k head a.txt", "sudo -b cat f", "sudo -h", "sudo -x cat f",
+    "sudo --ch x cat f", "doas -C doas.conf", "doas -L", "time -V", "time --help cat f",
+    # options and no program
+    "sudo -n", "doas -n", "time -p", "sudo --", "sudo -n env", "time -p env", "sudo -E env",
+])
+def test_unwrap_keeps_a_wrapper_whose_options_pick_the_program(command):
+    """Reading every sudo, doas and time option through to the program, as an
+    earlier version of this change did, also read through the ones that choose
+    what runs: `sudo -s`, `sudo -i` and `doas -s` (a root shell) were left with
+    no program, and an empty program was allowed with no question on
+    Antigravity and dsh; `SUDO_ASKPASS=./x sudo -A head ...`, `sudo -R ./jail
+    ls` and BSD `env -P ./bin head ...` became the harmless head or ls. A still
+    earlier version took each for the unknown program `-s`, `-A`, ... and asked
+    about it. Only the options that change who runs the program or what it is
+    given are looked through now; any other keeps the wrapper as the program,
+    and so do options that leave no program."""
+    import shlex
+
+    argv = shlex.split(command)
+    assert gate_policy.unwrap_argv(argv) == argv
+
+
+@pytest.mark.parametrize("command", [
+    "time -o .env true", "/usr/bin/time -o .env true", "time --output .env true",
+    "time --output=.env true", "time --o .env true", "time --out=.env true", "time -ao .env true",
+    "time -a -o .env true", "time --append -o .env true", "time -f %e -o .env true",
+    "time -p -o out.txt cat f", "time -o out.txt -a cat f", "time -oout.txt cat f",
+    "time -a true", "time --append true", "time --ap cat f",
+])
+def test_unwrap_keeps_time_when_it_writes_a_file(command):
+    """GNU time's `-o FILE`/`--output=FILE` overwrites FILE with its report and
+    `-a`/`--append` appends to it. An earlier version of this change looked
+    through them, so `time -o .env true` was the harmless program true and
+    approved on every host, where a still earlier version asked about the
+    secret path. No rule judges the file time writes, so these keep time as the
+    program, and the hook judges the line as written."""
+    import shlex
+
+    argv = shlex.split(command)
+    assert gate_policy.unwrap_argv(argv) == argv

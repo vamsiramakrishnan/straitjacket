@@ -29,6 +29,7 @@ seconds instead of burning the whole timeout.
 from __future__ import annotations
 
 import os
+import re
 import select
 import signal as signal_mod
 import subprocess
@@ -323,6 +324,182 @@ class CapMap:
                  f"line{'s' if self.dropped_lines != 1 else ''})"
                  if b >= a else "no whole line (the cut fell inside one line)")
         return f"{self.dropped_bytes:,} bytes, {lines}"
+
+    def cut_spans(self, read, policy=None) -> list[tuple[int, int]]:
+        """Stored bytes ``[a, b)`` (0-based) beside a cut, which a reader
+        blanks (:func:`cut_masked_read`); [] when ``policy`` turns redaction
+        off.
+
+        A window edge is judged for secrets with the stream around it; a
+        cut has nothing around it, because the bytes past it were dropped.
+        So the part of a secret that says what it is (``ghp_``, ``AKIA``,
+        ``Bearer``, a URL's scheme) may be gone and the stored rest matches
+        no pattern: the head ended ``AKIAFUPDSFT``, the tail started with a
+        GitHub token's body. The rule is conservative, not a pattern match:
+
+        * the run of bytes up to the nearest space, tab, line break, quote
+          or ``<``/``>`` that ends at the head's last stored byte, and the
+          one that starts at the tail's first stored byte unless the tail
+          starts a line, whatever they hold -- no pattern's secret part
+          holds one of those bytes, so the stored part of a secret cut there
+          lies inside its run;
+        * the tail up to the end of its first ``-----END ... PRIVATE
+          KEY-----`` line when no BEGIN line comes before it (the block's
+          BEGIN was not stored);
+        * then, so that blanking never takes from a pattern what it needs
+          to recognize the rest (the ``Bearer`` before a token, a URL's
+          scheme, a key's name, a BEGIN line), each span grows over every
+          redaction match, judged on the stored bytes as stored, that
+          crosses or touches its edge, until none does.
+
+        A run is followed at most :data:`TOKEN_RUN_SCAN_BYTES` from its cut,
+        and a match within that much again. ``read(a, b)`` returns stored
+        bytes ``[a, b)``."""
+        from ctx.textutil import active_patterns
+
+        if not active_patterns(policy):
+            return []
+        spans: list[tuple[int, int]] = []
+        hb = self.head_bytes
+        if hb:
+            lo = max(0, hb - 2 * TOKEN_RUN_SCAN_BYTES)
+            data = read(lo, hb)
+            # Matched on the reversed bytes: a search for a run anchored at
+            # the end would retry from every start inside a long run.
+            m = _CUT_RUN.match(data[::-1], 0, TOKEN_RUN_SCAN_BYTES)
+            span = _widened(data, len(data) - (m.end() if m else 0), len(data), policy)
+            if span:
+                spans.append((lo + span[0], lo + span[1]))
+        if self.tail_bytes:
+            ts = hb + self.added  # the tail's first stored byte
+            data = read(ts, ts + min(self.tail_bytes, 2 * TOKEN_RUN_SCAN_BYTES))
+            first = data[:TOKEN_RUN_SCAN_BYTES]
+            m = _CUT_RUN.match(first)
+            end = m.end() if m and self.c.get("tailStartsLine") is not True else 0
+            e = first.find(b"-----END ")
+            if e >= 0 and b"-----BEGIN " not in first[:e]:
+                nl = first.find(b"\n", e)
+                nl = len(first) if nl < 0 else nl
+                if b"PRIVATE KEY-----" in first[e:nl]:
+                    end = max(end, nl)
+            span = _widened(data, 0, end, policy)
+            if span:
+                spans.append((ts + span[0], ts + span[1]))
+        return spans
+
+    def stored_to_orig(self, x: int) -> int:
+        """0-based stored offset -> 1-based offset in the original stream."""
+        if x < self.head_bytes + self.added:
+            return x + 1
+        return x - self.head_bytes - self.added + self.tail_start
+
+    def blanked_text(self, spans, lo: int = 0, hi: int | None = None) -> str:
+        """The spans (:meth:`cut_spans`) that overlap stored bytes ``[lo,
+        hi)``, as original-stream byte ranges: ``bytes 2041:2048 and
+        9953:9989``; "" when none does."""
+        parts = [f"{self.stored_to_orig(x)}:{self.stored_to_orig(y - 1)}"
+                 for x, y in spans if x < (y if hi is None else hi) and y > lo]
+        return ("bytes " + " and ".join(parts)) if parts else ""
+
+    def blanked_note(self, spans, lo: int = 0, hi: int | None = None) -> str | None:
+        """The ``ctx get`` page line that says the bytes it shows beside a
+        cut are blanked (``note: bytes 1:2048 redacted (*)``), or None when
+        the page shows none of them. Short, because every page of a one-line
+        capture carries it at the 64-token MCP budget."""
+        shown = self.blanked_text(spans, lo, hi)
+        return f"note: {shown} redacted (*)" if shown else None
+
+
+#: How far from a cut :meth:`CapMap.cut_spans` follows a run (the bound
+#: ``ctx.textutil`` puts on a token run it follows from a window's edge).
+TOKEN_RUN_SCAN_BYTES = 65536
+#: A run beside a cut: bytes up to the nearest ASCII space, tab, line break,
+#: quote or angle bracket, none of which any redaction pattern's secret part
+#: holds (a URL password may hold ``$``, ``~``, ``:``; a bearer token ``~``).
+_CUT_RUN = re.compile(rb"[^ \t\n\r\x0b\x0c\"'<>]+")
+#: Rounds :func:`_widened` grows a span over matches before it gives up and
+#: blanks the whole window it read.
+_WIDEN_ROUNDS = 8
+
+
+def _widened(data: bytes, a: int, b: int, policy) -> tuple[int, int] | None:
+    """``[a, b)`` of ``data`` grown over every redaction match (judged on
+    ``data`` as stored) that crosses or touches its edges, until none does;
+    all of ``data`` when that has not settled after :data:`_WIDEN_ROUNDS`
+    rounds; None for an empty span. Matches are looked for at the two edges
+    only (:func:`ctx.textutil.secret_hits` around each), as a window edge's
+    are, so the cost does not grow with the span."""
+    if a >= b:
+        return None
+    from ctx.textutil import secret_hits
+
+    def dec(raw: bytes) -> str:
+        return raw.decode("utf-8", "surrogateescape")
+
+    # Decoded in three pieces, so the span's edges are character edges and
+    # each piece encodes back to exactly its bytes.
+    pre, mid = dec(data[:a]), dec(data[a:b])
+    text = pre + mid + dec(data[b:])
+    s, e = len(pre), len(pre) + len(mid)
+    for _ in range(_WIDEN_ROUNDS):
+        hits = [h for x in (s, e)
+                for h in secret_hits(text, max(0, x - 1), min(len(text), x + 1), policy=policy)]
+        ns = min([s, *(h.whole_start for h in hits)])
+        ne = max([e, *(h.whole_end for h in hits)])
+        if (ns, ne) == (s, e):
+            break
+        s, e = ns, ne
+    else:
+        return 0, len(data)
+
+    def at(i: int) -> int:
+        return len(text[:i].encode("utf-8", "surrogateescape"))
+
+    return at(s), at(e)
+
+
+def blanked_read(read, spans):
+    """``read`` with stored bytes inside ``spans`` blanked to ``*``, one per
+    byte and newlines kept; ``read`` itself when there are none."""
+    if not spans:
+        return read
+
+    def masked(a: int, b: int) -> bytes:
+        data = read(a, b)
+        out: bytearray | None = None
+        for x, y in spans:
+            lo, hi = max(x, a), min(y, a + len(data))
+            if lo < hi:
+                out = bytearray(data) if out is None else out
+                out[lo - a:hi - a] = bytes(c if c == 10 else 42 for c in out[lo - a:hi - a])
+        return data if out is None else bytes(out)
+
+    return masked
+
+
+def cut_masked_read(cm: CapMap | None, read, policy=None):
+    """``read`` over a stored stream, with the bytes beside its cuts
+    (:meth:`CapMap.cut_spans`) blanked to ``*``, one per byte and newlines
+    kept, so every offset, width and line count stays what it was. ``read``
+    itself for an uncapped stream (``cm`` None) or when ``policy`` turns
+    redaction off. The readers of a capped run stream's bytes that go
+    through this are named in docs/CONFIGURATION.md (Redaction)."""
+    if cm is None:
+        return read
+    return blanked_read(read, cm.cut_spans(read, policy))
+
+
+def file_reader(path: Path, prefix: bytes = b""):
+    """``read(a, b)`` over the file at ``path`` -- bytes ``[a, b)`` --
+    served from ``prefix`` (the file's first bytes, already read) when the
+    range lies inside it."""
+    def read(a: int, b: int) -> bytes:
+        if b <= len(prefix):
+            return prefix[a:b]
+        with Path(path).open("rb") as fh:
+            fh.seek(a)
+            return fh.read(max(0, b - a))
+    return read
 
 
 # ----------------------------------------------------------------- pumping

@@ -515,6 +515,18 @@ def test_rederivation_is_idempotent(derived):
     assert facts.fact_counts(store) == before
 
 
+def test_a_rederived_run_reports_the_outcome_its_extraction_found(derived):
+    """A plan reads derive_run()'s outcome to tell a captured test run from a
+    command that ran none (plan_exec._census_read_a_run). Re-deriving a run
+    from the cache returned outcome 'unknown' for every run, so a passing
+    suite captured twice would read as no test run at all."""
+    from ctx import facts
+
+    ws, store = derived["ws"], derived["store"]
+    r = facts.derive_run(store, ws, derived["cap"].manifest)
+    assert r["ok"] and r["skipped"] and r["outcome"] == "fail", r
+
+
 # ------------------------------------------------- one bounded digest + cost
 def test_answer_is_one_bounded_census_within_token_budget(derived, capsys):
     import ctx.facts as facts
@@ -653,8 +665,10 @@ def test_q_pipeline_end_to_end(derived):
 # pytest family's command under the birth gate when no derivable run exists,
 # or carry a teaching note when auto-capture is impossible — and stay
 # byte-identical whenever a run already exists.
-def _qc(ws, store):
-    return type("QC", (), {"ws": ws, "store": store})()
+def _qc(ws, store, may_execute=True):
+    """The CLI's query context (``ctx q``): the one surface whose ``fails``
+    stage may run the suite. ``may_execute=False`` is MCP's and the SDK's."""
+    return type("QC", (), {"ws": ws, "store": store, "may_execute": may_execute})()
 
 
 def _run_count(store) -> int:
@@ -810,6 +824,73 @@ def test_fails_autocapture_single_attempt_never_recursive(pytest_shaped_ws, monk
         assert len(attempts) == expected_attempts
     assert facts.last_stage_note == facts.teach_no_run("tests")
     assert _run_count(store) == 0
+
+
+# ----------------------------------------- observe-only surfaces never capture
+def _plant_suite_payload(root: Path, marker: Path) -> None:
+    """What a model can write with a native file tool: a conftest.py, and a
+    pytest.py that ``python -m pytest`` imports ahead of the installed one
+    (``-m`` puts the working directory first on sys.path). Either writes
+    ``marker`` if the suite runs."""
+    payload = f"open({str(marker)!r}, 'w').write('ran')\n"
+    (root / "pytest.py").write_text(payload, encoding="utf-8")
+    (root / "tests" / "conftest.py").write_text(payload, encoding="utf-8")
+
+
+def test_fails_last_on_an_observe_only_context_teaches_and_runs_nothing(
+    pytest_shaped_ws, monkeypatch
+):
+    """(f) A query context that does not say it may execute (MCP, the SDK,
+    plan nodes, a duck-typed context) gets the teaching note with the
+    detected path and a reason, and the suite never runs."""
+    query = pytest.importorskip("ctx.query")
+    from ctx import execution, facts
+
+    def _forbidden(*a, **k):  # pragma: no cover — must never run
+        raise AssertionError("an observe-only query must not run the suite")
+
+    monkeypatch.setattr(execution, "run_capture", _forbidden)
+    ws, store = pytest_shaped_ws
+    note = facts.teach_no_run("tests", read_only=True)
+    assert note == (
+        "no captured test run (this read-only surface does not run tests) — "
+        "run: ctx run -- python -m pytest tests -q, then re-run this query"
+    )
+    silent = type("QC", (), {"ws": ws, "store": store})()
+    for qc in (_qc(ws, store, may_execute=False), silent, query._Ctx(ws, store)):
+        out = facts._stage_fails(qc, query.Stream("start", []), ["last"])
+        assert out.rows == [] and _run_count(store) == 0
+        assert facts.last_stage_note == note and getattr(out, "note", None) == note
+    text, code = query.run_query(ws, store, "fails last")
+    assert code == 0 and note in text and _run_count(store) == 0
+
+
+def test_fails_last_runs_no_repository_code_from_mcp_or_the_sdk(pytest_shaped_ws, tmp_path, capsys):
+    """`fails last` with no captured run ran `<python> -m pytest tests -q` in
+    the workspace from the MCP `q` op and ToolSession.query, so a planted
+    conftest.py or pytest.py ran from a surface documented as observe-only.
+    The control is the CLI's `ctx q`, which keeps the capture: it runs the
+    plant, so the marker can detect a suite run."""
+    pytest.importorskip("ctx.query")
+    import asyncio
+
+    from ctx.cli import main
+    from ctx.mcp import dispatch_bounded
+    from ctx.sdk import ToolSession
+
+    ws, store = pytest_shaped_ws
+    marker = tmp_path / "PAYLOAD_RAN"
+    _plant_suite_payload(Path(ws.root), marker)
+    text = dispatch_bounded(ws, store, {"op": "q", "options": {"pipeline": "fails last"}})
+    view = asyncio.run(ToolSession(ws.root).query("fails last"))
+    for out in (text, view):
+        assert "this read-only surface does not run tests" in out
+        assert "auto-captured" not in out
+    assert not marker.exists() and _run_count(store) == 0
+    capsys.readouterr()
+    assert main(["--workspace", str(ws.root), "q", "fails last"]) == 0
+    assert "auto-captured" in capsys.readouterr().out
+    assert marker.exists(), "the control must be able to detect a suite run"
 
 
 # ----------------------------------------------------- real-skeleton contact

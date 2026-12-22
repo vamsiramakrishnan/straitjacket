@@ -270,8 +270,31 @@ def test_antigravity_allow_rule_withdraws_the_outside_ask(world):
 
 # ------------------------------------------------------------------ item 7
 @pytest.mark.parametrize("command", [
+    "(cd /etc && cat a.txt)", "echo $(cd /etc && cat a.txt)",
+    "cd /etc | cat a.txt", "cd /etc & cat a.txt",
+])
+def test_a_read_after_a_cd_to_etc_in_a_subshell_pipeline_or_background_is_asked_everywhere(
+        world, command):
+    # A cd in a subshell or `$( )` moves the parts after it there: a relative
+    # read in it is judged in /etc and asked about as outside (refused on
+    # Codex), while the parts after the subshell are judged where the shell
+    # is (test_scoped_cd_positional_bindings_and_run_time_paths_do_not_ask).
+    # A deliberate change: in 1.9.0 the last two were kept-base checks. A cd
+    # in a pipeline or a background list loses the directory for the whole
+    # line, and a relative read is asked about because ctx cannot tell
+    # whether it resolves outside. Both reasons hold the words "resolves
+    # outside", which the second assertion checks.
+    for flavor in HOSTS:
+        out = _run(world, flavor, command)
+        assert _kind(flavor, out) == ASK[flavor], (flavor, command, out)
+        assert "resolves outside" in json.dumps(out), (flavor, command, out)
+
+
+@pytest.mark.parametrize("command", [
+    "(ls); cat a.txt", "echo $(pwd); cat a.txt", "true | cat a.txt", "sleep 1 & cat a.txt",
+    # A cd in a subshell or substitution moves only it, as in 1.9.0; the
+    # code before this change lost the directory for the whole line.
     "(cd /tmp && ls); cat a.txt", "(cd /etc); cat a.txt", "echo $(cd /etc && pwd); cat a.txt",
-    "cd /etc | cat a.txt",
     "for f in a.txt; do cat $f; done; for f in /etc/passwd; do echo $f; done",
     "cat /dev/./null", "cat /dev//null < /dev/./null",
     "cd {OUT} 2>/dev/null; F=$(find / -name x.log | head -1); grep -n pat \"$F\"",
@@ -333,7 +356,7 @@ def test_round3_forms_are_judged(world, command):
 
 @pytest.mark.parametrize("command", [
     "f=a.txt; for g in $f; do cat $g; done", "a=x.txt; cat ${a:-/etc/passwd}",
-    "cd /etc & cat a.txt", "find . -exec cat {} +",
+    "find . -exec cat {} +",
 ])
 def test_round3_forms_that_keep_base(world, command):
     # Keep-base checks.

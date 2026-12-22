@@ -42,7 +42,11 @@ ctx orchestrate 'Review the current diff' --dry-run
 
 **SDK worker.** `ctx wrap antigravity-sdk` installs the SDK worker and prints the
 launcher path. With `GEMINI_API_KEY` set, pass an API ID to that launcher, e.g.
-`--model gemini-4-hydrogen -p 'Run the parser tests'`. To make a Gemini 4 model
+`--model gemini-4-hydrogen --approve-commands -p 'Run the parser tests'`.
+Without `--approve-commands` the worker refuses its command tools, because a
+print-mode run has nobody to confirm them
+([safety policy](../contrib/ctx-agy/README.md#commands-and-the-safety-policy)).
+To make a Gemini 4 model
 eligible for automatic SDK routing, set `ANTIGRAVITY_MODEL` to its base ID.
 The router still chooses among eligible models for each task. Installing the
 SDK alone keeps the existing routing defaults.

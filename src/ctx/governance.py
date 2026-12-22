@@ -300,7 +300,9 @@ APPROVAL: dict[str, str] = {
         "sends is for its own read-only verbs, the commands it prints for the model to run next (get, search, "
         "stats, q, diff, map, def, refs, intake --chunks, view): by run: handle always; "
         "over workspace paths or other handles only when no Read deny/ask rule or "
-        "outside-directory block is visible and every settings source was readable. "
+        "outside-directory block is visible and every settings source was readable; "
+        "never a q whose fails stage is not fails run:<id> (with no captured test run "
+        "it runs the test suite, repository code). "
         "view writes only into ctx's store, a private temporary directory and "
         ".ctx-session-reads/media/. A Read rule in a source ctx cannot read does not bind "
         "these verbs"),

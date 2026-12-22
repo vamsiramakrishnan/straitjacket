@@ -16,7 +16,13 @@ from ctx.workspace import Workspace
 
 from .common import RetrievalError, _emit, _parse, _routed_workspace
 from .rg_engine import RgMatch, _rg_available, _rg_repo_search
-from .targets import SearchTarget, _resolve_repo_targets, _resolve_run_targets, _stream_text
+from .targets import (
+    REPO_SCAN_MAX_FILES,
+    SearchTarget,
+    _resolve_repo_targets,
+    _resolve_run_targets,
+    _stream_text,
+)
 from .telemetry import record_telemetry
 
 
@@ -351,6 +357,9 @@ def search(
 
     if not patterns:
         raise RetrievalError("at least one pattern is required")
+    # As given, filters included: a capped walk's note repeats them in the
+    # search it names for the files it did not read.
+    tokens = list(patterns)
     ref = _parse(ref_text)
     with _routed_workspace(store, ws, ref) as (store, ws), redaction_scope(ws.config.redaction):
         # `or` reads an explicit 0 as unset, and a negative cap reached
@@ -430,10 +439,12 @@ def search(
         skipped_binary = 0
         engine_note = ""
         oversized: list[str] = []
+        unread: list[str] = []
         if index_targets is not None:
             targets, considered, skipped_binary, engine_note, oversized = index_targets
         elif ref.kind == "run":
-            targets, skipped_binary = _resolve_run_targets(store, ref, glob=glob)
+            targets, skipped_binary = _resolve_run_targets(
+                store, ref, glob=glob, policy=ws.config.redaction)
             considered = len(targets) + skipped_binary
         elif ref.kind == "blob":
             blob_id = store.resolve_id(ref.id or "", kinds=("blob",))
@@ -447,6 +458,8 @@ def search(
             targets, considered, skipped_binary = _resolve_repo_targets(
                 store, ws, ref, glob=glob, scope=scope,
                 keep=(lambda rel: searchq.keep_path(rel, query)) if query is not None and query.has_filters else None,
+                max_files=REPO_SCAN_MAX_FILES,
+                unread=unread,
             )
         else:
             raise RetrievalError(f"cannot search reference kind {ref.kind!r}")
@@ -564,6 +577,20 @@ def search(
                 f"{fmt_int(scanned_lines)} lines · {engine_note}"
                 + (f" · {skipped_binary} binary skipped" if skipped_binary else "") + direct_note
             )
+        elif unread:
+            # The walk read the first REPO_SCAN_MAX_FILES files in path
+            # order and stopped; "scanned: 5,007 targets" with no word of
+            # it was a silent cap, and "matches: 0" read as an answer.
+            scanned = (
+                f"  scanned: {fmt_int(considered - len(unread))} of {fmt_int(considered)} "
+                f"targets · {fmt_int(scanned_lines)} lines"
+                + (f" · {skipped_binary} binary skipped" if skipped_binary else "")
+                + "\n" + _unread_note(ref, unread, tokens,
+                                      fixed=fixed, mode_all=mode_all, glob=glob,
+                                      roots=list(ws.config.scopes.get(scope) or ()) if scope else None,
+                                      context=context,
+                                      max_matches=cap if max_matches is not None else None)
+            )
         else:
             scanned = (
                 f"  scanned: {fmt_int(considered)} targets · {fmt_int(scanned_lines)} lines"
@@ -574,6 +601,16 @@ def search(
             scanned += (f"\n  capped: {t.label} searched {fmt_int(cm.head_bytes + cm.tail_bytes)} "
                         f"stored of {fmt_int(cm.total_bytes)} bytes; not stored or searched: "
                         f"{cm.gap_text()}; line numbers are the original stream's")
+            if t.blanked:
+                # Matched as blanked, so a match there is not shown; counted
+                # on the bytes as stored, so "matches: 0" is not read as none.
+                held = sum(1 for line, x, y in t.blanked_lines for rx in rxs
+                           for m in rx.finditer(line)
+                           if x <= m.start() < y or m.start() < x < m.end())
+                scanned += (f"\n  blanked: {t.label} {t.blanked} beside the capture's cuts "
+                            "are blanked (*) by redaction and searched as blanked"
+                            + (f"; {fmt_int(held)} match{'es' if held != 1 else ''} there "
+                               "not shown" if held else ""))
         return _render_search(
             store, ws, ref, ref_text, patterns, rows,
             mode_all=mode_all,
@@ -586,6 +623,89 @@ def search(
             telemetry_bytes=telemetry_bytes,
             filters=query.describe() if query is not None else "",
         )
+
+
+#: How many subtrees a capped search's note names before "and N more".
+_UNREAD_NAMED = 3
+
+
+def _unread_subtrees(unread: list[str], roots: list[str]) -> list[str]:
+    """The subtrees, one level below the walk's roots, that hold the files a
+    capped walk did not read, in path order. Each is below the root it was
+    searched from, so a search of it reads fewer files than the capped one
+    did, and one that is still over the cap names deeper subtrees in turn
+    (a file directly under a root is its own subtree)."""
+    import posixpath
+
+    norm = [posixpath.normpath(r.replace("\\", "/")) if r else "" for r in roots]
+    norm = ["" if r == "." else r for r in norm]
+    subs: list[str] = []
+    for rel in unread:
+        base = next((r for r in norm if r and rel.startswith(r + "/")), "")
+        head = (rel[len(base) + 1:] if base else rel).split("/", 1)[0]
+        sub = f"{base}/{head}" if base else head
+        if sub not in subs:
+            subs.append(sub)
+    return subs
+
+
+def _unread_note(
+    ref: Ref, unread: list[str], tokens: list[str], *,
+    fixed: bool, mode_all: bool, glob: str | None, roots: list[str] | None,
+    context: int = 0, max_matches: int | None = None,
+) -> str:
+    """The coverage line a search whose walk stopped at its file cap adds:
+    how many files it did not read, the subtrees they are in (the first
+    :data:`_UNREAD_NAMED`, then how many more), and the search of the first
+    subtree, which reads it under a cap of its own; the same search of each
+    other subtree reads that one. The search keeps the patterns and filters
+    and every flag that shapes the answer: ``--fixed``, ``--all``,
+    ``--glob``, ``--context`` (when above 0) and ``--max-matches`` (when
+    given); a ``--scope`` is spelled as the subtree itself. Each reference
+    keeps the searched one's ``ws:<alias>/`` prefix: without it, the search
+    named from the aliasing workspace looked in that workspace, where the
+    subtree does not exist."""
+    import shlex
+
+    ws_prefix = f"ws:{ref.workspace_alias}/" if ref.workspace_alias else ""
+
+    subs = _unread_subtrees(unread, roots if roots is not None else [ref.path or ""])
+    if len(subs) <= _UNREAD_NAMED:
+        named = ", ".join(subs[:-1]) + (" and " if len(subs) > 1 else "") + subs[-1]
+    else:
+        named = (", ".join(subs[:_UNREAD_NAMED]) + f" and {fmt_int(len(subs) - _UNREAD_NAMED)} "
+                 f"more after {subs[_UNREAD_NAMED - 1]} in path order")
+    argv = ["ctx", "search"]
+    if fixed:
+        argv.append("--fixed")
+    if mode_all:
+        argv.append("--all")
+    if glob:
+        argv += ["--glob", glob]
+    # The context and the match cap the search was given: without them the
+    # named search printed no context lines, and stopped at the default
+    # number of matches, for a reader who had asked for 500.
+    if context > 0:
+        argv += ["--context", str(context)]
+    if max_matches is not None:
+        argv += ["--max-matches", str(max_matches)]
+    if any(t.startswith("-") for t in tokens):
+        argv.append("--")  # a pattern such as `-file:x` is not an option
+    argv += [f"{ws_prefix}repo:{subs[0]}", *tokens]
+    if len(subs) == 1:
+        others = ""
+    elif len(subs) <= _UNREAD_NAMED:
+        others = (", and " + " or ".join(f"{ws_prefix}repo:{sub}" for sub in subs[1:])
+                  + " in its place each of the others")
+    else:
+        others = f", and {ws_prefix}repo:<subtree> in its place each of the others"
+    k = len(unread)
+    return (
+        f"  capped: the walk reads the first {fmt_int(REPO_SCAN_MAX_FILES)} files in path "
+        f"order; {fmt_int(k)} file{'s' if k != 1 else ''} {'were' if k != 1 else 'was'} not "
+        f"searched, in {named} ({shlex.join(argv)} searches {subs[0]} under a cap of its "
+        f"own{others})"
+    )
 
 
 def _index_candidates(

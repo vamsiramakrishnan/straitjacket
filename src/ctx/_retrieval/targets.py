@@ -27,14 +27,31 @@ def _glob_match(rel: str, glob: str) -> bool:
     return pathglob.matches(rel, glob)
 
 
-def _stream_text(store: Store, blob_ref: str) -> str:
+def _stream_bytes(store: Store, blob_ref: str) -> bytes:
+    """A stored stream's bytes; :class:`RetrievalError` for a binary one."""
     blob_hash = str(blob_ref).removeprefix("sha256:")
     # Bounded memory (task 3): sniff only the first 8 KiB before deciding to
     # load the rest — a huge binary blob must not be fully read into memory
     # just to be rejected. See the perf-pass benchmark in the report.
     if b"\x00" in _peek_blob(store, blob_hash):
         raise RetrievalError("binary stream: use --bytes selectors on blob content")
-    return store.get_blob(blob_hash).decode("utf-8", "replace")
+    return store.get_blob(blob_hash)
+
+
+def _stream_text(store: Store, blob_ref: str) -> str:
+    """A stored stream's text."""
+    return _stream_bytes(store, blob_ref).decode("utf-8", "replace")
+
+
+def _blanked_line(data: bytes, x: int, y: int) -> tuple[str, int, int]:
+    """The stored lines holding bytes ``[x, y)``, as stored, and where
+    those bytes lie in them (characters): what a search matches to count
+    the matches the blanking withheld."""
+    ls = data.rfind(b"\n", 0, x) + 1
+    le = data.find(b"\n", y)
+    le = len(data) if le < 0 else le
+    a = len(data[ls:x].decode("utf-8", "replace"))
+    return data[ls:le].decode("utf-8", "replace"), a, a + len(data[x:y].decode("utf-8", "replace"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +68,11 @@ class SearchTarget:
     #: A capped run stream's ctx.capture.CapMap: ``text`` is the stored head
     #: and tail, and line numbers are mapped back to the original stream.
     capture: Any = None
+    #: Of a capped stream, the bytes beside its cuts that ``text`` has
+    #: blanked (``bytes 2041:2048 and 9953:9989``, original offsets), and the
+    #: stored lines that hold them as stored, with where they lie in each.
+    blanked: str = ""
+    blanked_lines: tuple[tuple[str, int, int], ...] = ()
 
     @property
     def n_lines(self) -> int:
@@ -83,7 +105,7 @@ class SearchTarget:
 
 
 def _resolve_run_targets(
-    store: Store, ref: Ref, *, glob: str | None = None
+    store: Store, ref: Ref, *, glob: str | None = None, policy: Any = None
 ) -> tuple[list[SearchTarget], int]:
     """Returns (targets, streams_skipped_binary).
 
@@ -103,18 +125,37 @@ def _resolve_run_targets(
         meta = manifest["streams"].get(name)
         if not meta or not meta["bytes"]:
             continue
+        from ctx.capture import CapMap, blanked_read
+
+        cm = CapMap.of(meta)
         try:
-            text = _stream_text(store, meta["blob"])
+            data = _stream_bytes(store, meta["blob"])
         except RetrievalError:
             skipped_binary += 1
             continue
         label = f"run:{short}#{name}"
         if glob and not _glob_match(label, glob):  # --glob was documented but never threaded into run: search, making it a silent no-op
             continue
-        from ctx.capture import CapMap
+        # A capped stream: the bytes beside its cuts are blanked (under
+        # ``policy``, the workspace's redaction section), as every reader of
+        # it blanks them, and the search says so.
+        stored = data
 
-        targets.append(SearchTarget(label=label, text=text, capture=CapMap.of(meta)))
+        def read(a: int, b: int, d: bytes = stored) -> bytes:
+            return d[a:b]
+
+        spans = cm.cut_spans(read, policy) if cm is not None else []
+        if spans:
+            data = blanked_read(read, spans)(0, len(stored))
+        targets.append(SearchTarget(
+            label=label, text=data.decode("utf-8", "replace"), capture=cm,
+            blanked=cm.blanked_text(spans) if cm is not None else "",
+            blanked_lines=tuple(_blanked_line(stored, x, y) for x, y in spans)))
     return targets, skipped_binary
+
+
+#: Files a repo walk reads at most, in path order (``max_files``'s default).
+REPO_SCAN_MAX_FILES = 5000
 
 
 def _resolve_repo_targets(
@@ -124,12 +165,19 @@ def _resolve_repo_targets(
     *,
     glob: str | None,
     scope: str | None,
-    max_files: int = 5000,
+    max_files: int = REPO_SCAN_MAX_FILES,
     keep=None,
+    binary: list[str] | None = None,
+    unread: list[str] | None = None,
 ) -> tuple[list[SearchTarget], int, int]:
     """Returns (targets, files_considered, files_skipped_binary). ``keep``
     is an optional per-path predicate (the query language's path and
-    language filters) applied after the glob."""
+    language filters) applied after the glob. ``binary``, when given, also
+    receives the path of each file skipped as binary, for a caller that
+    must say which files it could not read (refs' member pass: a ``.py``
+    file holding a NUL byte is one Python refuses to parse). ``unread``,
+    when given, receives the paths past ``max_files``, in path order, for a
+    caller that must say what its capped walk did not read."""
     roots: list[str | None]
     if scope:
         scoped = ws.config.scopes.get(scope)
@@ -157,6 +205,8 @@ def _resolve_repo_targets(
     if keep is not None:
         rels = [r for r in rels if keep(r)]
     total_before_cap = len(rels)  # considered must reflect pre-cap size, not the capped list
+    if unread is not None:
+        unread.extend(rels[max_files:])
     rels = rels[:max_files]
 
     targets: list[SearchTarget] = []
@@ -175,6 +225,8 @@ def _resolve_repo_targets(
             continue
         if b"\x00" in data[:8192]:
             skipped_binary += 1
+            if binary is not None:
+                binary.append(rel)
             continue
         targets.append(SearchTarget(label=rel, text=data.decode("utf-8", "replace")))
     return targets, total_before_cap, skipped_binary

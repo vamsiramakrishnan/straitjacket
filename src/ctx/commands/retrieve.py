@@ -5,11 +5,7 @@ from __future__ import annotations
 
 import sys
 
-from ctx.commands.emit import (
-    _delivery_plan,
-    _emit_bounded_digest,
-    _emit_retrieval,
-)
+from ctx.commands.emit import _emit_retrieval
 
 
 def _bad_input_errors() -> tuple[type[BaseException], ...]:
@@ -491,24 +487,25 @@ def cmd_pack(ws, ns) -> int:
 def cmd_q(ws, ns) -> int:
     """`ctx q '<stage> | …'` — the M-H composition algebra (docs/ALGEBRA.md).
     Total by construction (no loops, ≤8 stages), so its cost is statically
-    boundable — the property that makes it MCP-tier-safe later (no MCP
-    wiring this wave). Emission rides the same engagement filter + bounded
-    backstop as the other verbs."""
+    boundable. ``run_query`` already bounds the answer to ``result_tokens``
+    and ends a cut one at a read of the whole answer, so it is emitted as
+    ``ctx refs`` and the MCP ``q`` op emit theirs, not bounded again: a
+    second cut ended it at the stored ``ctx.q/v1`` blob instead, with two
+    truncation markers."""
     from ctx.query import run_query
     from ctx.store import Store
 
     store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
     try:
-        text, code = run_query(ws, store, ns.query, trace=ns.trace)
+        # The CLI is the one surface where `fails last` may run the test
+        # suite itself (the caller already has a shell); MCP and the SDK may not.
+        # Running it runs repository code, so ctx's Claude Code hook does not
+        # approve this form (hook._q_may_run_suite): the host's prompt decides.
+        text, code = run_query(ws, store, ns.query, trace=ns.trace, may_execute=True)
         if code != 0:
             print(text, file=sys.stderr)
             return code
-        plan = _delivery_plan(
-            ws, outcome="success", family="q",
-            base_tokens=ws.config.budgets.result_tokens,
-        )
-        _emit_bounded_digest(ws, store, text, plan)
-        return 0
+        return _emit_retrieval(ws, store, text)
     finally:
         store.close()
 

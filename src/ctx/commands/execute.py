@@ -233,7 +233,7 @@ def _passthrough_fits(ws, manifest: dict, *, cmd_str: str = "", dense: bool = Fa
     Uses :func:`ctx.gate_policy.resolve_gate` so ``ctx run --passthrough``
     shares the same raise thresholds and shadow-price pressure as the emission gate."""
     try:
-        from ctx.gate_policy import resolve_gate
+        from ctx.gate_policy import command_intent, resolve_gate
 
         streams = manifest["streams"]
         total = sum(int(s["bytes"]) for s in streams.values())
@@ -247,6 +247,12 @@ def _passthrough_fits(ws, manifest: dict, *, cmd_str: str = "", dense: bool = Fa
         budgets = ws.config.budgets
         exit_code = manifest["result"].get("exitCode")
         is_error = exit_code is not None and exit_code != 0
+        if dense and exit_code == 0:
+            # The latch reads a re-run as "the digest hid something". A test
+            # or build run again after an edit is the ordinary loop, and a
+            # passing one has no failure to look for: the usual limit holds,
+            # and over it the (denser) digest is printed.
+            dense = command_intent(cmd_str) != "verdict"
         dec = resolve_gate(
             getattr(ws, "root", None),
             base_bytes=int(budgets.max_inline_bytes),

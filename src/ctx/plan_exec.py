@@ -277,8 +277,10 @@ def execute_plan(
 
     generation = facts.current_generation(ws)
     ws_fingerprint = _workspace_fingerprint(ws)
+    # runs_tests: the plan may hold execute-class nodes (every tier but the
+    # observe-only mcp), which only changes how a q.pipe teaches a missing run.
     pc = plan_ops.PlanContext(ws=ws, store=store, generation=generation, runtime=runtime,
-                              evidence=evidence, worker=worker)
+                              evidence=evidence, worker=worker, runs_tests=tier != "mcp")
 
     _wall_seconds = plan.budget.get("wall_seconds", ws.config.plan.wall_seconds)  # fix: an explicit null must fall back too, not crash float(None)
     wall_budget = float(_wall_seconds if _wall_seconds is not None else ws.config.plan.wall_seconds)
@@ -902,6 +904,35 @@ def _build_graph(plan: Any, candidates: list[dict], generation: str | None):
     )
 
 
+def _census_read_a_run(plan: Any, results: dict[str, dict], node_meta: dict[str, dict]) -> bool:
+    """Did a census source (a failing_in_changed join, see
+    :func:`_build_candidates`) run after a ``test.run`` node of this plan
+    captured a test run? Then an empty census is that run's answer, not a
+    missing run. A test run is one the fact tier read a result from
+    (``facts.derive_run``): failing tests (the node's rows, its derived
+    fails), or an outcome that is not unknown. derive_run reads it with the
+    extractor of the profile that digested the output (a test runner's,
+    detected by its command or its output's shape) and under any other
+    profile (text/v1, capped/v1) pytest's result lines only. So a capped
+    unittest run, a wrapper that prints only go test's ``ok`` lines, and a
+    node whose output holds no test result (``exit 3``, ``true``, a typo)
+    captured none. An execute-class node runs in a wave of its own, in plan
+    order, so a step listed after it ran after it."""
+    captured = False
+    for step in plan.steps:
+        if (node_meta.get(step.id) or {}).get("status") != "ok":
+            continue
+        res = results.get(step.id) or {}
+        meta = res.get("meta") or {}
+        if step.op == "test.run":
+            captured = captured or bool(
+                res.get("rows") or meta.get("derived_fails")
+                or meta.get("derived_outcome", "unknown") != "unknown")
+        elif captured and meta.get("join") == "failing_in_changed":
+            return True
+    return False
+
+
 def _render_investigation(
     ws: Workspace,
     store: Store,
@@ -960,9 +991,22 @@ def _render_investigation(
         if len(ranked) > _CANDIDATE_CAP:
             lines.append(f"  … +{fmt_int(len(ranked) - _CANDIDATE_CAP)} more candidates (addressed below)")
         if not ranked:
-            lines.append(
-                "  none — no failing test locates in a changed symbol this generation"
+            # A fails source with no captured run to read makes "no failing
+            # test" vacuous: name that node and its teaching note instead,
+            # unless the census itself read a run that a test.run node of
+            # this plan captured after that source ran.
+            no_run = None if _census_read_a_run(plan, results, node_meta) else next(
+                ((step.id, str(note)) for step in plan.steps
+                 if (node_meta.get(step.id) or {}).get("status") == "ok"
+                 and (note := ((results.get(step.id) or {}).get("meta") or {}).get("no_run"))),
+                None,
             )
+            if no_run is not None:
+                lines.append(f"  none — {no_run[0]}: {no_run[1]}")
+            else:
+                lines.append(
+                    "  none — no failing test locates in a changed symbol this generation"
+                )
 
     if "counterevidence" in sections:
         lines.append("counterevidence:")
@@ -995,9 +1039,13 @@ def _render_investigation(
                 out_s = f" · outcome {outcome}" if outcome else ""
                 prec = (res.get("meta") or {}).get("precision")
                 prec_s = f" · {prec}" if prec and prec != "structural" else ""
+                # An empty q.pipe node names the stage it went empty at and
+                # why ("0 rows after stage 1 (fails): …"), as `ctx q` does.
+                empty = (res.get("meta") or {}).get("empty")
+                count_s = str(empty) if empty and n == 0 else f"{fmt_int(n)} rows"
                 lines.append(
                     f"  {step.id} · {step.op} · engine {engine} · "
-                    f"{fmt_int(n)} rows{extra}{run_s}{out_s}{prec_s}"
+                    f"{count_s}{extra}{run_s}{out_s}{prec_s}"
                 )
             elif status == "skipped":
                 why = meta.get("reason")

@@ -95,6 +95,188 @@ _BWRAP_ONE_ARG_FLAGS = frozenset({
     "--perms", "--size", "--cap-add", "--cap-drop", "--args",
 })
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+#: env's short options that take a value: GNU's (coreutils 9.4 ``-u NAME``,
+#: ``-C DIR``, ``-S STRING``; ``-a ARG`` from 9.5) and the BSD ones GNU does
+#: not have (``-P ALTPATH`` on macOS and FreeBSD, ``-L``/``-U USER[/CLASS]``
+#: on FreeBSD; GNU env rejects them, so the line reads nothing there). The
+#: rest of the word, or else the next word, is the value, as for any getopt
+#: cluster (``-iC sub``).
+_ENV_SHORT_VALUED = frozenset("uCSaPLU")
+#: GNU env's long options: name -> whether it takes a value as the next word
+#: when none is attached with ``=`` (the signal options take one only so).
+_ENV_LONG: dict[str, bool] = {
+    "ignore-environment": False, "null": False, "unset": True, "chdir": True,
+    "split-string": True, "argv0": True, "block-signal": False,
+    "default-signal": False, "ignore-signal": False, "list-signal-handling": False,
+    "debug": False, "help": False, "version": False,
+}
+
+
+#: Wrappers whose own options come before the program, read as getopt
+#: reads them (a cluster ends at a letter that takes a value, which is the
+#: rest of the word or else the next word; ``--`` ends them; a long option
+#: may be any abbreviation getopt_long takes): the short letters that take
+#: a value, and each long option with whether it takes the next word as its
+#: value when none is attached with ``=``. Without this ``sudo -n cat f``
+#: was read as the program ``-n``, and the advice to run it named ``ctx run
+#: -- -n cat f``. sudo 1.9 (``parse_args.c``), OpenBSD doas, GNU time 1.9.
+_WRAPPER_GETOPT: dict[str, tuple[frozenset[str], dict[str, bool]]] = {
+    "sudo": (frozenset("aCcDgpRrTtUu"), {
+        "askpass": False, "auth-type": True, "background": False, "bell": False,
+        "close-from": True, "login-class": True, "chdir": True, "preserve-env": False,
+        "edit": False, "group": True, "set-home": False, "help": False, "host": True,
+        "login": False, "remove-timestamp": False, "reset-timestamp": False, "list": False,
+        "non-interactive": False, "no-update": False, "preserve-groups": False,
+        "prompt": True, "chroot": True, "role": True, "stdin": False, "shell": False,
+        "type": True, "command-timeout": True, "other-user": True, "user": True,
+        "version": False, "validate": False}),
+    "doas": (frozenset("aCu"), {}),
+    "time": (frozenset("fo"), {"append": False, "format": True, "help": False,
+                               "output": True, "portability": False, "quiet": False,
+                               "verbose": False, "version": False}),
+}
+#: The options of each :data:`_WRAPPER_GETOPT` wrapper that the hook looks
+#: through to the program: they change who runs it, what it is given or how
+#: sudo asks for a password, not which program runs or where. Any other
+#: option keeps the wrapper as the program, as before these were read
+#: (an unknown program: asked about). sudo's ``-s``/``--shell`` and
+#: ``-i``/``--login`` run a root shell (and ``-i`` runs the program from
+#: the target user's home), ``-e`` runs an editor, ``-A``/``--askpass``
+#: runs the program ``SUDO_ASKPASS`` names, ``-R``/``--chroot`` the program
+#: found inside a directory, ``-b`` runs it in the background, and ``-l``,
+#: ``-v``, ``-k``, ``-K``, ``-h``, ``-V`` (``-U``, ``-a``, ``--host``) list,
+#: validate, help or pick a host or an authentication program; doas's
+#: ``-s``, ``-a``, ``-C`` and ``-L`` the same; time's ``-V``/``--help``
+#: run nothing, and its ``-o FILE``/``--output`` and ``-a``/``--append``
+#: write a file (``time -o .env true`` overwrites ``.env``) that no rule
+#: here judges as written: the line stays time's, and a secret path among
+#: its words is asked about as one.
+_WRAPPER_THROUGH: dict[str, frozenset[str]] = {
+    "sudo": frozenset({
+        "n", "E", "H", "P", "S", "B", "N", "u", "g", "p", "C", "T", "D", "r", "t", "c",
+        "non-interactive", "preserve-env", "set-home", "preserve-groups", "stdin", "bell",
+        "no-update", "user", "group", "prompt", "close-from", "command-timeout", "chdir",
+        "role", "type", "login-class"}),
+    "doas": frozenset({"n", "u"}),
+    "time": frozenset({"f", "p", "q", "v", "format", "portability", "quiet", "verbose"}),
+}
+
+
+def wrapper_short_valued(prog: str) -> frozenset[str] | None:
+    """The short options of wrapper ``prog`` that take a value, when its
+    options are modelled (:data:`_WRAPPER_GETOPT`), else None."""
+    entry = _WRAPPER_GETOPT.get(prog)
+    return entry[0] if entry is not None else None
+
+
+def wrapper_long_option(prog: str, name: str) -> tuple[str | None, bool]:
+    """``(full name, takes the next word)`` for ``--NAME`` of wrapper
+    ``prog`` (``name`` without ``--`` or ``=VALUE``), resolving an
+    abbreviation as getopt_long does; ``(None, False)`` when ``prog``'s
+    options are not modelled or ``name`` is none of them."""
+    longs = _WRAPPER_GETOPT[prog][1] if prog in _WRAPPER_GETOPT else {}
+    matches = [full for full in longs if full.startswith(name)] if name else []
+    full = name if name in longs else (matches[0] if len(matches) == 1 else None)
+    return full, bool(full is not None and longs[full])
+
+
+def wrapper_options_end(prog: str, argv: list[str], i: int) -> int | None:
+    """Index of the program after the options of wrapper ``prog`` (one of
+    :data:`_WRAPPER_GETOPT`), ``argv[i]`` being the first word after it;
+    None when one of them is not an option the hook looks through
+    (:data:`_WRAPPER_THROUGH`: ``sudo -s``, ``sudo -A``, ``sudo -R DIR``),
+    or not one ``prog`` has (an unknown letter, an ambiguous abbreviation)."""
+    short = _WRAPPER_GETOPT[prog][0]
+    through = _WRAPPER_THROUGH[prog]
+    while i < len(argv):
+        word = argv[i]
+        if word == "--":
+            return i + 1
+        if not word.startswith("-") or word == "-":
+            return i
+        i += 1
+        if word.startswith("--"):
+            name, eq, _value = word[2:].partition("=")
+            full, valued = wrapper_long_option(prog, name)
+            if full is None or full not in through:
+                return None
+            if valued and not eq:
+                i += 1
+            continue
+        for j in range(1, len(word)):
+            if word[j] not in through:
+                return None
+            if word[j] in short:
+                if j + 1 == len(word):
+                    i += 1  # the value is the next word
+                break
+    return i
+
+
+def _env_options_end(argv: list[str], i: int) -> int | None:
+    """Index of the first word after ``env``'s options and assignments,
+    ``argv[i]`` being the first word after ``env``; None when ``-S``/
+    ``--split-string`` is among them: env then splits that string into the
+    program and its first arguments, so no word of the line names the
+    program by itself. None too for BSD ``-P ALTPATH``: env looks for the
+    program in ALTPATH (``env -P ./bin head`` runs ``./bin/head``), so the
+    word that names it does not say which file runs."""
+    end, _chdir, altpath = env_options(argv, i)
+    return None if altpath else end
+
+
+def env_options(argv: list[str], i: int) -> tuple[int | None, str | None, bool]:
+    """``(end, chdir, altpath)`` for the ``env`` whose first argument is
+    ``argv[i]``: the index of the first word after its options and
+    assignments (None with ``-S``/``--split-string``), the directory env
+    runs the program in when ``-C``/``--chdir`` names one (in any spelling:
+    ``-C DIR``, ``-CDIR``, a cluster such as ``-iC DIR``, ``--chdir[=]DIR``
+    and its abbreviations; the last one given, as env takes it), else None,
+    and whether BSD ``-P ALTPATH`` names where to look for the program. A
+    relative directory is relative to where env starts."""
+    options = True
+    altpath = False
+    chdir: str | None = None
+    while i < len(argv):
+        word = argv[i]
+        if _ENV_ASSIGN_RE.match(word):
+            i += 1
+            continue
+        if not options or not word.startswith("-") or word == "-":
+            if word == "-" and options:
+                i += 1  # `env -`: the same as -i
+                continue
+            return i, chdir, altpath
+        i += 1
+        if word == "--":
+            options = False
+            continue
+        if word.startswith("--"):
+            name, eq, value = word[2:].partition("=")
+            matches = [full for full in _ENV_LONG if full.startswith(name)] if name else []
+            full = name if name in _ENV_LONG else (matches[0] if len(matches) == 1 else None)
+            if full == "split-string":
+                return None, chdir, altpath
+            if full is not None and _ENV_LONG[full] and not eq:
+                value = argv[i] if i < len(argv) else ""
+                i += 1
+            if full == "chdir":
+                chdir = value
+            continue
+        for j in range(1, len(word)):
+            letter = word[j]
+            if letter == "S":
+                return None, chdir, altpath
+            altpath = altpath or letter == "P"
+            if letter in _ENV_SHORT_VALUED:
+                value = word[j + 1:]
+                if not value:
+                    value = argv[i] if i < len(argv) else ""
+                    i += 1  # the value is the next word
+                if letter == "C":
+                    chdir = value
+                break
+    return i, chdir, altpath
 
 
 class GateDecision:
@@ -185,10 +367,18 @@ def unwrap_argv(argv: list[str]) -> list[str]:
                 while i < len(argv) and argv[i].startswith("-"):
                     i += 2 if argv[i] in ("-n", "--adjustment", "-s", "-a") else 1
             elif prog == "env":
-                while i < len(argv) and (
-                    argv[i].startswith("-") or _ENV_ASSIGN_RE.match(argv[i])
-                ):
-                    i += 1
+                end = _env_options_end(argv, i)
+                if end is None:
+                    return argv[i - 1:]  # `env -S`: the program is env's to find
+                i = end
+            elif prog in _WRAPPER_GETOPT:
+                end = wrapper_options_end(prog, argv, i)
+                if end is None or (end > i and not unwrap_argv(argv[end:])):
+                    # An option the hook does not look through (`sudo -s`,
+                    # `sudo -A`, `sudo -R DIR`), or options and no program
+                    # (`sudo -i`, `sudo -n env`): the wrapper is the program.
+                    return argv[i - 1:]
+                i = end
             continue
         break
     return argv[i:]

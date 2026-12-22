@@ -83,6 +83,7 @@ No behavioural signal may weaken anything here.
 | `decider.py`, `commands/decide.py` | The opt-in hosted decider (`[decider]`): redaction, framing, the memo and the ledger around `digest/decision_client.py`, and `ctx decide`. Imported only when the decider is `shadow` or `on`, or `ctx decide` runs. |
 | `seq.py` | `ctx seq` — declared command trees (round economy without losing gates). |
 | `pyeval.py` | `ctx py` — programmable capture; a Python script runs under the birth gate, only its digest returns. |
+| `codeeval.py` | The child side of `ToolSession.eval`: the stdlib-only bootstrap that binds `ws` (`files`/`read`/`search` over the file set the parent computed with ctx's ignore and credential rules) and the credential-scrubbed child environment. See [Tool SDK](TOOL-SDK.md#run-a-python-script). |
 | `semantic/` | Explicit depth-one model maps over immutable evidence; durable reservations and partial inference reports. Separate from deterministic derivation and observation MCP. See [Semantic analysis](SEMANTIC.md). |
 | `task_runtime.py`, `evidence_access.py`, `evidence_ops.py` | Shared durable task execution and scoped, registered evidence operations. Plans, semantic maps and SDK consumers share one root context. See [Task execution](TASK-EXECUTION.md). |
 | `wrap.py` | `ctx wrap <host>` — run an agent under the harness, ephemerally. |

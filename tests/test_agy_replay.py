@@ -150,6 +150,51 @@ def test_replayed_flooding_command_is_rewritten_in_place(env):
     assert shlex.split(out["overwrite"]["CommandLine"])[-1] == "cat big.log"
 
 
+@pytest.mark.parametrize("command,prints", [
+    ("grep -c worker big.log", "20000\n"), ("grep -nc worker big.log", "20000\n"),
+    ("grep --count worker big.log", "20000\n"), ("grep -l worker big.log", "big.log\n"),
+])
+def test_replayed_count_grep_runs_as_typed_and_prints_the_whole_answer(env, command, prints):
+    """Seen in an Antigravity 1.5.5 setup test: `grep -c worker big.log` came
+    back as `grep -m 25 -c worker big.log`, which prints 25 for this file's
+    20,000 matching lines. Whatever the hook leaves to run must print grep's
+    own answer."""
+    out = _replay("pre-tool-use", _flood(env, command), env)
+    runs = out.get("overwrite", {}).get("CommandLine", command)
+    ran = subprocess.run(["/bin/sh", "-c", runs], cwd=env["ws"], capture_output=True,
+                         text=True, timeout=60, check=False)
+    assert (ran.returncode, ran.stdout) == (0, prints), (runs, ran.stderr)
+    assert out == {"decision": "allow"}, out  # as typed: no cap, no capture
+
+
+def test_replayed_plain_grep_is_captured_whole_not_capped(env):
+    """agy 1.5.4+ applies a rewrite as an allow with an overwrite, and the
+    model sees the host's fixed notice and the output, not the allow's
+    reason (evals/agy-rewrite-live-2026-11-11.md). With `-m 25` put in, the
+    model got 25 of 20,000 matching lines and nothing saying the rest
+    existed. The line is captured whole instead, as typed (the `LC_ALL=C`
+    prefix included), so the digest counts every line and gives an
+    address for them."""
+    command = "LC_ALL=C grep -n worker big.log"
+    out = _replay("pre-tool-use", _flood(env, command), env)
+    assert out["decision"] == "allow", out
+    assert "-m 25" not in json.dumps(out), out
+    ran = out["overwrite"]["CommandLine"]
+    assert ran.startswith("ctx run --passthrough --shell -- "), out
+    assert shlex.split(ran)[-1] == command, out
+
+
+def test_replayed_posixly_correct_grep_with_a_trailing_c_is_captured(env):
+    """Under POSIXLY_CORRECT the -c after big.log is a file name, and grep
+    prints all 20,000 lines: allowed as a count, they reached the model
+    whole, since nothing on this host bounds a tool result."""
+    command = "POSIXLY_CORRECT=1 grep worker big.log -c"
+    out = _replay("pre-tool-use", _flood(env, command), env)
+    assert out["decision"] == "allow", out
+    assert shlex.split(out["overwrite"]["CommandLine"])[-1] == command, out
+    assert out["overwrite"]["CommandLine"].startswith("ctx run"), out
+
+
 @pytest.mark.parametrize("command", [
     "nl a.txt", "seq 1 50000", "sort a.txt", "cut -d' ' -f2 a.txt", "base64 a.txt",
     "git ls-files", "git ls-tree -r HEAD", "git rev-list HEAD", "git grep -n line",
@@ -164,6 +209,14 @@ def test_replayed_text_reader_and_listing_are_rewritten_not_asked(env, command):
     assert shlex.split(out["overwrite"]["CommandLine"])[-1] == command
 
 
+def _assert_asked_then_captured(out, command):
+    """Asked about only for its output size: the question is put to the user,
+    and what an approval runs is this very command, through ctx run."""
+    assert out["decision"] == "force_ask" and "If you approve" in out["reason"], out
+    argv = shlex.split(out["overwrite"]["CommandLine"])
+    assert argv == ["ctx", "run", "--bg-after", "240", "--passthrough", "--shell", "--", command]
+
+
 @pytest.mark.parametrize("command,decision", [
     ("git rev-list --count HEAD", "allow"), ("git ls-tree HEAD", "allow"), ("ls -la", "allow"),
     ("git ls-files | wc -l", "allow"),           # a pipeline keeps its verdict
@@ -173,7 +226,15 @@ def test_replayed_text_reader_and_listing_are_rewritten_not_asked(env, command):
 ])
 def test_replayed_bounded_writing_and_piped_forms(env, command, decision):
     out = _replay("pre-tool-use", _flood(env, command), env)
-    assert out["decision"] == decision and "overwrite" not in out, out
+    if decision == "force_ask":
+        _assert_asked_then_captured(out, command)
+    else:
+        assert out["decision"] == decision and "overwrite" not in out, out
+
+
+#: Asked about for what they read, so an approval runs them as typed.
+READS_OUTSIDE = ("sort ~/.netrc", "cut -c1 /proc/1/environ", "base64 /dev/urandom",
+                 "fold -w1 /dev/zero")
 
 
 @pytest.mark.parametrize("command", [
@@ -186,8 +247,10 @@ def test_replayed_reader_that_writes_runs_or_reads_outside_is_asked(env, command
     out = _replay("pre-tool-use", _flood(env, command), env)
     if command.startswith("git"):
         assert out["decision"] == "allow" and "overwrite" in out, out  # 0 = unlimited
-    else:
+    elif command in READS_OUTSIDE:
         assert out["decision"] == "force_ask" and "overwrite" not in out, out
+    else:
+        _assert_asked_then_captured(out, command)
 
 
 @pytest.mark.parametrize("command,kind", [("seq 1 5", "native"), ("seq 1 5000", "captured"),
@@ -216,6 +279,8 @@ def test_replayed_reader_captured_only_when_its_inputs_are_visible(env, command,
     out = _replay("pre-tool-use", _flood(env, command), env)
     if captured:
         assert out["decision"] == "allow" and "overwrite" in out, out
+    elif command in ("sort *.txt", "sort ~user/x", "sort -T/etc a.txt", "seq -s xx 1 400"):
+        _assert_asked_then_captured(out, command)
     else:
         assert out["decision"] == "force_ask" and "overwrite" not in out, out
 
