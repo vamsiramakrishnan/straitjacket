@@ -6,6 +6,8 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+- **Measured: can a decision model tell when the next request no longer needs the session?** On 277 task boundaries from four unseen repositories, `gemini-decision-2` separated needed from unneeded sessions with an AUC of 0.80, against 0.57 for word matching. At a cut set for 5% wrong drops it made 9%. Evaluation only; ctx's behaviour is unchanged ([write-up](evals/session-switch-2026-12-27.md)).
+
 ## [1.10.0] - 2026-12-21
 
 - **On Antigravity, a command asked about only for its output size runs captured once you approve it.** 1.9.0 asked about `apt-get install -y gcc`, `diff -u a b` or `mkdir -p b && make`, named the `ctx run` line that would bound the output, and then ran the raw command. In 10 metered Terminal-Bench runs (2026-12-21), 47 of 368 commands went that way and returned 235,388 characters, single installs and builds up to 44,151. The question is still asked. The approved line is now `ctx run --bg-after 240 --passthrough --shell -- '<the same command>'`, and the reason says so.

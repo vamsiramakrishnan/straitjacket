@@ -1,0 +1,63 @@
+"""The session-switch eval's own arithmetic and labels (no network)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parents[1] / "evals" / "session_switch"
+spec = importlib.util.spec_from_file_location("session_switch_eval", HERE / "session_switch.py")
+ev = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ev)
+
+
+def _c(sha, subject, *files):
+    return {"sha": sha, "subject": subject, "files": list(files), "code": list(files)}
+
+
+def test_a_boundary_is_labelled_by_the_files_the_next_commit_shares():
+    log = [_c("a", "one", "x.py"), _c("b", "two", "y.py"), _c("c", "three", "z.py"),
+           _c("d", "again", "x.py", "n.py"), _c("e", "other", "q.py")]
+    first, second = ev.boundaries("r", "dev", log)
+    assert (first["need"], first["shared"], first["files"]) == (1, 1, ["z.py", "y.py", "x.py"])
+    assert second["need"] == 0 and second["prev"] == ["two", "three", "again"]
+
+
+def test_auc_counts_ties_as_half():
+    assert ev.auc([(0.9, 1), (0.1, 0)]) == 1.0
+    assert ev.auc([(0.1, 1), (0.9, 0)]) == 0.0
+    assert ev.auc([(0.5, 1), (0.5, 0), (0.9, 1), (0.1, 0)]) == 0.875
+    assert math.isnan(ev.auc([(0.5, 1)]))
+
+
+def test_the_cut_never_drops_more_needed_sessions_than_allowed():
+    pairs = [(i / 20, 1) for i in range(20)] + [(0.0, 0), (0.02, 0), (0.5, 0)]
+    cut = ev.cut_for(pairs, 0.05)
+    assert ev.rates(pairs, cut) == {"wrong_new": 1, "needed": 20, "right_new": 2, "free": 3}
+
+
+def test_the_new_request_is_last_in_what_the_model_sees():
+    b = {"prev": ["p1", "p2"], "files": ["f.py"], "new": "ignored"}
+    assert ev.context(b, "do it").endswith("new request:\ndo it")
+
+
+def test_assumed_savings_follow_the_break_even_formula():
+    # 10 * (100K - 20K) - 25 * 20K, over two boundaries of which one switches
+    assert ev.tokens_saved([(True, {"shared": 0}), (False, {"shared": 0})], 100_000, 10) == 150_000
+
+
+def test_the_recorded_results_reproduce_from_the_recorded_answers(tmp_path, monkeypatch, capsys):
+    for name in ("boundaries.jsonl", "answers.jsonl"):
+        (tmp_path / name).write_bytes((HERE / name).read_bytes())
+    monkeypatch.setattr(ev, "HERE", tmp_path)
+    monkeypatch.setattr(ev, "interval", lambda *a, **k: None)   # the bootstrap is slow, and seeded
+    ev.cmd_score(type("NS", (), {"max_wrong": 0.05}))
+    capsys.readouterr()
+
+    def strip(node):
+        return {k: strip(v) for k, v in node.items() if not k.endswith("_95")} if isinstance(node, dict) else node
+
+    want = json.loads((HERE / "results.json").read_text())
+    assert strip(json.loads((tmp_path / "results.json").read_text())) == strip(want)
