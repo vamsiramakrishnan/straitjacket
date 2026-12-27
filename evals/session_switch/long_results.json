@@ -1,0 +1,424 @@
+{
+ "left_out": [],
+ "groups": {
+  "planted needs": {
+   "stay": {
+    "n": 30,
+    "passed": 29,
+    "usd": 0.02343,
+    "peak": 119168,
+    "requests": 4.0
+   },
+   "cold": {
+    "n": 30,
+    "passed": 6,
+    "usd": 0.03447,
+    "peak": 50483,
+    "requests": 17.2
+   },
+   "said": {
+    "n": 30,
+    "passed": 19,
+    "usd": 0.01541,
+    "peak": 21594,
+    "requests": 8.1
+   },
+   "all": {
+    "n": 30,
+    "passed": 26,
+    "usd": 0.01168,
+    "peak": 16056,
+    "requests": 6.1
+   },
+   "summary": {
+    "n": 30,
+    "passed": 27,
+    "usd": 0.01293,
+    "peak": 9211,
+    "requests": 6.8
+   },
+   "picked": {
+    "n": 30,
+    "passed": 30,
+    "usd": 0.00491,
+    "peak": 3284,
+    "requests": 4.5
+   }
+  },
+  "needs nothing": {
+   "stay": {
+    "n": 6,
+    "passed": 6,
+    "usd": 0.01867,
+    "peak": 118103,
+    "requests": 3.5
+   },
+   "cold": {
+    "n": 6,
+    "passed": 6,
+    "usd": 0.00408,
+    "peak": 2686,
+    "requests": 10.2
+   },
+   "said": {
+    "n": 6,
+    "passed": 6,
+    "usd": 0.00274,
+    "peak": 3223,
+    "requests": 3.7
+   },
+   "all": {
+    "n": 6,
+    "passed": 6,
+    "usd": 0.00241,
+    "peak": 3992,
+    "requests": 2.7
+   },
+   "summary": {
+    "n": 6,
+    "passed": 6,
+    "usd": 0.00764,
+    "peak": 2536,
+    "requests": 5.0
+   },
+   "picked": {
+    "n": 6,
+    "passed": 6,
+    "usd": 0.00414,
+    "peak": 1778,
+    "requests": 4.2
+   }
+  },
+  "told": {
+   "stay": {
+    "n": 9,
+    "passed": 9,
+    "usd": 0.01676,
+    "peak": 118190,
+    "requests": 3.6
+   },
+   "cold": {
+    "n": 9,
+    "passed": 0,
+    "usd": 0.02989,
+    "peak": 45967,
+    "requests": 18.3
+   },
+   "said": {
+    "n": 9,
+    "passed": 3,
+    "usd": 0.017,
+    "peak": 28079,
+    "requests": 7.7
+   },
+   "all": {
+    "n": 9,
+    "passed": 8,
+    "usd": 0.00276,
+    "peak": 4184,
+    "requests": 3.1
+   },
+   "summary": {
+    "n": 9,
+    "passed": 9,
+    "usd": 0.00771,
+    "peak": 3258,
+    "requests": 4.7
+   },
+   "picked": {
+    "n": 9,
+    "passed": 9,
+    "usd": 0.00456,
+    "peak": 2482,
+    "requests": 4.3
+   }
+  },
+  "standing rule": {
+   "stay": {
+    "n": 9,
+    "passed": 9,
+    "usd": 0.01994,
+    "peak": 117984,
+    "requests": 3.3
+   },
+   "cold": {
+    "n": 9,
+    "passed": 5,
+    "usd": 0.00201,
+    "peak": 1696,
+    "requests": 7.8
+   },
+   "said": {
+    "n": 9,
+    "passed": 7,
+    "usd": 0.00222,
+    "peak": 3056,
+    "requests": 3.2
+   },
+   "all": {
+    "n": 9,
+    "passed": 9,
+    "usd": 0.00259,
+    "peak": 3891,
+    "requests": 3.1
+   },
+   "summary": {
+    "n": 9,
+    "passed": 9,
+    "usd": 0.00631,
+    "peak": 2059,
+    "requests": 3.6
+   },
+   "picked": {
+    "n": 9,
+    "passed": 9,
+    "usd": 0.00388,
+    "peak": 1652,
+    "requests": 3.9
+   }
+  },
+  "tool output": {
+   "stay": {
+    "n": 6,
+    "passed": 5,
+    "usd": 0.03652,
+    "peak": 123547,
+    "requests": 6.0
+   },
+   "cold": {
+    "n": 6,
+    "passed": 0,
+    "usd": 0.0639,
+    "peak": 84895,
+    "requests": 25.0
+   },
+   "said": {
+    "n": 6,
+    "passed": 4,
+    "usd": 0.04023,
+    "peak": 53234,
+    "requests": 16.0
+   },
+   "all": {
+    "n": 6,
+    "passed": 3,
+    "usd": 0.04707,
+    "peak": 64194,
+    "requests": 17.0
+   },
+   "summary": {
+    "n": 6,
+    "passed": 3,
+    "usd": 0.03678,
+    "peak": 35597,
+    "requests": 17.3
+   },
+   "picked": {
+    "n": 6,
+    "passed": 6,
+    "usd": 0.0081,
+    "peak": 8510,
+    "requests": 6.3
+   }
+  },
+  "changed later": {
+   "stay": {
+    "n": 6,
+    "passed": 6,
+    "usd": 0.02561,
+    "peak": 118030,
+    "requests": 3.5
+   },
+   "cold": {
+    "n": 6,
+    "passed": 1,
+    "usd": 0.06059,
+    "peak": 96024,
+    "requests": 21.8
+   },
+   "said": {
+    "n": 6,
+    "passed": 5,
+    "usd": 0.00798,
+    "peak": 8036,
+    "requests": 8.2
+   },
+   "all": {
+    "n": 6,
+    "passed": 6,
+    "usd": 0.00329,
+    "peak": 3976,
+    "requests": 4.2
+   },
+   "summary": {
+    "n": 6,
+    "passed": 6,
+    "usd": 0.00685,
+    "peak": 2485,
+    "requests": 4.5
+   },
+   "picked": {
+    "n": 6,
+    "passed": 6,
+    "usd": 0.00377,
+    "peak": 1708,
+    "requests": 3.7
+   }
+  },
+  "met in requests 1 to 9": {
+   "stay": {
+    "n": 13,
+    "passed": 12,
+    "usd": 0.02241,
+    "peak": 118415,
+    "requests": 4.6
+   },
+   "cold": {
+    "n": 13,
+    "passed": 4,
+    "usd": 0.04112,
+    "peak": 59043,
+    "requests": 17.8
+   },
+   "said": {
+    "n": 13,
+    "passed": 4,
+    "usd": 0.02767,
+    "peak": 37319,
+    "requests": 12.3
+   },
+   "all": {
+    "n": 13,
+    "passed": 11,
+    "usd": 0.01306,
+    "peak": 20393,
+    "requests": 7.2
+   },
+   "summary": {
+    "n": 13,
+    "passed": 11,
+    "usd": 0.01794,
+    "peak": 14672,
+    "requests": 8.5
+   },
+   "picked": {
+    "n": 13,
+    "passed": 13,
+    "usd": 0.00566,
+    "peak": 4772,
+    "requests": 4.8
+   }
+  },
+  "met in requests 10 to 18": {
+   "stay": {
+    "n": 11,
+    "passed": 11,
+    "usd": 0.02576,
+    "peak": 120607,
+    "requests": 3.4
+   },
+   "cold": {
+    "n": 11,
+    "passed": 2,
+    "usd": 0.01764,
+    "peak": 30848,
+    "requests": 14.6
+   },
+   "said": {
+    "n": 11,
+    "passed": 10,
+    "usd": 0.00749,
+    "peak": 12727,
+    "requests": 4.8
+   },
+   "all": {
+    "n": 11,
+    "passed": 10,
+    "usd": 0.00318,
+    "peak": 4110,
+    "requests": 3.9
+   },
+   "summary": {
+    "n": 11,
+    "passed": 10,
+    "usd": 0.01012,
+    "peak": 6223,
+    "requests": 5.9
+   },
+   "picked": {
+    "n": 11,
+    "passed": 11,
+    "usd": 0.0044,
+    "peak": 2304,
+    "requests": 4.2
+   }
+  },
+  "met in requests 19 to 26": {
+   "stay": {
+    "n": 6,
+    "passed": 6,
+    "usd": 0.02141,
+    "peak": 118158,
+    "requests": 3.7
+   },
+   "cold": {
+    "n": 6,
+    "passed": 0,
+    "usd": 0.05091,
+    "peak": 67934,
+    "requests": 20.5
+   },
+   "said": {
+    "n": 6,
+    "passed": 5,
+    "usd": 0.00334,
+    "peak": 3781,
+    "requests": 5.0
+   },
+   "all": {
+    "n": 6,
+    "passed": 5,
+    "usd": 0.02427,
+    "peak": 28562,
+    "requests": 7.7
+   },
+   "summary": {
+    "n": 6,
+    "passed": 6,
+    "usd": 0.00724,
+    "peak": 2859,
+    "requests": 5.0
+   },
+   "picked": {
+    "n": 6,
+    "passed": 6,
+    "usd": 0.00422,
+    "peak": 1855,
+    "requests": 4.2
+   }
+  },
+  "planted needs, repeat (cut short by the spend cap)": {
+   "all": {
+    "n": 28,
+    "passed": 27,
+    "usd": 0.01229,
+    "peak": 18058,
+    "requests": 6.1
+   },
+   "summary": {
+    "n": 27,
+    "passed": 25,
+    "usd": 0.0115,
+    "peak": 9052,
+    "requests": 5.2
+   },
+   "picked": {
+    "n": 28,
+    "passed": 28,
+    "usd": 0.00402,
+    "peak": 1805,
+    "requests": 4.1
+   }
+  }
+ }
+}

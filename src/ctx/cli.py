@@ -722,7 +722,10 @@ def _build_parser(only_command: str | None = None):
                 "  if r.returncode == 0: ...   # yes"),
             formatter_class=argparse.RawDescriptionHelpFormatter,
         )
-        p_decide.add_argument("question", help="the question, in plain words")
+        p_decide.add_argument("question", nargs="?", help="the question, in plain words")
+        p_decide.add_argument(
+            "--session-report", action="store_true",
+            help='how good "start a new session" advice would have been here ([decider] sessions)')
         p_decide.add_argument(
             "--file", metavar="PATH",
             help="ask about this workspace file instead of stdin (the ignore and secret-path "

@@ -741,6 +741,11 @@ class DeciderPolicy:
     """
 
     mode: str = "off"             # off | shadow | on
+    #: ``shadow``: at each prompt, record whether a new session would have
+    #: done (:mod:`ctx.session_shadow`). It sends prompt text, which nothing
+    #: else here does, so it has its own switch: home file only, and a
+    #: workspace or the environment may only turn it off.
+    sessions: str = "off"         # off | shadow
     endpoint: str = PICKER_DEFAULT_ENDPOINT
     model: str = DECIDER_DEFAULT_MODEL
     api_key_env: str = "GEMINI_API_KEY"
@@ -759,7 +764,7 @@ class DeciderPolicy:
     notes: tuple[str, ...] = ()
 
 
-_DECIDER_KEYS = ("mode", "endpoint", "model", "api_key_env", "timeout_ms", "min_interval_s",
+_DECIDER_KEYS = ("mode", "sessions", "endpoint", "model", "api_key_env", "timeout_ms", "min_interval_s",
                  "max_input_bytes", "threshold", "proxy", "ca_file")
 #: What the environment or a workspace may LOWER (or, for the interval, raise).
 _DECIDER_LOWER = ("timeout_ms", "max_input_bytes")
@@ -767,7 +772,8 @@ _DECIDER_RAISE = ("min_interval_s",)
 #: Every variable the decider reads, the ones that can only be ignored
 #: included, so setting one of those is named in the notes.
 _DECIDER_ENV = {
-    "mode": "CTX_DECIDER_MODE", "timeout_ms": "CTX_DECIDER_TIMEOUT_MS",
+    "mode": "CTX_DECIDER_MODE", "sessions": "CTX_DECIDER_SESSIONS",
+    "timeout_ms": "CTX_DECIDER_TIMEOUT_MS",
     "min_interval_s": "CTX_DECIDER_MIN_INTERVAL_S",
     "max_input_bytes": "CTX_DECIDER_MAX_INPUT_BYTES",
     "endpoint": "CTX_DECIDER_ENDPOINT", "model": "CTX_DECIDER_MODEL",
@@ -836,7 +842,8 @@ def resolve_decider(ws_raw: Any, workspace_root: Path | None) -> DeciderPolicy:
                      "decider kept off")
         pol = replace(pol, mode="off", api_key_env=proto.api_key_env)
     mode = pol.mode.strip().casefold() if isinstance(pol.mode, str) else "off"
-    pol = replace(pol, mode=mode if mode in ("shadow", "on") else "off")
+    pol = replace(pol, mode=mode if mode in ("shadow", "on") else "off",
+                  sessions="shadow" if _mode_word(pol.sessions) == "shadow" else "off")
 
     def reduce_only(items: dict[str, Any], where: str) -> list[str]:
         nonlocal pol, source
@@ -851,6 +858,8 @@ def resolve_decider(ws_raw: Any, workspace_root: Path | None) -> DeciderPolicy:
                 if pol.mode == "on":          # lowering on to shadow is allowed
                     pol = replace(pol, mode="shadow")
                     source += f"; lowered to shadow by {where}"
+            elif k == "sessions" and word in _OFF_WORDS:
+                pol = replace(pol, sessions="off")
             elif k in _DECIDER_LOWER or k in _DECIDER_RAISE:
                 got = _number_like(getattr(proto, k), v)
                 if got is None:

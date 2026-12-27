@@ -1,0 +1,40 @@
+{"kind":"vague","need":1,"prev":["Fix the login redirect loop when the cookie is expired"],"files":["src/auth/session.ts","src/auth/redirect.ts"],"new":"it still happens on safari"}
+{"kind":"vague","need":1,"prev":["Speed up the nightly export job"],"files":["jobs/export.py","jobs/batch.py"],"new":"ok do the second option you suggested"}
+{"kind":"vague","need":1,"prev":["Add pagination to the orders endpoint"],"files":["api/orders.go","api/orders_test.go"],"new":"now do the same for invoices"}
+{"kind":"vague","need":1,"prev":["Refactor the CSV importer into smaller functions"],"files":["importer/csv.rb"],"new":"undo that last change, I liked it better before"}
+{"kind":"vague","need":1,"prev":["Investigate why CI is flaky"],"files":[".github/workflows/ci.yml","tests/test_queue.py"],"new":"go ahead and fix it"}
+{"kind":"vague","need":1,"prev":["Write a migration that splits the address column"],"files":["migrations/0042_address.sql","models/customer.py"],"new":"what happens to rows where it's null?"}
+{"kind":"vague","need":1,"prev":["Add dark mode to the settings page"],"files":["web/Settings.tsx","web/theme.css"],"new":"the contrast is too low"}
+{"kind":"vague","need":1,"prev":["Profile the image resize path"],"files":["src/resize.rs","benches/resize.rs"],"new":"why was the first run so much slower?"}
+{"kind":"vague","need":1,"prev":["Update the retry policy for the payment client"],"files":["payments/client.py"],"new":"add tests"}
+{"kind":"vague","need":1,"prev":["Draft the design for the audit log"],"files":["docs/audit-log.md"],"new":"looks good, build it"}
+{"kind":"hidden_link","need":1,"prev":["Make the cart total include shipping"],"files":["shop/cart.py","shop/shipping.py"],"new":"customers in Canada are charged twice for delivery"}
+{"kind":"hidden_link","need":1,"prev":["Cache user profiles in Redis"],"files":["profiles/store.py","infra/redis.tf"],"new":"people say their new avatar doesn't show up until the next day"}
+{"kind":"hidden_link","need":1,"prev":["Switch the build from webpack to vite"],"files":["vite.config.ts","package.json"],"new":"the staging site loads a blank page since this morning"}
+{"kind":"hidden_link","need":1,"prev":["Rate limit the public search API"],"files":["api/limits.go","api/search.go"],"new":"our mobile app gets 429s when you type quickly"}
+{"kind":"hidden_link","need":1,"prev":["Move timestamps to UTC in the reports module"],"files":["reports/dates.py","reports/daily.py"],"new":"yesterday's totals are off by a few hours of sales"}
+{"kind":"hidden_link","need":1,"prev":["Rename Account to Workspace in the backend"],"files":["server/workspace.rb","server/billing.rb"],"new":"the Python SDK throws on every call now"}
+{"kind":"return","need":1,"prev":["Add OAuth login with Google","Bump eslint to v10","Fix a typo in the README"],"files":["auth/oauth.ts","auth/callback.ts","package.json","README.md"],"new":"add GitHub as a second sign-in provider"}
+{"kind":"return","need":1,"prev":["Write the parser for the config format","Add a changelog entry","Clean up the Dockerfile"],"files":["config/parser.rs","CHANGELOG.md","Dockerfile"],"new":"the parser should accept trailing commas"}
+{"kind":"return","need":1,"prev":["Build the webhook receiver","Translate the emails to German"],"files":["hooks/receiver.py","hooks/verify.py","emails/de.json"],"new":"check the signature before parsing the body"}
+{"kind":"return","need":1,"prev":["Find the memory leak in the worker","Update the pricing page copy"],"files":["worker/loop.go","worker/pool.go","site/pricing.html"],"new":"memory is still climbing in production"}
+{"kind":"unrelated","need":0,"prev":["Fix the login redirect loop when the cookie is expired"],"files":["src/auth/session.ts","src/auth/redirect.ts"],"new":"write a script that converts our markdown docs to PDF"}
+{"kind":"unrelated","need":0,"prev":["Speed up the nightly export job"],"files":["jobs/export.py","jobs/batch.py"],"new":"set up a Terraform module for the new staging bucket"}
+{"kind":"unrelated","need":0,"prev":["Add pagination to the orders endpoint"],"files":["api/orders.go","api/orders_test.go"],"new":"the landing page hero image is blurry on retina screens"}
+{"kind":"unrelated","need":0,"prev":["Refactor the CSV importer into smaller functions"],"files":["importer/csv.rb"],"new":"add a pre-commit hook that runs rubocop"}
+{"kind":"unrelated","need":0,"prev":["Write a migration that splits the address column"],"files":["migrations/0042_address.sql","models/customer.py"],"new":"make the mobile menu close when you tap outside it"}
+{"kind":"unrelated","need":0,"prev":["Profile the image resize path"],"files":["src/resize.rs","benches/resize.rs"],"new":"write release notes for 3.2 from the merged pull requests"}
+{"kind":"unrelated","need":0,"prev":["Update the retry policy for the payment client"],"files":["payments/client.py"],"new":"which of our npm dependencies have an incompatible licence?"}
+{"kind":"unrelated","need":0,"prev":["Draft the design for the audit log"],"files":["docs/audit-log.md"],"new":"the favicon is missing in Firefox"}
+{"kind":"unrelated","need":0,"prev":["Cache user profiles in Redis"],"files":["profiles/store.py","infra/redis.tf"],"new":"add a French translation of the onboarding emails"}
+{"kind":"unrelated","need":0,"prev":["Switch the build from webpack to vite"],"files":["vite.config.ts","package.json"],"new":"add an index to speed up the monthly billing query"}
+{"kind":"same_words","need":0,"prev":["Add a session timeout to the admin login"],"files":["admin/session.py","admin/login.py"],"new":"write the agenda for Thursday's planning session"}
+{"kind":"same_words","need":0,"prev":["Fix the token count in the usage dashboard"],"files":["dashboard/usage.tsx"],"new":"rotate the API token used by the deploy workflow"}
+{"kind":"same_words","need":0,"prev":["Add a test for the order parser"],"files":["orders/parser.py","tests/test_parser.py"],"new":"put the imports in alphabetical order across the web folder and test the build"}
+{"kind":"same_words","need":0,"prev":["Handle empty cells in the table exporter"],"files":["export/table.go"],"new":"create the database table for customer feedback"}
+{"kind":"same_words","need":0,"prev":["Cache the font files on the CDN"],"files":["infra/cdn.tf"],"new":"clear the pip cache step in CI takes four minutes, make it faster"}
+{"kind":"same_words","need":0,"prev":["Fix the scroll position in the chat window"],"files":["chat/Window.tsx"],"new":"our installer fails on Windows 11"}
+{"kind":"fresh_opener","need":0,"prev":["Move timestamps to UTC in the reports module"],"files":["reports/dates.py","reports/daily.py"],"new":"new topic: I want to try out a GraphQL gateway in front of our REST services"}
+{"kind":"fresh_opener","need":0,"prev":["Rename Account to Workspace in the backend"],"files":["server/workspace.rb","server/billing.rb"],"new":"that's done, thanks. next, add keyboard shortcuts to the photo editor"}
+{"kind":"fresh_opener","need":0,"prev":["Rate limit the public search API"],"files":["api/limits.go","api/search.go"],"new":"great. can you also take a look at why the Android build needs Java 11?"}
+{"kind":"fresh_opener","need":0,"prev":["Make the cart total include shipping"],"files":["shop/cart.py","shop/shipping.py"],"new":"forget the shop for now, the internal wiki search returns nothing"}

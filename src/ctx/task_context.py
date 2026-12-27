@@ -77,7 +77,29 @@ def run_prompt(flavor: str, raw: str, *, cwd: str | None = None) -> str:
             submit_prompt(payload)
         except OSError:
             pass
+    _session_shadow(payload)
     return text + "\n"
+
+
+def _session_shadow(payload: dict) -> None:
+    """Hand the prompt to the opt-in session log (:mod:`ctx.session_shadow`).
+
+    Costs one small file read unless the account-home config mentions
+    ``sessions``; the detached process then applies the real rules."""
+    if not isinstance(payload.get("transcript_path"), str) or not isinstance(payload.get("prompt"), str):
+        return
+    try:
+        import pwd
+
+        home = pwd.getpwuid(os.getuid()).pw_dir
+        with open(os.path.join(home, ".config", "ctx", "config.toml"), "rb") as handle:
+            if b"sessions" not in handle.read(65536):
+                return
+        from ctx.session_shadow import spawn
+
+        spawn(payload)
+    except (ImportError, OSError, KeyError, ValueError):   # a log must never cost anyone their prompt
+        pass
 
 
 def main_prompt(flavor: str = "claude-code") -> int:

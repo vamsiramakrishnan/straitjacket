@@ -6,6 +6,9 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+- **Opt-in log: would a new session have done?** With `[decider] sessions = "shadow"` in your account-home config, ctx asks a hosted decision model at each Claude Code prompt whether the request still needs the session, and records the answer without showing it to anyone. `ctx decide --session-report` compares the answers with what the agent did next. Off by default, with its own switch because it sends the words you typed, redacted ([configuration](docs/CONFIGURATION.md#shadow-log-would-a-new-session-have-done)).
+- **Measured: what a new session loses.** In 48 small agent tasks per arm, a new session given the old one's messages passed 47; staying passed 48, and starting with nothing passed 24. After sessions of 26 requests, messages still carried what was said, but not what was only found in command output; passages picked by a decision model carried both (30 of 30 planted needs). On 445 task boundaries from four fresh repositories, the log's file question ranked needed sessions above unneeded ones with an AUC of 0.83. ctx does not carry messages over yet ([write-up](evals/session-switch-2026-12-27.md)).
+
 ## [1.10.0] - 2026-12-21
 
 - **On Antigravity, a command asked about only for its output size runs captured once you approve it.** 1.9.0 asked about `apt-get install -y gcc`, `diff -u a b` or `mkdir -p b && make`, named the `ctx run` line that would bound the output, and then ran the raw command. In 10 metered Terminal-Bench runs (2026-12-21), 47 of 368 commands went that way and returned 235,388 characters, single installs and builds up to 44,151. The question is still asked. The approved line is now `ctx run --bg-after 240 --passthrough --shell -- '<the same command>'`, and the reason says so.
