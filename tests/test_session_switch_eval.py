@@ -61,3 +61,60 @@ def test_the_recorded_results_reproduce_from_the_recorded_answers(tmp_path, monk
 
     want = json.loads((HERE / "results.json").read_text())
     assert strip(json.loads((tmp_path / "results.json").read_text())) == strip(want)
+
+
+def _load(name):
+    import sys
+    sys.path.insert(0, str(HERE))
+    try:
+        spec = importlib.util.spec_from_file_location(name, HERE / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.path.remove(str(HERE))
+
+
+def test_round_two_reproduces_from_the_recorded_answers(tmp_path, monkeypatch, capsys):
+    contrast = _load("contrast")
+    for name in ("v2.jsonl", "v2_answers.jsonl", "v2_shipped.jsonl"):
+        (tmp_path / name).write_bytes((HERE / name).read_bytes())
+    monkeypatch.setattr(contrast, "HERE", tmp_path)
+    monkeypatch.setattr(contrast.ev, "interval", lambda *a, **k: None)
+    keep = "shipped, files question"
+    monkeypatch.setattr(contrast, "MODELS", {keep: contrast.MODELS[keep]})
+    contrast.cmd_score(type("NS", (), {"fresh": True}))
+    capsys.readouterr()
+    got = json.loads((tmp_path / "v2_results.json").read_text())["models"][keep]
+    want = json.loads((HERE / "v2_results.json").read_text())["models"][keep]
+    assert {k: v for k, v in got.items() if k != "fresh_auc_95"} == {k: v for k, v in want.items() if k != "fresh_auc_95"}
+
+
+def test_the_agent_scenarios_can_be_solved_and_are_not_solved_at_the_start(tmp_path):
+    live = _load("live")
+    solve = {
+        "stock": ("kit/top.py", "TOP = ['eyelet', 'nut', 'dowel']"),
+        "rule_cents": ("kit/bill.py", "def split_bill(t, n):\n    return [t // n + (i < t % n) for i in range(n)]"),
+        "retry": ("kit/retry.py", "def delays():\n    return [0.5, 1, 2, 3]"),
+    }
+    counts = {n: (i * 733 + 211) % 997 for i, n in enumerate(
+        "bolt cog dowel eyelet flange gasket hinge insert joint keyway lever magnet nut oring pin".split())}
+    solve["stock"] = ("kit/top.py", f"TOP = {sorted(counts, key=counts.get, reverse=True)[:3]}")
+    for sc in live.SCENARIOS:
+        root = tmp_path / sc["id"]
+        root.mkdir()
+        ws = live.workspace(root, sc)
+        assert not live.grade(ws, sc), sc["id"]
+        if sc["id"] in solve:
+            name, body = solve[sc["id"]]
+            (ws / name).write_text(body + "\n")
+            assert live.grade(ws, sc), sc["id"]
+
+
+def test_agent_results_reproduce_from_the_recorded_runs(tmp_path, monkeypatch, capsys):
+    live = _load("live")
+    (tmp_path / "live_runs.jsonl").write_bytes((HERE / "live_runs.jsonl").read_bytes())
+    monkeypatch.setattr(live, "HERE", tmp_path)
+    live.cmd_score(None)
+    capsys.readouterr()
+    assert json.loads((tmp_path / "live_results.json").read_text()) == json.loads((HERE / "live_results.json").read_text())

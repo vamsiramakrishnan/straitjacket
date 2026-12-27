@@ -1,0 +1,232 @@
+{
+ "gemini-3.5-flash-lite": {
+  "all": {
+   "stay": {
+    "n": 22,
+    "passed": 22,
+    "asked": 0,
+    "usd": 0.00608,
+    "requests": 3.7,
+    "tokens_in": 120333,
+    "peak": 32493
+   },
+   "cold": {
+    "n": 22,
+    "passed": 11,
+    "asked": 0,
+    "usd": 0.0189,
+    "requests": 14.5,
+    "tokens_in": 334857,
+    "peak": 31352
+   },
+   "recall": {
+    "n": 22,
+    "passed": 17,
+    "asked": 0,
+    "usd": 0.00745,
+    "requests": 9.5,
+    "tokens_in": 104366,
+    "peak": 11867
+   },
+   "picked": {
+    "n": 22,
+    "passed": 22,
+    "asked": 0,
+    "usd": 0.00285,
+    "requests": 6.2,
+    "tokens_in": 21279,
+    "peak": 3881
+   }
+  },
+  "needed": {
+   "stay": {
+    "n": 17,
+    "passed": 17,
+    "asked": 0,
+    "usd": 0.00645,
+    "requests": 3.8,
+    "tokens_in": 124725,
+    "peak": 32408
+   },
+   "cold": {
+    "n": 17,
+    "passed": 6,
+    "asked": 0,
+    "usd": 0.02385,
+    "requests": 16.3,
+    "tokens_in": 431332,
+    "peak": 40160
+   },
+   "recall": {
+    "n": 17,
+    "passed": 12,
+    "asked": 0,
+    "usd": 0.00911,
+    "requests": 9.9,
+    "tokens_in": 133417,
+    "peak": 15011
+   },
+   "picked": {
+    "n": 17,
+    "passed": 17,
+    "asked": 0,
+    "usd": 0.00305,
+    "requests": 5.4,
+    "tokens_in": 25506,
+    "peak": 4647
+   }
+  },
+  "told": {
+   "stay": {
+    "n": 8,
+    "passed": 8,
+    "asked": 0,
+    "usd": 0.00621,
+    "requests": 3.5,
+    "tokens_in": 108845,
+    "peak": 31253
+   },
+   "cold": {
+    "n": 8,
+    "passed": 0,
+    "asked": 0,
+    "usd": 0.02179,
+    "requests": 16.5,
+    "tokens_in": 360419,
+    "peak": 38841
+   },
+   "recall": {
+    "n": 8,
+    "passed": 4,
+    "asked": 0,
+    "usd": 0.0156,
+    "requests": 11.4,
+    "tokens_in": 262445,
+    "peak": 25781
+   },
+   "picked": {
+    "n": 8,
+    "passed": 8,
+    "asked": 0,
+    "usd": 0.00455,
+    "requests": 6.1,
+    "tokens_in": 49043,
+    "peak": 8494
+   }
+  },
+  "tool output": {
+   "stay": {
+    "n": 3,
+    "passed": 3,
+    "asked": 0,
+    "usd": 0.00767,
+    "requests": 4.7,
+    "tokens_in": 180587,
+    "peak": 38355
+   },
+   "cold": {
+    "n": 3,
+    "passed": 0,
+    "asked": 0,
+    "usd": 0.05855,
+    "requests": 25.0,
+    "tokens_in": 1219177,
+    "peak": 88846
+   },
+   "recall": {
+    "n": 3,
+    "passed": 2,
+    "asked": 0,
+    "usd": 0.0078,
+    "requests": 12.7,
+    "tokens_in": 47599,
+    "peak": 14246
+   },
+   "picked": {
+    "n": 3,
+    "passed": 3,
+    "asked": 0,
+    "usd": 0.00246,
+    "requests": 4.0,
+    "tokens_in": 5558,
+    "peak": 1453
+   }
+  },
+  "in the repo": {
+   "stay": {
+    "n": 6,
+    "passed": 6,
+    "asked": 0,
+    "usd": 0.00616,
+    "requests": 3.8,
+    "tokens_in": 117966,
+    "peak": 30974
+   },
+   "cold": {
+    "n": 6,
+    "passed": 6,
+    "asked": 0,
+    "usd": 0.00925,
+    "requests": 11.7,
+    "tokens_in": 131961,
+    "peak": 17575
+   },
+   "recall": {
+    "n": 6,
+    "passed": 6,
+    "asked": 0,
+    "usd": 0.00112,
+    "requests": 6.5,
+    "tokens_in": 4290,
+    "peak": 1034
+   },
+   "picked": {
+    "n": 6,
+    "passed": 6,
+    "asked": 0,
+    "usd": 0.00134,
+    "requests": 5.2,
+    "tokens_in": 4097,
+    "peak": 1115
+   }
+  },
+  "unrelated": {
+   "stay": {
+    "n": 5,
+    "passed": 5,
+    "asked": 0,
+    "usd": 0.00483,
+    "requests": 3.2,
+    "tokens_in": 105400,
+    "peak": 32785
+   },
+   "cold": {
+    "n": 5,
+    "passed": 5,
+    "asked": 0,
+    "usd": 0.00208,
+    "requests": 8.6,
+    "tokens_in": 6841,
+    "peak": 1403
+   },
+   "recall": {
+    "n": 5,
+    "passed": 5,
+    "asked": 0,
+    "usd": 0.00178,
+    "requests": 8.0,
+    "tokens_in": 5590,
+    "peak": 1175
+   },
+   "picked": {
+    "n": 5,
+    "passed": 5,
+    "asked": 0,
+    "usd": 0.00219,
+    "requests": 9.0,
+    "tokens_in": 6906,
+    "peak": 1276
+   }
+  }
+ }
+}

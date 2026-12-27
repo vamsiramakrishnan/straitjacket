@@ -1213,7 +1213,7 @@ def doctor_checks(ws: Workspace, *, antigravity: bool = False) -> list[tuple[str
            f" threshold={dc.threshold:g} min_interval={dc.min_interval_s:g}s"
            f" max_input={dc.max_input_bytes}B timeout={dc.timeout_ms}ms"
            f" proxy={_safe_url(dc.proxy) if dc.proxy not in ('', 'env') else (dc.proxy or 'none')}"
-           f" ca_file={dc.ca_file or 'built-in trust store'}"
+           f" ca_file={dc.ca_file or 'built-in trust store'} sessions={dc.sessions}"
            if dc.mode != "off" else "")
         + "".join(f"; {n}" for n in dc.notes),
     )

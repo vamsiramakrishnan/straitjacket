@@ -1,0 +1,346 @@
+{
+ "counts": {
+  "dev": {
+   "n": 737,
+   "need": 388
+  },
+  "fresh": {
+   "n": 445,
+   "need": 184
+  }
+ },
+ "models": {
+  "shipped, files question": {
+   "dev_auc_held_out_repo": 0.848,
+   "fresh_auc": 0.83,
+   "fresh_auc_95": [
+    0.79,
+    0.868
+   ],
+   "fresh_brier": 0.172,
+   "weights": {
+    "bias": 0.13,
+    "s_edit": 1.39
+   },
+   "at_5pct": {
+    "wrong_new": 7,
+    "needed": 184,
+    "right_new": 85,
+    "free": 261
+   },
+   "at_2pct": {
+    "wrong_new": 2,
+    "needed": 184,
+    "right_new": 43,
+    "free": 261
+   },
+   "by_repo": {
+    "adk-fluent": 0.856,
+    "aiplex": 0.757,
+    "dstack": 0.879,
+    "synthetic-foundry": 0.834
+   }
+  },
+  "shipped, depends question": {
+   "dev_auc_held_out_repo": 0.72,
+   "fresh_auc": 0.678,
+   "fresh_auc_95": [
+    0.627,
+    0.729
+   ],
+   "fresh_brier": 0.232,
+   "weights": {
+    "bias": 0.11,
+    "s_depends": 0.81
+   },
+   "at_5pct": {
+    "wrong_new": 3,
+    "needed": 184,
+    "right_new": 43,
+    "free": 261
+   },
+   "at_2pct": {
+    "wrong_new": 0,
+    "needed": 184,
+    "right_new": 16,
+    "free": 261
+   },
+   "by_repo": {
+    "adk-fluent": 0.62,
+    "aiplex": 0.661,
+    "dstack": 0.889,
+    "synthetic-foundry": 0.639
+   }
+  },
+  "shipped, higher of both": {
+   "dev_auc_held_out_repo": 0.805,
+   "fresh_auc": 0.796,
+   "fresh_auc_95": [
+    0.753,
+    0.835
+   ],
+   "fresh_brier": 0.192,
+   "weights": {
+    "bias": 0.09,
+    "s_max": 1.16
+   },
+   "at_5pct": {
+    "wrong_new": 7,
+    "needed": 184,
+    "right_new": 70,
+    "free": 261
+   },
+   "at_2pct": {
+    "wrong_new": 0,
+    "needed": 184,
+    "right_new": 22,
+    "free": 261
+   },
+   "by_repo": {
+    "adk-fluent": 0.792,
+    "aiplex": 0.706,
+    "dstack": 0.948,
+    "synthetic-foundry": 0.778
+   }
+  },
+  "edit alone": {
+   "dev_auc_held_out_repo": 0.865,
+   "fresh_auc": 0.837,
+   "fresh_auc_95": [
+    0.799,
+    0.873
+   ],
+   "fresh_brier": 0.169,
+   "weights": {
+    "bias": 0.17,
+    "edit": 1.49
+   },
+   "at_5pct": {
+    "wrong_new": 10,
+    "needed": 184,
+    "right_new": 89,
+    "free": 261
+   },
+   "at_2pct": {
+    "wrong_new": 0,
+    "needed": 184,
+    "right_new": 46,
+    "free": 261
+   },
+   "by_repo": {
+    "adk-fluent": 0.849,
+    "aiplex": 0.781,
+    "dstack": 0.879,
+    "synthetic-foundry": 0.823
+   }
+  },
+  "file choice alone": {
+   "dev_auc_held_out_repo": 0.826,
+   "fresh_auc": 0.828,
+   "fresh_auc_95": [
+    0.789,
+    0.864
+   ],
+   "fresh_brier": 0.172,
+   "weights": {
+    "bias": 0.2,
+    "choice": 1.31
+   },
+   "at_5pct": {
+    "wrong_new": 9,
+    "needed": 184,
+    "right_new": 90,
+    "free": 261
+   },
+   "at_2pct": {
+    "wrong_new": 0,
+    "needed": 184,
+    "right_new": 31,
+    "free": 261
+   },
+   "by_repo": {
+    "adk-fluent": 0.869,
+    "aiplex": 0.76,
+    "dstack": 0.849,
+    "synthetic-foundry": 0.803
+   }
+  },
+  "search alone (no model)": {
+   "dev_auc_held_out_repo": 0.712,
+   "fresh_auc": 0.714,
+   "fresh_auc_95": [
+    0.665,
+    0.763
+   ],
+   "fresh_brier": 0.22,
+   "weights": {
+    "bias": 0.12,
+    "search_share": 0.44,
+    "search_top": 0.4
+   },
+   "at_5pct": {
+    "wrong_new": 13,
+    "needed": 184,
+    "right_new": 56,
+    "free": 261
+   },
+   "at_2pct": {
+    "wrong_new": 6,
+    "needed": 184,
+    "right_new": 36,
+    "free": 261
+   },
+   "by_repo": {
+    "adk-fluent": 0.664,
+    "aiplex": 0.765,
+    "dstack": 0.771,
+    "synthetic-foundry": 0.696
+   }
+  },
+  "free signals (no model)": {
+   "dev_auc_held_out_repo": 0.724,
+   "fresh_auc": 0.745,
+   "fresh_auc_95": [
+    0.699,
+    0.789
+   ],
+   "fresh_brier": 0.203,
+   "weights": {
+    "bias": 0.11,
+    "search_share": 0.4,
+    "search_top": 0.37,
+    "churn": 0.17,
+    "habit": 0.21
+   },
+   "at_5pct": {
+    "wrong_new": 15,
+    "needed": 184,
+    "right_new": 85,
+    "free": 261
+   },
+   "at_2pct": {
+    "wrong_new": 4,
+    "needed": 184,
+    "right_new": 47,
+    "free": 261
+   },
+   "by_repo": {
+    "adk-fluent": 0.685,
+    "aiplex": 0.786,
+    "dstack": 0.768,
+    "synthetic-foundry": 0.736
+   }
+  },
+  "model signals": {
+   "dev_auc_held_out_repo": 0.863,
+   "fresh_auc": 0.84,
+   "fresh_auc_95": [
+    0.801,
+    0.876
+   ],
+   "fresh_brier": 0.166,
+   "weights": {
+    "bias": 0.18,
+    "edit": 0.5,
+    "commit": 0.45,
+    "choice": 0.17,
+    "file_max": 0.5,
+    "file_gap": 0.16
+   },
+   "at_5pct": {
+    "wrong_new": 9,
+    "needed": 184,
+    "right_new": 85,
+    "free": 261
+   },
+   "at_2pct": {
+    "wrong_new": 1,
+    "needed": 184,
+    "right_new": 39,
+    "free": 261
+   },
+   "by_repo": {
+    "adk-fluent": 0.852,
+    "aiplex": 0.786,
+    "dstack": 0.891,
+    "synthetic-foundry": 0.822
+   }
+  },
+  "model + search": {
+   "dev_auc_held_out_repo": 0.863,
+   "fresh_auc": 0.84,
+   "fresh_auc_95": [
+    0.801,
+    0.876
+   ],
+   "fresh_brier": 0.166,
+   "weights": {
+    "bias": 0.17,
+    "edit": 0.49,
+    "commit": 0.44,
+    "choice": 0.16,
+    "file_max": 0.5,
+    "file_gap": 0.16,
+    "search_share": 0.03,
+    "search_top": 0.01
+   },
+   "at_5pct": {
+    "wrong_new": 9,
+    "needed": 184,
+    "right_new": 85,
+    "free": 261
+   },
+   "at_2pct": {
+    "wrong_new": 0,
+    "needed": 184,
+    "right_new": 40,
+    "free": 261
+   },
+   "by_repo": {
+    "adk-fluent": 0.851,
+    "aiplex": 0.788,
+    "dstack": 0.893,
+    "synthetic-foundry": 0.824
+   }
+  },
+  "everything": {
+   "dev_auc_held_out_repo": 0.862,
+   "fresh_auc": 0.845,
+   "fresh_auc_95": [
+    0.807,
+    0.881
+   ],
+   "fresh_brier": 0.16,
+   "weights": {
+    "bias": 0.16,
+    "edit": 0.49,
+    "commit": 0.45,
+    "choice": 0.16,
+    "file_max": 0.46,
+    "file_gap": 0.17,
+    "search_share": 0.0,
+    "search_top": -0.01,
+    "churn": 0.19,
+    "habit": 0.07
+   },
+   "at_5pct": {
+    "wrong_new": 8,
+    "needed": 184,
+    "right_new": 97,
+    "free": 261
+   },
+   "at_2pct": {
+    "wrong_new": 2,
+    "needed": 184,
+    "right_new": 50,
+    "free": 261
+   },
+   "by_repo": {
+    "adk-fluent": 0.847,
+    "aiplex": 0.794,
+    "dstack": 0.903,
+    "synthetic-foundry": 0.83
+   }
+  }
+ }
+}

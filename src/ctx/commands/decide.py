@@ -135,6 +135,12 @@ def _p(value) -> str:
 def cmd_decide(ws, ns) -> int:
     import json
 
+    if getattr(ns, "session_report", False):
+        from ctx.session_shadow import report
+
+        print(report(ws))
+        return 0
+
     from ctx.config import user_config_path
     from ctx.decider import CONTEXT_CHARS, DeciderError, DeciderOff, ask
 

@@ -244,6 +244,7 @@ sends nothing.**
 | Key | Default | Meaning |
 |---|---|---|
 | `mode` | `"off"` | `off`: nothing is sent and no network module is loaded. `shadow`: a job wait asks and records the answer in `.ctx-session-reads/decider.jsonl` but never acts on it, and `ctx decide` refuses. `on`: answers are used. Anything else means `off`, so a typo never turns sending on. |
+| `sessions` | `"off"` | `shadow`: log, at each prompt, whether a new session would have done ([below](#shadow-log-would-a-new-session-have-done)). It sends prompt text, so it needs its own switch besides `mode`. Anything but `shadow` means `off`. |
 | `endpoint` | `https://generativelanguage.googleapis.com/v1beta/decisions` | As the picker's: plain `http://` only for a loopback address, and no redirects. |
 | `model` | `"gemini-decision-2"` | Model name sent in the request body. |
 | `api_key_env` | `"GEMINI_API_KEY"` | NAME of the variable holding the key: one of `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `CTX_PICKER_API_KEY`. Any other name keeps the decider off. The value is read at call time, sent only in the `x-goog-api-key` header, and never logged, stored or shown. |
@@ -258,13 +259,14 @@ sends nothing.**
 [picker](#picker-who-chooses-which-messages-are-expanded): only `[decider]` in
 `.config/ctx/config.toml` under the account's home directory, as the OS account
 database reports it, and only if that file belongs to you and is not writable
-by group or others. It can turn the decider on and set `endpoint`, `model`,
+by group or others. It can turn the decider on and set `sessions`, `endpoint`, `model`,
 `api_key_env`, `threshold`, `proxy` and `ca_file`. A workspace `[decider]` and
 the environment may only:
 
 - turn it off: `mode` set to `off`, `local`, `0`, `false`, `no`, `none` or
   `disabled`, in any case (TOML `false` and `0`, unquoted, count too), or
   `CTX_DECIDER_MODE` set to one of those;
+- turn `sessions` off the same way (`CTX_DECIDER_SESSIONS`);
 - lower `on` to `shadow`;
 - lower `timeout_ms` and `max_input_bytes` (`CTX_DECIDER_TIMEOUT_MS`,
   `CTX_DECIDER_MAX_INPUT_BYTES`);
@@ -287,6 +289,39 @@ workspace may narrow what the agent is shown, not what leaves the machine.
 mode = "on"
 api_key_env = "GEMINI_API_KEY"
 ```
+
+### Shadow log: would a new session have done?
+
+A long session costs more on every request. Whether to start a new one depends
+on whether the next request still needs it. With this switch on, ctx measures how
+well a decision model can tell, on your own work. It gives no advice: neither you
+nor the agent sees anything.
+
+At each Claude Code prompt a background process asks two yes/no questions: will the
+change touch a file this session worked on, and does the request depend on something
+said or found earlier? The prompt does not wait for it. It asks only when the session
+holds at least 20,000 tokens more than it started with.
+
+- **Sent to the endpoint**, redacted: what you typed (pasted blocks are cut out), your
+  last three requests with the agent's closing words on each, and the names of up to 20
+  files the session touched. File contents and command output are not sent, though the
+  agent's closing words may quote them.
+- **Kept**, in ctx's private state directory: the two probabilities, token counts, and
+  the path of the transcript. No prompt text and no file names.
+
+Later, `ctx decide --session-report` reads the transcripts and compares each answer
+with what the agent did next:
+
+```bash
+ctx decide --session-report
+```
+
+It counts a session as needed when the agent changed one of its files (or, changing
+nothing, read one). That misses requests that needed only something said earlier, so
+do not choose a threshold from the "wrong" count alone. On public repositories the
+file question ranked such pairs with an AUC of 0.83
+([write-up](https://github.com/vamsiramakrishnan/straitjacket/blob/main/evals/session-switch-2026-12-27.md)).
+Claude Code only (it needs the transcript), and not on Windows.
 
 ## `[jobs]`: how long one wait blocks
 

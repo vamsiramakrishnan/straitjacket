@@ -50,6 +50,7 @@ PRIVATE_LEDGERS = frozenset({
     "guard-policy-cache.json",
     "working-set.json",
     "explore-lsp.json",
+    "session-shadow.jsonl",   # transcript paths
 })
 
 _PRIVATE_DIRS: dict[str, str] = {}
