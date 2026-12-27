@@ -1,13 +1,16 @@
 # When can a coding agent start a new session?
 
 Date: 2026-12-27. Models: `gemini-decision-2` as the judge, `gemini-3.5-flash-lite` as
-the agent, both live. Total API cost: about $5, from token counts and list prices; one
+the agent, both live. Total API cost: about $10, from token counts and list prices; one
 early agent batch that hit the rate limit is not in it. Harness, data and every answer:
 [`session_switch/`](session_switch/).
 
 **Short answer: carry over what was said, and a wrong switch costs little.** In 48 small
 agent tasks per arm, a new session that started with the old session's messages passed 47.
-Staying passed 48, and a new session with nothing passed 24. No model was needed for that.
+Staying passed 48, and a new session with nothing passed 24. In long sessions that still
+holds for what was *said*. What was only *found* in command output gets lost, and there
+passages picked by a decision model did best: 30 of 30 planted needs, at a fifth of the cost
+of staying.
 
 A decision model can also tell fairly well whether a session is still needed, but not
 well enough to switch on its own. ctx now has an opt-in log that measures it on your work.
@@ -15,6 +18,7 @@ well enough to switch on its own. ctx now has an opt-in log that measures it on 
 | Part | What it asks |
 |---|---|
 | [Agent test](#agent-test-what-a-wrong-switch-costs) | What does it cost to switch when the session was needed? |
+| [Long sessions](#long-sessions-what-is-found-is-lost-first) | Does that hold after 26 requests? |
 | [Round two](#round-two-better-questions-fresh-repositories) | How well can a model tell, at best? |
 | [Round one](#round-one) | The first measurement |
 
@@ -46,13 +50,54 @@ What the request needed decides which of these work:
   with no hint that anything was missing.
 - **A cold start was the dearest arm**, not the cheapest: the agent spent requests
   hunting for what it lacked, and 7 of 48 runs hit the limit of 25 requests.
-- **The picking model is not shown to be worth it.** It beat plain messages only on tool
-  output, 6 to 5. Its one failure was on a task that needed nothing carried.
+- **In sessions this short, picking is not shown to be worth it.** It beat plain messages only
+  on tool output, 6 to 5. Its one failure was on a task that needed nothing carried.
 
 Limits: we wrote the scenarios; the agent is one small model; the sessions are two or three
 messages long, so everything said fitted in 6,000 characters. In a long session it would
-not, and that is where picking could matter. The card's pass on standing rules is partly
+not, which the next test covers. The card's pass on standing rules is partly
 luck: the rules stood in the first 120 characters. Costs cover the next task only.
+
+## Long sessions: what is found is lost first
+
+The same agent worked through three sessions of 26 requests, which ended at 89K to 140K
+tokens. Ten needs were planted in each, at different points, two of them decisions that
+were later changed. Each need, and two requests that need nothing, was then asked from a
+copy of the finished session. "Said, all" is about 9,000 characters. The handoff note is written
+by the agent's model at the end, before it knows the next request, as compaction does.
+
+| Next session starts with | Planted needs (30) | Needs nothing (6) | Mean cost, planted needs |
+|---|---:|---:|---:|
+| Everything (stay) | 29 | 6 | $0.0234 |
+| Nothing (cold) | 6 | 6 | $0.0345 |
+| The card and the last 6,000 characters said | 19 | 6 | $0.0154 |
+| The card and everything said | 26 | 6 | $0.0117 |
+| The card and a handoff note | 27 | 6 | $0.0129 |
+| The card and passages the decision model picked | 30 | 6 | $0.0049 |
+
+| Needed | Stay | Cold | Last 6,000 | Said, all | Note | Picked |
+|---|---:|---:|---:|---:|---:|---:|
+| Told in chat | 9/9 | 0/9 | 3/9 | 8/9 | 9/9 | 9/9 |
+| Standing rule | 9/9 | 5/9 | 7/9 | 9/9 | 9/9 | 9/9 |
+| Decision changed later | 6/6 | 1/6 | 5/6 | 6/6 | 6/6 | 6/6 |
+| Found in tool output | 5/6 | 0/6 | 4/6 | 3/6 | 3/6 | 6/6 |
+
+- **For what was said, everything said, the note and the picked passages work alike**: 23, 24
+  and 24 of 24. Nobody was caught out by the changed decisions.
+- **They differ on what was only found.** Two of the three notes leave out the one bad line
+  the agent had seen in a deleted log. The picker reads the whole transcript with the request
+  in hand, so it finds such lines.
+- **Cutting to the newest text is the wrong way to save space.** It passed 4 of 13 needs met in
+  the first nine requests.
+- **Is picking really better than a note?** Likely, not proven. A repeat of the three closest
+  arms gave picked 28 of 28, the note 25 of 27 and everything said 27 of 28. Over both runs
+  picked won all 5 cases where it and the note differed (sign test p = 0.06), and those all
+  come from the same six tool-output needs.
+
+Limits: three sessions, one small model, needs we wrote and planted. The repeat stopped at the
+spend cap, 13 runs short, so slow runs may be missing from it. Picking costs about $0.0024 and
+sends the transcript, without lines still in the repository, to the decision model. That is
+far more than ctx's log sends.
 
 ## Round two: better questions, fresh repositories
 
@@ -91,8 +136,8 @@ ctx does not advise a new session, and does not carry one over.
 
 ## Next
 
-1. Repeat the agent test with long sessions, where what was said no longer fits.
-2. If that holds, have ctx write the old session's messages into the new one.
+1. Have ctx open a new session with the old one's messages. It needs no model and sends nothing anywhere.
+2. Offer picked passages as an opt-in on top, for what was found and not said.
 3. Advise a new session only once the price check says it pays and the log has enough outcomes.
 
 # Round one
@@ -191,6 +236,7 @@ python session_switch.py build dev:NAME:PATH:REF:200 test:NAME:PATH:REF:100   # 
 python session_switch.py rewrite && python session_switch.py ask              # needs GEMINI_API_KEY
 python contrast.py score --fresh   # free: round two
 python live.py score               # free: the agent test
+python long.py score               # free: long sessions
 python live.py run --reps 3        # runs agents: needs GEMINI_API_KEY and Linux namespaces
 ```
 

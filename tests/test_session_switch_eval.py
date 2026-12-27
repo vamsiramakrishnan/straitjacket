@@ -118,3 +118,25 @@ def test_agent_results_reproduce_from_the_recorded_runs(tmp_path, monkeypatch, c
     live.cmd_score(None)
     capsys.readouterr()
     assert json.loads((tmp_path / "live_results.json").read_text()) == json.loads((HERE / "live_results.json").read_text())
+
+
+def test_long_session_results_reproduce_and_no_need_was_met_early(tmp_path, monkeypatch, capsys):
+    import sys
+    monkeypatch.syspath_prepend(str(HERE))
+    long = _load("long")
+    (tmp_path / "long_runs.jsonl").write_bytes((HERE / "long_runs.jsonl").read_bytes())
+    monkeypatch.setattr(long, "HERE", tmp_path)
+    long.cmd_score(None)
+    capsys.readouterr()
+    got = json.loads((tmp_path / "long_results.json").read_text())
+    assert got == json.loads((HERE / "long_results.json").read_text()) and got["left_out"] == []
+    for name in ("live", "session_switch"):
+        sys.modules.pop(name, None)
+
+
+def test_every_long_session_plants_every_need_and_changes_come_after():
+    long = _load("long")
+    for s in range(3):
+        marks = [m for _, m in long.requests(s)]
+        assert len(marks) == 26 and {n["id"] for n in long.NEEDS} <= set(marks)
+        assert all(marks.index(m) > marks.index(m[:-1]) for m in marks if m and m.endswith("+"))
