@@ -42,5 +42,10 @@ or gets lost.
 ## The page before this one
 
 `src_site/`, `vite.config.js`, `package.json` and `site/public/icons/` are the source of the earlier Three.js page (Vitsœ
-shelving and a Braun deck). Its built files are gone from `site/public/assets/`; `npm ci && npm run build` in this folder
-makes them again in `site/home/site/`.
+shelving and a Braun deck). Its built files are gone from `site/public/assets/`; To make them again in
+`site/home/site/`, run in this folder:
+
+```bash
+mkdir -p public && cp -r ../public/icons public/
+npm ci && npm run build
+```
