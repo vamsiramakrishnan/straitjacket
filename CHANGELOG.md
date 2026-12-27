@@ -6,7 +6,8 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
-- **Measured: can a decision model tell when the next request no longer needs the session?** On 277 task boundaries from four unseen repositories, `gemini-decision-2` separated needed from unneeded sessions with an AUC of 0.80, against 0.57 for word matching. At a cut set for 5% wrong drops it made 9%. Evaluation only; ctx's behaviour is unchanged ([write-up](evals/session-switch-2026-12-27.md)).
+- **Opt-in log: would a new session have done?** With `[decider] sessions = "shadow"` in your account-home config, ctx asks a hosted decision model at each Claude Code prompt whether the request still needs the session, and records the answer without showing it to anyone. `ctx decide --session-report` compares the answers with what the agent did next. Off by default, with its own switch because it sends the words you typed, redacted ([configuration](docs/CONFIGURATION.md#shadow-log-would-a-new-session-have-done)).
+- **Measured: what a new session loses.** In 48 small agent tasks per arm, a new session given the old one's messages passed 47; staying passed 48, and starting with nothing passed 24. On 445 task boundaries from four fresh repositories, the log's file question ranked needed sessions above unneeded ones with an AUC of 0.83. ctx does not carry messages over yet ([write-up](evals/session-switch-2026-12-27.md)).
 
 ## [1.10.0] - 2026-12-21
 

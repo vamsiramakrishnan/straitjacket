@@ -1,12 +1,104 @@
-# Can a decision model tell when a session is no longer needed?
+# When can a coding agent start a new session?
 
-Date: 2026-12-27. Model: `gemini-decision-2`, live. Total API cost: about $0.23
-(from token counts and list prices). Harness, data and every answer:
+Date: 2026-12-27. Models: `gemini-decision-2` as the judge, `gemini-3.5-flash-lite` as
+the agent, both live. Total API cost: about $5, from token counts and list prices; one
+early agent batch that hit the rate limit is not in it. Harness, data and every answer:
 [`session_switch/`](session_switch/).
 
-**Short answer: yes, clearly better than matching words, but not well enough to
-switch on its own.** It is good enough to test as advice in shadow mode.
-Nothing in ctx changed; this is an offline test of one judgement.
+**Short answer: carry over what was said, and a wrong switch costs little.** In 48 small
+agent tasks per arm, a new session that started with the old session's messages passed 47.
+Staying passed 48, and a new session with nothing passed 24. No model was needed for that.
+
+A decision model can also tell fairly well whether a session is still needed, but not
+well enough to switch on its own. ctx now has an opt-in log that measures it on your work.
+
+| Part | What it asks |
+|---|---|
+| [Agent test](#agent-test-what-a-wrong-switch-costs) | What does it cost to switch when the session was needed? |
+| [Round two](#round-two-better-questions-fresh-repositories) | How well can a model tell, at best? |
+| [Round one](#round-one) | The first measurement |
+
+## Agent test: what a wrong switch costs
+
+An agent with one shell tool, no network, works through session A in a small Python
+project (about 31K tokens at the end). The project is then copied once per arm, each copy
+gets the same next request, and a hidden test grades the files. 16 scenarios, 3 runs each.
+
+| Next session starts with | Session was needed (36) | Not needed (12) | Mean cost of the task |
+|---|---:|---:|---:|
+| Everything (stay) | 36 | 12 | $0.0053 |
+| Nothing (cold) | 12 | 12 | $0.0155 |
+| A card: requests cut to 120 characters, changed files, and a ctx handle to search | 29 | 12 | $0.0087 |
+| The card and what was said (last 6,000 characters, no tool output) | 35 | 12 | $0.0041 |
+| The card and passages the decision model picked | 36 | 11 | $0.0030 |
+
+What the request needed decides which of these work:
+
+| Needed | Stay | Cold | Card | Said | Picked |
+|---|---:|---:|---:|---:|---:|
+| Something told in chat ("the format we settled on") | 12/12 | 0/12 | 7/12 | 12/12 | 12/12 |
+| Tool output whose file is gone | 6/6 | 0/6 | 4/6 | 5/6 | 6/6 |
+| A standing rule the request does not mention | 9/9 | 3/9 | 9/9 | 9/9 | 9/9 |
+| Work that is in the repository | 9/9 | 9/9 | 9/9 | 9/9 | 9/9 |
+
+- **Being able to look things up is not enough.** In 26 of the 36 card runs the agent
+  never searched the stored session. Four of those failures delivered a made-up answer
+  with no hint that anything was missing.
+- **A cold start was the dearest arm**, not the cheapest: the agent spent requests
+  hunting for what it lacked, and 7 of 48 runs hit the limit of 25 requests.
+- **The picking model is not shown to be worth it.** It beat plain messages only on tool
+  output, 6 to 5. Its one failure was on a task that needed nothing carried.
+
+Limits: we wrote the scenarios; the agent is one small model; the sessions are two or three
+messages long, so everything said fitted in 6,000 characters. In a long session it would
+not, and that is where picking could matter. The card's pass on standing rules is partly
+luck: the rules stood in the first 120 characters. Costs cover the next task only.
+
+## Round two: better questions, fresh repositories
+
+737 boundaries from the five repositories of round one served for choosing. The results are on
+445 from four repositories not used before (aiplex, synthetic-foundry, adk-fluent, dstack).
+Labels as in round one, requests in chat form. Cuts were set for 5% wrong drops on the first group.
+
+| Signal | AUC (95% interval) | Free sessions dropped | Needed ones wrongly dropped |
+|---|---|---:|---:|
+| Files question, with 12 other files that match the request | 0.84 (0.80 to 0.87) | 89 of 261 | 10 of 184 |
+| **Files question, as ctx sends it** | 0.83 (0.79 to 0.87) | 85 of 261 | 7 of 184 |
+| All nine signals combined | 0.85 (0.81 to 0.88) | 97 of 261 | 8 of 184 |
+| Search and history only, no model | 0.75 (0.70 to 0.79) | 85 of 261 | 15 of 184 |
+
+- The files question: "Will the code change for the new request touch at least one of the
+  files touched in this session?" It also sees what each earlier commit did.
+- **The cut now carries over**: 4% wrong drops where 5% was allowed (round one: 9%).
+- Combining signals, showing rival files and asking file by file added little or nothing,
+  so ctx sends the simple form. That form was scored after we had seen the other rows.
+
+**But files are not the whole need.** On the 16 agent scenarios the files question scores
+an AUC of 0.40, worse than guessing: "use the format we agreed" touches no old file. Asked
+"Does doing the new request correctly depend on something said, decided or found earlier in
+this session?", the model separated all 16, and all 40 hand-written cases. We wrote both
+sets, so read that as "it can see this", not as a rate. On commits, where the label is
+about files, that question alone gets 0.68,
+and the higher of the two gets 0.80. ctx's log asks both and keeps the higher: it gives up a little
+ranking on files to see needs that files do not show.
+
+## What ctx does now
+
+`[decider] sessions = "shadow"` logs both answers at each Claude Code prompt and tells
+nobody; `ctx decide --session-report` compares them with what the agent did next
+([configuration](../docs/CONFIGURATION.md#shadow-log-would-a-new-session-have-done)).
+ctx does not advise a new session, and does not carry one over.
+
+## Next
+
+1. Repeat the agent test with long sessions, where what was said no longer fits.
+2. If that holds, have ctx write the old session's messages into the new one.
+3. Advise a new session only once the price check says it pays and the log has enough outcomes.
+
+# Round one
+
+It asked one question of 277 boundaries: can a decision model tell when a session is no
+longer needed? Yes, clearly better than matching words. API cost: about $0.23.
 
 ## The question
 
@@ -87,15 +179,8 @@ shared file, a warm cache, and a write that costs 25 reads. Forgetting costs not
   registry file and need nothing.
 - All five repositories belong to one owner, and many commits were written by coding agents.
 - The chat messages are generated, and politer and more complete than real ones.
-- No agent ran, so nothing here shows task success or real cost after a switch.
 - The larger `gemini-3.8-flash` was asked only the 40 hand-written cases, since
   the full set would cost over $1. Its scores are in `answers.jsonl` but not in the tables.
-
-## Next
-
-Ask this one question in `[decider]` shadow mode at real prompts, after the price
-check, and log what it would have advised. Turn advice on only if replayed
-sessions cost less and solve as many tasks.
 
 ## Reproduce
 
@@ -104,6 +189,9 @@ cd evals/session_switch
 python session_switch.py score      # free: recomputes results.json from the recorded answers
 python session_switch.py build dev:NAME:PATH:REF:200 test:NAME:PATH:REF:100   # your own repositories
 python session_switch.py rewrite && python session_switch.py ask              # needs GEMINI_API_KEY
+python contrast.py score --fresh   # free: round two
+python live.py score               # free: the agent test
+python live.py run --reps 3        # runs agents: needs GEMINI_API_KEY and Linux namespaces
 ```
 
 `rewrite` and `ask` send the commit subjects and file names to the Gemini API, and each
