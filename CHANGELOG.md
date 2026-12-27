@@ -6,6 +6,8 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+- **The website has a new home page and docs look.** By day it is typewriter paper, by night a long exposure of a rushing log, and the choice carries over between home page and docs. Any of the 20,001 lines of the field-needle log can be fetched on the page. In the dark docs, the current page is readable in the side menu again.
+
 ## [1.11.0] - 2026-12-27
 
 - **`/clear` on Claude Code keeps what was said.** The new session opens with your earlier requests and the agent's closing replies, at most 9,000 characters, and without the files and command output that make a session expensive. In agent tests on sessions of 26 requests this passed 28 of 30 tasks that needed the old session, against 29 for staying and 6 for starting empty, at half the cost of staying. The two failures needed something seen only in command output. A second `/clear` starts empty; `[session] carry = "off"` turns it off. Run `ctx install claude` again to add the hook. See [Configuration](docs/CONFIGURATION.md#session-what-crosses-clear).

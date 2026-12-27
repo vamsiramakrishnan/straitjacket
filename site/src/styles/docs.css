@@ -1,37 +1,53 @@
-/* straitjacket docs: quiet typography, restrained color, no ornamental UI. */
-@import '@fontsource-variable/space-grotesk';
+/* The docs carry the look of the two home pages: typewriter paper by day, a dark photographic plate by night.
+   Colour keeps its jobs (docs/VISUAL-DESIGN.md), so the page itself stays without any. */
+@import '@fontsource-variable/newsreader/opsz.css';
+@import '@fontsource-variable/newsreader/opsz-italic.css';
+@import '@fontsource-variable/familjen-grotesk';
 @import '@fontsource/jetbrains-mono/400.css';
 @import '@fontsource/jetbrains-mono/700.css';
 
 :root {
-  --sl-font: 'Space Grotesk Variable', 'Space Grotesk', system-ui, sans-serif;
+  --sl-font: 'Familjen Grotesk Variable', system-ui, sans-serif;
   --sl-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --sj-heading-weight: 600;
+  --sj-heading-spacing: -0.03em;
 
-  --sl-color-accent-low: #252d3c;
-  --sl-color-accent: #9fb7e9;
-  --sl-color-accent-high: #dce6fa;
-  --sl-color-white: #edf1f7;
-  --sl-color-gray-1: #d2d8e1;
-  --sl-color-gray-2: #9aa4b2;
-  --sl-color-gray-3: #6d7887;
-  --sl-color-gray-4: #394352;
-  --sl-color-gray-5: #232b36;
-  --sl-color-gray-6: #151a22;
-  --sl-color-black: #0d1117;
+  --sl-color-accent-low: #2b2d30;
+  --sl-color-accent: #d9d6cd;
+  --sl-color-accent-high: #f7f5ef;
+  --sl-color-white: #f7f5ef;
+  --sl-color-gray-1: #eceae4;
+  --sl-color-gray-2: #b6b3ab;
+  --sl-color-gray-3: #928f88;
+  --sl-color-gray-4: #46474a;
+  --sl-color-gray-5: #2b2d30;
+  --sl-color-gray-6: #131416;
+  --sl-color-black: #0e0f10;
 }
 
 :root[data-theme='light'] {
-  --sl-color-accent-low: #e9eef8;
-  --sl-color-accent: #455f94;
-  --sl-color-accent-high: #26385d;
-  --sl-color-white: #151a22;
-  --sl-color-gray-1: #242b36;
-  --sl-color-gray-2: #515c6b;
-  --sl-color-gray-3: #758091;
-  --sl-color-gray-4: #c3cad4;
-  --sl-color-gray-5: #e1e5eb;
-  --sl-color-gray-6: #f4f6f8;
-  --sl-color-black: #ffffff;
+  --sl-font: 'Newsreader Variable', Georgia, 'Times New Roman', serif;
+  --sj-heading-weight: 420;
+  --sj-heading-spacing: -0.022em;
+
+  --sl-color-accent-low: #e7e1d3;
+  --sl-color-accent: #9b2318;
+  --sl-color-accent-high: #141311;
+  --sl-color-white: #141311;
+  --sl-color-gray-1: #29261f;
+  --sl-color-gray-2: #433f37;
+  --sl-color-gray-3: #625d53;
+  --sl-color-gray-4: #b9b2a3;
+  --sl-color-gray-5: #d9d3c5;
+  --sl-color-gray-6: #ebe6da;
+  --sl-color-black: #f2efe7;
+  --sl-color-bg-nav: #f2efe7;
+  --sl-color-bg-sidebar: #f2efe7;
+}
+
+/* Newsreader draws small beside a sans, so the paper pages set it one step larger. */
+:root[data-theme='light'] :is(.sl-markdown-content, .sidebar-content, starlight-toc, .sj-intro-copy) {
+  font-size: 1.08em;
 }
 
 h1,
@@ -39,8 +55,8 @@ h2,
 h3,
 .site-title {
   font-family: var(--sl-font);
-  font-weight: 650;
-  letter-spacing: -0.018em;
+  font-weight: var(--sj-heading-weight);
+  letter-spacing: var(--sj-heading-spacing);
 }
 
 .hero h1 {
@@ -91,9 +107,14 @@ a.action {
   border-radius: 0.25rem;
 }
 
+/* Ink on the page, not a filled bar: the bar and its text used to have the same colour in the dark theme. */
 #starlight__sidebar a[aria-current='page'] {
-  color: var(--sl-color-accent-high);
+  background: transparent;
+  color: var(--sl-color-white);
   font-weight: 650;
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.3em;
 }
 
 /* Theme-aware diagrams used by the technical reference pages. */
