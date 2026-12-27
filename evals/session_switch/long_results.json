@@ -43,6 +43,13 @@
     "usd": 0.00491,
     "peak": 3284,
     "requests": 4.5
+   },
+   "carried": {
+    "n": 30,
+    "passed": 28,
+    "usd": 0.01131,
+    "peak": 18370,
+    "requests": 5.8
    }
   },
   "needs nothing": {
@@ -87,6 +94,13 @@
     "usd": 0.00414,
     "peak": 1778,
     "requests": 4.2
+   },
+   "carried": {
+    "n": 6,
+    "passed": 6,
+    "usd": 0.00185,
+    "peak": 2692,
+    "requests": 2.7
    }
   },
   "told": {
@@ -131,6 +145,13 @@
     "usd": 0.00456,
     "peak": 2482,
     "requests": 4.3
+   },
+   "carried": {
+    "n": 9,
+    "passed": 9,
+    "usd": 0.0049,
+    "peak": 6951,
+    "requests": 4.6
    }
   },
   "standing rule": {
@@ -175,6 +196,13 @@
     "usd": 0.00388,
     "peak": 1652,
     "requests": 3.9
+   },
+   "carried": {
+    "n": 9,
+    "passed": 9,
+    "usd": 0.00143,
+    "peak": 2418,
+    "requests": 2.6
    }
   },
   "tool output": {
@@ -219,6 +247,13 @@
     "usd": 0.0081,
     "peak": 8510,
     "requests": 6.3
+   },
+   "carried": {
+    "n": 6,
+    "passed": 4,
+    "usd": 0.04339,
+    "peak": 69169,
+    "requests": 14.8
    }
   },
   "changed later": {
@@ -263,6 +298,13 @@
     "usd": 0.00377,
     "peak": 1708,
     "requests": 3.7
+   },
+   "carried": {
+    "n": 6,
+    "passed": 6,
+    "usd": 0.00369,
+    "peak": 8627,
+    "requests": 3.5
    }
   },
   "met in requests 1 to 9": {
@@ -307,6 +349,13 @@
     "usd": 0.00566,
     "peak": 4772,
     "requests": 4.8
+   },
+   "carried": {
+    "n": 13,
+    "passed": 12,
+    "usd": 0.02013,
+    "peak": 30894,
+    "requests": 7.9
    }
   },
   "met in requests 10 to 18": {
@@ -351,6 +400,13 @@
     "usd": 0.0044,
     "peak": 2304,
     "requests": 4.2
+   },
+   "carried": {
+    "n": 11,
+    "passed": 11,
+    "usd": 0.00429,
+    "peak": 6039,
+    "requests": 4.5
    }
   },
   "met in requests 19 to 26": {
@@ -395,6 +451,13 @@
     "usd": 0.00422,
     "peak": 1855,
     "requests": 4.2
+   },
+   "carried": {
+    "n": 6,
+    "passed": 5,
+    "usd": 0.00509,
+    "peak": 13842,
+    "requests": 3.5
    }
   },
   "planted needs, repeat (cut short by the spend cap)": {

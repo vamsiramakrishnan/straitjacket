@@ -37,6 +37,10 @@ def main(argv: list[str] | None = None) -> int:
             from ctx.hook import main_session_start
 
             return main_session_start(flavor=args[1])
+        if args[2] == "session-end":
+            from ctx.carry import main_leave
+
+            return main_leave()
         # Unknown hook stage: still emit exactly one valid decision.
         sys.stdout.write('{"decision":"allow"}\n')
         return 0

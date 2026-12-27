@@ -13543,12 +13543,27 @@ def _run_session_start(
                     advisory = f"{advisory}\n{ephemeral_lsp}" if advisory else ephemeral_lsp
         except Exception:  # fail-open: Antigravity exploration LSP drain is advisory
             pass
+    carried = 0
+    if flavor == "claude-code" and payload.get("source") == "clear" and ws:
+        try:
+            from ctx import carry
+
+            # The host cuts context at 10,000 characters, the advisory included.
+            said, carried = carry.arrive(payload, ws, carry.MAX_CHARS - len(advisory))
+            if said:
+                advisory = f"{advisory}\n{said}" if advisory else said
+        except (OSError, ValueError, TypeError) as exc:
+            _note_guard_failure(ws, op="session_start", stage="carry", exc=exc)
     if flavor in ("claude-code", "codex"):
         emitted: dict[str, Any] = (
             {"hookSpecificOutput": {"hookEventName": "SessionStart",
                                     "additionalContext": advisory}}
             if advisory else {"continue": True}
         )
+        if carried:
+            emitted["systemMessage"] = (
+                f"ctx: kept what was said before /clear ({carried} request{'s' if carried != 1 else ''}, "
+                f"about {len(said) // 4:,} tokens). /clear again to start empty.")
     elif event == "SessionStart":
         # Persistent, once: {"systemMessage": {"systemMessage": text}} is the
         # documented SessionStart step shape, verified live on agy 1.5.5.
@@ -14232,6 +14247,10 @@ def dispatch_hook(
         return _run_post_tool_use_failure(flavor, raw, cwd=cwd)
     if stage in ("session-start", "pre-invocation"):
         return _run_session_start(flavor, raw, cwd=cwd)
+    if stage == "session-end":
+        from ctx.carry import run_leave
+
+        return run_leave(raw, cwd=cwd)
     if stage == "user-prompt-submit":
         from ctx.task_context import run_prompt
 

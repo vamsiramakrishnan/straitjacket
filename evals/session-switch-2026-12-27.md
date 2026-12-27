@@ -94,6 +94,13 @@ by the agent's model at the end, before it knows the next request, as compaction
   picked won all 5 cases where it and the note differed (sign test p = 0.06), and those all
   come from the same six tool-output needs.
 
+### What ctx carries
+
+Claude Code's `/clear` now opens the new session with the old requests and closing replies, cut
+to 9,000 characters. That exact text, run after the other arms had been read, passed 28 of 30
+planted needs and 6 of 6 unrelated requests: 24 of 24 for what was said and 4 of 6 for what was
+only found. Mean cost on planted needs was $0.0113.
+
 Limits: three sessions, one small model, needs we wrote and planted. The repeat stopped at the
 spend cap, 13 runs short, so slow runs may be missing from it. Picking costs about $0.0024 and
 sends the transcript, without lines still in the repository, to the decision model. That is
@@ -132,13 +139,12 @@ ranking on files to see needs that files do not show.
 `[decider] sessions = "shadow"` logs both answers at each Claude Code prompt and tells
 nobody; `ctx decide --session-report` compares them with what the agent did next
 ([configuration](../docs/CONFIGURATION.md#shadow-log-would-a-new-session-have-done)).
-ctx does not advise a new session, and does not carry one over.
+ctx does not advise a new session. When you type `/clear` it carries over what was said ([below](#what-ctx-carries)).
 
 ## Next
 
-1. Have ctx open a new session with the old one's messages. It needs no model and sends nothing anywhere.
-2. Offer picked passages as an opt-in on top, for what was found and not said.
-3. Advise a new session only once the price check says it pays and the log has enough outcomes.
+1. Offer picked passages as an opt-in on top, for what was found and not said.
+2. Advise a new session only once the price check says it pays and the log has enough outcomes.
 
 # Round one
 

@@ -240,6 +240,15 @@ class Redaction:
 
 
 @dataclass(frozen=True)
+class SessionPolicy:
+    """``carry``: ``on`` (default) opens the session after Claude Code's
+    ``/clear`` with what was said before it (:mod:`ctx.carry`); anything
+    else is ``off``."""
+
+    carry: str = "on"
+
+
+@dataclass(frozen=True)
 class SurfacePolicy:
     """Capability-surface containment (the input side). A SessionStart
     pre-flight gate audits the discretionary surface before any work begins —
@@ -909,6 +918,7 @@ class Config:
     plan: PlanPolicy = field(default_factory=PlanPolicy)
     redaction: Redaction = field(default_factory=Redaction)
     surface: SurfacePolicy = field(default_factory=SurfacePolicy)
+    session: SessionPolicy = field(default_factory=SessionPolicy)
     media: MediaPolicy = field(default_factory=MediaPolicy)
     intake: IntakePolicy = field(default_factory=IntakePolicy)
     picker: PickerPolicy = field(default_factory=PickerPolicy)
@@ -1060,6 +1070,9 @@ def load_config(
     plan = _pick(raw.get("plan") or {}, PlanPolicy)
     ws = _pick(raw.get("workspace") or {}, WorkspacePolicy)
     surface = _pick(raw.get("surface") or {}, SurfacePolicy)
+    session_raw = raw.get("session")
+    carry = session_raw.get("carry", "on") if isinstance(session_raw, dict) else "on"
+    session = SessionPolicy(carry="on" if carry is True or _mode_word(carry) == "on" else "off")
     intake_raw = raw.get("intake")
     intake = _pick(intake_raw if isinstance(intake_raw, dict) else {}, IntakePolicy)
     # The mode is a privacy control: trimmed and case-folded, and anything
@@ -1132,6 +1145,7 @@ def load_config(
         plan=plan,
         redaction=redaction,
         surface=surface,
+        session=session,
         media=_media_policy(raw.get("media")),
         intake=intake,
         picker=picker,
