@@ -8,68 +8,100 @@
   margin-inline: auto;
 }
 
-.sj-intro,
 .sj-directory {
   display: grid;
   grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
   column-gap: clamp(2rem, 6vw, 6rem);
 }
 
-.sj-intro {
-  align-items: center;
-  padding-block: clamp(1.75rem, 4vw, 4rem) clamp(2rem, 5vw, 4.5rem);
-  border-block-end: 1px solid var(--sl-color-gray-4);
+.sj-intro { padding-block-start: clamp(1.25rem, 4vw, 3.5rem); }
+
+.sj-intro-copy {
+  display: grid;
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+  column-gap: clamp(2rem, 6vw, 6rem);
+  align-items: end;
 }
 
 .sj-intro h1 {
+  grid-row: span 2;
   color: var(--sl-color-white);
-  font-size: clamp(2.6rem, 4.7vw, 4.25rem);
-  font-weight: 620;
-  letter-spacing: -0.055em;
-  line-height: 1.04;
+  font-size: clamp(2.9rem, 6.6vw, 6rem);
+  letter-spacing: -0.045em;
+  line-height: 0.96;
   text-wrap: balance;
 }
 
 .sj-intro-copy p {
-  margin-block: 1.25rem 1.5rem;
-  max-inline-size: 40ch;
+  margin-block: 0 1.25rem;
+  max-inline-size: 44ch;
   color: var(--sl-color-gray-2);
-  font-size: clamp(1.03rem, 1.5vw, 1.2rem);
-  line-height: 1.55;
+  font-size: 1.1rem;
+  line-height: 1.5;
   text-wrap: pretty;
 }
 
 .sj-start {
   display: inline-flex;
+  justify-self: start;
   min-block-size: 44px;
   align-items: center;
   padding-inline: 1.15rem;
-  border-radius: 0.25rem;
-  background: var(--sl-color-accent-high);
+  background: var(--sl-color-white);
   color: var(--sl-color-black);
-  font-weight: 650;
+  font-weight: 600;
   text-decoration: none;
 }
 
-/* A readable excerpt of a real capture, including its address in the store. */
+/* A readable excerpt of a real capture. By day it lies in the tear of the paper, across the whole window. By night it
+   stands still in front of the rushing log. Both pictures belong to the home pages in site/public/. */
 .sj-trace {
-  min-inline-size: 0;
-  margin: 0;
-  padding: 1.15rem clamp(1rem, 2vw, 1.65rem) 0.55rem;
-  border: 1px solid var(--sl-color-gray-4);
-  border-inline-start: 3px solid var(--sl-color-accent);
-  border-radius: 0.2rem;
-  background: var(--sl-color-gray-6);
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  column-gap: clamp(2rem, 6vw, 6rem);
+  margin-block: clamp(1.5rem, 3vw, 2.5rem) 0;
+  margin-inline: calc(50% - 50vw);
+  padding: clamp(3.5rem, 7vw, 6rem) max(var(--sl-content-pad-x), calc(50vw - var(--sl-content-width) / 2)) clamp(3.25rem, 6vw, 5rem);
+  background:
+    linear-gradient(var(--sl-color-black), rgb(14 15 16 / 0.3) 22%, rgb(14 15 16 / 0.3) 78%, var(--sl-color-black)),
+    url('/straitjacket/assets/shutter-glass.webp') center / 100% 150% no-repeat;
+  color: #f7f5ef;
+  --sl-color-white: #f7f5ef;
+  --sl-color-gray-2: #c9c6be;
+  --sl-color-gray-3: #928f88;
+  --sl-color-gray-4: rgb(247 245 239 / 0.24);
+  --sl-color-accent-high: #f7f5ef;
 }
+
+:root[data-theme='light'] .sj-trace {
+  background: linear-gradient(#292929, #292929) 0 50% / 100% calc(100% - 9rem) no-repeat;
+}
+
+:root[data-theme='light'] .sj-trace::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border: 0 solid transparent;
+  border-image: url('/straitjacket/assets/docs-tear.webp') 160 0 160 0 fill / clamp(3rem, 6vw, 5rem) 0 stretch;
+}
+
+.sj-trace > * { position: relative; z-index: 1; }
 
 .sj-trace figcaption {
-  padding-block-end: 0.8rem;
+  grid-column: 1 / -1;
+  padding-block-end: 1rem;
   color: var(--sl-color-white);
-  font-size: 1rem;
-  font-weight: 650;
+  font-size: clamp(1.35rem, 2.4vw, 2rem);
+  font-weight: var(--sj-heading-weight);
+  letter-spacing: var(--sj-heading-spacing);
 }
 
+.sj-source { grid-column: 1 / -1; justify-self: start; }
+
 .sj-step {
+  margin: 0;
   padding-block: 0.9rem;
   border-block-start: 1px solid var(--sl-color-gray-4);
 }
@@ -203,10 +235,11 @@
 }
 
 @media (max-width: 47.99rem) {
-  .sj-intro, .sj-directory { grid-template-columns: minmax(0, 1fr); row-gap: 1.65rem; }
-  .sj-intro { padding-block: 0.85rem 1.65rem; }
-  .sj-intro h1 { font-size: clamp(2.35rem, 8.7vw, 3.4rem); }
-  .sj-intro-copy p { margin-block: 0.85rem 1rem; }
+  .sj-directory { grid-template-columns: minmax(0, 1fr); row-gap: 1.65rem; }
+  .sj-intro-copy, .sj-trace { grid-template-columns: minmax(0, 1fr); }
+  .sj-intro { padding-block-start: 0.85rem; }
+  .sj-intro h1 { font-size: clamp(2.6rem, 12.5vw, 4.5rem); }
+  .sj-intro-copy p { margin-block: 1rem; }
   .sj-directory { padding-block-start: 0.35rem; }
   .sj-notes { padding-block-start: 1.35rem; border-block-start: 1px solid var(--sl-color-gray-4); }
 }

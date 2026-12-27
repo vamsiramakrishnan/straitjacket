@@ -1,0 +1,2050 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Straitjacket — ctx for coding agents</title>
+  <meta name="description" content="Straitjacket (ctx-harness) runs your coding agent's commands through ctx, saves full output on your own disk, and returns a short digest with exact line handles.">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <meta name="theme-color" content="#0E0F10">
+  <link rel="stylesheet" href="assets/fonts.css">
+  <style>
+    :root {
+      --glass: #0E0F10;
+      --glass-deep: #090A0B;
+      --paper: #ECEAE4;
+      --paper-bright: #F7F5EF;
+      --muted: #B6B3AB;
+      --dim: #928F88;
+      --ghost: #2B2D30;
+      --rule: rgba(236, 234, 228, 0.15);
+      --rule-strong: rgba(236, 234, 228, 0.34);
+      --sans: 'Familjen Grotesk', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      --mono: ui-monospace, 'SFMono-Regular', 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+      --gutter: clamp(1.15rem, 4.5vw, 4.25rem);
+      --measure: 78rem;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      background-color: var(--glass);
+      color: var(--paper);
+      font-family: var(--sans);
+      font-size: 16px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+      background-color: var(--glass);
+      color: var(--paper);
+      overflow-x: clip;
+      position: relative;
+    }
+
+    code, pre, kbd, samp, input[type="number"] {
+      font-family: var(--mono);
+    }
+
+    /* Subtle matte monitor glass micro-grain carried continuously down all exposures */
+    body::after {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 40;
+      opacity: 0.024;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E");
+      background-repeat: repeat;
+    }
+
+    a {
+      color: var(--paper);
+      text-decoration: underline;
+      text-decoration-color: rgba(236, 234, 228, 0.38);
+      text-underline-offset: 0.24em;
+      text-decoration-thickness: 1px;
+      transition: color 160ms ease, text-decoration-color 160ms ease;
+    }
+
+    a:hover {
+      color: var(--paper-bright);
+      text-decoration-color: var(--paper-bright);
+    }
+
+    a:focus-visible,
+    button:focus-visible,
+    input:focus-visible {
+      outline: 2px solid var(--paper-bright);
+      outline-offset: 3px;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .skip-link {
+      position: absolute;
+      left: var(--gutter);
+      top: -4rem;
+      z-index: 60;
+      padding: 0.65rem 1rem;
+      background: var(--paper-bright);
+      color: var(--glass);
+      text-decoration: none;
+      font-weight: 500;
+    }
+
+    .skip-link:focus {
+      top: 1rem;
+    }
+
+    /* Shared full-bleed darkroom photographic plate wrapper */
+    .glass-plate {
+      position: relative;
+      background-color: var(--glass);
+      isolation: isolate;
+      overflow-x: clip;
+    }
+
+    .glass-bg {
+      position: absolute;
+      inset: 0;
+      z-index: -2;
+      overflow: hidden;
+      background-color: var(--glass);
+    }
+
+    .glass-bg img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+      user-select: none;
+      pointer-events: none;
+    }
+
+    .glass-scrim {
+      position: absolute;
+      inset: 0;
+      z-index: -1;
+      pointer-events: none;
+    }
+
+    .plate-inner {
+      max-width: var(--measure);
+      margin: 0 auto;
+      width: 100%;
+      min-width: 0;
+    }
+
+    /* Plain-words subheadings — no uppercase eyebrows */
+    .plain-lead {
+      margin: 0 0 1.15rem;
+      font-family: var(--sans);
+      font-size: clamp(1.05rem, 1.3vw, 1.2rem);
+      font-weight: 500;
+      letter-spacing: -0.012em;
+      color: var(--muted);
+    }
+
+    /* =====================================================================
+       PLATE 1: THE 4-SECOND LONG EXPOSURE (FIRST VIEW KEPT INTACT, L20001 SPACED)
+       ===================================================================== */
+    .plate {
+      min-height: 100svh;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+    }
+
+    .plate .glass-bg img {
+      object-position: center 42%;
+      filter: contrast(1.04) brightness(0.92);
+    }
+
+    .plate .glass-scrim {
+      background:
+        linear-gradient(
+          180deg,
+          rgba(14, 15, 16, 0.72) 0%,
+          rgba(14, 15, 16, 0.24) 16%,
+          rgba(14, 15, 16, 0.22) 58%,
+          rgba(14, 15, 16, 0.80) 78%,
+          #0E0F10 95%,
+          #0E0F10 100%
+        ),
+        radial-gradient(
+          ellipse 90% 55% at 38% 44%,
+          rgba(14, 15, 16, 0.08) 0%,
+          rgba(14, 15, 16, 0.56) 100%
+        );
+    }
+
+    .topbar {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: clamp(1.15rem, 2.4vw, 1.8rem) var(--gutter) 0.75rem;
+      font-size: 0.9375rem;
+    }
+
+    .wordmark-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 0.45rem 1rem;
+      min-width: 0;
+    }
+
+    .wordmark {
+      font-size: 1.05rem;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--paper-bright);
+      text-decoration: none;
+    }
+
+    .meta-inline {
+      color: var(--muted);
+      font-size: 0.84rem;
+      font-family: var(--mono);
+      letter-spacing: -0.01em;
+    }
+
+    .topnav {
+      display: flex;
+      align-items: baseline;
+      gap: clamp(0.8rem, 2vw, 1.85rem);
+      flex-shrink: 0;
+    }
+
+    .topnav a {
+      text-decoration: none;
+      color: var(--muted);
+      font-size: 0.92rem;
+      white-space: nowrap;
+    }
+
+    .topnav a:hover {
+      color: var(--paper-bright);
+    }
+
+    /* Exposure field — symmetrical top (L1) and bottom (L20001) distance */
+    .exposure-field {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: clamp(1.4rem, 3.6vh, 2.8rem) var(--gutter) clamp(1.25rem, 3.2vh, 2.4rem);
+      min-height: clamp(22rem, 48svh, 36rem);
+    }
+
+    .exposure-stream {
+      position: relative;
+      flex: 1;
+      width: 100%;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows:
+        auto
+        auto
+        minmax(1.5rem, 1fr)
+        auto
+        minmax(1.75rem, 1.3fr)
+        auto
+        minmax(1.35rem, 0.95fr)
+        auto
+        minmax(1.5rem, 1fr)
+        auto
+        auto;
+      align-items: center;
+    }
+
+    .log-line {
+      grid-column: 1;
+      font-family: var(--mono);
+      font-size: clamp(0.75rem, 1.02vw, 0.92rem);
+      line-height: 1.48;
+      letter-spacing: -0.005em;
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 0 0.75ch;
+      margin: 0;
+      transition: opacity 280ms ease, filter 280ms ease, transform 280ms ease, color 280ms ease;
+    }
+
+    .log-line .ln {
+      color: var(--muted);
+      white-space: nowrap;
+      user-select: all;
+    }
+
+    .log-line .msg {
+      color: var(--paper);
+      overflow-wrap: anywhere;
+    }
+
+    .log-line.sharp {
+      color: var(--paper);
+      text-shadow:
+        0 1px 14px rgba(14, 15, 16, 0.96),
+        0 0 22px rgba(236, 234, 228, 0.14);
+    }
+
+    .log-line.sharp-quiet {
+      color: var(--paper-bright);
+      text-shadow:
+        0 1px 14px rgba(14, 15, 16, 0.98),
+        0 0 24px rgba(247, 245, 239, 0.22),
+        0 0 2px rgba(247, 245, 239, 0.3);
+    }
+
+    .log-line.sharp-quiet .ln,
+    .log-line.sharp-quiet .msg {
+      color: var(--paper-bright);
+    }
+
+    .log-line.ordinary {
+      opacity: 0.78;
+      color: var(--muted);
+      text-shadow: 0 1px 12px rgba(14, 15, 16, 0.96);
+    }
+
+    .log-line.ordinary .ln,
+    .log-line.ordinary .msg {
+      color: var(--muted);
+    }
+
+    .log-line.ht-extra {
+      opacity: 0;
+      visibility: hidden;
+      max-height: 0;
+      overflow: hidden;
+      pointer-events: none;
+    }
+
+    .log-line.top-ordinary    { grid-row: 1; align-self: start; }
+    .log-line.top-ordinary-2  { grid-row: 2; align-self: start; }
+    .log-line.line-5000       { grid-row: 4; }
+    .log-line.line-14238      { grid-row: 6; }
+    .log-line.line-17650      { grid-row: 8; }
+    .log-line.bot-ordinary-2  { grid-row: 10; align-self: end; }
+    .log-line.bot-ordinary    { grid-row: 11; align-self: end; }
+
+    .cut-band {
+      grid-column: 1;
+      grid-row: 4 / 9;
+      align-self: stretch;
+      display: flex;
+      align-items: center;
+      pointer-events: none;
+      opacity: 0;
+      z-index: 3;
+      transition: opacity 280ms ease;
+    }
+
+    .cut-notice {
+      width: 100%;
+      margin: 0;
+      padding: 0.7rem 0;
+      border-top: 1px dashed rgba(236, 234, 228, 0.34);
+      border-bottom: 1px dashed rgba(236, 234, 228, 0.34);
+      background: rgba(14, 15, 16, 0.78);
+      font-family: var(--mono);
+      font-size: clamp(0.78rem, 1vw, 0.9rem);
+      color: var(--paper-bright);
+      letter-spacing: 0.01em;
+    }
+
+    .cut-notice span {
+      color: var(--muted);
+    }
+
+    .plate[data-mode="headtail"] .log-line.sharp,
+    .plate[data-mode="headtail"] .log-line.sharp-quiet {
+      opacity: 0.14;
+      filter: blur(3.2px);
+      transform: translateY(7px);
+      text-decoration: line-through;
+      text-decoration-color: rgba(236, 234, 228, 0.35);
+    }
+
+    .plate[data-mode="headtail"] .log-line.ordinary {
+      opacity: 1;
+      color: var(--paper-bright);
+    }
+
+    .plate[data-mode="headtail"] .log-line.ordinary .ln {
+      color: var(--muted);
+    }
+
+    .plate[data-mode="headtail"] .log-line.ordinary .msg {
+      color: var(--paper-bright);
+    }
+
+    .plate[data-mode="headtail"] .log-line.ht-extra {
+      opacity: 0.92;
+      visibility: visible;
+      max-height: 4rem;
+      margin-top: 0.2rem;
+    }
+
+    .plate[data-mode="headtail"] .log-line.bot-ordinary-2 {
+      margin-top: 0;
+      margin-bottom: 0.2rem;
+    }
+
+    .plate[data-mode="headtail"] .cut-band {
+      opacity: 1;
+    }
+
+    .exposure-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.85rem 1.5rem;
+      margin-top: clamp(1rem, 2.4vh, 1.75rem);
+      padding-top: 0.85rem;
+      border-top: 1px solid var(--rule);
+    }
+
+    .exposure-caption {
+      margin: 0;
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+
+    .mode-switch {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+
+    .mode-btn {
+      appearance: none;
+      background: rgba(14, 15, 16, 0.72);
+      border: 1px solid var(--rule-strong);
+      padding: 0.46rem 0.9rem;
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      line-height: 1.2;
+      color: var(--paper);
+      cursor: pointer;
+      transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease;
+    }
+
+    .mode-btn:hover {
+      border-color: var(--paper-bright);
+      color: var(--paper-bright);
+      background: rgba(236, 234, 228, 0.1);
+    }
+
+    .mode-btn[aria-pressed="true"] {
+      background: var(--paper-bright);
+      border-color: var(--paper-bright);
+      color: var(--glass);
+      font-weight: 600;
+    }
+
+    .plate-foot {
+      padding: clamp(0.75rem, 2vh, 1.5rem) var(--gutter) clamp(2.25rem, 5vh, 3.75rem);
+      display: grid;
+      grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+      gap: clamp(1.5rem, 4vw, 4.5rem);
+      align-items: end;
+    }
+
+    .hero-title {
+      margin: 0;
+      font-size: clamp(2.3rem, 4.9vw, 4.55rem);
+      font-weight: 500;
+      line-height: 0.99;
+      letter-spacing: -0.035em;
+      color: var(--paper-bright);
+    }
+
+    .hero-title .sub-line {
+      display: block;
+      color: var(--muted);
+      font-weight: 400;
+    }
+
+    .hero-right {
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+      max-width: 35rem;
+      min-width: 0;
+    }
+
+    .hero-plain {
+      margin: 0;
+      font-size: clamp(1rem, 1.2vw, 1.125rem);
+      line-height: 1.54;
+      color: var(--paper);
+    }
+
+    .cmd-inline {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.85rem;
+      padding: 0.7rem 0;
+      border-top: 1px solid var(--rule-strong);
+      border-bottom: 1px solid var(--rule);
+      min-width: 0;
+    }
+
+    .cmd-inline code {
+      font-size: clamp(0.8rem, 1.02vw, 0.94rem);
+      color: var(--paper-bright);
+      white-space: normal;
+      overflow-wrap: break-word;
+      min-width: 0;
+    }
+
+    .cmd-inline .prompt-mark {
+      color: var(--dim);
+      margin-right: 0.65ch;
+      user-select: none;
+    }
+
+    .copy-btn {
+      appearance: none;
+      background: transparent;
+      border: 1px solid var(--rule-strong);
+      padding: 0.32rem 0.65rem;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: var(--paper);
+      cursor: pointer;
+      flex-shrink: 0;
+      letter-spacing: 0.01em;
+      transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+    }
+
+    .copy-btn:hover {
+      border-color: var(--paper-bright);
+      color: var(--paper-bright);
+      background: rgba(236, 234, 228, 0.08);
+    }
+
+    .copy-btn[data-copied="true"] {
+      background: var(--paper-bright);
+      border-color: var(--paper-bright);
+      color: var(--glass);
+    }
+
+    /* =====================================================================
+       PLATE 2: COMPRESSION AND THE EXACT DIGEST
+       ===================================================================== */
+    .plate-slit {
+      padding: clamp(5rem, 11vw, 9.5rem) var(--gutter) clamp(5rem, 10vw, 8.5rem);
+      border-top: 1px solid var(--rule);
+    }
+
+    .plate-slit .glass-bg img {
+      object-position: left center;
+      filter: brightness(0.88);
+    }
+
+    .plate-slit .glass-scrim {
+      background:
+        linear-gradient(
+          180deg,
+          #0E0F10 0%,
+          rgba(14, 15, 16, 0.25) 14%,
+          rgba(14, 15, 16, 0.28) 82%,
+          #0E0F10 100%
+        ),
+        linear-gradient(
+          90deg,
+          rgba(14, 15, 16, 0.16) 0%,
+          rgba(14, 15, 16, 0.56) 36%,
+          rgba(14, 15, 16, 0.78) 100%
+        );
+    }
+
+    .ratio-stage {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: clamp(1.25rem, 2.6vw, 2.25rem);
+      margin-bottom: clamp(4rem, 8vw, 6.5rem);
+    }
+
+    .giant-raw {
+      margin: 0;
+      font-size: clamp(3.6rem, 15vw, 14.5rem);
+      font-weight: 500;
+      line-height: 0.9;
+      letter-spacing: -0.052em;
+      color: #3A3C3F;
+      font-variant-numeric: tabular-nums;
+      margin-left: -0.03em;
+    }
+
+    .ratio-divider {
+      height: 1px;
+      background: var(--rule-strong);
+      position: relative;
+    }
+
+    .ratio-divider::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: -1px;
+      height: 3px;
+      width: clamp(2.5rem, 4vw, 4rem);
+      background: var(--paper-bright);
+    }
+
+    .ratio-bottom {
+      display: grid;
+      grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+      gap: 1.25rem clamp(2rem, 6vw, 6rem);
+      align-items: baseline;
+    }
+
+    .ratio-digest {
+      margin: 0;
+      font-size: clamp(2.4rem, 5.4vw, 4.8rem);
+      font-weight: 500;
+      line-height: 1;
+      letter-spacing: -0.038em;
+      color: var(--paper-bright);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .ratio-digest span {
+      font-size: clamp(1.05rem, 1.8vw, 1.55rem);
+      font-weight: 400;
+      letter-spacing: -0.015em;
+      color: var(--muted);
+      margin-left: 0.28em;
+    }
+
+    .ratio-statement {
+      margin: 0;
+      font-size: clamp(1.12rem, 1.65vw, 1.48rem);
+      line-height: 1.42;
+      letter-spacing: -0.015em;
+      color: var(--paper);
+      max-width: 38rem;
+    }
+
+    .digest-stage {
+      min-width: 0;
+    }
+
+    .digest-glass {
+      margin: 0;
+      padding: 0.4rem 0 0.4rem clamp(1rem, 2.2vw, 1.9rem);
+      border-left: 2px solid var(--paper-bright);
+      font-size: clamp(0.75rem, 0.98vw, 0.92rem);
+      line-height: 1.74;
+      color: var(--paper);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      tab-size: 2;
+    }
+
+    .digest-glass .d-dim {
+      color: var(--muted);
+    }
+
+    .digest-glass .d-quiet {
+      color: var(--paper-bright);
+      text-shadow: 0 0 16px rgba(247, 245, 239, 0.16);
+    }
+
+    .digest-glass .d-next {
+      color: var(--paper-bright);
+    }
+
+    /* =====================================================================
+       PLATE 3: FULL-SCREEN LINE LOOKUP — STOPPED SHARP IN THE RUSHING LOG
+       ===================================================================== */
+    .plate-probe {
+      min-height: 100svh;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      padding: clamp(3.5rem, 7vh, 5.5rem) var(--gutter) clamp(2.25rem, 5vh, 3.75rem);
+      border-top: 1px solid var(--rule);
+    }
+
+    .plate-probe .glass-bg img {
+      object-position: center 48%;
+      filter: contrast(1.05) brightness(0.84);
+    }
+
+    .plate-probe .glass-scrim {
+      background:
+        linear-gradient(
+          180deg,
+          #0E0F10 0%,
+          rgba(14, 15, 16, 0.62) 15%,
+          rgba(14, 15, 16, 0.24) 48%,
+          rgba(14, 15, 16, 0.66) 86%,
+          #0E0F10 100%
+        ),
+        radial-gradient(
+          ellipse 90% 50% at 42% 50%,
+          rgba(14, 15, 16, 0.08) 0%,
+          rgba(14, 15, 16, 0.62) 100%
+        );
+    }
+
+    .probe-top {
+      display: flex;
+      flex-direction: column;
+      gap: clamp(1.2rem, 2.5vh, 1.8rem);
+      padding-bottom: clamp(1.25rem, 2.6vh, 1.85rem);
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .probe-head-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.75rem 2rem;
+    }
+
+    .probe-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.9rem 2rem;
+    }
+
+    .probe-cmd {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.55rem 0.75rem;
+      font-family: var(--mono);
+      font-size: clamp(0.82rem, 1.05vw, 0.98rem);
+      color: var(--paper);
+      min-width: 0;
+    }
+
+    .probe-cmd-text {
+      color: var(--muted);
+      overflow-wrap: break-word;
+    }
+
+    .probe-input-wrap {
+      display: inline-flex;
+      align-items: center;
+      border: 1px solid var(--rule-strong);
+      background: rgba(14, 15, 16, 0.88);
+      flex-shrink: 0;
+    }
+
+    .probe-step {
+      appearance: none;
+      background: none;
+      border: 0;
+      color: var(--paper);
+      font-family: var(--mono);
+      font-size: 1rem;
+      padding: 0.42rem 0.72rem;
+      cursor: pointer;
+      line-height: 1;
+    }
+
+    .probe-step:hover {
+      background: rgba(236, 234, 228, 0.12);
+      color: var(--paper-bright);
+    }
+
+    .probe-input {
+      width: 9ch;
+      min-width: 5.5rem;
+      background: transparent;
+      border: 0;
+      border-left: 1px solid var(--rule);
+      border-right: 1px solid var(--rule);
+      padding: 0.4rem 0.55rem;
+      color: var(--paper-bright);
+      font-size: clamp(0.9rem, 1.05vw, 1rem);
+      text-align: center;
+      font-variant-numeric: tabular-nums;
+      -moz-appearance: textfield;
+    }
+
+    .probe-input::-webkit-inner-spin-button,
+    .probe-input::-webkit-outer-spin-button {
+      -webkit-appearance: none;
+      margin: 0;
+    }
+
+    .probe-jumps {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.45rem;
+    }
+
+    .jump-btn {
+      appearance: none;
+      background: rgba(14, 15, 16, 0.65);
+      border: 1px solid var(--rule-strong);
+      padding: 0.36rem 0.68rem;
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      color: var(--muted);
+      cursor: pointer;
+      font-variant-numeric: tabular-nums;
+      transition: color 150ms ease, border-color 150ms ease, background-color 150ms ease;
+    }
+
+    .jump-btn:hover {
+      border-color: var(--paper-bright);
+      color: var(--paper-bright);
+    }
+
+    .jump-btn[aria-current="true"] {
+      border-color: var(--paper-bright);
+      background: var(--paper-bright);
+      color: var(--glass);
+      font-weight: 600;
+    }
+
+    /* The rushing log field: context streaks above/below, chosen line frozen sharp and large */
+    .probe-field {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: clamp(0.65rem, 1.8vh, 1.35rem);
+      padding: clamp(2.25rem, 6vh, 4.75rem) 0;
+      min-width: 0;
+    }
+
+    .rush-line {
+      appearance: none;
+      background: none;
+      border: 0;
+      padding: 0.15rem 0;
+      margin: 0;
+      width: 100%;
+      text-align: left;
+      font-family: var(--mono);
+      font-size: clamp(0.75rem, 0.96vw, 0.88rem);
+      line-height: 1.45;
+      color: var(--muted);
+      display: grid;
+      grid-template-columns: 7.5ch minmax(0, 1fr);
+      gap: 0 1ch;
+      cursor: pointer;
+      transition: opacity 220ms ease, filter 220ms ease, color 220ms ease;
+    }
+
+    .rush-line .pln {
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      color: var(--dim);
+    }
+
+    .rush-line .pmsg {
+      overflow-wrap: anywhere;
+    }
+
+    .rush-line.far {
+      opacity: 0.24;
+      filter: blur(1.7px);
+    }
+
+    .rush-line.mid {
+      opacity: 0.38;
+      filter: blur(1px);
+    }
+
+    .rush-line.near {
+      opacity: 0.56;
+      filter: blur(0.45px);
+    }
+
+    .rush-line:hover,
+    .rush-line:focus-visible {
+      opacity: 0.92;
+      filter: blur(0);
+      color: var(--paper);
+    }
+
+    .rush-line.empty-slot {
+      visibility: hidden;
+      pointer-events: none;
+    }
+
+    /* The line that came to a stop: sharp, large, luminous on bare glass */
+    .stopped-line {
+      margin: clamp(0.85rem, 2.4vh, 2rem) 0;
+      padding: clamp(1.2rem, 2.8vh, 2.25rem) 0;
+      border-top: 1px solid rgba(236, 234, 228, 0.24);
+      border-bottom: 1px solid rgba(236, 234, 228, 0.24);
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 0.5rem clamp(1rem, 2.4vw, 2.2rem);
+      align-items: baseline;
+    }
+
+    .stopped-line .pln {
+      font-family: var(--mono);
+      font-size: clamp(0.95rem, 1.55vw, 1.35rem);
+      font-weight: 500;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      letter-spacing: -0.01em;
+    }
+
+    .stopped-line .pmsg {
+      font-family: var(--mono);
+      font-size: clamp(1.18rem, 2.55vw, 2.3rem);
+      line-height: 1.32;
+      letter-spacing: -0.02em;
+      color: var(--paper-bright);
+      overflow-wrap: anywhere;
+      text-shadow:
+        0 2px 18px rgba(14, 15, 16, 0.98),
+        0 0 28px rgba(247, 245, 239, 0.22),
+        0 0 2px rgba(247, 245, 239, 0.32);
+    }
+
+    @keyframes line-come-to-stop {
+      0% {
+        opacity: 0.32;
+        filter: blur(5px);
+        transform: translateY(-10px) scaleY(1.1);
+      }
+      100% {
+        opacity: 1;
+        filter: blur(0);
+        transform: translateY(0) scaleY(1);
+      }
+    }
+
+    .stopped-line.is-settling .pmsg,
+    .stopped-line.is-settling .pln {
+      animation: line-come-to-stop 340ms cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    .probe-foot {
+      padding-top: 1.1rem;
+      border-top: 1px solid var(--rule);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.6rem 2rem;
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+
+    .probe-status {
+      color: var(--paper-bright);
+    }
+
+    /* =====================================================================
+       PLATE 4: HONEST MEASUREMENTS — MONUMENTAL FULL-GLASS GESTURES
+       ===================================================================== */
+    .plate-numbers {
+      padding: clamp(5rem, 11vw, 9.5rem) var(--gutter);
+      border-top: 1px solid var(--rule);
+    }
+
+    .plate-numbers .glass-bg img {
+      object-position: center center;
+      filter: brightness(0.84);
+    }
+
+    .plate-numbers .glass-scrim {
+      background: linear-gradient(
+        180deg,
+        #0E0F10 0%,
+        rgba(14, 15, 16, 0.42) 16%,
+        rgba(14, 15, 16, 0.48) 84%,
+        #0E0F10 100%
+      );
+    }
+
+    .numbers-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 1rem 2rem;
+      margin-bottom: clamp(3rem, 6.5vw, 5.5rem);
+    }
+
+    .section-title {
+      margin: 0;
+      font-size: clamp(2.2rem, 4.8vw, 4.1rem);
+      font-weight: 500;
+      line-height: 0.98;
+      letter-spacing: -0.038em;
+      color: var(--paper-bright);
+    }
+
+    .numbers-more {
+      font-family: var(--mono);
+      font-size: 0.86rem;
+      color: var(--muted);
+    }
+
+    .measure-gesture {
+      padding: clamp(2.75rem, 5.5vw, 4.75rem) 0;
+      border-top: 1px solid var(--rule-strong);
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+      gap: clamp(1.5rem, 4vw, 5rem);
+      align-items: end;
+    }
+
+    .measure-gesture:last-of-type {
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .measure-fig {
+      margin: 0;
+      font-size: clamp(3.3rem, 9.5vw, 8.2rem);
+      font-weight: 500;
+      line-height: 0.92;
+      letter-spacing: -0.048em;
+      color: var(--paper-bright);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .measure-fig.fig-cost {
+      font-size: clamp(2.35rem, 7.2vw, 6.4rem);
+      letter-spacing: -0.04em;
+    }
+
+    .measure-fig-sub {
+      display: block;
+      margin-top: 0.75rem;
+      font-family: var(--mono);
+      font-size: 0.86rem;
+      font-weight: 400;
+      letter-spacing: 0;
+      color: var(--muted);
+    }
+
+    .measure-body {
+      display: flex;
+      flex-direction: column;
+      gap: 0.95rem;
+      max-width: 34rem;
+      min-width: 0;
+    }
+
+    .measure-body h3 {
+      margin: 0;
+      font-size: clamp(1.18rem, 1.55vw, 1.38rem);
+      font-weight: 500;
+      letter-spacing: -0.015em;
+      color: var(--paper-bright);
+    }
+
+    .measure-body p {
+      margin: 0;
+      font-size: 1.03rem;
+      line-height: 1.58;
+      color: var(--paper);
+    }
+
+    .measure-body .caveat {
+      color: var(--muted);
+    }
+
+    .optical-bar {
+      display: grid;
+      gap: 0.45rem;
+      padding: 0.35rem 0 0.25rem;
+    }
+
+    .bar-track {
+      height: 3px;
+      background: rgba(236, 234, 228, 0.22);
+      position: relative;
+    }
+
+    .bar-fill {
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      background: var(--paper-bright);
+    }
+
+    .bar-track.over {
+      background: rgba(236, 234, 228, 0.16);
+    }
+
+    .bar-fill.base {
+      background: var(--muted);
+    }
+
+    .lookup-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 1rem 1.25rem;
+      margin-top: 0.5rem;
+      padding-top: 1.1rem;
+      border-top: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .lookup-cell strong {
+      display: block;
+      font-size: clamp(1.15rem, 1.8vw, 1.5rem);
+      font-weight: 500;
+      color: var(--paper-bright);
+      line-height: 1.15;
+    }
+
+    .lookup-cell span {
+      display: block;
+      margin-top: 0.25rem;
+      font-size: 0.78rem;
+      color: var(--muted);
+      line-height: 1.35;
+    }
+
+    /* =====================================================================
+       PLATE 5: STILL GLASS — TRY IT IN A MINUTE, AGENTS, AND COLOPHON
+       ===================================================================== */
+    .plate-still {
+      min-height: 100svh;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: clamp(5rem, 11vw, 9rem) var(--gutter) clamp(2.5rem, 5vw, 4rem);
+      border-top: 1px solid var(--rule);
+    }
+
+    .plate-still .glass-bg img {
+      object-position: center top;
+      filter: brightness(0.9);
+    }
+
+    .plate-still .glass-scrim {
+      background: linear-gradient(
+        180deg,
+        #0E0F10 0%,
+        rgba(14, 15, 16, 0.24) 18%,
+        rgba(14, 15, 16, 0.56) 62%,
+        #0E0F10 100%
+      );
+    }
+
+    .try-head {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 1.25rem 4rem;
+      align-items: end;
+      margin-bottom: clamp(2.5rem, 5vw, 4rem);
+    }
+
+    .try-lead {
+      margin: 0;
+      font-size: clamp(1.05rem, 1.3vw, 1.18rem);
+      line-height: 1.52;
+      color: var(--muted);
+      max-width: 34rem;
+    }
+
+    .cmd-exposures {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      border-top: 1px solid var(--rule-strong);
+    }
+
+    .cmd-exposure {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 0.75rem 1.25rem;
+      align-items: center;
+      padding: clamp(1rem, 2.2vw, 1.45rem) 0;
+      border-bottom: 1px solid var(--rule);
+      min-width: 0;
+    }
+
+    .cmd-code {
+      font-size: clamp(0.86rem, 1.3vw, 1.16rem);
+      line-height: 1.45;
+      color: var(--paper-bright);
+      white-space: normal;
+      overflow-wrap: break-word;
+      min-width: 0;
+    }
+
+    .cmd-footnote {
+      margin: 1rem 0 0;
+      font-family: var(--mono);
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+
+    .connect-grid {
+      margin-top: clamp(3rem, 6vw, 5rem);
+      display: grid;
+      grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.25fr);
+      gap: clamp(2.25rem, 5vw, 5rem);
+      align-items: start;
+    }
+
+    .connect-grid > div {
+      min-width: 0;
+    }
+
+    .setup-cmds {
+      border-top: 1px solid var(--rule);
+    }
+
+    .setup-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 0.85rem 0;
+      border-bottom: 1px solid var(--rule);
+      min-width: 0;
+    }
+
+    .setup-row code {
+      font-size: clamp(0.92rem, 1.2vw, 1.05rem);
+      color: var(--paper-bright);
+      min-width: 0;
+    }
+
+    .agents-list {
+      list-style: none;
+      margin: 0 0 1.25rem;
+      padding: 0;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      row-gap: 0.3rem;
+      font-size: clamp(1.22rem, 2.15vw, 1.9rem);
+      line-height: 1.4;
+      letter-spacing: -0.02em;
+      color: var(--paper-bright);
+      font-weight: 400;
+    }
+
+    .agents-list li {
+      display: inline-flex;
+      align-items: baseline;
+      white-space: nowrap;
+    }
+
+    .agents-list li:not(:last-child)::after {
+      content: "·";
+      color: var(--dim);
+      margin: 0 0.42em;
+      user-select: none;
+    }
+
+    .agents-link {
+      font-family: var(--mono);
+      font-size: 0.86rem;
+      color: var(--muted);
+    }
+
+    .colophon {
+      margin-top: clamp(4rem, 8vw, 6.5rem);
+      padding-top: 1.75rem;
+      border-top: 1px solid var(--rule);
+    }
+
+    .colophon-inner {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 1.25rem 3rem;
+    }
+
+    .colophon-id {
+      font-size: 0.86rem;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    .colophon-id strong {
+      font-family: var(--sans);
+      color: var(--paper-bright);
+      font-weight: 600;
+      margin-right: 0.75rem;
+      font-size: 0.96rem;
+    }
+
+    .colophon-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.65rem 1.65rem;
+      font-size: 0.92rem;
+    }
+
+    /* =====================================================================
+       RESPONSIVE DESIGN — ZERO CUTOFF AT ANY VIEWPORT
+       ===================================================================== */
+    @media (max-width: 960px) {
+      .plate-foot,
+      .ratio-bottom,
+      .measure-gesture,
+      .try-head,
+      .connect-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .lookup-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 640px) {
+      .topbar {
+        align-items: center;
+      }
+
+      .meta-inline {
+        display: none;
+      }
+
+      .topnav {
+        gap: 0.85rem;
+      }
+
+      .topnav a {
+        font-size: 0.86rem;
+      }
+
+      .exposure-field {
+        min-height: 46svh;
+        padding-top: 1.15rem;
+        padding-bottom: 1rem;
+      }
+
+      .exposure-stream {
+        grid-template-rows:
+          auto
+          auto
+          minmax(1.45rem, 1fr)
+          auto
+          minmax(1.45rem, 1.15fr)
+          auto
+          minmax(1.15rem, 0.9fr)
+          auto
+          minmax(1.45rem, 1fr)
+          auto
+          auto;
+      }
+
+      .log-line {
+        font-size: 0.76rem;
+        line-height: 1.44;
+      }
+
+      .exposure-controls {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 0.65rem;
+      }
+
+      .hero-title {
+        font-size: clamp(2.1rem, 10vw, 2.95rem);
+      }
+
+      .digest-glass {
+        font-size: 0.78rem;
+        line-height: 1.6;
+      }
+
+      .rush-line.far {
+        display: none;
+      }
+
+      .rush-line {
+        grid-template-columns: 6.5ch minmax(0, 1fr);
+        font-size: 0.75rem;
+      }
+
+      .stopped-line {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 0.45rem;
+      }
+
+      .stopped-line .pmsg {
+        font-size: 1.15rem;
+        line-height: 1.38;
+      }
+
+      .cmd-code {
+        font-size: 0.84rem;
+      }
+    }
+
+    /* =====================================================================
+       REDUCED MOTION — NOTHING MOVES
+       ===================================================================== */
+    @media (prefers-reduced-motion: reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+
+      *, *::before, *::after {
+        transition: none !important;
+        animation: none !important;
+      }
+
+      .plate[data-mode="headtail"] .log-line.sharp,
+      .plate[data-mode="headtail"] .log-line.sharp-quiet {
+        transform: none !important;
+      }
+    }
+
+    /* Links and buttons that a thumb can hit */
+    .topnav a, footer a, .numbers-more, .wordmark { min-height: 28px; display: inline-flex; align-items: center; }
+    @media (pointer: coarse), (max-width: 760px) {
+      .topnav a, footer a, .numbers-more, .wordmark { min-width: 44px; min-height: 44px; justify-content: center; }
+      button, input { min-width: 44px; min-height: 44px; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <div id="live-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- ===================================================================
+       PLATE 1: FULL-BLEED LONG-EXPOSURE MATTE MONITOR GLASS
+       =================================================================== -->
+  <header class="glass-plate plate" id="exposure-plate" data-mode="straitjacket">
+    <div class="glass-bg" aria-hidden="true">
+      <img src="assets/shutter-glass.webp" alt="" width="1920" height="1080" decoding="async">
+    </div>
+    <div class="glass-scrim" aria-hidden="true"></div>
+
+    <div class="topbar">
+      <div class="wordmark-group">
+        <a class="wordmark" href="night.html">Straitjacket</a>
+        <span class="meta-inline">ctx · v1.11.0 · Apache-2.0 · Python 3.11+</span>
+      </div>
+      <nav class="topnav" aria-label="Primary">
+        <a href="#try">Try it</a>
+        <a href="/straitjacket/docs/">Docs</a>
+        <a href="https://github.com/vamsiramakrishnan/straitjacket">Source</a>
+        <a href="index.html#light" onclick="try { localStorage.setItem('starlight-theme', 'light') } catch (e) {}">Light</a>
+      </nav>
+    </div>
+
+    <div class="exposure-field">
+      <div class="exposure-stream" aria-label="Three lines caught inside a 20,001-line scrolling log">
+        <p class="log-line ordinary top-ordinary">
+          <span class="ln">L1:</span>
+          <span class="msg" data-log-line="1">INFO worker-29 request req-00001 processed in 2ms</span>
+        </p>
+
+        <p class="log-line ordinary ht-extra top-ordinary-2" aria-hidden="true">
+          <span class="ln">L2:</span>
+          <span class="msg" data-log-line="2">INFO worker-29 request req-00002 processed in 2ms</span>
+        </p>
+
+        <p class="log-line sharp line-5000">
+          <span class="ln">L5000:</span>
+          <span class="msg" data-log-line="5000">ERROR db-pool connection refused on shard 7 (attempt 3)</span>
+        </p>
+
+        <p class="log-line sharp-quiet line-14238">
+          <span class="ln">L14238:</span>
+          <span class="msg" data-log-line="14238">INFO worker-14 checkout request req-14237 fell back to legacy gateway after circuit opened</span>
+        </p>
+
+        <div class="cut-band" aria-hidden="true">
+          <p class="cut-notice">── middle cut in head &amp; tail · 1,219 tokens <span>· line 14,238 lost</span> ──</p>
+        </div>
+
+        <p class="log-line sharp line-17650">
+          <span class="ln">L17650:</span>
+          <span class="msg" data-log-line="17650">ERROR cache eviction storm: 4128 keys dropped in 200ms window</span>
+        </p>
+
+        <p class="log-line ordinary ht-extra bot-ordinary-2" aria-hidden="true">
+          <span class="ln">L20000:</span>
+          <span class="msg" data-log-line="20000">INFO worker-29 request req-20000 processed in 2ms</span>
+        </p>
+
+        <p class="log-line ordinary bot-ordinary">
+          <span class="ln">L20001:</span>
+          <span class="msg" data-log-line="20001">INFO worker-29 request req-20001 processed in 2ms</span>
+        </p>
+      </div>
+
+      <div class="exposure-controls">
+        <p class="exposure-caption" id="exposure-caption">cat corpus.log · 20,001 lines · 302,628 tokens raw · L14238 kept</p>
+        <div class="mode-switch" role="group" aria-label="Compare what the agent receives">
+          <button type="button" class="mode-btn" data-set-mode="straitjacket" aria-pressed="true">Straitjacket</button>
+          <button type="button" class="mode-btn" data-set-mode="headtail" aria-pressed="false">Head &amp; tail</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="plate-foot">
+      <h1 class="hero-title">
+        20,001 lines on disk.
+        <span class="sub-line">531 tokens to the agent.</span>
+      </h1>
+
+      <div class="hero-right">
+        <p class="hero-plain">
+          Your coding agent runs commands through <code>ctx</code>. The complete output is saved on your own disk. The agent gets a short digest with a handle, and asks for exact lines by number when it needs them. Every captured line can be fetched by its number.
+        </p>
+        <div class="cmd-inline">
+          <code><span class="prompt-mark">$</span>python -m pip install ctx-harness</code>
+          <button type="button" class="copy-btn" data-copy="python -m pip install ctx-harness" aria-label="Copy pip install command">Copy</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- ===================================================================
+         PLATE 2: COMPRESSION AND THE EXACT DIGEST
+         =================================================================== -->
+    <section class="glass-plate plate-slit" aria-labelledby="ratio-heading">
+      <div class="glass-bg" aria-hidden="true">
+        <img src="assets/shutter-slit.webp" alt="" width="1920" height="1080" loading="lazy" decoding="async">
+      </div>
+      <div class="glass-scrim" aria-hidden="true"></div>
+
+      <div class="plate-inner">
+        <div class="ratio-stage">
+          <p class="giant-raw" aria-hidden="true">302,628</p>
+          <div class="ratio-divider" aria-hidden="true"></div>
+          <div class="ratio-bottom">
+            <h2 class="ratio-digest" id="ratio-heading">531<span>tokens</span></h2>
+            <p class="ratio-statement">
+              One quiet line at 14,238 was marked <code>INFO</code>, not <code>ERROR</code>. A head-and-tail preview spent 1,219 tokens and lost it. The digest kept it alongside both errors, omitting 19,988 lines.
+            </p>
+          </div>
+        </div>
+
+        <div class="digest-stage" aria-labelledby="digest-label">
+          <h3 class="plain-lead" id="digest-label">What the agent receives</h3>
+          <pre class="digest-glass"><code><span class="d-dim">[ctx run:8956c843e556 profile=logtemplate/v1]</span>
+command: cat corpus.log
+exit: 0
+stdout: 20,001 lines · 979.1 KiB
+<span class="d-dim">exceptional:</span>
+  L5000: ERROR db-pool connection refused on shard 7 (attempt 3)
+  L17650: ERROR cache eviction storm: 4128 keys dropped in 200ms window
+  <span class="d-quiet">L14238: INFO worker-14 checkout request req-14237 fell back to legacy gateway after circuit opened</span>
+<span class="d-dim">coverage:</span>
+  shown: 13 spans · omitted: 19,988 lines
+<span class="d-dim">next:</span>
+  <span class="d-next">ctx get run:8956c843e556#stdout --lines 5000:5003</span></code></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================
+         PLATE 3: FULL-SCREEN LINE LOOKUP — STOPPED SHARP IN THE RUSHING LOG
+         =================================================================== -->
+    <section class="glass-plate plate-probe" id="probe" aria-labelledby="probe-heading">
+      <div class="glass-bg" aria-hidden="true">
+        <img src="assets/shutter-glass.webp" alt="" width="1920" height="1080" loading="lazy" decoding="async">
+      </div>
+      <div class="glass-scrim" aria-hidden="true"></div>
+
+      <div class="plate-inner probe-top">
+        <div class="probe-head-row">
+          <h2 class="section-title" id="probe-heading">Fetch any line.</h2>
+        </div>
+
+        <div class="probe-bar">
+          <div class="probe-cmd">
+            <span class="probe-cmd-text">ctx get run:8956c843e556#stdout --lines</span>
+            <span class="probe-input-wrap">
+              <button type="button" class="probe-step" id="probe-prev" aria-label="Previous line">−</button>
+              <label class="sr-only" for="probe-input">Line number from 1 to 20001</label>
+              <input type="number" id="probe-input" class="probe-input" min="1" max="20001" value="14238" inputmode="numeric">
+              <button type="button" class="probe-step" id="probe-next" aria-label="Next line">+</button>
+            </span>
+          </div>
+
+          <div class="probe-jumps" role="group" aria-label="Jump to notable lines">
+            <button type="button" class="jump-btn" data-jump="1">1</button>
+            <button type="button" class="jump-btn" data-jump="5000">5000</button>
+            <button type="button" class="jump-btn" data-jump="14238" aria-current="true">14238</button>
+            <button type="button" class="jump-btn" data-jump="17650">17650</button>
+            <button type="button" class="jump-btn" data-jump="20001">20001</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="plate-inner probe-field" id="probe-output" aria-live="polite">
+        <button type="button" class="rush-line far" data-offset="-3">
+          <span class="pln">L14235</span>
+          <span class="pmsg">INFO worker-29 request req-14235 processed in 2ms</span>
+        </button>
+        <button type="button" class="rush-line mid" data-offset="-2">
+          <span class="pln">L14236</span>
+          <span class="pmsg">INFO worker-29 request req-14236 processed in 2ms</span>
+        </button>
+        <button type="button" class="rush-line near" data-offset="-1">
+          <span class="pln">L14237</span>
+          <span class="pmsg">INFO worker-29 request req-14237 processed in 2ms</span>
+        </button>
+
+        <p class="stopped-line" id="probe-line-curr">
+          <span class="pln">L14238</span>
+          <span class="pmsg">INFO worker-14 checkout request req-14237 fell back to legacy gateway after circuit opened</span>
+        </p>
+
+        <button type="button" class="rush-line near" data-offset="1">
+          <span class="pln">L14239</span>
+          <span class="pmsg">INFO worker-29 request req-14239 processed in 2ms</span>
+        </button>
+        <button type="button" class="rush-line mid" data-offset="2">
+          <span class="pln">L14240</span>
+          <span class="pmsg">INFO worker-29 request req-14240 processed in 2ms</span>
+        </button>
+        <button type="button" class="rush-line far" data-offset="3">
+          <span class="pln">L14241</span>
+          <span class="pmsg">INFO worker-29 request req-14241 processed in 2ms</span>
+        </button>
+      </div>
+
+      <div class="plate-inner probe-foot">
+        <span class="probe-status" id="probe-status">Line 14,238 of 20,001 · kept in digest</span>
+        <span>Stored as plain text on your own disk · up to 64 MiB per stream · old output may be collected after 30 days.</span>
+      </div>
+    </section>
+
+    <!-- ===================================================================
+         PLATE 4: HONEST MEASUREMENTS — LARGE-GESTURE EXPOSURE PLATES
+         =================================================================== -->
+    <section class="glass-plate plate-numbers" id="measurements" aria-labelledby="numbers-heading">
+      <div class="glass-bg" aria-hidden="true">
+        <img src="assets/shutter-dense.webp" alt="" width="1920" height="1080" loading="lazy" decoding="async">
+      </div>
+      <div class="glass-scrim" aria-hidden="true"></div>
+
+      <div class="plate-inner">
+        <div class="numbers-head">
+          <h2 class="section-title" id="numbers-heading">What the numbers say.</h2>
+          <a class="numbers-more" href="https://github.com/vamsiramakrishnan/straitjacket#what-the-measurements-show">Full measurements →</a>
+        </div>
+
+        <article class="measure-gesture">
+          <p class="measure-fig">
+            −45.4%
+            <span class="measure-fig-sub">billed tokens · −24.8% cost</span>
+          </p>
+          <div class="measure-body">
+            <div class="optical-bar" aria-hidden="true">
+              <div class="bar-track"><div class="bar-fill" style="width: 54.6%;"></div></div>
+            </div>
+            <h3>Six paired coding tasks with Antigravity</h3>
+            <p>
+              Both passed 6 of 6. With Straitjacket, billed tokens fell 45.4% overall and cost dropped 24.8%.
+            </p>
+            <p class="caveat">
+              One run for each task, so this says nothing about a higher success rate.
+            </p>
+          </div>
+        </article>
+
+        <article class="measure-gesture">
+          <p class="measure-fig fig-cost">
+            $0.67 → $0.92
+            <span class="measure-fig-sub">cost went up on short output</span>
+          </p>
+          <div class="measure-body">
+            <div class="optical-bar" aria-hidden="true">
+              <div class="bar-track over"><div class="bar-fill base" style="width: 72.8%;"></div></div>
+              <div class="bar-track"><div class="bar-fill" style="width: 100%;"></div></div>
+            </div>
+            <h3>Three small tasks</h3>
+            <p>
+              Both solved 3 of 3, and with Straitjacket the cost went up from $0.67 to $0.92.
+            </p>
+            <p class="caveat">
+              For short output, leave it off.
+            </p>
+          </div>
+        </article>
+
+        <article class="measure-gesture">
+          <p class="measure-fig">
+            0 wrong
+            <span class="measure-fig-sub">of 1,920 moved-code lookups</span>
+          </p>
+          <div class="measure-body">
+            <h3>Content-hash addresses after code moves</h3>
+            <p>
+              After the code has moved, an address with a content hash still finds its lines—or refuses rather than guessing.
+            </p>
+            <div class="lookup-strip" aria-label="Breakdown of 1,920 content-hash lookups">
+              <div class="lookup-cell"><strong>1,452</strong><span>found moved</span></div>
+              <div class="lookup-cell"><strong>2</strong><span>in place</span></div>
+              <div class="lookup-cell"><strong>466</strong><span>refused</span></div>
+              <div class="lookup-cell"><strong>0</strong><span>wrong text</span></div>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <!-- ===================================================================
+       PLATE 5: STILL GLASS — TRY IT IN A MINUTE, AGENTS, AND COLOPHON
+       =================================================================== -->
+  <section class="glass-plate plate-still" id="try" aria-labelledby="try-heading">
+    <div class="glass-bg" aria-hidden="true">
+      <img src="assets/shutter-still.webp" alt="" width="1920" height="1080" loading="lazy" decoding="async">
+    </div>
+    <div class="glass-scrim" aria-hidden="true"></div>
+
+    <div class="plate-inner">
+      <div class="try-head">
+        <h2 class="section-title" id="try-heading">Try it in a minute.</h2>
+        <p class="try-lead">
+          Python 3.11+. Wrap a noisy test run, search the saved stream, and pull exact lines back from disk.
+        </p>
+      </div>
+
+      <ol class="cmd-exposures">
+        <li class="cmd-exposure">
+          <code class="cmd-code">python -m pip install ctx-harness</code>
+          <button type="button" class="copy-btn" data-copy="python -m pip install ctx-harness">Copy</button>
+        </li>
+        <li class="cmd-exposure">
+          <code class="cmd-code">ctx run -- pytest -q</code>
+          <button type="button" class="copy-btn" data-copy="ctx run -- pytest -q">Copy</button>
+        </li>
+        <li class="cmd-exposure">
+          <code class="cmd-code">ctx search "$run#stdout" AssertionError</code>
+          <button type="button" class="copy-btn" data-copy='ctx search "$run#stdout" AssertionError'>Copy</button>
+        </li>
+        <li class="cmd-exposure">
+          <code class="cmd-code">ctx get "$run#stdout" --lines 140:180</code>
+          <button type="button" class="copy-btn" data-copy='ctx get "$run#stdout" --lines 140:180'>Copy</button>
+        </li>
+      </ol>
+      <p class="cmd-footnote">$run is the run: handle that the first command prints.</p>
+
+      <div class="connect-grid">
+        <div>
+          <h3 class="plain-lead">Connect an agent</h3>
+          <div class="setup-cmds">
+            <div class="setup-row">
+              <code>ctx setup</code>
+              <button type="button" class="copy-btn" data-copy="ctx setup">Copy</button>
+            </div>
+            <div class="setup-row">
+              <code>ctx doctor</code>
+              <button type="button" class="copy-btn" data-copy="ctx doctor">Copy</button>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <h3 class="plain-lead">Works with</h3>
+          <ul class="agents-list">
+            <li>Claude Code</li>
+            <li>Codex</li>
+            <li>Antigravity</li>
+            <li>Hermes</li>
+            <li>Oh My Pi</li>
+            <li>OpenCode</li>
+            <li>DeepSeek Harness</li>
+          </ul>
+          <a class="agents-link" href="/straitjacket/guides/host-capabilities/">What each agent supports →</a>
+        </div>
+      </div>
+    </div>
+
+    <footer class="colophon">
+      <div class="plate-inner colophon-inner">
+        <div class="colophon-id">
+          <strong>Straitjacket</strong>ctx-harness · v1.11.0 · Apache-2.0 · Python 3.11+
+        </div>
+        <nav class="colophon-links" aria-label="Documentation and source">
+          <a href="/straitjacket/start/getting-started/">Getting started</a>
+          <a href="/straitjacket/docs/">Documentation</a>
+          <a href="/straitjacket/guides/host-capabilities/">What each agent supports</a>
+          <a href="https://github.com/vamsiramakrishnan/straitjacket#what-the-measurements-show">Measurements</a>
+          <a href="https://github.com/vamsiramakrishnan/straitjacket">Source</a>
+        </nav>
+      </div>
+    </footer>
+  </section>
+
+  <script src="assets/log.js"></script>
+  <script>
+    (function () {
+      var liveStatus = document.getElementById('live-status');
+
+      function announce(message) {
+        if (!liveStatus) return;
+        liveStatus.textContent = '';
+        window.setTimeout(function () {
+          liveStatus.textContent = message;
+        }, 20);
+      }
+
+      /* Safe wrapper around real recorded log from log.js */
+      var FALLBACK_LINES = {
+        1: 'INFO worker-29 request req-00001 processed in 2ms',
+        5000: 'ERROR db-pool connection refused on shard 7 (attempt 3)',
+        14238: 'INFO worker-14 checkout request req-14237 fell back to legacy gateway after circuit opened',
+        17650: 'ERROR cache eviction storm: 4128 keys dropped in 200ms window'
+      };
+
+      function getLogLine(n) {
+        if (window.LOG && typeof window.LOG.line === 'function') {
+          var real = window.LOG.line(n);
+          if (typeof real === 'string' && real.length > 0) {
+            return real;
+          }
+        }
+        if (FALLBACK_LINES[n]) return FALLBACK_LINES[n];
+        var padded = String(n).padStart(5, '0');
+        return 'INFO worker-29 request req-' + padded + ' processed in 2ms';
+      }
+
+      /* Populate real recorded lines anywhere [data-log-line] appears */
+      document.querySelectorAll('[data-log-line]').forEach(function (el) {
+        var n = parseInt(el.getAttribute('data-log-line'), 10);
+        if (!isNaN(n)) {
+          el.textContent = getLogLine(n);
+        }
+      });
+
+      /* 1. Exposure comparison toggle on Plate 1 */
+      var plate = document.getElementById('exposure-plate');
+      var caption = document.getElementById('exposure-caption');
+      var modeButtons = document.querySelectorAll('[data-set-mode]');
+
+      var captions = {
+        straitjacket: 'cat corpus.log · 20,001 lines · 302,628 tokens raw · L14238 kept',
+        headtail: 'cat corpus.log · head & tail · 1,219 tokens · L14238 lost in the middle'
+      };
+
+      modeButtons.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var mode = btn.getAttribute('data-set-mode');
+          if (!plate || !mode) return;
+          plate.setAttribute('data-mode', mode);
+          modeButtons.forEach(function (b) {
+            b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+          });
+          if (caption && captions[mode]) {
+            caption.textContent = captions[mode];
+          }
+          announce(
+            mode === 'headtail'
+              ? 'Head and tail mode, 1,219 tokens. Line 14238 is lost in the cut middle.'
+              : 'Straitjacket digest mode. Lines 5000, 14238, and 17650 are kept.'
+          );
+        });
+      });
+
+      /* 2. Full-screen `ctx get` line-by-number probe backed by LOG.line(n) */
+      var probeInput = document.getElementById('probe-input');
+      var probePrev = document.getElementById('probe-prev');
+      var probeNext = document.getElementById('probe-next');
+      var lineCurrEl = document.getElementById('probe-line-curr');
+      var probeStatusEl = document.getElementById('probe-status');
+      var rushRows = document.querySelectorAll('.rush-line[data-offset]');
+      var jumpBtns = document.querySelectorAll('[data-jump]');
+
+      var DIGEST_EXCEPTIONAL = { 5000: true, 14238: true, 17650: true };
+      var currentLine = 14238;
+      var settleTimer = null;
+
+      function clampLine(n) {
+        if (isNaN(n)) return 14238;
+        if (n < 1) return 1;
+        if (n > 20001) return 20001;
+        return n;
+      }
+
+      function renderProbe(rawNum, syncInput, animateStop) {
+        var n = clampLine(parseInt(rawNum, 10));
+        currentLine = n;
+
+        if (syncInput && probeInput) {
+          probeInput.value = String(n);
+        }
+
+        if (lineCurrEl) {
+          var ln = lineCurrEl.querySelector('.pln');
+          var msg = lineCurrEl.querySelector('.pmsg');
+          if (ln) ln.textContent = 'L' + n;
+          if (msg) msg.textContent = getLogLine(n);
+
+          if (animateStop) {
+            lineCurrEl.classList.remove('is-settling');
+            void lineCurrEl.offsetWidth;
+            lineCurrEl.classList.add('is-settling');
+            if (settleTimer) window.clearTimeout(settleTimer);
+            settleTimer = window.setTimeout(function () {
+              lineCurrEl.classList.remove('is-settling');
+            }, 380);
+          }
+        }
+
+        rushRows.forEach(function (rowEl) {
+          var offset = parseInt(rowEl.getAttribute('data-offset'), 10);
+          var lineNum = n + offset;
+          if (lineNum < 1 || lineNum > 20001) {
+            rowEl.classList.add('empty-slot');
+            rowEl.disabled = true;
+            rowEl.removeAttribute('data-line-target');
+            return;
+          }
+          rowEl.classList.remove('empty-slot');
+          rowEl.disabled = false;
+          rowEl.setAttribute('data-line-target', String(lineNum));
+          var ln = rowEl.querySelector('.pln');
+          var msg = rowEl.querySelector('.pmsg');
+          if (ln) ln.textContent = 'L' + lineNum;
+          if (msg) msg.textContent = getLogLine(lineNum);
+        });
+
+        if (probeStatusEl) {
+          var formatted = n.toLocaleString('en-US');
+          probeStatusEl.textContent = DIGEST_EXCEPTIONAL[n]
+            ? 'Line ' + formatted + ' of 20,001 · kept in digest'
+            : 'Line ' + formatted + ' of 20,001 · omitted from digest, fetched from disk';
+        }
+
+        jumpBtns.forEach(function (btn) {
+          var target = parseInt(btn.getAttribute('data-jump'), 10);
+          if (target === n) {
+            btn.setAttribute('aria-current', 'true');
+          } else {
+            btn.removeAttribute('aria-current');
+          }
+        });
+      }
+
+      if (probeInput) {
+        probeInput.addEventListener('input', function () {
+          var val = parseInt(probeInput.value, 10);
+          if (!isNaN(val) && val >= 1 && val <= 20001) {
+            renderProbe(val, false, true);
+          }
+        });
+        probeInput.addEventListener('change', function () {
+          renderProbe(probeInput.value, true, true);
+        });
+      }
+
+      if (probePrev && probeInput) {
+        probePrev.addEventListener('click', function () {
+          renderProbe(currentLine - 1, true, true);
+        });
+      }
+
+      if (probeNext && probeInput) {
+        probeNext.addEventListener('click', function () {
+          renderProbe(currentLine + 1, true, true);
+        });
+      }
+
+      jumpBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          renderProbe(btn.getAttribute('data-jump'), true, true);
+        });
+      });
+
+      rushRows.forEach(function (rowEl) {
+        rowEl.addEventListener('click', function () {
+          var target = parseInt(rowEl.getAttribute('data-line-target'), 10);
+          if (!isNaN(target)) {
+            renderProbe(target, true, true);
+          }
+        });
+      });
+
+      renderProbe(14238, true, false);
+
+      /* 3. Copy command buttons (works over HTTPS and local file://) */
+      function fallbackCopy(text) {
+        var area = document.createElement('textarea');
+        area.value = text;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        area.style.left = '-9999px';
+        document.body.appendChild(area);
+        area.select();
+        var ok = false;
+        try {
+          ok = document.execCommand('copy');
+        } catch (err) {
+          ok = false;
+        }
+        document.body.removeChild(area);
+        return ok;
+      }
+
+      document.querySelectorAll('[data-copy]').forEach(function (btn) {
+        var timer = null;
+        btn.addEventListener('click', function () {
+          var text = btn.getAttribute('data-copy') || '';
+          var done = function (copied) {
+            if (!copied) return;
+            btn.textContent = 'Copied';
+            btn.setAttribute('data-copied', 'true');
+            announce('Copied: ' + text);
+            if (timer) window.clearTimeout(timer);
+            timer = window.setTimeout(function () {
+              btn.textContent = 'Copy';
+              btn.removeAttribute('data-copied');
+            }, 1800);
+          };
+
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(
+              function () { done(true); },
+              function () { done(fallbackCopy(text)); }
+            );
+          } else {
+            done(fallbackCopy(text));
+          }
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -1,449 +1,1616 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Straitjacket — Cut context waste. Keep the evidence.</title>
-  <meta
-    name="description"
-    content="A context sidecar for coding agents. Search saved output, trace callers, compare test runs and hand off investigations with checkpoints."
-  />
-  <link rel="icon" type="image/svg+xml" href="./icons/favicon.svg" />
-  <script type="module" crossorigin src="./assets/index-DcU6V1J3.js"></script>
-  <link rel="modulepreload" crossorigin href="./assets/motion-BXjoyVLH.js">
-  <link rel="modulepreload" crossorigin href="./assets/three-CHS0o5mM.js">
-  <link rel="stylesheet" crossorigin href="./assets/index-DPzxdXWj.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Straitjacket — disk-backed output and short digests for coding agents</title>
+  <meta name="description" content="Run commands through ctx. The full output stays on your disk; your coding agent gets a short digest with a handle and pulls exact lines by number when it needs them.">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <script>
+    // The docs keep the reader's choice under the same name, so both agree.
+    try { var theme = localStorage.getItem('starlight-theme'); } catch (e) {}
+    if (location.hash !== '#light' && (theme === 'dark' || (!theme && matchMedia('(prefers-color-scheme: dark)').matches))) location.replace('night.html');
+  </script>
+  <link rel="stylesheet" href="assets/fonts.css">
+  <style>
+    :root {
+      --paper: #F2EFE7;
+      --paper-tint: #E7E1D3;
+      --ink: #141311;
+      --ink-soft: #433F37;
+      --ink-muted: #57524A;
+      --rule: rgba(20, 19, 17, 0.14);
+      --rule-strong: rgba(20, 19, 17, 0.3);
+      --ribbon-red: #9B2318;
+      --ribbon-red-soft: rgba(155, 35, 24, 0.08);
+      --serif: 'Newsreader', Georgia, 'Times New Roman', serif;
+      --mono: 'Recursive', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+      --margin: clamp(1.25rem, 7.6vw, 7.6rem);
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      background-color: var(--paper);
+      color: var(--ink);
+      font-family: var(--serif);
+      font-optical-sizing: auto;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+      scroll-behavior: smooth;
+      overflow-x: clip;
+    }
+
+    body {
+      margin: 0;
+      background-color: var(--paper);
+      color: var(--ink);
+      overflow-x: clip;
+      position: relative;
+      min-height: 100vh;
+    }
+
+    /* Subtle continuous cotton rag fiber texture across the single sheet */
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 50;
+      opacity: 0.038;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='220' height='220' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E");
+    }
+
+    .skip-link {
+      position: absolute;
+      left: -9999px;
+      top: 0;
+      background: var(--ink);
+      color: var(--paper);
+      padding: 0.7rem 1.1rem;
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      font-size: 0.85rem;
+      text-decoration: none;
+      z-index: 100;
+    }
+
+    .skip-link:focus {
+      left: var(--margin);
+      top: 0.75rem;
+    }
+
+    a {
+      color: inherit;
+      text-decoration-thickness: 1px;
+      text-underline-offset: 0.22em;
+      text-decoration-color: var(--rule-strong);
+      transition: color 120ms ease, text-decoration-color 120ms ease, border-color 120ms ease;
+    }
+
+    a:hover {
+      color: var(--ribbon-red);
+      text-decoration-color: var(--ribbon-red);
+    }
+
+    a:focus-visible,
+    button:focus-visible,
+    input:focus-visible {
+      outline: 2px solid var(--ribbon-red);
+      outline-offset: 3px;
+    }
+
+    code,
+    pre,
+    .mono {
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+    }
+
+    /* Top margin bar — symmetrical left & right alignment with the title */
+    .sheet-bar {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.75rem 2rem;
+      flex-wrap: wrap;
+      padding: clamp(1.1rem, 2.2vh, 1.65rem) var(--margin) 0 var(--margin);
+      font-size: 0.78rem;
+      line-height: 1.4;
+      color: var(--ink-muted);
+    }
+
+    .sheet-meta {
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      letter-spacing: -0.01em;
+    }
+
+    .sheet-nav {
+      display: flex;
+      align-items: center;
+      gap: 0.25rem 1.4rem;
+      flex-wrap: wrap;
+      font-family: var(--serif);
+      font-size: 0.96rem;
+      color: var(--ink-soft);
+    }
+
+    .sheet-nav a {
+      text-decoration: none;
+      border-bottom: 1px solid transparent;
+      padding: 0.45rem 0;
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .sheet-nav a:hover {
+      border-bottom-color: var(--ribbon-red);
+    }
+
+    /* ============================================================
+       ACT 1: OPENING — Title, ratio, shredded trench, pristine line
+       ============================================================ */
+    .opening {
+      padding-top: clamp(2rem, 4.8vh, 3.8rem);
+      padding-bottom: clamp(2.8rem, 6.5vh, 4.8rem);
+    }
+
+    .opening-head {
+      padding-left: var(--margin);
+      padding-right: var(--margin);
+      display: grid;
+      grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+      gap: 1.25rem clamp(2rem, 5vw, 4.5rem);
+      align-items: end;
+    }
+
+    .title {
+      margin: 0;
+      font-family: var(--serif);
+      font-weight: 400;
+      font-size: clamp(3.4rem, 7.6vw, 6.4rem);
+      line-height: 0.92;
+      letter-spacing: -0.036em;
+      color: var(--ink);
+    }
+
+    .opening-facts {
+      max-width: 32rem;
+      padding-bottom: 0.2rem;
+      min-width: 0;
+    }
+
+    .ratio {
+      margin: 0 0 0.55rem;
+      font-family: var(--serif);
+      font-weight: 400;
+      font-size: clamp(1.38rem, 2.3vw, 1.95rem);
+      line-height: 1.1;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+
+    .ratio-arrow {
+      color: var(--ink-muted);
+      margin: 0 0.14em;
+    }
+
+    .plain-lead {
+      margin: 0;
+      font-size: clamp(1rem, 1.18vw, 1.1rem);
+      line-height: 1.5;
+      color: var(--ink-soft);
+    }
+
+    .plain-lead code {
+      font-size: 0.88em;
+      color: var(--ink);
+    }
+
+    /* Ordinary line annotation above the physical gash */
+    .strike-note {
+      margin: clamp(2rem, 4.8vh, 3.4rem) var(--margin) 0 var(--margin);
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      font-size: clamp(0.75rem, 0.86vw, 0.79rem);
+      line-height: 1.5;
+      color: var(--ink-muted);
+      letter-spacing: -0.01em;
+      overflow-wrap: anywhere;
+    }
+
+    .strike-count {
+      color: var(--ink);
+      margin-right: 0.65em;
+    }
+
+    /* Full-bleed physical cotton rag photograph stages — lifted to pure white paper
+       so mix-blend-mode: multiply vanishes seamlessly into --paper (#F2EFE7) with zero band */
+    .plate-stage {
+      position: relative;
+      width: 100%;
+      overflow: hidden;
+      pointer-events: none;
+      user-select: none;
+    }
+
+    .wound-stage {
+      margin: -0.45rem 0 -0.85rem;
+    }
+
+    .plate-img {
+      display: block;
+      width: 100%;
+      object-fit: cover;
+      object-position: center 50%;
+      mix-blend-mode: multiply;
+      -webkit-mask-image: linear-gradient(
+        to bottom,
+        transparent 0%,
+        rgba(0, 0, 0, 0.88) 15%,
+        #000 24%,
+        #000 76%,
+        rgba(0, 0, 0, 0.88) 85%,
+        transparent 100%
+      );
+      mask-image: linear-gradient(
+        to bottom,
+        transparent 0%,
+        rgba(0, 0, 0, 0.88) 15%,
+        #000 24%,
+        #000 76%,
+        rgba(0, 0, 0, 0.88) 85%,
+        transparent 100%
+      );
+    }
+
+    .wound-plate {
+      height: clamp(200px, 25vw, 350px);
+      /* Neutralize warm paper tint and lift paper stock to #FFFFFF so multiply leaves ZERO yellowish band */
+      filter: saturate(0.4) contrast(1.34) brightness(1.1);
+    }
+
+    .pristine-block {
+      position: relative;
+      z-index: 2;
+      padding: 0.45rem var(--margin) 0 var(--margin);
+    }
+
+    .pristine-line {
+      margin: 0;
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      font-size: clamp(0.82rem, 1.04vw, 1rem);
+      line-height: 1.6;
+      letter-spacing: -0.012em;
+      color: var(--ink);
+      overflow-wrap: anywhere;
+    }
+
+    .pristine-caption {
+      margin: 0.85rem 0 0;
+      max-width: 46rem;
+      font-size: clamp(0.96rem, 1.1vw, 1.05rem);
+      line-height: 1.55;
+      color: var(--ink-soft);
+    }
+
+    /* Shared physical Copy stamp button (44px+ minimum tap target) */
+    .copy-btn {
+      flex: 0 0 auto;
+      appearance: none;
+      background: transparent;
+      border: 1px solid var(--rule-strong);
+      border-radius: 0;
+      min-height: 44px;
+      min-width: 72px;
+      padding: 0.55rem 0.95rem;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      font-size: 0.78rem;
+      letter-spacing: 0.02em;
+      color: var(--ink);
+      cursor: pointer;
+      transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+    }
+
+    .copy-btn:hover {
+      background-color: var(--ink);
+      border-color: var(--ink);
+      color: var(--paper);
+    }
+
+    .copy-btn[data-copied="true"] {
+      background-color: var(--ribbon-red);
+      border-color: var(--ribbon-red);
+      color: var(--paper);
+    }
+
+    /* ============================================================
+       ACT 2: TRY IT — Full-sheet broadside command press
+       ============================================================ */
+    .try-section {
+      padding: clamp(3rem, 7vh, 5.5rem) var(--margin) clamp(4rem, 9vh, 6.5rem) var(--margin);
+      border-top: 1px solid var(--rule);
+    }
+
+    .act-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 1rem 2rem;
+      flex-wrap: wrap;
+      margin-bottom: clamp(1.75rem, 4vh, 2.8rem);
+    }
+
+    .act-title {
+      margin: 0;
+      font-family: var(--serif);
+      font-weight: 400;
+      font-size: clamp(2rem, 4vw, 3.3rem);
+      line-height: 1.04;
+      letter-spacing: -0.028em;
+      color: var(--ink);
+    }
+
+    .act-note {
+      margin: 0;
+      max-width: 28rem;
+      font-size: clamp(0.96rem, 1.1vw, 1.06rem);
+      line-height: 1.5;
+      color: var(--ink-soft);
+    }
+
+    .act-note code {
+      font-size: 0.88em;
+      color: var(--ink);
+    }
+
+    .cmd-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      border-top: 1.5px solid var(--ink);
+    }
+
+    .cmd-row {
+      display: grid;
+      grid-template-columns: 2.6rem minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 0.75rem 1.25rem;
+      padding: clamp(0.95rem, 2vh, 1.35rem) 0;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .cmd-index {
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      font-size: 0.78rem;
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .cmd-text {
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      font-size: clamp(0.9rem, 1.48vw, 1.26rem);
+      line-height: 1.4;
+      color: var(--ink);
+      overflow-wrap: anywhere;
+      min-width: 0;
+    }
+
+    .try-foot {
+      margin-top: clamp(2rem, 4.5vh, 3rem);
+      display: grid;
+      grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+      gap: 2rem clamp(2rem, 5vw, 5rem);
+      align-items: start;
+    }
+
+    .agent-connect {
+      display: flex;
+      flex-direction: column;
+      gap: 0.85rem;
+      min-width: 0;
+    }
+
+    .agent-connect-label {
+      margin: 0;
+      font-size: 1rem;
+      color: var(--ink-soft);
+    }
+
+    .agent-cmds {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.75rem 1.25rem;
+    }
+
+    .inline-cmd {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 0.25rem 0 0.25rem 0.85rem;
+      border: 1px solid var(--rule);
+    }
+
+    .inline-cmd code {
+      font-size: 0.94rem;
+      color: var(--ink);
+    }
+
+    .inline-cmd .copy-btn {
+      border-top: 0;
+      border-right: 0;
+      border-bottom: 0;
+    }
+
+    .inline-then {
+      font-style: italic;
+      color: var(--ink-muted);
+      font-size: 1rem;
+    }
+
+    .disk-truth {
+      margin: 0;
+      font-size: clamp(0.98rem, 1.12vw, 1.06rem);
+      line-height: 1.62;
+      color: var(--ink-soft);
+    }
+
+    /* ============================================================
+       ACT 3: THE CUTOUT TEAR + THE DIGEST + REAL LOG FETCH (log.js)
+       ============================================================ */
+    .cutout-section {
+      padding: clamp(3.5rem, 8vh, 6rem) 0 clamp(4.5rem, 10vh, 7.5rem);
+      border-top: 1px solid var(--rule);
+    }
+
+    .cutout-intro {
+      padding: 0 var(--margin);
+      display: grid;
+      grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+      gap: 1rem clamp(2rem, 5vw, 4.5rem);
+      align-items: baseline;
+    }
+
+    .cutout-figure {
+      margin: 0;
+      font-family: var(--serif);
+      font-weight: 400;
+      font-size: clamp(2.5rem, 5.2vw, 4.4rem);
+      line-height: 0.95;
+      letter-spacing: -0.032em;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+
+    .cutout-lead {
+      margin: 0;
+      font-size: clamp(1.06rem, 1.45vw, 1.32rem);
+      line-height: 1.45;
+      color: var(--ink-soft);
+      max-width: 34rem;
+    }
+
+    .cutout-lead strong {
+      font-weight: 400;
+      color: var(--ribbon-red);
+    }
+
+    .cutout-stage {
+      margin: clamp(1rem, 2.8vh, 2rem) 0 clamp(2rem, 5vh, 3.6rem);
+    }
+
+    .cutout-plate {
+      height: clamp(195px, 24vw, 330px);
+      filter: saturate(0.35) contrast(1.34) brightness(1.1);
+    }
+
+    /* Two-part spread below the rip: the 531-token digest & the live LOG.line(n) platen */
+    .specimen-grid {
+      padding: 0 var(--margin);
+      display: grid;
+      grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+      gap: clamp(2.5rem, 5vw, 4.5rem);
+      align-items: start;
+    }
+
+    .specimen-col {
+      min-width: 0;
+    }
+
+    .specimen-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.75rem 1.25rem;
+      flex-wrap: wrap;
+      margin-bottom: 1.25rem;
+      padding-bottom: 0.75rem;
+      border-bottom: 1.5px solid var(--ink);
+    }
+
+    .specimen-title {
+      margin: 0;
+      font-family: var(--serif);
+      font-weight: 400;
+      font-size: clamp(1.45rem, 2.3vw, 1.95rem);
+      line-height: 1.12;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+
+    .specimen-stat {
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      font-size: 0.8rem;
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .digest-specimen {
+      margin: 0;
+      padding: 0.25rem 0 0.25rem 1.25rem;
+      border-left: 1.5px solid var(--rule-strong);
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      font-size: clamp(0.75rem, 0.85vw, 0.83rem);
+      line-height: 1.78;
+      color: var(--ink-soft);
+      white-space: pre;
+      max-width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    .digest-specimen .line-strong {
+      color: var(--ink);
+    }
+
+    .digest-specimen .line-quiet {
+      color: var(--ink);
+    }
+
+    .digest-specimen .line-quiet-id {
+      color: var(--ribbon-red);
+    }
+
+    .digest-specimen .line-dim {
+      color: var(--ink-muted);
+    }
+
+    .digest-actions {
+      margin-top: 1.25rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+
+    .digest-note {
+      margin: 0;
+      font-size: 0.94rem;
+      line-height: 1.5;
+      color: var(--ink-soft);
+      max-width: 24rem;
+    }
+
+    .digest-note code {
+      font-size: 0.86em;
+      color: var(--ink);
+    }
+
+    /* Live LOG.line(n) lookup — physical platen sheet */
+    .lookup-form {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.65rem;
+      margin-bottom: 1rem;
+    }
+
+    .lookup-cmd-prefix {
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      font-size: 0.8rem;
+      color: var(--ink-muted);
+      overflow-wrap: anywhere;
+    }
+
+    .lookup-controls {
+      display: flex;
+      align-items: stretch;
+      gap: 0;
+      width: 100%;
+      max-width: 24rem;
+      border: 1px solid var(--ink);
+    }
+
+    .lookup-input {
+      flex: 1 1 auto;
+      min-width: 0;
+      width: 100%;
+      min-height: 44px;
+      padding: 0.5rem 0.85rem;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      font-size: 1rem;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+
+    .lookup-step,
+    .lookup-submit {
+      appearance: none;
+      border: 0;
+      border-left: 1px solid var(--rule-strong);
+      border-radius: 0;
+      background: transparent;
+      min-height: 44px;
+      min-width: 44px;
+      padding: 0 0.85rem;
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      font-size: 0.84rem;
+      color: var(--ink);
+      cursor: pointer;
+      transition: background-color 120ms ease, color 120ms ease;
+    }
+
+    .lookup-submit {
+      background: var(--ink);
+      color: var(--paper);
+      border-left-color: var(--ink);
+      padding: 0 1.15rem;
+    }
+
+    .lookup-step:hover {
+      background: var(--paper-tint);
+    }
+
+    .lookup-submit:hover {
+      background: var(--ribbon-red);
+      border-left-color: var(--ribbon-red);
+    }
+
+    .lookup-jumps {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      margin-bottom: 1.2rem;
+    }
+
+    .jump-btn {
+      appearance: none;
+      background: transparent;
+      border: 1px solid var(--rule-strong);
+      border-radius: 0;
+      min-height: 44px;
+      padding: 0.35rem 0.75rem;
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      font-size: 0.76rem;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-soft);
+      cursor: pointer;
+      transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+
+    .jump-btn:hover {
+      border-color: var(--ink);
+      color: var(--ink);
+    }
+
+    .jump-btn[aria-pressed="true"] {
+      background: var(--ink);
+      border-color: var(--ink);
+      color: var(--paper);
+    }
+
+    .jump-btn--quiet[aria-pressed="true"] {
+      background: var(--ribbon-red);
+      border-color: var(--ribbon-red);
+      color: var(--paper);
+    }
+
+    .log-sheet {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      border-top: 1px solid var(--rule);
+    }
+
+    .log-row {
+      display: grid;
+      grid-template-columns: 4.5rem minmax(0, 1fr);
+      gap: 0.85rem;
+      padding: 0.52rem 0.5rem;
+      border-bottom: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      font-size: 0.78rem;
+      line-height: 1.55;
+      color: var(--ink-muted);
+    }
+
+    .log-row--active {
+      color: var(--ink);
+      background-color: var(--paper-tint);
+    }
+
+    .log-row--quiet {
+      color: var(--ink);
+      background-color: var(--ribbon-red-soft);
+    }
+
+    .log-row--quiet .log-num {
+      color: var(--ribbon-red);
+    }
+
+    .log-num {
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-muted);
+      text-align: right;
+      user-select: none;
+    }
+
+    .log-row--active .log-num {
+      color: var(--ink);
+    }
+
+    .log-text {
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      min-width: 0;
+    }
+
+    .lookup-status {
+      margin: 0.85rem 0 0;
+      font-size: 0.92rem;
+      line-height: 1.5;
+      color: var(--ink-soft);
+    }
+
+    /* ============================================================
+       ACT 4: HONEST RESULTS — Monumental broadside + crimson strike
+       ============================================================ */
+    .results-section {
+      padding: clamp(3.5rem, 8vh, 6rem) 0 clamp(4.5rem, 10vh, 7.5rem);
+      border-top: 1px solid var(--rule);
+    }
+
+    .results-eyebrow {
+      margin: 0 0 clamp(2rem, 4.5vh, 3.2rem);
+      padding: 0 var(--margin);
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      font-size: 0.78rem;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--ink-muted);
+    }
+
+    .proof-band {
+      padding: clamp(2rem, 5vh, 3.6rem) var(--margin);
+      display: grid;
+      grid-template-columns: minmax(0, 1.3fr) minmax(0, 0.7fr);
+      gap: 1.25rem clamp(2rem, 5vw, 5rem);
+      align-items: end;
+    }
+
+    .proof-band--first {
+      padding-top: 0;
+    }
+
+    .proof-band--last {
+      padding-bottom: 0;
+      border-top: 1px solid var(--rule);
+      margin-top: clamp(2rem, 4.5vh, 3.2rem);
+      padding-top: clamp(2.5rem, 6vh, 4.2rem);
+    }
+
+    /* Exact same monumental type size for ALL three measurements, including $0.67 -> $0.92 */
+    .result-figure {
+      margin: 0;
+      font-family: var(--serif);
+      font-weight: 400;
+      font-size: clamp(2.15rem, 4.5vw, 4.05rem);
+      line-height: 1.03;
+      letter-spacing: -0.032em;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+
+    .result-figure--warn em {
+      font-style: normal;
+      color: var(--ribbon-red);
+    }
+
+    .result-body {
+      margin: 0;
+      padding-bottom: 0.25rem;
+      font-size: clamp(1rem, 1.15vw, 1.08rem);
+      line-height: 1.62;
+      color: var(--ink-soft);
+      max-width: 28rem;
+    }
+
+    .redstrike-stage {
+      margin: clamp(0.6rem, 2vh, 1.5rem) 0 clamp(-0.5rem, -1vh, -0.25rem);
+    }
+
+    .redstrike-plate {
+      height: clamp(165px, 20vw, 280px);
+      /* Keep crimson silk ribbon vivid while lifting warm paper stock to pure #FFFFFF */
+      filter: contrast(1.3) brightness(1.12) saturate(1.15);
+    }
+
+    /* ============================================================
+       ACT 5: FINAL SCREEN — Monumental broadside colophon + torn bottom edge
+       ============================================================ */
+    .colophon {
+      padding: clamp(4rem, 9vh, 7rem) var(--margin) clamp(2.5rem, 5vh, 3.5rem);
+      border-top: 1.5px solid var(--ink);
+    }
+
+    .works-eyebrow {
+      margin: 0 0 1.25rem;
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      font-size: 0.78rem;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--ink-muted);
+    }
+
+    .works-with {
+      margin: 0 0 clamp(3rem, 7vh, 5rem);
+      font-family: var(--serif);
+      font-weight: 400;
+      font-size: clamp(1.85rem, 4.1vw, 3.6rem);
+      line-height: 1.14;
+      letter-spacing: -0.028em;
+      color: var(--ink);
+      max-width: 68rem;
+    }
+
+    .works-sep {
+      color: var(--ink-muted);
+      margin: 0 0.12em;
+    }
+
+    .plain-links {
+      list-style: none;
+      margin: 0 0 clamp(2.5rem, 6vh, 4rem);
+      padding: 0;
+      border-top: 1px solid var(--rule);
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+    }
+
+    .plain-links li {
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .plain-links a {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      min-height: 56px;
+      padding: 0.9rem 1rem 0.9rem 0;
+      font-size: clamp(1rem, 1.2vw, 1.12rem);
+      line-height: 1.3;
+      text-decoration: none;
+    }
+
+    .plain-links a::after {
+      content: "→";
+      font-family: var(--mono);
+      font-size: 0.85em;
+      color: var(--ink-muted);
+      transition: transform 140ms ease, color 140ms ease;
+    }
+
+    .plain-links a:hover::after {
+      color: var(--ribbon-red);
+      transform: translateX(3px);
+    }
+
+    .colophon-note {
+      margin: 0;
+      font-family: var(--mono);
+      font-variation-settings: 'MONO' 1, 'CASL' 0, 'CRSV' 0;
+      font-size: 0.78rem;
+      line-height: 1.6;
+      color: var(--ink-muted);
+    }
+
+    .endtear-stage {
+      width: 100%;
+      margin: 0;
+      background-color: var(--paper);
+    }
+
+    .endtear-plate {
+      display: block;
+      width: 100%;
+      height: clamp(140px, 18vw, 250px);
+      object-fit: cover;
+      object-position: center bottom;
+      mix-blend-mode: multiply;
+      filter: saturate(0.4) contrast(1.34) brightness(1.1);
+      -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 28%, #000 100%);
+      mask-image: linear-gradient(to bottom, transparent 0%, #000 28%, #000 100%);
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    /* ============================================================
+       TABLET & NARROW LAPTOP
+       ============================================================ */
+    @media (max-width: 1120px) {
+      .specimen-grid,
+      .proof-band,
+      .try-foot {
+        grid-template-columns: 1fr;
+      }
+
+      .proof-band {
+        gap: 1rem;
+      }
+
+      .result-body {
+        max-width: 42rem;
+        padding-bottom: 0;
+      }
+
+      .plain-links {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        column-gap: 2rem;
+      }
+    }
+
+    @media (max-width: 900px) {
+      .opening-head,
+      .cutout-intro {
+        grid-template-columns: 1fr;
+        gap: 1.15rem;
+      }
+
+      .opening-facts {
+        max-width: 38rem;
+        padding-bottom: 0;
+      }
+    }
+
+    /* ============================================================
+       PHONE (<= 640px, verified at 390px: zero sideways scroll,
+       thick visceral tear, readable wrapped digest, 44px+ tap targets)
+       ============================================================ */
+    @media (max-width: 640px) {
+      :root {
+        --margin: 1.25rem;
+      }
+
+      .sheet-bar {
+        padding-top: 0.9rem;
+        gap: 0.25rem 1rem;
+      }
+
+      .sheet-meta {
+        font-size: 0.75rem;
+      }
+
+      .sheet-nav {
+        width: 100%;
+        justify-content: space-between;
+        gap: 0.25rem 0.85rem;
+        font-size: 0.94rem;
+      }
+
+      .opening {
+        padding-top: 1.5rem;
+        padding-bottom: 2.4rem;
+      }
+
+      .title {
+        font-size: 3.15rem;
+      }
+
+      .ratio {
+        font-size: 1.4rem;
+      }
+
+      .strike-note {
+        margin-top: 1.5rem;
+        font-size: 0.75rem;
+      }
+
+      /* Close-in physical zoom on phone so the torn trench has full laptop-level force */
+      .wound-stage {
+        margin: 0.15rem 0 -0.25rem;
+      }
+
+      .wound-plate {
+        height: 255px;
+        object-position: 42% 50%;
+        transform: scale(1.48);
+        transform-origin: 42% 50%;
+      }
+
+      .pristine-block {
+        padding-top: 0.35rem;
+      }
+
+      .pristine-line {
+        font-size: 0.84rem;
+        line-height: 1.58;
+      }
+
+      .cmd-row {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 0.55rem;
+        padding: 1rem 0;
+      }
+
+      .cmd-index {
+        display: none;
+      }
+
+      .cmd-text {
+        font-size: 0.86rem;
+      }
+
+      .cmd-row .copy-btn {
+        justify-self: start;
+      }
+
+      .agent-cmds {
+        flex-direction: column;
+        align-items: flex-start;
+      }
+
+      .inline-cmd {
+        width: 100%;
+        justify-content: space-between;
+      }
+
+      .cutout-plate {
+        height: 230px;
+        transform: scale(1.36);
+        transform-origin: center 50%;
+      }
+
+      .digest-specimen {
+        padding-left: 0.9rem;
+        font-size: 0.75rem;
+        line-height: 1.7;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+
+      .lookup-controls {
+        max-width: none;
+      }
+
+      .log-row {
+        grid-template-columns: 3.6rem minmax(0, 1fr);
+        gap: 0.6rem;
+        font-size: 0.75rem;
+      }
+
+      .redstrike-plate {
+        height: 195px;
+        transform: scale(1.36);
+        transform-origin: center 50%;
+      }
+
+      .result-figure {
+        font-size: 2.05rem;
+      }
+
+      .works-with {
+        font-size: 1.7rem;
+        line-height: 1.24;
+      }
+
+      .plain-links {
+        grid-template-columns: 1fr;
+      }
+
+      .plain-links a {
+        padding-right: 0;
+      }
+
+      .endtear-plate {
+        height: 140px;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+
+      *,
+      *::before,
+      *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+
+      .plain-links a:hover::after {
+        transform: none;
+      }
+    }
+
+    /* Links and buttons that a thumb can hit */
+    .skip-link { left: var(--margin); min-height: 44px; transform: translateY(-300%); }
+    .skip-link:focus { transform: none; }
+    .jump-btn { min-width: 44px; }
+    @media (pointer: coarse), (max-width: 760px) {
+      .sheet-nav a { min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; }
+    }
+  </style>
 </head>
 <body>
-  <a href="#hero-title" class="skip-link visually-hidden">Skip to main content</a>
-  <div id="sr-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+  <a class="skip-link" href="#main">Skip to content</a>
 
-  <!-- Fixed full-viewport pure procedural Three.js architectural stage -->
-  <canvas
-    id="stage"
-    class="stage-canvas"
-    aria-label="Interactive demonstration of log capture, source references after an edit and agent handoffs"
-  ></canvas>
-
-  <div id="webgl-fallback" class="webgl-fallback" hidden>
-    <div class="fallback-plate">
-      <span class="fallback-tag">STATIC VIEW · WEBGL UNAVAILABLE</span>
-      <p>A context sidecar for coding agents. Search saved output, trace callers, compare test runs and hand off investigations with checkpoints.</p>
-    </div>
-  </div>
-
-  <!-- Top architectural instrument bar (Ulm / Braun masthead) -->
-  <header class="hud-header" role="banner">
-    <a href="#hero" class="brand" data-jump="#hero">
-      <span class="brand-icon-frame" aria-hidden="true">
-        <img src="./icons/icon.svg" alt="" width="18" height="18" class="brand-icon" />
-      </span>
-      <span class="brand-word">STRAITJACKET</span>
-      <span class="brand-sep" aria-hidden="true">&middot;</span>
-      <span class="brand-ver">ctx-harness v1.11.0</span>
-    </a>
-
-    <nav class="hud-nav" aria-label="Evidence path chapters">
-      <a href="#fates" class="nav-chapter" data-jump="#fates" data-chapter="1">
-        <span class="nav-num">01</span><span class="nav-label">Logs</span>
-      </a>
-      <a href="#gates" class="nav-chapter" data-jump="#gates" data-chapter="2">
-        <span class="nav-num">02</span><span class="nav-label">Capture</span>
-      </a>
-      <a href="#anchors" class="nav-chapter" data-jump="#anchors" data-chapter="3">
-        <span class="nav-num">03</span><span class="nav-label">Edits</span>
-      </a>
-      <a href="#routing" class="nav-chapter" data-jump="#routing" data-chapter="4">
-        <span class="nav-num">04</span><span class="nav-label">Agents</span>
-      </a>
-      <a href="#receipts" class="nav-chapter" data-jump="#receipts" data-chapter="5">
-        <span class="nav-num">05</span><span class="nav-label">Results</span>
-      </a>
-      <a href="./docs/" class="nav-doc-link">Documentation <span aria-hidden="true">&rarr;</span></a>
+  <header class="sheet-bar">
+    <div class="sheet-meta">ctx-harness · v1.11.0 · Apache-2.0 · Python 3.11+</div>
+    <nav class="sheet-nav" aria-label="Primary">
+      <a href="#try">Try it</a>
+      <a href="/straitjacket/docs/">Documentation</a>
+      <a href="https://github.com/vamsiramakrishnan/straitjacket">Source</a>
+      <a href="night.html" onclick="try { localStorage.setItem('starlight-theme', 'dark') } catch (e) {}">Dark</a>
     </nav>
-
-    <div class="hud-telemetry">
-      <div class="telemetry-cell" aria-label="Measured token compression ratio: 531 of 302,628 tokens">
-        <span class="tel-label">DIGEST / RAW</span>
-        <span class="tel-value" id="hud-tokens">531 / 302,628 TOK</span>
-      </div>
-      <span class="hud-status" id="hud-status">
-        <span class="status-square" aria-hidden="true"></span>
-        <span class="status-text">ORTHO 3D</span>
-      </span>
-      <button id="motion-toggle" type="button" class="ctrl-btn">Pause 3D</button>
-      <button id="theme-toggle" type="button" class="ctrl-btn" aria-pressed="false">Atelier Dark</button>
-    </div>
   </header>
 
-  <!-- Right-edge scroll progress rail -->
-  <aside class="scroll-rail" aria-label="Scroll progress">
-    <div class="rail-track" aria-hidden="true">
-      <div class="rail-fill" id="rail-fill"></div>
-    </div>
-    <ol class="rail-stops">
-      <li><button type="button" data-jump="#hero" data-chapter="0" class="rail-btn is-active" aria-label="Overview">00</button></li>
-      <li><button type="button" data-jump="#fates" data-chapter="1" class="rail-btn" aria-label="01 Logs">01</button></li>
-      <li><button type="button" data-jump="#gates" data-chapter="2" class="rail-btn" aria-label="02 Capture">02</button></li>
-      <li><button type="button" data-jump="#anchors" data-chapter="3" class="rail-btn" aria-label="03 Edits">03</button></li>
-      <li><button type="button" data-jump="#routing" data-chapter="4" class="rail-btn" aria-label="04 Agents">04</button></li>
-      <li><button type="button" data-jump="#receipts" data-chapter="5" class="rail-btn" aria-label="05 Results and quickstart">05</button></li>
-    </ol>
-  </aside>
-
-  <!-- Scroll-driven editorial narrative -->
-  <main id="scroll-root">
-    <!-- CHAPTER 0: HERO (Left 42% editorial pocket; Vitsœ 606 Elevation in right 58%) -->
-    <section id="hero" class="chapter chapter-hero" data-chapter="0">
-      <div class="hero-pocket">
-        <div class="eyebrow">
-          <span class="reg-square" aria-hidden="true"></span>
-          <span>CONTEXT SIDECAR FOR CODING AGENTS</span>
-        </div>
-
-        <h1 id="hero-title" class="display-title" tabindex="-1">
-          Cut context waste.<br />
-          Keep the evidence.
-        </h1>
-
-        <p class="lead">
-          Keep large command outputs on disk. Let your agent pull up the exact failure, trace a function’s callers and compare test runs after the fix. Save a checkpoint to pick up the investigation in a fresh session.
-        </p>
-
-        <dl class="spec-table" aria-label="Results from three separate evaluations">
-          <div class="spec-row">
-            <dt class="spec-key">
-              <span class="spec-index">01</span>
-              <span class="spec-name">Log digest</span>
-            </dt>
-            <dd class="spec-val">
-              <span class="spec-accent-dot dot-orange" aria-hidden="true"></span>
-              <span>531 tok (&minus;99.82%)</span>
-            </dd>
-          </div>
-          <div class="spec-row">
-            <dt class="spec-key">
-              <span class="spec-index">02</span>
-              <span class="spec-name">Wrong spans</span>
-            </dt>
-            <dd class="spec-val">
-              <span class="spec-accent-dot dot-olive" aria-hidden="true"></span>
-              <span>0 / 1,920 lookups</span>
-            </dd>
-          </div>
-          <div class="spec-row">
-            <dt class="spec-key">
-              <span class="spec-index">03</span>
-              <span class="spec-name">Billed tokens</span>
-            </dt>
-            <dd class="spec-val">
-              <span class="spec-accent-dot dot-cobalt" aria-hidden="true"></span>
-              <span>&minus;45.4% (6 tasks)</span>
-            </dd>
-          </div>
-        </dl>
-
-        <div class="hero-actions">
-          <button type="button" class="btn-primary" data-jump="#fates">
-            Compare log previews <span aria-hidden="true">&darr;</span>
-          </button>
-          <button
-            type="button"
-            class="cmd-pill"
-            data-copy="python -m pip install 'ctx-harness==1.11.0'"
-            aria-label="Copy pip install command for ctx-harness 1.11.0"
-          >
-            <span class="cmd-prompt" aria-hidden="true">$</span>
-            <span>pip install 'ctx-harness==1.11.0'</span>
-            <span class="copy-tag">COPY</span>
-          </button>
-          <a href="./start/getting-started/" class="hero-doc-link">Try it offline <span aria-hidden="true">&rarr;</span></a>
-        </div>
-
-        <div class="harness-strip" aria-label="Seven supported coding harnesses">
-          <span class="strip-label">PYTHON 3.11+ &middot; APACHE-2.0 &middot; 7 HARNESSES</span>
-          <div class="harness-icons" id="hero-harness-icons"></div>
+  <main id="main">
+    <!-- ACT 1: OPENING -->
+    <section class="opening" aria-labelledby="page-title">
+      <div class="opening-head">
+        <h1 class="title" id="page-title">Straitjacket</h1>
+        <div class="opening-facts">
+          <p class="ratio">302,628 tokens <span class="ratio-arrow" aria-hidden="true">→</span> 531</p>
+          <p class="plain-lead">Your coding agent runs a command through <code>ctx</code>. The full output is saved on your disk; the agent gets a short digest with a handle, and asks for exact lines by number when it needs them.</p>
         </div>
       </div>
 
-      <div class="scroll-cue" aria-hidden="true">
-        <span>SCROLL TO COMPARE LOGS</span>
-        <div class="scroll-cue-line"></div>
+      <p class="strike-note"><span class="strike-count">19,988 omitted lines ·</span><span id="ordinary-sample">INFO worker-29 request req-00001 processed in 2ms</span></p>
+
+      <div class="plate-stage wound-stage">
+        <img
+          class="plate-img wound-plate"
+          src="assets/gash.webp"
+          alt="Heavy white cotton rag paper torn straight across by 19,988 blackened typewriter strikes of omitted routine log lines"
+          width="1680"
+          height="720"
+          decoding="async"
+          fetchpriority="high"
+        >
+      </div>
+
+      <div class="pristine-block">
+        <p class="pristine-line">L14238: INFO worker-14 checkout request req-14237 fell back to legacy gateway after circuit opened</p>
+        <p class="pristine-caption">One quiet line in a 20,001-line log, marked INFO and not ERROR. A 1,219-token head-and-tail preview lost it. Straitjacket’s digest kept it.</p>
       </div>
     </section>
 
-    <!-- CHAPTER 1: EVIDENCE FATES (Right 44% panel; Vitsœ Bays 01-03 / Deck on left 52%) -->
-    <section id="fates" class="chapter chapter-split" data-chapter="1">
-      <div class="panel panel-right">
-        <div class="eyebrow">
-          <span class="reg-square reg-crimson" aria-hidden="true"></span>
-          <span>01 &middot; A LOG WITH A QUIET FAILURE</span>
-        </div>
-        <h2 class="chapter-title">CAN YOU SEE<br />THE FALLBACK?</h2>
-        <p class="chapter-copy">
-          In this <strong>20,001-line log</strong>, a preview of the first and last lines misses a fallback at line <code>14,238</code>. Compare that preview with the full output and the 531-token digest.
-        </p>
-
-        <div class="segmented" id="fates-switcher" role="tablist" aria-label="Evidence treatment mode"></div>
-
-        <div class="instrument-box" id="fates-readout">
-          <div class="stat-row">
-            <div>
-              <span class="stat-label">EMITTED INTO PROMPT</span>
-              <div class="stat-figure" id="fate-tokens">531</div>
-              <span class="stat-unit">o200k_base tokens</span>
-            </div>
-            <div class="stat-right">
-              <span class="badge" id="fate-badge">CONTAINED &middot; ADDRESSABLE</span>
-              <div class="stat-delta" id="fate-reduction">&minus;99.82%</div>
-            </div>
-          </div>
-
-          <div class="meter-track" aria-hidden="true">
-            <div class="meter-fill" id="fate-meter"></div>
-          </div>
-
-          <dl class="receipt-kv">
-            <div>
-              <dt>Quiet needle (L14,238)</dt>
-              <dd id="fate-needle">Preserved (line 14,238)</dd>
-            </div>
-            <div>
-              <dt>Retrieval address</dt>
-              <dd><code id="fate-address">run:8956c843e556#stdout</code></dd>
-            </div>
-          </dl>
-          <p class="box-note" id="fate-summary"></p>
-        </div>
-
-        <div class="residency-strip">
-          <div class="res-header">
-            <span>7-TURN RESIDENCY CONSEQUENCE</span>
-            <span class="mono-dim">evals/field-needle-record.json</span>
-          </div>
-          <div class="res-bars">
-            <div class="res-row">
-              <span class="res-lbl">Native raw</span>
-              <div class="res-bar-wrap" aria-hidden="true"><div class="res-bar res-bar-red" style="width:100%"></div></div>
-              <span class="res-val">1.82M tok resident</span>
-            </div>
-            <div class="res-row">
-              <span class="res-lbl">Straitjacket</span>
-              <div class="res-bar-wrap" aria-hidden="true"><div class="res-bar res-bar-blue" style="width:2.5%"></div></div>
-              <span class="res-val">531 + 21 lines on demand</span>
-            </div>
-          </div>
-        </div>
+    <!-- ACT 2: TRY IT -->
+    <section class="try-section" id="try" aria-labelledby="try-heading">
+      <div class="act-head">
+        <h2 class="act-title" id="try-heading">Try it in your terminal</h2>
+        <p class="act-note"><code>$run</code> is the <code>run:</code> handle that the first command prints. Every captured line can be fetched by its number.</p>
       </div>
-    </section>
 
-    <!-- CHAPTER 2: THE FOUR GATES & DIGEST ANATOMY (Left 44% panel) -->
-    <section id="gates" class="chapter chapter-split" data-chapter="2">
-      <div class="panel panel-left">
-        <div class="eyebrow">
-          <span class="reg-square reg-cobalt" aria-hidden="true"></span>
-          <span>02 &middot; FROM COMMAND TO DIGEST</span>
-        </div>
-        <h2 class="chapter-title">WHAT DOES<br />THE AGENT SEE?</h2>
-        <p class="chapter-copy">
-          Follow the log from the command to local storage and the agent’s prompt. Select a step to see what the agent can read and how to recover more.
-        </p>
+      <ol class="cmd-list">
+        <li class="cmd-row">
+          <span class="cmd-index" aria-hidden="true">01</span>
+          <code class="cmd-text">python -m pip install ctx-harness</code>
+          <button type="button" class="copy-btn" data-copy="python -m pip install ctx-harness" aria-label="Copy command: python -m pip install ctx-harness">Copy</button>
+        </li>
+        <li class="cmd-row">
+          <span class="cmd-index" aria-hidden="true">02</span>
+          <code class="cmd-text">ctx run -- pytest -q</code>
+          <button type="button" class="copy-btn" data-copy="ctx run -- pytest -q" aria-label="Copy command: ctx run -- pytest -q">Copy</button>
+        </li>
+        <li class="cmd-row">
+          <span class="cmd-index" aria-hidden="true">03</span>
+          <code class="cmd-text">ctx search "$run#stdout" AssertionError</code>
+          <button type="button" class="copy-btn" data-copy='ctx search "$run#stdout" AssertionError' aria-label='Copy command: ctx search "$run#stdout" AssertionError'>Copy</button>
+        </li>
+        <li class="cmd-row">
+          <span class="cmd-index" aria-hidden="true">04</span>
+          <code class="cmd-text">ctx get "$run#stdout" --lines 140:180</code>
+          <button type="button" class="copy-btn" data-copy='ctx get "$run#stdout" --lines 140:180' aria-label='Copy command: ctx get "$run#stdout" --lines 140:180'>Copy</button>
+        </li>
+      </ol>
 
-        <div class="gate-grid" id="gate-selector" role="tablist" aria-label="Four containment gates"></div>
-
-        <div class="gate-detail" id="gate-detail">
-          <div class="gate-q" id="gate-question"></div>
-          <p class="gate-desc" id="gate-desc"></p>
-          <button type="button" class="cmd-inline" id="gate-cmd-btn" data-copy="">
-            <span class="cmd-prompt" aria-hidden="true">$</span>
-            <code id="gate-cmd"></code>
-            <span class="copy-tag">COPY</span>
-          </button>
-        </div>
-
-        <div class="specimen-card" aria-label="Verified digest specimen">
-          <div class="specimen-head">
-            <span>DIGEST SPECIMEN &middot; FIELD_NEEDLE_MAIN_DIGEST.TXT</span>
-            <span class="specimen-meta">deterministic &middot; 531 tokens</span>
-          </div>
-          <pre class="specimen-code"><code id="digest-specimen"></code></pre>
-        </div>
-      </div>
-    </section>
-
-    <!-- CHAPTER 3: CONTENT ANCHORS (Left 44% panel; Atelier Vernier Caliper on right 54%) -->
-    <section id="anchors" class="chapter chapter-split" data-chapter="3">
-      <div class="panel panel-left">
-        <div class="eyebrow">
-          <span class="reg-square reg-olive" aria-hidden="true"></span>
-          <span>03 &middot; CHECK A SOURCE REFERENCE</span>
-        </div>
-        <h2 class="chapter-title">DOES THE CODE<br /><span class="accent-olive">STILL MATCH?</span></h2>
-        <p class="chapter-copy">
-          An edit can move or rewrite the code your agent just read. The hash in <code>--lines 49:51@07407f1c</code> lets Straitjacket check the original text. Try moving the lines, then changing their contents.
-        </p>
-
-        <div class="segmented segmented-4" id="anchor-switcher" role="tablist" aria-label="Edit drift scenario"></div>
-
-        <div class="instrument-box anchor-box">
-          <div class="anchor-head">
-            <code>ctx get repo:src/ctx/refs.py --lines 49:51@07407f1c</code>
-            <span class="badge" id="anchor-status">RELOCATED</span>
-          </div>
-          <div class="code-diff" id="anchor-diff"></div>
-          <p class="box-note" id="anchor-verdict"></p>
-
-          <div class="anchor-metrics">
-            <div class="metric-mini">
-              <span class="mm-val accent-olive" id="am-anchored-wrong">0</span>
-              <span class="mm-lbl">Anchored wrong</span>
-            </div>
-            <div class="metric-mini">
-              <span class="mm-val accent-cobalt" id="am-relocated">478</span>
-              <span class="mm-lbl">Relocated</span>
-            </div>
-            <div class="metric-mini">
-              <span class="mm-val accent-orange" id="am-refused">0</span>
-              <span class="mm-lbl">Refused safely</span>
-            </div>
-            <div class="metric-mini">
-              <span class="mm-val accent-crimson" id="am-unanchored">478</span>
-              <span class="mm-lbl">Bare lines wrong</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="receipt-footnote">
-          Receipt: <code>evals/anchor-drift-2026-08-20.json</code> &mdash; across <strong>1,920</strong> replayed lookups over 40 repo files: <strong>1,452</strong> relocated, <strong>2</strong> verified in place, <strong>466</strong> refused, <strong>0</strong> wrong content (vs <strong>1,918</strong> silently wrong without anchors).
-        </div>
-      </div>
-    </section>
-
-    <!-- CHAPTER 4: CROSS-HARNESS ACP ROUTING (Right 44% panel; Vitsœ 606 ACP Wall Bus on left 52%) -->
-    <section id="routing" class="chapter chapter-split" data-chapter="4">
-      <div class="panel panel-right">
-        <div class="eyebrow">
-          <span class="reg-square reg-cobalt" aria-hidden="true"></span>
-          <span>04 &middot; OPTIONAL AGENT HANDOFFS</span>
-        </div>
-        <h2 class="chapter-title">PASS A CHECKPOINT<br />TO ANOTHER AGENT.</h2>
-        <p class="chapter-copy">
-          <code>ctx orchestrate</code> sends a task to an installed agent through the Agent Client Protocol (ACP). A new worker starts with a checkpoint and can inspect the saved evidence it needs.
-        </p>
-
-        <div class="segmented segmented-2x2" id="route-switcher" role="tablist" aria-label="ACP route preview"></div>
-
-        <div class="instrument-box route-box">
-          <div class="route-caption">Illustrative dry-run plan &middot; handles shown are example shapes</div>
-          <div class="route-cmd-row">
-            <code id="route-cmd"></code>
-          </div>
-          <ol class="route-steps" id="route-steps"></ol>
-          <div class="route-footer">
-            <span>Resume interrupted work &middot; Pass checkpoints between agents</span>
-          </div>
-        </div>
-
-        <div class="harness-bay-list" id="harness-bay-list" aria-label="Seven ACP harness bays"></div>
-      </div>
-    </section>
-
-    <!-- CHAPTER 5: PREFIX CACHE, MEASURED RECEIPTS & QUICKSTART (Full-width calm container) -->
-    <section id="receipts" class="chapter chapter-wide" data-chapter="5">
-      <div class="wide-container">
-        <div class="wide-header">
-          <div class="eyebrow">
-            <span class="reg-square" aria-hidden="true"></span>
-            <span>05 &middot; COST AND TASK COMPLETION</span>
-          </div>
-          <h2 class="chapter-title">WHEN DOES IT PAY OFF?</h2>
-          <p class="chapter-copy wide-copy">
-            Compare task outcomes, billed tokens and cost separately. Keep repeated text at the front of the prompt so a provider can reuse it. Cache pricing and extra lookups affect what you actually pay.
-          </p>
-        </div>
-
-        <div class="prefix-diagram" aria-label="Prompt cache prefix architecture">
-          <div class="prefix-block prefix-frozen">
-            <span class="pb-tag">CACHE_WRAP.PREFIX &middot; STABLE BYTES</span>
-            <span class="pb-desc">System instructions + tool schemas + fixed reference material (reused across turns)</span>
-          </div>
-          <div class="prefix-plus" aria-hidden="true">+</div>
-          <div class="prefix-block prefix-dynamic">
-            <span class="pb-tag">CACHE_WRAP.SUFFIX &middot; CHANGING TAIL</span>
-            <span class="pb-desc">Current question + 531-token digest + retrieved spans (<code>ctx get</code>)</span>
-          </div>
-        </div>
-
-        <div class="receipts-grid" id="receipts-grid"></div>
-
-        <div id="quickstart" class="quickstart-grid">
-          <div class="instrument-box qs-card">
-            <div class="eyebrow">
-              <span class="reg-square reg-olive" aria-hidden="true"></span>
-              <span>TRY IT ON A FAILING TEST</span>
-            </div>
-            <h3 class="qs-title">Run a test in a project with pytest. Step 3 opts your agents in.</h3>
-            <div class="terminal-stack">
-              <button type="button" class="cmd-line" data-copy="python -m pip install 'ctx-harness==1.11.0'">
-                <span class="cmd-step">1</span>
-                <code>python -m pip install 'ctx-harness==1.11.0'</code>
-                <span class="copy-tag">COPY</span>
-              </button>
-              <button type="button" class="cmd-line" data-copy="ctx run -- pytest -q">
-                <span class="cmd-step">2</span>
-                <code>ctx run -- pytest -q</code>
-                <span class="copy-tag">COPY</span>
-              </button>
-              <button type="button" class="cmd-line" data-copy="ctx setup && ctx doctor">
-                <span class="cmd-step">3</span>
-                <code>ctx setup &amp;&amp; ctx doctor</code>
-                <span class="copy-tag">COPY</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="instrument-box provenance-card">
-            <div class="eyebrow">
-              <span class="reg-square reg-cobalt" aria-hidden="true"></span>
-              <span>BEFORE YOU ENABLE AUTOMATIC CAPTURE</span>
-            </div>
-            <h3 class="qs-title">Check your own tasks.</h3>
-            <ul class="prov-list">
-              <li>
-                <strong>Six paired Antigravity tasks</strong>
-                <span>Both setups passed 6/6 once. The sidecar used 45.4% fewer billed tokens overall. This sample cannot show a higher success rate.</span>
-              </li>
-              <li>
-                <strong>Three small tasks</strong>
-                <span>Both setups passed 3/3. Cost rose from $0.67 to $0.92 with the sidecar. Short results may be cheaper to leave alone.</span>
-              </li>
-              <li>
-                <strong>Compare the patch and the bill</strong>
-                <span>Use the same tests on both patches. Compare billed usage separately. <code>ctx gain</code> estimates how much output stayed out of context.</span>
-              </li>
-            </ul>
-            <p class="prov-note">
-              Captured logs are local plaintext. Avoid secrets. By default, streams larger than 64 MiB lose the middle. You can retrieve only retained output.
-            </p>
-          </div>
-        </div>
-
-        <footer class="site-footer">
-          <div class="footer-brand">
-            <span class="brand-icon-frame brand-icon-sm" aria-hidden="true">
-              <img src="./icons/icon.svg" alt="" width="14" height="14" />
+      <div class="try-foot">
+        <div class="agent-connect">
+          <p class="agent-connect-label">To connect an agent:</p>
+          <div class="agent-cmds">
+            <span class="inline-cmd">
+              <code>ctx setup</code>
+              <button type="button" class="copy-btn" data-copy="ctx setup" aria-label="Copy command: ctx setup">Copy</button>
             </span>
-            <span>straitjacket &middot; ctx-harness v1.11.0 &middot; Apache-2.0</span>
+            <span class="inline-then">then</span>
+            <span class="inline-cmd">
+              <code>ctx doctor</code>
+              <button type="button" class="copy-btn" data-copy="ctx doctor" aria-label="Copy command: ctx doctor">Copy</button>
+            </span>
           </div>
-          <div class="footer-links">
-            <a href="https://github.com/vamsiramakrishnan/straitjacket" target="_blank" rel="noreferrer">GitHub Repository</a>
-            <a href="./docs/">Documentation</a>
-            <button type="button" class="back-top" data-jump="#hero">Back to top &uarr;</button>
-          </div>
-        </footer>
+        </div>
+
+        <p class="disk-truth">Good to know: captured output is stored as plain text on your disk, up to 64 MiB for each stream; the default is that old output may be collected after 30 days.</p>
       </div>
+    </section>
+
+    <!-- ACT 3: HEAD-AND-TAIL CUTOUT + SHORTENED DIGEST + REAL LOG FETCH -->
+    <section class="cutout-section" id="digest" aria-labelledby="cutout-heading">
+      <div class="cutout-intro">
+        <h2 class="cutout-figure" id="cutout-heading">1,219 tokens</h2>
+        <p class="cutout-lead">A head-and-tail preview kept the start and the end, tore the middle out of the 20,001-line log, and <strong>lost L14238</strong>.</p>
+      </div>
+
+      <div class="plate-stage cutout-stage">
+        <img
+          class="plate-img cutout-plate"
+          src="assets/cutout.webp"
+          alt="Heavy white cotton rag paper with the entire middle band torn out, leaving only the top and bottom strips"
+          width="1680"
+          height="720"
+          loading="lazy"
+          decoding="async"
+        >
+      </div>
+
+      <div class="specimen-grid">
+        <div class="specimen-col">
+          <div class="specimen-head">
+            <h3 class="specimen-title">What the agent receives</h3>
+            <span class="specimen-stat">531 tokens · 20,001 lines</span>
+          </div>
+
+          <pre class="digest-specimen"><span class="line-dim">[ctx run:8956c843e556 profile=logtemplate/v1]</span>
+command: cat corpus.log
+exit: 0
+stdout: 20,001 lines · 979.1 KiB
+exceptional:
+<span class="line-strong">  L5000: ERROR db-pool connection refused on shard 7 (attempt 3)</span>
+<span class="line-strong">  L17650: ERROR cache eviction storm: 4128 keys dropped in 200ms window</span>
+<span class="line-quiet">  <span class="line-quiet-id">L14238:</span> INFO worker-14 checkout request req-14237 fell back to legacy gateway after circuit opened</span>
+coverage:
+  shown: 13 spans · omitted: 19,988 lines
+next:
+<span class="line-strong">  ctx get run:8956c843e556#stdout --lines 5000:5003</span></pre>
+
+          <div class="digest-actions">
+            <p class="digest-note">Shortened digest from the recorded run. Kept the two loud <code>ERROR</code> lines (<code>L5000</code>, <code>L17650</code>) and the quiet <code>INFO</code> line (<code>L14238</code>).</p>
+            <button
+              type="button"
+              class="copy-btn"
+              data-copy="ctx get run:8956c843e556#stdout --lines 5000:5003"
+              aria-label="Copy next command: ctx get run:8956c843e556#stdout --lines 5000:5003"
+            >Copy next</button>
+          </div>
+        </div>
+
+        <div class="specimen-col" aria-labelledby="lookup-heading">
+          <div class="specimen-head">
+            <h3 class="specimen-title" id="lookup-heading">Ask the log for any line</h3>
+            <span class="specimen-stat">1 – 20,001 · live disk copy</span>
+          </div>
+
+          <form class="lookup-form" id="lookup-form" novalidate>
+            <label class="lookup-cmd-prefix" for="line-number">ctx get run:8956c843e556#stdout --lines</label>
+            <div class="lookup-controls">
+              <input
+                class="lookup-input"
+                id="line-number"
+                name="line"
+                type="number"
+                inputmode="numeric"
+                min="1"
+                max="20001"
+                value="14238"
+                aria-label="Line number from 1 to 20001"
+              >
+              <button type="button" class="lookup-step" id="step-prev" aria-label="Previous line">−</button>
+              <button type="button" class="lookup-step" id="step-next" aria-label="Next line">+</button>
+              <button type="submit" class="lookup-submit">Get</button>
+            </div>
+          </form>
+
+          <div class="lookup-jumps" role="group" aria-label="Jump to recorded lines">
+            <button type="button" class="jump-btn" data-jump="1" aria-pressed="false">L1</button>
+            <button type="button" class="jump-btn" data-jump="5000" aria-pressed="false">L5000 ERROR</button>
+            <button type="button" class="jump-btn jump-btn--quiet" data-jump="14238" aria-pressed="true">L14238 INFO</button>
+            <button type="button" class="jump-btn" data-jump="17650" aria-pressed="false">L17650 ERROR</button>
+            <button type="button" class="jump-btn" data-jump="20001" aria-pressed="false">L20001</button>
+          </div>
+
+          <ol class="log-sheet" id="log-sheet" aria-live="polite"></ol>
+          <p class="lookup-status" id="lookup-status"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ACT 4: HONEST MEASUREMENTS -->
+    <section class="results-section" id="measurements" aria-labelledby="results-heading">
+      <h2 class="results-eyebrow" id="results-heading">What the measurements show</h2>
+
+      <article class="proof-band proof-band--first">
+        <p class="result-figure">45.4% fewer billed tokens, 24.8% lower cost.</p>
+        <p class="result-body">Six paired coding tasks with Antigravity: both passed 6 of 6. One run for each task, so this says nothing about a higher success rate.</p>
+      </article>
+
+      <div class="plate-stage redstrike-stage">
+        <img
+          class="plate-img redstrike-plate"
+          src="assets/redstrike.webp"
+          alt="Heavy crimson red typewriter silk ribbon strikeout hammered across the cotton rag sheet"
+          width="1680"
+          height="720"
+          loading="lazy"
+          decoding="async"
+        >
+      </div>
+
+      <article class="proof-band">
+        <p class="result-figure result-figure--warn">Cost went up from <em>$0.67</em> to <em>$0.92</em>.</p>
+        <p class="result-body">Three small tasks: both solved 3 of 3, and with Straitjacket the cost rose. For short output, leave it off.</p>
+      </article>
+
+      <article class="proof-band proof-band--last">
+        <p class="result-figure">0 wrong lines out of 1,920 lookups.</p>
+        <p class="result-body">After the code has moved, an address with a content hash still finds its lines: of 1,920 lookups it found moved lines 1,452 times, verified 2 in place, refused 466 times, and returned the wrong text 0 times.</p>
+      </article>
     </section>
   </main>
 
+  <!-- ACT 5: COLOPHON & BOTTOM EDGE OF THE SHEET -->
+  <footer class="colophon">
+    <p class="works-eyebrow">Works with</p>
+    <p class="works-with">
+      Claude Code<span class="works-sep" aria-hidden="true"> · </span>Codex<span class="works-sep" aria-hidden="true"> · </span>Antigravity<span class="works-sep" aria-hidden="true"> · </span>Hermes<span class="works-sep" aria-hidden="true"> · </span>Oh My Pi<span class="works-sep" aria-hidden="true"> · </span>OpenCode<span class="works-sep" aria-hidden="true"> · </span>DeepSeek Harness
+    </p>
+
+    <ul class="plain-links">
+      <li><a href="/straitjacket/start/getting-started/">Getting started</a></li>
+      <li><a href="/straitjacket/docs/">Documentation</a></li>
+      <li><a href="/straitjacket/guides/host-capabilities/">What each agent supports</a></li>
+      <li><a href="https://github.com/vamsiramakrishnan/straitjacket#what-the-measurements-show">Measurements</a></li>
+      <li><a href="https://github.com/vamsiramakrishnan/straitjacket">Source</a></li>
+    </ul>
+
+    <p class="colophon-note">Straitjacket · package ctx-harness · command ctx · v1.11.0 · Apache-2.0 · Python 3.11+</p>
+  </footer>
+
+  <div class="plate-stage endtear-stage" aria-hidden="true">
+    <img
+      class="endtear-plate"
+      src="assets/endtear.webp"
+      alt=""
+      width="1680"
+      height="720"
+      loading="lazy"
+      decoding="async"
+    >
+  </div>
+
+  <div class="sr-only" role="status" aria-live="polite" id="copy-status"></div>
+
+  <script src="assets/log.js"></script>
+  <script>
+    (function () {
+      /* 1. Copy buttons */
+      const copyStatusEl = document.getElementById('copy-status');
+      const copyTimers = new WeakMap();
+
+      function fallbackCopy(text) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try {
+          ok = document.execCommand('copy');
+        } catch (_) {
+          ok = false;
+        }
+        document.body.removeChild(ta);
+        return ok;
+      }
+
+      async function copyText(text) {
+        if (navigator.clipboard && window.isSecureContext) {
+          try {
+            await navigator.clipboard.writeText(text);
+            return true;
+          } catch (_) {
+            return fallbackCopy(text);
+          }
+        }
+        return fallbackCopy(text);
+      }
+
+      document.querySelectorAll('.copy-btn[data-copy]').forEach(function (btn) {
+        const defaultLabel = btn.textContent;
+        btn.addEventListener('click', async function () {
+          const text = btn.getAttribute('data-copy');
+          const ok = await copyText(text);
+          if (!ok) return;
+
+          if (copyTimers.has(btn)) {
+            clearTimeout(copyTimers.get(btn));
+          }
+
+          btn.textContent = 'Copied';
+          btn.setAttribute('data-copied', 'true');
+          copyStatusEl.textContent = 'Copied to clipboard: ' + text;
+
+          copyTimers.set(btn, setTimeout(function () {
+            btn.textContent = defaultLabel;
+            btn.removeAttribute('data-copied');
+          }, 1800));
+        });
+      });
+
+      /* 2. Real recorded log via LOG.line(n) */
+      const MAX_LINE = 20001;
+      const SPECIAL_NOTES = {
+        5000: 'Line 5,000 of 20,001 — loud ERROR kept in the digest.',
+        14238: 'Line 14,238 of 20,001 — quiet INFO kept in the digest; lost by the 1,219-token head-and-tail preview.',
+        17650: 'Line 17,650 of 20,001 — loud ERROR kept in the digest.'
+      };
+
+      const FALLBACK_LINES = {
+        1: 'INFO worker-29 request req-00001 processed in 2ms',
+        5000: 'ERROR db-pool connection refused on shard 7 (attempt 3)',
+        14238: 'INFO worker-14 checkout request req-14237 fell back to legacy gateway after circuit opened',
+        17650: 'ERROR cache eviction storm: 4128 keys dropped in 200ms window'
+      };
+
+      function readLine(n) {
+        if (window.LOG && typeof window.LOG.line === 'function') {
+          return String(window.LOG.line(n));
+        }
+        if (FALLBACK_LINES[n]) return FALLBACK_LINES[n];
+        const req = String(n).padStart(5, '0');
+        const worker = String(((n * 17 + 12) % 32) + 1).padStart(2, '0');
+        const ms = ((n * 7) % 19) + 1;
+        return 'INFO worker-' + worker + ' request req-' + req + ' processed in ' + ms + 'ms';
+      }
+
+      /* Populate the ordinary line shown in the opening from LOG.line(1) */
+      const ordinarySample = document.getElementById('ordinary-sample');
+      if (ordinarySample && window.LOG && typeof window.LOG.line === 'function') {
+        ordinarySample.textContent = readLine(1);
+      }
+
+      const form = document.getElementById('lookup-form');
+      const input = document.getElementById('line-number');
+      const prevBtn = document.getElementById('step-prev');
+      const nextBtn = document.getElementById('step-next');
+      const sheet = document.getElementById('log-sheet');
+      const statusEl = document.getElementById('lookup-status');
+      const jumpBtns = document.querySelectorAll('.jump-btn[data-jump]');
+
+      let currentLine = 14238;
+
+      function formatNumber(n) {
+        return n.toLocaleString('en-US');
+      }
+
+      function renderWindow(target) {
+        const clamped = Math.max(1, Math.min(MAX_LINE, target));
+        currentLine = clamped;
+        input.value = String(clamped);
+
+        let start = Math.max(1, clamped - 2);
+        let end = Math.min(MAX_LINE, start + 4);
+        start = Math.max(1, end - 4);
+
+        const frag = document.createDocumentFragment();
+        for (let i = start; i <= end; i++) {
+          const li = document.createElement('li');
+          li.className = 'log-row';
+          if (i === clamped) {
+            li.classList.add(i === 14238 ? 'log-row--quiet' : 'log-row--active');
+          } else if (i === 14238) {
+            li.classList.add('log-row--quiet');
+          }
+
+          const numSpan = document.createElement('span');
+          numSpan.className = 'log-num';
+          numSpan.textContent = 'L' + i;
+
+          const textSpan = document.createElement('span');
+          textSpan.className = 'log-text';
+          textSpan.textContent = readLine(i);
+
+          li.appendChild(numSpan);
+          li.appendChild(textSpan);
+          frag.appendChild(li);
+        }
+
+        sheet.textContent = '';
+        sheet.appendChild(frag);
+
+        jumpBtns.forEach(function (btn) {
+          const val = parseInt(btn.getAttribute('data-jump'), 10);
+          btn.setAttribute('aria-pressed', val === clamped ? 'true' : 'false');
+        });
+
+        if (SPECIAL_NOTES[clamped]) {
+          statusEl.textContent = SPECIAL_NOTES[clamped];
+        } else {
+          statusEl.textContent =
+            'Line ' + formatNumber(clamped) + ' of 20,001 — omitted from the digest, fetched verbatim from disk.';
+        }
+      }
+
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        const parsed = parseInt(input.value, 10);
+        if (Number.isNaN(parsed)) {
+          statusEl.textContent = 'Enter a line number from 1 to 20,001.';
+          return;
+        }
+        renderWindow(parsed);
+      });
+
+      prevBtn.addEventListener('click', function () {
+        renderWindow(currentLine - 1);
+      });
+
+      nextBtn.addEventListener('click', function () {
+        renderWindow(currentLine + 1);
+      });
+
+      jumpBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const target = parseInt(btn.getAttribute('data-jump'), 10);
+          renderWindow(target);
+        });
+      });
+
+      renderWindow(14238);
+    })();
+  </script>
 </body>
 </html>

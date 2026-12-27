@@ -99,7 +99,7 @@ function rewriteTarget(value) {
   const path = hashIdx === -1 ? v : v.slice(0, hashIdx);
   const frag = hashIdx === -1 ? '' : v.slice(hashIdx);
 
-  // The docs index -> the docs landing page. The site's home page is the 3D front page in public/index.html.
+  // The docs index -> the docs landing page. The site's home page is public/index.html, with public/night.html.
   if (path === 'README.md') return `${BASE}/docs/${frag}`;
 
   // A sibling doc that we sync -> its slug.
