@@ -300,7 +300,8 @@ nor the agent sees anything.
 At each Claude Code prompt a background process asks two yes/no questions: will the
 change touch a file this session worked on, and does the request depend on something
 said or found earlier? The prompt does not wait for it. It asks only when the session
-holds at least 20,000 tokens more than it started with.
+holds at least 20,000 tokens more than it started with, and it skips prompts longer than
+8,000 characters.
 
 - **Sent to the endpoint**, redacted: what you typed (pasted blocks are cut out), your
   last three requests with the agent's closing words on each, and the names of up to 20

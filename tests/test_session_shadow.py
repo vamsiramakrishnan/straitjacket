@@ -152,6 +152,15 @@ def test_sends_names_and_typed_words_only_and_keeps_numbers(home, root, talk, se
     assert not (root / ".ctx-session-reads" / ss.LEDGER).exists()
 
 
+@pytest.mark.parametrize("limit,where", [(ss.PROMPT_CHARS, "new"), (ss.PROMPT_CHARS // 3, "asked"), (ss.SUMMARY_CHARS, "done")])
+def test_a_secret_across_a_cut_is_not_sent_in_half(limit, where):
+    for shown in range(1, len(SECRET)):
+        long = "a " * ((limit - shown) // 2) + " " * ((limit - shown) % 2) + SECRET + " tail"
+        got = ss.evidence([(long if where == "asked" else "x", long if where == "done" else "")], ["f.py"],
+                          long if where == "new" else "y")
+        assert "Q7Q7" not in got, shown
+
+
 def test_the_question_is_the_measured_one():
     got = ss.evidence([("one", ""), ("two", "did two"), ("three", ""), ("four", "")], ["src/a.py"], "five")
     assert got == ("A coding agent's session so far.\nRequests, oldest first, and what was done:\n- two (did two)\n- three\n- four\n"
@@ -300,7 +309,9 @@ def test_spawn_hands_over_the_note_and_the_child_survives_anything(home, root, t
         return SimpleNamespace(stdin=Pipe())
 
     monkeypatch.setattr(subprocess, "Popen", popen)
-    ss.spawn({"prompt": "p" * 20_000, "transcript_path": str(talk.path), "session_id": "s", "cwd": str(root)})
+    ss.spawn({"prompt": "p" * 8001, "transcript_path": str(talk.path)})
+    assert not seen                                                 # too long: skipped, never cut
+    ss.spawn({"prompt": "p" * 8000, "transcript_path": str(talk.path), "session_id": "s", "cwd": str(root)})
     assert seen["argv"][1:] == ["-P", "-m", "ctx.session_shadow"] and seen["detached"]
     assert seen["note"]["at"] == os.path.getsize(talk.path) and len(seen["note"]["prompt"]) == 8000
     monkeypatch.undo()

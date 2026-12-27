@@ -39,6 +39,7 @@ MAX_FILES = 20
 WINDOW = 3
 PROMPT_CHARS = 1500
 SUMMARY_CHARS = 500
+MAX_PROMPT_CHARS = 8000
 #: Below this many tokens above a fresh start there is little to save.
 MIN_EXTRA_TOKENS = 20_000
 #: A turn with no newer prompt counts as finished after this long.
@@ -46,7 +47,7 @@ SETTLED_S = 600
 
 _READ_TOOLS = frozenset({"Read", "NotebookRead"})
 _EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
-_PATH = re.compile(r"[\w@.+-]*(?:/[\w@.+-]+)*\.[A-Za-z]\w{0,9}")
+_SHELL_BREAKS = re.compile(r"[\s'\"`=:;,|&<>()]+")
 _PASTE = re.compile(r"<pasted_content\b[^>]*>.*?</pasted_content\b[^>]*>", re.S)
 _NOT_TYPED = ("<command-", "<local-command", "<system-reminder", "<task-notification", "Caveat: ", "[Request interrupted")
 
@@ -54,12 +55,14 @@ _NOT_TYPED = ("<command-", "<local-command", "<system-reminder", "<task-notifica
 # ------------------------------------------------------------ the request
 def evidence(requests: list[tuple[str, str]], files: list[str], request: str) -> str:
     """The text the model judges. The new request is last: the decider keeps the END of its input."""
+    from ctx.decider import redact_short
+
     did = [_line(asked, PROMPT_CHARS // 3) + (f" ({_line(done, SUMMARY_CHARS)})" if done else "")
            for asked, done in requests[-WINDOW:]]
     return ("A coding agent's session so far.\nRequests, oldest first, and what was done:\n"
             + "\n".join(f"- {x}" for x in did)
             + "\nFiles touched in this session:\n" + "\n".join(f"- {f}" for f in files[:MAX_FILES])
-            + f"\n\nThe engineer's new request:\n{request[:PROMPT_CHARS]}")
+            + f"\n\nThe engineer's new request:\n{redact_short(request, PROMPT_CHARS)}")
 
 
 def questions() -> dict[str, dict[str, Any]]:
@@ -67,7 +70,10 @@ def questions() -> dict[str, dict[str, Any]]:
 
 
 def _line(text: str, limit: int) -> str:
-    return " ".join(text.split())[:limit]
+    """One line of at most ``limit`` characters. Secrets are masked before the cut, so none is cut in half."""
+    from ctx.decider import redact_short
+
+    return " ".join(redact_short(text, limit).split())
 
 
 def typed(prompt: str) -> str:
@@ -100,7 +106,7 @@ def _files_of(name: str, args: Any, root: str) -> set[str]:
     if name in _READ_TOOLS or name in _EDIT_TOOLS:
         raw, must_exist = [args.get("file_path") or args.get("notebook_path")], False
     else:
-        raw, must_exist = _PATH.findall(str(args.get("command", ""))[:20_000]), True
+        raw, must_exist = [t for t in _SHELL_BREAKS.split(str(args.get("command", ""))) if "." in t], True
     out = set()
     for p in raw:
         if not isinstance(p, str) or not p:
@@ -210,10 +216,12 @@ def spawn(payload: dict) -> None:
 
     from ctx.selfcmd import module_argv
 
+    if len(payload["prompt"]) > MAX_PROMPT_CHARS:      # skipped, not cut: a cut can hide half a secret
+        return
     path = payload["transcript_path"]
     note = {"transcript": path, "at": os.path.getsize(path), "ts": time.time(),
             "session": str(payload.get("session_id") or path), "cwd": payload.get("cwd") or os.getcwd(),
-            "prompt": payload["prompt"][:8000]}
+            "prompt": payload["prompt"]}
     child = subprocess.Popen(module_argv("ctx.session_shadow"), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
     child.stdin.write(json.dumps(note).encode())
@@ -242,7 +250,7 @@ def observe(ws: Any, note: dict) -> dict | None:
     root = str(ws.root)
     s = read_session(note["transcript"], root, note["at"])
     # The host may have written the new prompt to the transcript already.
-    written = bool(s.turns) and not s.turns[-1]["requests"] and s.turns[-1]["asked"].strip()[:200] == note["prompt"].strip()[:200]
+    written = bool(s.turns) and not s.turns[-1]["requests"] and s.turns[-1]["asked"].strip() == note["prompt"].strip()
     if written:
         s.turns.pop()
     files, request = s.files(), typed(note["prompt"])
