@@ -340,6 +340,20 @@ def claude_hook_settings(ctx_exe: str) -> dict:
                     ],
                 }
             ],
+            # /clear: note which session ended, so the next one can open with
+            # what was said in it (ctx.carry).
+            "SessionEnd": [
+                {
+                    "matcher": "clear",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"{ctx_exe} hook claude-code session-end",
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            ],
         }
     }
 
@@ -560,7 +574,7 @@ def _hook_command_present(settings: dict, ctx_exe: str) -> bool:
 _CLAUDE_STAGE_SLUG = {
     "UserPromptSubmit": "user-prompt-submit", "PreToolUse": "pre-tool-use",
     "PostToolUse": "post-tool-use", "PostToolUseFailure": "post-tool-use-failure",
-    "SessionStart": "session-start",
+    "SessionStart": "session-start", "SessionEnd": "session-end",
 }
 
 

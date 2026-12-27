@@ -13,6 +13,8 @@ from a copy of the finished session, once per arm:
     summary  the card, and a handoff note the agent's model writes at the end,
              before the next request is known (what compaction does)
     picked   the card, and passages the decision model picks for the request
+    carried  what ctx puts after /clear (:mod:`ctx.carry`), nothing else; added
+             after the other arms had been read
 
 Fixed before the first run: the comparison is the pass rate on planted needs
 among said, all, summary and picked. A need whose hidden test already passes
@@ -37,7 +39,7 @@ import live
 import session_switch as ev
 
 HERE = Path(__file__).resolve().parent
-ARMS = ("stay", "cold", "said", "all", "summary", "picked")
+ARMS = ("stay", "cold", "said", "all", "summary", "picked", "carried")
 BUDGET = 6000
 MODULES = ("argparse", "configparser", "difflib", "statistics", "fractions", "calendar", "csv", "shlex")
 OLD = {s["id"]: s for s in live.SCENARIOS}
@@ -199,6 +201,18 @@ def pick(ws: Path, contents: list, ask: str) -> tuple[str, float, int]:
     return (body if chosen else ""), usd, len(chosen)
 
 
+def carried(contents: list) -> str:
+    """The text ctx opens the next session with, from the same requests and closing replies."""
+    from ctx.carry import MAX_CHARS, render
+    said: list[list[str]] = []
+    for who, what in live.entries(contents):
+        if who == "USER":
+            said.append([what, ""])
+        elif who == "AGENT":
+            said[-1][1] = what
+    return render([(a, b) for a, b in said], MAX_CHARS)[0]
+
+
 def one(s: int, probe: dict, arm: str, rep: int, model: str) -> dict:
     base = home() / f"s{s}"
     contents = json.loads((base / "contents.json").read_text())
@@ -210,6 +224,8 @@ def one(s: int, probe: dict, arm: str, rep: int, model: str) -> dict:
         early = live.grade(ws, probe)
         if arm == "stay":
             talk = contents
+        elif arm == "carried":
+            message = f"{carried(contents)}\n\n{probe['ask']}"
         elif arm != "cold":
             note = live.card(ws, contents)
             if arm in ("said", "all"):

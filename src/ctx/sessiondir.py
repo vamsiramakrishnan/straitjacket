@@ -51,6 +51,7 @@ PRIVATE_LEDGERS = frozenset({
     "working-set.json",
     "explore-lsp.json",
     "session-shadow.jsonl",   # transcript paths
+    "session-carry.json",
 })
 
 _PRIVATE_DIRS: dict[str, str] = {}
@@ -84,6 +85,7 @@ def _is_private(name: str) -> bool:
         "guard-policy-cache.json.",
         "working-set.json.",
         "explore-lsp.json.",
+        "session-carry.json.",
     ))
 
 

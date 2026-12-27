@@ -500,6 +500,29 @@ opt-in, still subject to receipt verification and existing budget/attempt
 limits. Policy files grant no additional mutation permissions. See
 [paired evaluations](../evals/EDIT-MATRIX.md) for the evidence schema and gates.
 
+## `[session]`: what crosses `/clear`
+
+On Claude Code, `/clear` starts a new session with an empty context. ctx opens it with what
+was said in the old one: each of your requests and the agent's closing reply, at most 9,000
+characters (about 2,300 tokens). Files read and command output stay behind. They are most of
+a long session, and the model pays for them again on every request.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `carry` | `"on"` | `on` \| `off`. Any other value is `off`. `CTX_SESSION_CARRY=off` turns it off for one launch. |
+
+- Claude Code shows a line saying how much was kept. **To start empty, type `/clear` again.**
+- When the text does not fit, replies are shortened first, then long requests. In sessions of
+  hundreds of requests the oldest are left out, and the text says how many.
+- Secrets are redacted as in captured output. No other model is asked: the text goes only to
+  your agent's model, which had it before.
+- A fact seen only in command output, and never mentioned in a reply, is not carried. Ask the
+  agent to write it down before you clear.
+- Run `ctx install claude` once more to add the `SessionEnd` hook this needs.
+- Two sessions in one workspace that clear in the same second can get each other's text.
+
+See the [measurements](../evals/session-switch-2026-12-27.md#what-ctx-carries).
+
 ## `[surface]` — the input side (MCP tool schemas)
 
 Governs the discretionary-context budget, the pre-flight gate, and the plan
