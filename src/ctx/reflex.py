@@ -197,6 +197,13 @@ _Q_DRY_STATE_NAME = "q-dry.json"  # q-dry ledger state (query engine writes)
 _Q_DRY_OPS_NAME = "q-dry.jsonl"  # q-dry ledger op lines (query engine writes)
 
 DENSIFY_HEADER = "densified: re-run detected · full evidence inline"
+DENSIFY_PARTIAL_HEADER = "densified: re-run detected · fuller than last time, still not everything"
+
+
+def densify_header(digest_text: str) -> str:
+    """The line above a densified digest. It says the evidence is all there
+    only when the digest omits nothing: a reader who believed it stopped."""
+    return DENSIFY_PARTIAL_HEADER if has_omissions(digest_text) else DENSIFY_HEADER
 
 # Hypothesis-window bound (EDC §9): an unresolved intervention expires after
 # this many subsequent tool-bearing commands (or on a generation change).

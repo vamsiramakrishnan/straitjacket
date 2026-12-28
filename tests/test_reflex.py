@@ -404,7 +404,7 @@ def test_cli_rerun_prints_densified_header_and_dense_reaches_context(
     rc2 = main(argv)
     out2 = capsys.readouterr().out
     assert rc2 == 3
-    assert out2.startswith("densified: re-run detected · full evidence inline\n")
+    assert out2.startswith("densified: re-run detected · fuller than last time, still not everything\n")
     # The declared header is printed ABOVE the stored digest — content
     # identity (the "[ctx run:...]" header and body) is untouched by reflex.
     assert out2.splitlines()[1].startswith("[ctx run:")

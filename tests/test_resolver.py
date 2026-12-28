@@ -422,6 +422,7 @@ def test_golden_run_digest_byte_identical_to_legacy(ws_store, capsys, fail):
     )
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 @pytest.mark.parametrize("fail", [False, True])
 def test_golden_eval_digest_byte_identical_to_legacy(ws_store, capsys, fail):
     from ctx.cli import main

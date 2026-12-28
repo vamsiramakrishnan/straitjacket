@@ -26,7 +26,7 @@ start with `/straitjacket/`.
 
 ## When something changes
 
-- **A new release:** both pages show the version, `v1.11.0` now.
+- **A new release:** both pages show the version, `v1.12.0` now.
 - **A new measurement:** the numbers come from `evals/field-needle-record.json`, `evals/anchor-drift-2026-08-20.json` and
   the section "What the measurements show" of the repository's README. Change them in both pages.
 - **The log:** `LOG.line(n)` returns the line with that number. The unpacked text has the SHA-256 that is recorded in

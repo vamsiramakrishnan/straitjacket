@@ -30,6 +30,13 @@ def state_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture()
+def full_digest_layout(monkeypatch):
+    """For a test of the digest as it is stored. Delivery words it shorter by
+    default (ctx.digest.compact, tests/test_digest_layout.py)."""
+    monkeypatch.setenv("CTX_DIGEST_LAYOUT", "full")
+
+
+@pytest.fixture()
 def workspace_dir(tmp_path):
     ws = tmp_path / "project"
     ws.mkdir()

@@ -183,6 +183,47 @@ explicit opt-in. Hermes needs its installed CLI to activate profile settings;
 DSH needs the generated `--patch` at launch. See
 [the additional agent integrations](AGENT-INTEGRATIONS.md).
 
+### Or install a plugin
+
+Claude Code, Codex and Antigravity can install ctx's hooks, skill and search tool as a plugin
+from this repository, once per user instead of once per project. The plugin runs the `ctx` on
+your machine, so install that first (`uv tool install ctx-harness`).
+
+```bash
+# Claude Code
+claude plugin marketplace add vamsiramakrishnan/straitjacket
+claude plugin install ctx-harness@straitjacket
+
+# Codex: then open /hooks and trust the ctx hooks, or Codex skips them
+codex plugin marketplace add vamsiramakrishnan/straitjacket
+codex plugin add ctx-harness@straitjacket
+
+# Antigravity
+agy plugin install https://github.com/vamsiramakrishnan/straitjacket/tree/main/plugins/installable/antigravity
+```
+
+| | Plugin | `ctx setup` |
+|---|---|---|
+| Applies to | every project you open | this project |
+| Changes files in the project | none until ctx first stores something | yes, listed below |
+| Status line, `CLAUDE.md` / `AGENTS.md` block | no | yes |
+| Offer to start fresh in a long Claude Code session | yes, terminal only | no |
+
+You can have both. Where a project's own settings already run a ctx hook, the plugin's copy
+steps aside, so nothing is handled twice. That needs ctx 1.12.0 or later; 1.11.0 runs both.
+On Codex, trust the project's hooks as well: the plugin's step aside for them either way.
+If ctx is missing, the plugin changes nothing and says so when a session starts. The hooks need
+`sh`, so on Windows use Git Bash or WSL.
+
+**Start fresh.** Every request re-sends the whole conversation, mostly files and output that are
+no longer needed. When a new Claude Code session would be cheaper within five requests, the plugin
+shows **Start fresh** and **Not now** above the prompt. A fresh session opens with your requests
+and the agent's closing replies ([`[session] carry`](CONFIGURATION.md)). It judges the price only,
+not whether you still need what was read, so it never acts by itself. `/fresh` does the same at
+any time. Tested on Claude Code 2.1.358; it needs ctx 1.12.0 or later.
+
+### What setup writes
+
 Setup reports host-configuration writes. The persistent host configuration is:
 
 | Scope | Files or entries |

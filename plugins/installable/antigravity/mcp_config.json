@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "ctx-harness": {
+      "command": "sh",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/ctx.sh",
+        "mcp"
+      ]
+    }
+  }
+}

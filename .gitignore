@@ -9,7 +9,10 @@ build/
 venv/
 .coverage
 .testmondata*
-.agents/
+/.agents/*
+!/.agents/plugins/
+/.agents/plugins/*
+!/.agents/plugins/marketplace.json
 native/*/target/
 
 # Runtime session state (never source)

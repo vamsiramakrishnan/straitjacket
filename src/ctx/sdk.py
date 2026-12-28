@@ -7,7 +7,7 @@ evidence has been published. No process-global cwd or environment mutation.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 import hashlib
@@ -21,6 +21,7 @@ from typing import Any
 import uuid
 
 from ctx.execution import run_capture
+from ctx.refgrammar import ALL_RUNS
 from ctx.store import Store, canonical_json
 from ctx.toolresult import CommandResult, render_command_result
 from ctx.tooltelemetry import record_tool_call
@@ -482,7 +483,7 @@ class ToolSession:
         if op not in READ_OPS:
             raise ValueError("operation is not a read operation")
         from ctx.refs import parse_ref
-        if ref is not None and parse_ref(ref).workspace_alias:
+        if ref is not None and not (op == "search" and ref == ALL_RUNS) and parse_ref(ref).workspace_alias:
             raise ValueError("cross-workspace retrieval is outside this session")
         if options and "workspace" in options:
             raise ValueError("workspace overrides are outside this session")
@@ -671,7 +672,7 @@ class ToolSession:
         if type(context) is not int or not 0 <= context <= 100:
             raise ValueError("context must be an integer in 0..100")
         patterns = [pattern] if isinstance(pattern, str) else list(pattern)
-        options: dict[str, Any] = {"context": context, "fixed": fixed}
+        options: dict[str, Any] = {"context": 0 if ref == ALL_RUNS else context, "fixed": fixed}
         if glob is not None:
             options["glob"] = glob
         if scope is not None:
@@ -882,6 +883,29 @@ class ToolSession:
                 producer=self.producer,
             )
             raise
+        finally:
+            store.close()
+
+    async def record_messages(self, messages: Iterable[Any], *, label: str = "") -> Any:
+        """Save one Agent SDK session's messages and return a ``SessionRecord``:
+        a transcript under ``ref`` that every read operation takes, and the
+        messages as JSON lines under ``messages_ref``. Takes the SDK's message
+        objects or their stream-json form, in order."""
+        return await self._worker(self._record_messages, list(messages), label)
+
+    def _record_messages(self, stop: threading.Event, messages: list[Any], label: str) -> Any:
+        from ctx.sdkmessages import record_messages
+
+        started = time.monotonic()
+        ws = self._workspace()
+        store = Store(ws.workspace_id, retention_days=ws.config.store.retention_days, workspace_root=ws.root)
+        try:
+            with self._scope(ws, store, stop, serialize=True):
+                record = record_messages(store, ws, messages, label=label)
+                self._admit(f"{record.ref} {record.messages_ref}\n{record.digest}")
+            self._record(store, op="record_messages", delivered_bytes=len(record.digest.encode("utf-8")),
+                         elapsed_seconds=time.monotonic() - started, producer=self.producer)
+            return record
         finally:
             store.close()
 

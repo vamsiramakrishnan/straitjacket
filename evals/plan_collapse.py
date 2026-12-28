@@ -199,14 +199,14 @@ def resend_cost(steps: list[tuple[str, str]]) -> int:
 
 _HEX = re.compile(r"[0-9a-f]{8,}")
 _TIMING = re.compile(r" in \d+\.\d+s")
-_DENSIFY = "densified: re-run detected · full evidence inline\n"
+_DENSIFY = re.compile(r"densified: re-run detected · [^\n]*\n")
 
 
 def _normalize(s: str) -> str:
     """Mask the volatile tokens so the *evidence* bytes can be compared:
     per-capture artifact handles (run:/investigate:/snapshot: hex), pytest
     wall-clock timing, and the re-run densification banner."""
-    return _TIMING.sub(" in Ns", _HEX.sub("HEX", s.replace(_DENSIFY, "")))
+    return _TIMING.sub(" in Ns", _HEX.sub("HEX", _DENSIFY.sub("", s)))
 
 
 def cache_probe(build, run_steps) -> list[tuple[str, bool, str]]:
@@ -237,7 +237,7 @@ def cache_probe(build, run_steps) -> list[tuple[str, bool, str]]:
             cause = "pytest wall-clock ` in N.NNs`"
         elif (" dense" in b) != (" dense" in a):
             cause = "re-run densification (denser digest) + capture-id"
-        elif _DENSIFY in b or _DENSIFY in a:
+        elif _DENSIFY.search(b) or _DENSIFY.search(a):
             cause = "re-run densify banner + capture-id"
         elif norm_eq:
             cause = "capture-id handle only"

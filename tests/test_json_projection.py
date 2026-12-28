@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from conftest import make_store, make_ws
 from ctx.digest import digest_output, render_run_digest
 from ctx.retrieval import Selector, get
@@ -40,6 +42,7 @@ def _ci_records(count: int = 50, *, include_secret: bool = False) -> list[dict]:
     return records
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_wide_noisy_anomalous_json_renders_compact_table_with_exact_pointers(
     state_home, workspace_dir
 ) -> None:

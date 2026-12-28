@@ -82,6 +82,7 @@ ceiling is captured and shown as a bounded digest instead.
 | `failure_budget_factor` | `2.0` | Failing runs get this multiple of the standard digest budget — a failure carries the evidence you need. |
 | `digest_head_lines` | `5` | Head lines shown for a generic text flood. |
 | `digest_tail_lines` | `5` | Tail lines shown for a generic text flood. |
+| `digest_layout` | `"compact"` | How a run digest is worded when delivered. `"full"` gives the longer, stored wording. `CTX_DIGEST_LAYOUT` overrides it for one process. |
 | `evidence_map_bytes` | `1500` | Byte cap, measured after redaction, for a digest's evidence map: its list of distinct messages plus its excerpts. Clamped to 400..8000. The map's accounting line and closing line ride outside the cap. When a digest is cut to fit its budget the profile summary above the map gives way, never the map; a map that cannot fit whole is left out, never cut. |
 
 `max_inline_bytes` (input, native reads) and `max_tool_output_bytes` (output,

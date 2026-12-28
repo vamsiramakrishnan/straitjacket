@@ -166,6 +166,7 @@ def _all_text_under(*roots: Path) -> str:
     return "\n".join(out)
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_local_is_the_default_and_sends_nothing(state_home, workspace_dir, stub, monkeypatch):
     monkeypatch.setenv(KEY_ENV, KEY)
     _config(workspace_dir, "")
@@ -177,6 +178,7 @@ def test_local_is_the_default_and_sends_nothing(state_home, workspace_dir, stub,
     assert "picked by" not in digest
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_model_mode_expands_the_questions_pick_and_keeps_the_list(state_home, workspace_dir,
                                                                    stub, monkeypatch):
     monkeypatch.setenv(KEY_ENV, KEY)
@@ -346,7 +348,7 @@ def test_default_hook_imports_no_network_module(tmp_path):
                          input=payload, capture_output=True, text=True, env=env, cwd=str(ws),
                          timeout=120)
     emitted = json.loads(out.stdout)
-    assert "evidence map (exact)" in json.dumps(emitted)        # the gate did digest it
+    assert "error-like: " in json.dumps(emitted)        # the gate did digest it
     loaded = out.stderr.rsplit("LOADED=", 1)[1].strip()
     assert loaded == "", loaded
 
@@ -364,6 +366,7 @@ def _failure_hook(payload):
         sys.stdin, sys.stdout = old_in, old_out
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_failure_hook_adds_the_evidence_map_for_a_large_failure(state_home, workspace_dir):
     big = "Exit code 1\n" + _log()
     out = _failure_hook({"cwd": str(workspace_dir), "session_id": "s1",

@@ -42,6 +42,7 @@ def test_monolithic_paragraph_refuses_protected_line_overflow():
     assert result["result"]["required_bytes"] == 1_002_594
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_real_capture_retains_needles_and_exact_omitted_retrieval(tmp_path, pinned_tokenizer):
     result = field_probe(tmp_path, repeats=1)
     assert result["raw_tokens"] == 302_628

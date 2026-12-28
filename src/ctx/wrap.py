@@ -573,6 +573,8 @@ def wrap_claude(
                 child_env = {**child_env, **plan.env}
             json.dump(settings, tmp)
             tmp.close()
+            # The hooks are in a temporary file, so the ctx plugin cannot find them: tell it.
+            child_env = {**(child_env if child_env is not None else os.environ), "CTX_HOOKS_WIRED": "claude-code"}
             # Inherit stdio so interactive sessions work.
             return _run_forwarding_signals(
                 [claude, "--settings", tmp.name, *launch_args],

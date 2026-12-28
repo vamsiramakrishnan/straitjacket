@@ -74,6 +74,9 @@ class Budgets:
     # shown; the middle is declared-omitted with a span/--lines address.
     digest_head_lines: int = 5
     digest_tail_lines: int = 5
+    # How a run digest is worded when it is delivered (ctx.digest.compact):
+    # "compact" says the same facts in fewer words, "full" is the stored form.
+    digest_layout: str = "compact"
     # Evidence map (ctx.digest.evidence_map): byte cap for its excerpts plus
     # its list of other distinct messages, measured after redaction. The
     # accounting line and the closing sentence ride outside the cap.

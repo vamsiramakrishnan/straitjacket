@@ -80,6 +80,7 @@ def _rich_markdown(sections: int = 12, include_frontmatter: bool = True) -> str:
     return "\n".join(out) + "\n"
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_markdown_profile_digests_tool_output_with_heading_outline(env):
     ws, store = env
     text = _rich_markdown(14)
@@ -152,6 +153,7 @@ def test_markdown_profile_declines_small_documents(env):
     assert "profile=markdown/v1]" not in digest.splitlines()[0]
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_markdown_profile_redacts_secrets_in_headings_and_frontmatter(env):
     ws, store = env
     text = (
@@ -198,6 +200,7 @@ def test_outline_file_returns_bounded_outline(tmp_path):
     assert "L" in out and '# "Platform Architecture"' in out
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_delimited_profile_digests_csv_tool_output(env):
     ws, store = env
     text = _sample_csv(300)

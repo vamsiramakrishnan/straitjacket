@@ -206,9 +206,9 @@ def _emit_capture(ws, store, ns, command: list[str], captured: dict,
     if dense:
         # Printed declaration only — the stored digest identity/meta hash is
         # computed inside render_run_digest and never sees reflex state.
-        from ctx.reflex import DENSIFY_HEADER
+        from ctx.reflex import densify_header
 
-        digest = DENSIFY_HEADER + "\n" + digest
+        digest = densify_header(digest) + "\n" + digest
     if verbatim:
         return _emit_passthrough(ws, store, manifest, note=note, delivered=delivered)
     if note:
@@ -450,7 +450,7 @@ def _job_wait(ws, store, job_id: str, ns) -> int:
     if result.outcome == "done":
         digest, manifest = finalize_job(ws, store, job_id)
         print(f"[ctx job:{job_id} finalized → run:{short_id(manifest['id'])}]")
-        return _emit_run_digest(ws, digest, manifest, store=store)
+        return _emit_run_digest(ws, digest, manifest, store=store, keep_command=True)
     print(result.status)
     return 0 if result.outcome == "wake" else 124
 
@@ -491,7 +491,7 @@ def cmd_job(ws, ns) -> int:
                 digest, manifest = kill_job(ws, store, job_id)
                 short = short_id(manifest["id"])
                 print(f"[ctx job:{job_id} killed · finalized → run:{short}]")
-                _emit_run_digest(ws, digest, manifest, store=store)
+                _emit_run_digest(ws, digest, manifest, store=store, keep_command=True)
                 return 0
             if _wait_flags(ns):
                 return _job_wait(ws, store, job_id, ns)
@@ -503,7 +503,7 @@ def cmd_job(ws, ns) -> int:
                 # The plain query was the one branch that computed the run's
                 # exit code and then returned 0: `ctx run --bg -- false`, then a
                 # later bare `ctx job <id>`, reported success.
-                return _emit_run_digest(ws, digest, manifest, store=store)
+                return _emit_run_digest(ws, digest, manifest, store=store, keep_command=True)
             status = job_status(
                 store, job_id, tail=ns.tail, wait_slice_s=ws.config.jobs.wait_slice_s
             )

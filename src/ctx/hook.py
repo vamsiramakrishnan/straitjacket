@@ -10397,6 +10397,7 @@ def _untouched(decision: dict[str, Any], ws_root: str | None = None) -> dict[str
 CTX_SELF_APPROVED_VERBS = frozenset({"get", "search", "stats", "q", "diff", "map", "def", "refs",
                                      "intake", "view"})
 #: Handle grammar: the one definition ctx.refs.parse_ref also uses.
+from ctx.refgrammar import ALL_RUNS as _ALL_RUNS  # noqa: E402
 from ctx.refgrammar import ANY_HANDLE_RE as _ANY_HANDLE_RE  # noqa: E402
 from ctx.refgrammar import HANDLE_PREFIX_RE as _HANDLE_PREFIX_RE  # noqa: E402
 from ctx.refgrammar import RUN_HANDLE_RE as _RUN_HANDLE_RE  # noqa: E402
@@ -10751,7 +10752,7 @@ def _printed_read(verb: str, args: list[str]) -> tuple[str | None, list[str]]:
     ref = pos[0]
     if ref.startswith("ws:"):
         return None, []
-    if _RUN_HANDLE_RE.fullmatch(ref) and not (used & _PATH_FLAGS):
+    if (_RUN_HANDLE_RE.fullmatch(ref) or (verb == "search" and ref == _ALL_RUNS)) and not (used & _PATH_FLAGS):
         return "store", []
     targets = [ref] + [values[k] for k in ("--glob", "--scope") if k in values]
     return "path", targets
@@ -10822,7 +10823,7 @@ def _mcp_self_approved_target(
             if v is not None and not isinstance(v, str):
                 return None, []
         has_path_opt = bool(glob_val or scope_val)
-        if _RUN_HANDLE_RE.fullmatch(ref) and not has_path_opt:
+        if (_RUN_HANDLE_RE.fullmatch(ref) or ref == _ALL_RUNS) and not has_path_opt:
             return "store", []
         targets = [ref] + [v for v in (glob_val, scope_val) if v]
         return "path", targets
@@ -13976,7 +13977,9 @@ def _failure_evidence(payload: dict[str, Any], flavor: str) -> str | None:
     digest, _short = digest_output(store, ws, name, full, "", is_error=True,
                                    argv=_command_argv(command), contained=False,
                                    producer=_relay_subscriber(flavor, payload), picker=True)
-    if "evidence map (exact" not in digest:
+    from ctx.digest.compact import has_error_map
+
+    if not has_error_map(digest):
         return hint
     return ((hint + "\n" if hint else "")
             + "[ctx] this failed command's output is stored; its digest and evidence map:\n"

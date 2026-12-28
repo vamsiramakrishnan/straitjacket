@@ -28,11 +28,14 @@ import json
 import os
 import shlex
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+from ctx import CtxError
 
 #: Built-in tools the agent keeps. Search and navigation come from ctx.
 BUILTIN_TOOLS = ("Bash", "Read", "Edit", "Write", "MultiEdit")
@@ -386,9 +389,11 @@ async def _run(ws, store, task: str, *, model: str | None, max_turns: int | None
 
     t0 = time.monotonic()
     result: dict[str, Any] | None = None
+    messages: list[Any] = []
     try:
         try:
             async for msg in sdk.query(prompt=prompt, options=options):
+                messages.append(msg)
                 if isinstance(msg, ResultMessage):
                     result = _result_json(msg, pack_info=pack_info, wall=time.monotonic() - t0)
                 elif stream is not None:
@@ -411,6 +416,14 @@ async def _run(ws, store, task: str, *, model: str | None, max_turns: int | None
         result = {"type": "result", "subtype": "error_no_result", "is_error": True, "num_turns": 0,
                   "usage": {}, "total_cost_usd": 0.0, "runtime": "ctx agent", "pack": pack_info,
                   "wall_s": round(time.monotonic() - t0, 1)}
+    try:
+        from ctx.sdkmessages import record_messages
+
+        record = record_messages(store, ws, messages, label=task)
+        result["ctx_session"] = {"ref": record.ref, "messages_ref": record.messages_ref,
+                                 "messages": record.messages}
+    except (CtxError, OSError, ValueError, sqlite3.Error) as e:  # the answer stands without its record, which says so
+        result["ctx_session"] = {"error": f"messages not saved: {type(e).__name__}"}
     return result
 
 
@@ -458,6 +471,9 @@ def run_agent(ws, task: str, *, model: str | None = None, max_turns: int | None 
         print(json.dumps(result, sort_keys=True))
     else:
         print(result.get("result") or "")
+        saved = result.get("ctx_session") or {}
+        print(f"ctx agent: {saved.get('error') or 'messages saved: ctx search ' + str(saved.get('ref')) + ' TEXT'}",
+              file=sys.stderr)
         if result.get("is_error"):
             print(f"ctx agent: {result.get('subtype')} {' · '.join(result.get('errors') or [])}",
                   file=sys.stderr)

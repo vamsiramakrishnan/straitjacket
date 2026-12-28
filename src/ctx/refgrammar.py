@@ -21,11 +21,13 @@ RUN_HANDLE_RE = re.compile(rf"run:(?:sha256:)?{HEX}(?:#(?:stdout|stderr))?")
 ANY_HANDLE_RE = re.compile(
     rf"(?:run:(?:sha256:)?{HEX}(?:#(?:stdout|stderr))?"
     rf"|(?:blob|snapshot|search|checkpoint):(?:sha256:)?{HEX})")
+#: ``ctx search runs:``: every saved run of the workspace.
+ALL_RUNS = "runs:"
 #: A token that LOOKS like a handle (a known kind prefix); if it does not
 #: also match ANY_HANDLE_RE it is malformed and is neither handle nor path.
 HANDLE_PREFIX_RE = re.compile(r"(?:run|blob|snapshot|search|checkpoint|span|sha256):")
 #: A span id as ``Store.span_id_for`` mints it.
 SPAN_ID_RE = re.compile(r"[0-9a-f]{10}")
 
-__all__ = ["HEX", "HEX_RE", "HANDLE_KINDS", "RUN_HANDLE_RE", "ANY_HANDLE_RE",
+__all__ = ["ALL_RUNS", "HEX", "HEX_RE", "HANDLE_KINDS", "RUN_HANDLE_RE", "ANY_HANDLE_RE",
            "HANDLE_PREFIX_RE", "SPAN_ID_RE"]

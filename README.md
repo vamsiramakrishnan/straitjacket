@@ -23,7 +23,7 @@ finds stale prices on line 2,718. Line 2,717 reveals the primary was offline.
   <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="assets/agents/dsh.svg" width="36" height="36" alt="DeepSeek Harness" title="DeepSeek Harness"></a>
 </p>
 
-Python 3.11+ · `ctx-harness` v1.11.0 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
+Python 3.11+ · `ctx-harness` v1.12.0 · Apache-2.0 · [Documentation](https://vamsiramakrishnan.github.io/straitjacket/)
 
 ## Try it on a failing test
 
@@ -63,7 +63,8 @@ bytes remain retrievable, subject to redaction and retention.
   both configurations passed 3/3 and adding the sidecar cost more. Keep
   short results native when the extra lookup adds nothing.
 
-To connect an agent, run `ctx setup` in the repository, then `ctx doctor`.
+To connect an agent, run `ctx setup` in the repository, then `ctx doctor`. Claude Code, Codex and
+Antigravity can also [install a plugin](docs/GETTING-STARTED.md#or-install-a-plugin).
 Use `ctx gain` to estimate output kept out of context. Check provider usage
 for billed cost and run the same acceptance tests for both configurations.
 [Compare measurements](#what-the-measurements-show).

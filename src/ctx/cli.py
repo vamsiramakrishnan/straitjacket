@@ -15,6 +15,13 @@ def main(argv: list[str] | None = None) -> int:
 
     # ------------------------------------------------------ hook fast path
     if len(args) >= 3 and args[0] == "hook" and args[1] in ("antigravity", "claude-code", "codex", "hermes", "omp", "opencode", "dsh"):
+        if args[3:4] == ["--plugin"]:
+            # A host plugin asks. Hooks the user already set up win, so no event is handled twice.
+            from ctx.plugin_host import NEUTRAL, wired_elsewhere
+
+            if wired_elsewhere(args[1], args[2]):
+                sys.stdout.write(NEUTRAL.get((args[1], args[2]), "{}") + "\n")
+                return 0
         if args[2] == "user-prompt-submit":
             from ctx.task_context import main_prompt
 
@@ -41,6 +48,10 @@ def main(argv: list[str] | None = None) -> int:
             from ctx.carry import main_leave
 
             return main_leave()
+        if args[2] == "carry-ready":
+            from ctx.carry import main_ready
+
+            return main_ready()
         # Unknown hook stage: still emit exactly one valid decision.
         sys.stdout.write('{"decision":"allow"}\n')
         return 0
@@ -843,7 +854,7 @@ def _build_parser(only_command: str | None = None):
     if _want('search'):
         p_search = sub.add_parser("search", help="multi-pattern bounded search")
         p_search.add_argument("ref", metavar="handle",
-                              help="what to search: repo:path, or a run:/blob: handle")
+                              help="what to search: repo:path, a run:/blob: handle, or runs: for every saved run")
         p_search.add_argument("patterns", nargs="+")
         p_search.add_argument("--fixed", action="store_true", help="fixed strings, not regex")
         p_search.add_argument("--all", action="store_true", help="require all patterns per target")

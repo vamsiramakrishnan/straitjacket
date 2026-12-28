@@ -44,7 +44,7 @@ import pytest
 FILES = {
     "app.py": "def handler():\n    return 'ok'  # see NEEDLE_TOKEN_42\n\n"
               "def compute_total(x):\n    return x\n\nprint(compute_total(2))\n"
-              "VALUE = 'a.b(c)'\n",
+              "VALUE = 'x.y(z)'\n",
     "notes.md": "# Deploy notes\n\nThe rollout failed with NEEDLE_TOKEN_42 in staging.\n"
                 "needle_token_42 lower case\n-dash leading line\n",
     "config.yaml": "retries: 3\nmarker: NEEDLE_TOKEN_42\nrollout failed: true\n",
@@ -54,8 +54,9 @@ FILES = {
     "build/out.txt": "NEEDLE_TOKEN_42 in an ignored build artifact\n",
 }
 GITIGNORE = "build/\n"
+# x.y(z), not a.b(c): as a regex the latter also matches a random hash in ctx's state.
 PATTERNS = ["NEEDLE_TOKEN_42", "compute_total", "rollout failed", "comp[a-z]*_total",
-            "a.b(c)", "needle_token_42", "-dash"]
+            "x.y(z)", "needle_token_42", "-dash"]
 
 GREP_FLAGS = [
     ["-rn"], ["-rni"], ["-rnw"], ["-rnF"], ["-rnE"], ["-rn", "--include=*.md"],

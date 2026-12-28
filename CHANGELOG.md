@@ -6,6 +6,15 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-28
+
+- **Plugins for Claude Code, Codex and Antigravity.** Each installs ctx's hooks, skill and search tool from this repository, for every project at once ([how](docs/GETTING-STARTED.md#or-install-a-plugin)). ctx itself still has to be installed. A plugin's hook steps aside where the project's own settings already run the same one, and without ctx the plugin changes nothing and says so. They are generated from what `ctx setup` uses (`scripts/build_plugins.py`), and a test keeps them equal.
+  - **Start fresh, on Claude Code.** When a new session would be cheaper within five requests, two buttons above the prompt offer it: **Start fresh** and **Not now**. The new session opens with what was said, as after `/clear`. `/fresh` does it at any time. It judges price only, so nothing happens without your choice.
+  - Evidence: run on Claude Code 2.1.358 and Codex 0.180.0 against stand-in model APIs, and on Antigravity 1.6.4 with one real model call. *Not done:* no test in the Claude, Codex or Antigravity desktop apps, or on Windows.
+- **Digests say the same in fewer words.** A run digest is about 20% shorter by default: status, size and what was omitted share the header line, each quoted line appears once, and the commands to read more share one line. In 112 small tasks per layout both gave 107 right answers, the short one for 35% fewer input tokens ([receipt](evals/digest-layout-2026-12-28.md)). The stored digest is unchanged, and `[budgets] digest_layout = "full"` delivers it as before. Scripts that parse the `coverage:` or `next:` blocks need `"full"`; the `[ctx run:… profile=…]` bracket is the same.
+- **A re-run no longer claims "full evidence inline" when lines were left out.** It says the digest is fuller than last time, still not everything.
+- **`ctx search runs:` searches every saved output**, newest first, and names the command that printed each match. `cmd:TEXT` and `exit:fail` narrow it, or list runs on their own. The skill mentions it; its body loads on use, so the prefix manifest was regenerated without a `PREFIX_VERSION` bump.
+- **Agent SDK sessions are saved and searchable.** `ctx agent` keeps its messages as a transcript under a `run:` handle, with the exact messages beside it, and `ToolSession.record_messages` does the same for your own SDK app.
 - **The website has a new home page and docs look.** By day it is typewriter paper, by night a long exposure of a rushing log, and the choice carries over between home page and docs. Any of the 20,001 lines of the field-needle log can be fetched on the page. In the dark docs, the current page is readable in the side menu again.
 
 ## [1.11.0] - 2026-12-27

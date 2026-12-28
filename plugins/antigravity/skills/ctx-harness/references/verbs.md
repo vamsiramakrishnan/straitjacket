@@ -52,7 +52,8 @@ index entry is not enough; each verb's output is bounded and deterministic.
   — ingest an external file, stdin payload, or clipboard text into the CAS
   store as an addressable handle with a bounded digest.
 - `ctx search <ref> '<p1>' ['<p2>' ...] [--context N] [--glob G] [--fixed]`
-  — one batched multi-pattern search over run:/blob:/repo: refs.
+  — one batched multi-pattern search over run:/blob:/repo: refs. `runs:` as
+  the ref searches every saved run; `cmd:TEXT` and `exit:fail` narrow it.
 - `ctx get <ref> --lines A:B | --bytes A:B | --records A:B |
   --json-pointer /p | --symbol Name.dotted | --span <token>` — exact
   bounded slices with provenance. Span tokens come from digests and always

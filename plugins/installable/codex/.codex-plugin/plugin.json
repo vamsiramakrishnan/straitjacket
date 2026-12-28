@@ -1,0 +1,30 @@
+{
+  "name": "ctx-harness",
+  "version": "1.12.0",
+  "description": "Keeps command output, logs and large files out of the conversation: a short digest goes in, and every line stays searchable. Needs ctx installed.",
+  "author": {
+    "name": "straitjacket contributors",
+    "url": "https://github.com/vamsiramakrishnan/straitjacket"
+  },
+  "homepage": "https://vamsiramakrishnan.github.io/straitjacket/docs/",
+  "repository": "https://github.com/vamsiramakrishnan/straitjacket",
+  "license": "Apache-2.0",
+  "keywords": [
+    "context",
+    "tokens",
+    "output",
+    "search",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "ctx-harness",
+    "shortDescription": "Keep long output out of the conversation",
+    "longDescription": "Keeps command output, logs and large files out of the conversation: a short digest goes in, and every line stays searchable. Needs ctx installed.",
+    "developerName": "straitjacket contributors",
+    "category": "Developer Tools",
+    "websiteURL": "https://github.com/vamsiramakrishnan/straitjacket"
+  }
+}

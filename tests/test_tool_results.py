@@ -110,6 +110,7 @@ def test_model_free_replay_checks_status_and_quiet_retrieval(tmp_path):
     assert {r["auto_delivery"] for r in report["rows"]} == {"inline","digest"}
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_json_escaping_cannot_exceed_the_wire_budget(state_home, workspace_dir):
     import asyncio
     from ctx.sdk import ToolSession
