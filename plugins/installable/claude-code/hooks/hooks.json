@@ -1,0 +1,77 @@
+{
+  "modules": [
+    "./fresh.js"
+  ],
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/ctx.sh\" hook claude-code user-prompt-submit",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/ctx.sh\" hook claude-code pre-tool-use",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(?!(?:ToolSearch|AskUserQuestion|EnterPlanMode|ExitPlanMode|EnterWorktree|ExitWorktree|EndConversation|TodoWrite|TaskCreate|TaskUpdate|TaskStop|KillShell|KillBash|CronCreate|CronDelete|ScheduleWakeup|PushNotification|SendFeedback|SendUserFile|SendMessage|SubagentHandback|ShareOnboardingGuide|ReportFindings|WaitForMcpServers)$)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/ctx.sh\" hook claude-code post-tool-use",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "^(?!(?:ToolSearch|AskUserQuestion|EnterPlanMode|ExitPlanMode|EnterWorktree|ExitWorktree|EndConversation|TodoWrite|TaskCreate|TaskUpdate|TaskStop|KillShell|KillBash|CronCreate|CronDelete|ScheduleWakeup|PushNotification|SendFeedback|SendUserFile|SendMessage|SubagentHandback|ShareOnboardingGuide|ReportFindings|WaitForMcpServers)$)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/ctx.sh\" hook claude-code post-tool-use-failure",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/ctx.sh\" hook claude-code session-start",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": "clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/ctx.sh\" hook claude-code session-end",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

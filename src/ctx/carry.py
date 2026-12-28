@@ -159,3 +159,17 @@ def main_leave() -> int:
     """``ctx hook claude-code session-end``."""
     sys.stdout.write(run_leave(sys.stdin.read()))
     return 0
+
+
+def main_ready() -> int:
+    """``ctx hook claude-code carry-ready``: would ``/clear`` here carry anything over?
+
+    Asked by the Claude Code plugin before it offers a new session. An older ctx answers any
+    unknown stage with a plain allow, which the plugin reads as no."""
+    try:
+        ws = _workspace({"cwd": os.getcwd()})
+        ready = bool(ws) and _on(str(ws))
+    except (OSError, ValueError, TypeError):
+        ready = False
+    sys.stdout.write(json.dumps({"carry": ready}) + "\n")
+    return 0

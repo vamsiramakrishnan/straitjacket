@@ -1,0 +1,15 @@
+{
+  "name": "straitjacket",
+  "description": "ctx, a context sidecar for coding agents",
+  "owner": {
+    "name": "straitjacket contributors",
+    "url": "https://github.com/vamsiramakrishnan/straitjacket"
+  },
+  "plugins": [
+    {
+      "name": "ctx-harness",
+      "source": "./plugins/installable/claude-code",
+      "description": "Keeps command output, logs and large files out of the conversation: a short digest goes in, and every line stays searchable. Needs ctx installed."
+    }
+  ]
+}

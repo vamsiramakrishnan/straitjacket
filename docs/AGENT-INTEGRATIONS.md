@@ -22,7 +22,8 @@ verified edit workflow. Your coding agent retains its conversation, models,
 authentication, native tools, and permission prompts.
 
 This guide covers the four new native integrations. For Claude Code, Codex, and
-Antigravity setup, see [Getting started](GETTING-STARTED.md). The
+Antigravity setup, including their installable plugins, see
+[Getting started](GETTING-STARTED.md#or-install-a-plugin). The
 [capability matrix](HOST-CAPABILITIES.md) distinguishes explicit tools from
 automatic interception.
 

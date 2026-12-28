@@ -9,7 +9,8 @@ for using the sidecar with Google's Antigravity CLI.
 **Status:** current implementation and published host contracts. Claude Code
 (2.1.322) and Antigravity (`agy` 1.5.5) have live receipts for the facts marked
 "observed". The Codex gates are contract-tested from the vendor's documentation
-(Codex CLI 0.167.1) and have not been run live. **Antigravity contract source:**
+(Codex CLI 0.167.1); one run on 0.180.0 is noted under
+[Codex containment](#codex-containment-and-batch-recovery). **Antigravity contract source:**
 [`spec/adr/005-antigravity-hook-contract.md`](../spec/adr/005-antigravity-hook-contract.md),
 with the 2026-11-11 update at the end of that page.
 
@@ -162,6 +163,12 @@ when an integration was partially deleted. These are configuration checks;
 they do not establish that a running host has loaded its plugin or hooks.
 
 ## Codex containment and batch recovery
+
+**Observed on Codex CLI 0.180.0 (2026-12-28, stand-in model API).** All four hooks run, from
+`ctx setup` and from the plugin, and an oversized `cat` reached the model as a 1,026-character
+digest. Codex shortens a command's output to the model's limit *before* the hook sees it, so ctx
+stores what Codex kept, not the whole output: 39 KB of a 349 KB file in that run. Use
+`ctx run -- <command>` when the full output must stay searchable.
 
 Codex's output adapter uses `decision: "block"` to replace oversized output.
 Some tool runners expose this as an exception or "Script failed", even though

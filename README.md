@@ -63,7 +63,8 @@ bytes remain retrievable, subject to redaction and retention.
   both configurations passed 3/3 and adding the sidecar cost more. Keep
   short results native when the extra lookup adds nothing.
 
-To connect an agent, run `ctx setup` in the repository, then `ctx doctor`.
+To connect an agent, run `ctx setup` in the repository, then `ctx doctor`. Claude Code, Codex and
+Antigravity can also [install a plugin](docs/GETTING-STARTED.md#or-install-a-plugin).
 Use `ctx gain` to estimate output kept out of context. Check provider usage
 for billed cost and run the same acceptance tests for both configurations.
 [Compare measurements](#what-the-measurements-show).

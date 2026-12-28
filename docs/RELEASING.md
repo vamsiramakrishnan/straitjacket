@@ -27,6 +27,10 @@ failed GitHub Actions job.
 
 ## Release gate
 
+Changing `__version__` also changes the plugins people install from GitHub, and that version is
+what tells their agent there is an update. Rebuild and commit them with the version bump:
+`python scripts/build_plugins.py`.
+
 From a clean checkout of the intended release commit, set `RELEASE_TAG` to
 the exact tag you plan to publish and run the gate:
 
@@ -34,6 +38,7 @@ the exact tag you plan to publish and run the gate:
 python scripts/check_release_tag.py "${RELEASE_TAG:?set RELEASE_TAG to the proposed tag}"
 python -m pip install -e '.[dev]' build twine tiktoken==0.11.0
 python -m pytest tests/ -q
+python scripts/build_plugins.py --check
 python scripts/fix_docs_svgs.py --check
 python scripts/gen_addressable_evidence_visuals.py --check
 python scripts/check_docs_links.py

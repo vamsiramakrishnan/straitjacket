@@ -1,0 +1,20 @@
+{
+  "name": "straitjacket",
+  "interface": {
+    "displayName": "straitjacket"
+  },
+  "plugins": [
+    {
+      "name": "ctx-harness",
+      "source": {
+        "source": "local",
+        "path": "./plugins/installable/codex"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}
