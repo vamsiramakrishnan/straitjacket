@@ -477,6 +477,27 @@ ctx search run:8d8335db6848#stdout 'MissingTenantError'
 ctx search run:8d8335db6848 'authorization failed'
 ```
 
+Without a handle, `runs:` searches every saved output of the workspace, newest
+first, and says which command printed the match:
+
+```bash
+ctx search runs: 'No space left'            # which run printed this?
+ctx search runs: exit:fail Timeout          # only runs that failed
+ctx search runs: cmd:pytest exit:0          # no pattern: list the runs themselves
+```
+
+```text
+[ctx search runs: 'No space left']
+run:1a2361344816 · exit 0 · cat worker_traces.log
+  L90: OSError: [Errno 28] No space left on device: '/work/app/data/ledger.db'
+1 matches in 1 of 31 runs searched
+```
+
+Up to three matching runs show three lines each; more show one line each, eight
+runs at most. Runs that saved the same output are one entry. The last line
+counts what was found but not shown, and any runs not read: one search reads at
+most 64 MB, newest first.
+
 Searching an artifact is cheaper and more trustworthy than rerunning a command merely
 to recover text the harness already captured.
 
@@ -1017,7 +1038,14 @@ in-process tools (`search`, `outline`, `get`, `refs`, `pack`), the wrapper's
 hooks, and with `--pack` a context pack in the first turn (off by default: on
 DeepSWE with haiku it cost held-out tests, see the receipt). The SDK drives the same `claude`
 binary, so billing, caching and the login are the host's; the result JSON is
-the host's shape plus `pack` and `runtime`. Exit 2 without the extra.
+the host's shape plus `pack`, `runtime` and `ctx_session`. Exit 2 without the extra.
+
+The session's messages are saved when it ends. `ctx_session.ref` is a readable
+transcript, a `run:` handle like any other: `ctx get` reads it, `ctx search`
+searches it, alone or with `runs:`. Tool results over 2,000 bytes are runs of
+their own, linked from it. `ctx_session.messages_ref` is every message the SDK
+sent, one JSON object a line. Both are redacted when read and expire with the
+store like other runs.
 
 ## Compare runs: `ctx diff`
 

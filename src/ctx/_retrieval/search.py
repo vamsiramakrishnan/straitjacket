@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass
 
 from ctx.execution import snapshot_file
+from ctx.refgrammar import ALL_RUNS
 from ctx.refs import Ref
 from ctx import bounds
 from ctx.store import Store, canonical_json
@@ -360,6 +361,13 @@ def search(
     # As given, filters included: a capped walk's note repeats them in the
     # search it names for the files it did not read.
     tokens = list(patterns)
+    if ref_text.strip() == ALL_RUNS:
+        from .runs import search_runs
+
+        if glob or scope or context:
+            raise RetrievalError("runs: takes patterns, cmd:TEXT and exit:N; search one run: handle for --context")
+        with redaction_scope(ws.config.redaction):
+            return search_runs(store, ws, tokens, fixed=fixed, mode_all=mode_all, max_matches=max_matches)
     ref = _parse(ref_text)
     with _routed_workspace(store, ws, ref) as (store, ws), redaction_scope(ws.config.redaction):
         # `or` reads an explicit 0 as unset, and a negative cap reached

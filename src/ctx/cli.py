@@ -854,7 +854,7 @@ def _build_parser(only_command: str | None = None):
     if _want('search'):
         p_search = sub.add_parser("search", help="multi-pattern bounded search")
         p_search.add_argument("ref", metavar="handle",
-                              help="what to search: repo:path, or a run:/blob: handle")
+                              help="what to search: repo:path, a run:/blob: handle, or runs: for every saved run")
         p_search.add_argument("patterns", nargs="+")
         p_search.add_argument("--fixed", action="store_true", help="fixed strings, not regex")
         p_search.add_argument("--all", action="store_true", help="require all patterns per target")

@@ -739,6 +739,8 @@ def resolve_gate(
 
 
 _PARSED_LINES_RE = re.compile(r"parsed:\s*(\d[\d,]*)/(\d[\d,]*)\s+lines")
+#: "not listed" with any count but a plain 0 ("10 not listed" is not zero).
+_NOT_LISTED_RE = re.compile(r"(?<!\b0 )not listed")
 _COVERAGE_RATIO_RE = re.compile(r"coverage=(\d[\d,]*)/(\d[\d,]*)")
 
 
@@ -763,7 +765,7 @@ def verdict_coverage_complete(digest: str) -> bool:
         )
     ):
         return False
-    if "not listed" in digest and "0 not listed" not in digest:
+    if _NOT_LISTED_RE.search(digest):
         return False
     if any(
         m in digest

@@ -714,4 +714,6 @@ def digest_output(
         budget = int(budget * ws.config.budgets.failure_budget_factor)
     eng = ws.config.engagement
     cap = suggestion_cap(ws.root, mode=eng.mode, lean_models=eng.lean_models)
-    return deliver(filter_digest(digest, cap), budget), short
+    from ctx.digest.compact import layout
+
+    return layout(ws, deliver(filter_digest(digest, cap), budget)), short

@@ -45,6 +45,7 @@ def child_env(state_dir: Path) -> dict[str, str]:
         "PATH": os.pathsep.join(dict.fromkeys(executable_dirs)) + os.pathsep + os.defpath,
         "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1",
         "CTX_STATE_HOME": str(state_dir), "CTX_PICKER_MODE": "local",
+        "CTX_DIGEST_LAYOUT": "full",  # the layout the published numbers were measured with
         "CTX_MAP_ENGINE": "builtin", "CTX_CODE_ENGINE": "ast",
         "CTX_SEARCH_ENGINE": "python", "CTX_SEARCH_INDEX": "off", "CTX_NO_CTAGS": "1",
     }

@@ -106,6 +106,22 @@ SQLite connection; concurrent calls never mutate process-wide cwd, environment
 or another call's budgets. Use `env={...}` for child-only environment overlays.
 Values are not recorded in manifests or telemetry.
 
+## Save an Agent SDK session
+
+`record_messages` saves the messages of a Claude Agent SDK session, so a later
+session can search it instead of being told it again:
+
+```python
+messages = [m async for m in claude_agent_sdk.query(prompt=task)]
+record = await session.record_messages(messages, label=task)
+record.ref            # run:<id>, a transcript: get, search and stats read it
+record.messages_ref   # blob:<id>, every message as one JSON object a line
+await session.search("runs:", "semicolon")   # this session and every saved run
+```
+
+It takes the SDK's message objects or their stream-json form, and imports no
+SDK. `ctx agent` does this by itself.
+
 ## Cancel and move evidence
 
 Cancelling the coroutine signals capture, kills its owned process group and

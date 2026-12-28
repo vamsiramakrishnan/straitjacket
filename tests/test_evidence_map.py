@@ -188,6 +188,7 @@ def test_fast_signal_scan_equals_the_per_line_ranking_on_every_fixture():
 
 
 # ---------------------------------------------------------------- the ten logs
+@pytest.mark.usefixtures("full_digest_layout")
 @pytest.mark.parametrize("item", ITEMS, ids=[i["file"] for i in ITEMS])
 def test_decisive_line_is_expanded_and_the_accounting_is_exact(state_home, workspace_dir, item):
     text = (FIX / item["file"]).read_text(encoding="utf-8")
@@ -211,6 +212,7 @@ def test_decisive_line_is_expanded_and_the_accounting_is_exact(state_home, works
     assert len(digest.encode()) < 3200
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_the_old_misleading_parts_are_gone(state_home, workspace_dir):
     text = (FIX / "migration.log").read_text(encoding="utf-8")
     digest, rid, _, _ = _digest(workspace_dir, text)
@@ -322,6 +324,7 @@ def test_closing_sentence_only_when_true():
     assert r.shown + r.listed + r.unlisted == len(emap.messages)
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_partial_parse_never_claims_the_whole(state_home, workspace_dir, monkeypatch):
     import ctx.digest.base as base
     from ctx.retrieval import Selector, get
@@ -347,6 +350,7 @@ def test_partial_parse_never_claims_the_whole(state_home, workspace_dir, monkeyp
     assert "later lines are not in this listing" not in out
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_unlisted_messages_have_a_command_that_lists_them(state_home, workspace_dir):
     from ctx.retrieval import Selector, get
 
@@ -385,6 +389,7 @@ def test_long_lines_are_windowed_on_the_signal_and_every_cut_is_marked():
 
 
 # ---------------------------------------------------------------- redaction, cap
+@pytest.mark.usefixtures("full_digest_layout")
 def test_secret_inside_a_sample_line_is_masked(state_home, workspace_dir):
     token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
     rows = [f"line {i} " + "x" * 40 for i in range(300)]
@@ -442,6 +447,7 @@ def test_outer_budget_never_leaves_an_unsupported_claim(state_home, workspace_di
             assert "\n".join(sec[0][sec[1]:sec[2]]) in out      # the map whole
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_failure_and_success_paths_share_one_budget(state_home, workspace_dir):
     rows = [f"INFO line {i} " + "x" * 60 for i in range(3000)]
     for j in range(60):
@@ -498,6 +504,7 @@ def _codes_log():
     return _log(rows)
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_many_valued_slot_shows_its_rare_values_and_a_command_that_lists_its_lines(
         state_home, workspace_dir):
     from ctx.retrieval import Selector, get
@@ -583,6 +590,7 @@ def test_8_bit_csi_is_stripped():
     assert "\x9b" not in text and "L51: ERROR disk failed" in text
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_a_budget_too_small_for_the_map_says_so(state_home, workspace_dir):
     digest, _, _, _ = _digest(workspace_dir, _codes_log())
     out = E.deliver(digest, 20)
@@ -613,6 +621,7 @@ def test_least_frequent_values_come_first_with_no_cutoff_at_two():
     assert "seen at most twice" not in text and "rarest" not in text
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_50001_unique_codes_expose_the_odd_one_on_the_row_and_in_one_call(
         state_home, workspace_dir):
     from ctx.retrieval import Selector, get
@@ -630,6 +639,7 @@ def test_50001_unique_codes_expose_the_odd_one_on_the_row_and_in_one_call(
     assert len([ln for ln in out.splitlines() if ln.startswith("  ")]) == 100
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_line_listing_pages_from_where_the_last_page_ended(state_home, workspace_dir):
     from ctx.retrieval import Selector, get
 
@@ -653,6 +663,7 @@ def test_a_quoted_string_with_escaped_quotes_is_one_value():
 
 
 # ---------------------------------------------------------------- round 5: only what the body does not show
+@pytest.mark.usefixtures("full_digest_layout")
 def test_field_needle_digest_is_byte_identical_to_main():
     """The headline record (evals/field-needle-record.json): its logtemplate
     body already prints every error-like line verbatim under `exceptional:`,
@@ -683,6 +694,7 @@ def _partly_shown_log():
     return rows
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_a_body_that_shows_some_lines_gets_the_split_accounting_and_no_duplicate(
         state_home, workspace_dir):
     rows = _partly_shown_log()
@@ -706,6 +718,7 @@ def test_a_body_that_shows_some_lines_gets_the_split_accounting_and_no_duplicate
         assert f"\n  L{n}: " in "\n".join(lines[:a])           # it is in the body
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_a_clip_that_removes_a_shown_above_line_never_leaves_the_claim(state_home, workspace_dir):
     digest, _, _, _ = _digest(workspace_dir, _log(_partly_shown_log()))
     assert "shown above" in digest
@@ -786,6 +799,7 @@ def test_the_message_listing_pages_deliver_what_they_claim(state_home, workspace
     assert sorted(seen) == sorted(names)
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_the_lines_and_values_pages_deliver_what_they_claim(state_home, workspace_dir):
     rows = [f"ERROR request r{i}x failed after retry " + "w" * 120 for i in range(5000)]
     digest, rid, ws, store = _digest(workspace_dir, _log(rows))
@@ -837,6 +851,7 @@ def _walk_parts(store, ws, digest):
     raise AssertionError("no end")
 
 
+@pytest.mark.usefixtures("full_digest_layout")
 def test_the_continuation_starts_at_the_line_the_cap_cut(state_home, workspace_dir, monkeypatch):
     rows = ["ERROR early thing failed"] + ["y" * 99] * 195 + ["x" * 3000 + " FATAL the real cause"]
     rows += [f"line {i}" for i in range(3000)]

@@ -213,6 +213,7 @@ def run_sj(raw: str, count) -> dict:
     with tempfile.TemporaryDirectory() as td:
         (Path(td) / "corpus.log").write_text(raw, encoding="utf-8")
         env = os.environ.copy()
+        env["CTX_DIGEST_LAYOUT"] = "full"  # the layout the published number was measured with
         source_root = str(ROOT / "src")
         inherited = env.get("PYTHONPATH")
         env["PYTHONPATH"] = (

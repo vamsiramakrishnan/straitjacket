@@ -989,6 +989,7 @@ def _claude_rewrite(command: str, ws: Path) -> dict:
     "grep -m 1 foo bundle.min.js", "grep -m 1 -n foo bundle.min.js", "grep -m 25 foo bundle.min.js",
     "grep --max-count=3 foo bundle.min.js", "grep foo bundle.min.js", "grep -n foo bundle.min.js",
 ])
+@pytest.mark.usefixtures("full_digest_layout")
 def test_a_capped_grep_over_a_long_line_is_captured_whole(tmp_path, command):
     """-m bounds the lines grep prints, not their bytes. `grep -m 1 foo
     bundle.min.js` over a one-line 2 MB bundle printed all 2,000,017 bytes as
@@ -1814,6 +1815,7 @@ def test_the_group_separator_is_counted_in_bytes(tmp_path):
     ("time env -C sub cat big.log", "time ctx run -- env -C sub cat big.log"),
     ("time -- env -C sub cat big.log", "time -- ctx run -- env -C sub cat big.log"),
 ])
+@pytest.mark.usefixtures("full_digest_layout")
 def test_a_deny_line_keeps_the_time_keyword_in_front(tmp_path, monkeypatch, command, advice):
     """Pre-existing in an earlier version of this change. `time` first on a
     line is bash's keyword, and there may be no time program: the advice `ctx

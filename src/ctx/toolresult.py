@@ -506,7 +506,7 @@ def render_command_result(ws, store, capture, *, focus=None, delivery="auto", re
                     ws.root, sig, short_id(final.get("id", "")), hints=reflex.count_hints(digest)
                 )
         if dense:
-            digest = reflex.DENSIFY_HEADER + "\n" + digest
+            digest = reflex.densify_header(digest) + "\n" + digest
     except Exception:
         pass
     digest = render_bounded_digest(ws, store, digest, plan)

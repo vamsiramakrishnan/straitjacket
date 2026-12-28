@@ -56,7 +56,8 @@ def _truncation_handle(text: str) -> str | None:
     return f"ctx get {m.group(1)}:{m.group(2)}" if m else None
 
 
-def render_bounded_digest(ws, store, text: str, plan, continuation=None) -> str:
+def render_bounded_digest(ws, store, text: str, plan, continuation=None, *,
+                          keep_command: bool = False) -> str:
     """Shared emission boundary: engagement filtering (teaching prose obeys
     both the plan and the graduated-engagement cap), the plan's token
     budget as the bounded() backstop, and the plan receipt telemetry.
@@ -76,24 +77,28 @@ def render_bounded_digest(ws, store, text: str, plan, continuation=None) -> str:
     if not plan.include_teaching:
         cap = 0  # include_teaching=False maps to suggestion cap 0
     resolver.record_plan_receipt(store.audit_dir if store is not None else None, plan)
+    from ctx.digest.compact import layout
     from ctx.digest.evidence_map import deliver
 
     # deliver() is bounded() for a digest without an evidence map; with one,
     # the map is kept whole (the profile body gives way) and the delivered
     # bytes are checked against the map's claims.
-    return deliver(
+    out = deliver(
             filter_digest(text, cap),
             plan.token_budget,
             continuation,
             truncation_continuation=_truncation_handle(text),
         )
+    return layout(ws, out, keep_command=keep_command)
 
 
-def _emit_bounded_digest(ws, store, text: str, plan, continuation=None) -> None:
-    print(render_bounded_digest(ws, store, text, plan, continuation))
+def _emit_bounded_digest(ws, store, text: str, plan, continuation=None, *,
+                         keep_command: bool = False) -> None:
+    print(render_bounded_digest(ws, store, text, plan, continuation, keep_command=keep_command))
 
 
-def _emit_run_digest(ws, digest: str, manifest: dict, store=None, signature=None) -> int:
+def _emit_run_digest(ws, digest: str, manifest: dict, store=None, signature=None, *,
+                     keep_command: bool = False) -> int:
     """Shared emission tail for foreground runs and finalized background
     jobs: delivery-plan resolution (budget selection, failure asymmetry,
     window pressure), engagement filtering, and the run's exit-code
@@ -123,7 +128,7 @@ def _emit_run_digest(ws, digest: str, manifest: dict, store=None, signature=None
     )
     # Graduated engagement (mechanism C): affordances are filtered at this
     # emission boundary only — the stored digest identity stays canonical.
-    _emit_bounded_digest(ws, store, digest, plan)
+    _emit_bounded_digest(ws, store, digest, plan, keep_command=keep_command)
     result = manifest["result"]
     if result["timedOut"]:
         return 124
