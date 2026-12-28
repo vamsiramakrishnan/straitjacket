@@ -210,7 +210,7 @@ agy plugin install https://github.com/vamsiramakrishnan/straitjacket/tree/main/p
 | Offer to start fresh in a long Claude Code session | yes, terminal only | no |
 
 You can have both. Where a project's own settings already run a ctx hook, the plugin's copy
-steps aside, so nothing is handled twice. That needs a ctx newer than 1.11.0; 1.11.0 runs both.
+steps aside, so nothing is handled twice. That needs ctx 1.12.0 or later; 1.11.0 runs both.
 On Codex, trust the project's hooks as well: the plugin's step aside for them either way.
 If ctx is missing, the plugin changes nothing and says so when a session starts. The hooks need
 `sh`, so on Windows use Git Bash or WSL.
@@ -220,7 +220,7 @@ no longer needed. When a new Claude Code session would be cheaper within five re
 shows **Start fresh** and **Not now** above the prompt. A fresh session opens with your requests
 and the agent's closing replies ([`[session] carry`](CONFIGURATION.md)). It judges the price only,
 not whether you still need what was read, so it never acts by itself. `/fresh` does the same at
-any time. Tested on Claude Code 2.1.358; it needs a ctx newer than 1.11.0.
+any time. Tested on Claude Code 2.1.358; it needs ctx 1.12.0 or later.
 
 ### What setup writes
 

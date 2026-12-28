@@ -6,6 +6,8 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-28
+
 - **Plugins for Claude Code, Codex and Antigravity.** Each installs ctx's hooks, skill and search tool from this repository, for every project at once ([how](docs/GETTING-STARTED.md#or-install-a-plugin)). ctx itself still has to be installed. A plugin's hook steps aside where the project's own settings already run the same one, and without ctx the plugin changes nothing and says so. They are generated from what `ctx setup` uses (`scripts/build_plugins.py`), and a test keeps them equal.
   - **Start fresh, on Claude Code.** When a new session would be cheaper within five requests, two buttons above the prompt offer it: **Start fresh** and **Not now**. The new session opens with what was said, as after `/clear`. `/fresh` does it at any time. It judges price only, so nothing happens without your choice.
   - Evidence: run on Claude Code 2.1.358 and Codex 0.180.0 against stand-in model APIs, and on Antigravity 1.6.4 with one real model call. *Not done:* no test in the Claude, Codex or Antigravity desktop apps, or on Windows.

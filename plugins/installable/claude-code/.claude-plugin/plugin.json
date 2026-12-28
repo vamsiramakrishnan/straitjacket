@@ -1,6 +1,6 @@
 {
   "name": "ctx-harness",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "description": "Keeps command output, logs and large files out of the conversation: a short digest goes in, and every line stays searchable. Needs ctx installed.",
   "author": {
     "name": "straitjacket contributors",
