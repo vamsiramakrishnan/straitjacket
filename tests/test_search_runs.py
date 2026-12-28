@@ -74,3 +74,41 @@ def test_the_hook_treats_it_as_reading_the_store():
 
     assert hook._printed_read("search", ["runs:", "x"]) == ("store", [])
     assert hook._printed_read("search", ["runs:", "x", "--glob", "a"])[0] == "path"
+
+
+def test_a_capture_that_lost_its_middle_is_named_even_without_a_match(state_home, workspace_dir):
+    import sys
+
+    from ctx.execution import run_capture
+
+    (workspace_dir / "ctx.toml").write_text("version = 1\n[store]\nmax_capture_bytes = 65536\n", encoding="utf-8")
+    ws = make_ws(workspace_dir)
+    store = make_store(ws)
+    run_capture(ws, [sys.executable, "-c", "for i in range(20000): print('line %05d value' % i)"], store=store)
+    for tokens in (["line 10000"], ["line 10000", "line 00002"]):
+        out = search(store, ws, "runs:", tokens, mode_all=len(tokens) > 1)
+        assert "0 matches" in out and "1 searched only in part" in out and "not stored: run:" in out
+    out = search(store, ws, "runs:", ["line 19998"])
+    assert "L19999: line 19998 value" in out and "1 searched only in part" in out
+
+
+def test_a_run_whose_bytes_are_gone_is_not_counted_as_searched(env):
+    ws, store, save = env
+    save(["make"], "needle\n")
+    rid = save(["gone"], "needle too\n")
+    blob = store.get_manifest(store.resolve_id(rid, kinds=("run",)))["streams"]["stdout"]["blob"]
+    store.blob_path(blob.removeprefix("sha256:")).unlink()
+    out = search(store, ws, "runs:", ["needle"])
+    assert "1 matches in 1 of 1 runs searched · 1 runs no longer readable" in out
+
+
+def test_many_matches_on_one_long_line_stay_fast():
+    import re
+    import time
+
+    from ctx._retrieval.runs import _hit_lines
+
+    text = "a\n" + "x" * 2_000_000 + "\nx"   # looking back from each match takes ~30 s
+    started = time.perf_counter()
+    assert _hit_lines(text, [re.compile("x")]) == [0 + 2, len(text) - 1]
+    assert time.perf_counter() - started < 5

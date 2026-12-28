@@ -35,6 +35,21 @@ def _command(manifest: dict) -> str:
     return " ".join(" ".join(argv).split())
 
 
+def _hit_lines(text: str, rxs: list[re.Pattern[str]]) -> list[int]:
+    """Start offsets of the lines that match. Matches come in order, so the
+    line start only moves forward: looking back from each match is quadratic
+    on output with few newlines (tests/test_search_runs.py)."""
+    found: set[int] = set()
+    for rx in rxs:
+        at, newline = 0, text.find("\n")
+        for m in rx.finditer(text):
+            while newline != -1 and newline < m.start():
+                at = newline + 1
+                newline = text.find("\n", at)
+            found.add(at)
+    return sorted(found)
+
+
 def distinct_runs(store: Store) -> tuple[list[dict], bool]:
     """Runs newest first, those with the same command and output as one (the
     newest), with ``times`` and whether older ones were left out. A capture and
@@ -83,6 +98,8 @@ def search_runs(store: Store, ws: Workspace, tokens: list[str], *, fixed: bool =
     read = searched = hits = hit_runs = binary = 0
     outputs: dict[tuple, str] = {}
     same: dict[str, int] = {}
+    partial: list[str] = []                   # runs whose capture dropped its middle
+    unread = 0
     for m in kept:
         streams = m.get("streams") or {}
         size = sum(int((streams.get(n) or {}).get("bytes") or 0) for n in ("stdout", "stderr"))
@@ -104,12 +121,16 @@ def search_runs(store: Store, ws: Workspace, tokens: list[str], *, fixed: bool =
             try:
                 targets, skipped = _resolve_run_targets(store, Ref(kind="run", id=rid), policy=policy)
             except (StoreError, RetrievalError):
-                continue                      # its bytes were pruned
+                unread += 1                   # its bytes were pruned
+                searched -= 1
+                continue
             binary += skipped
+            if any(t.capture is not None for t in targets):
+                partial.append(rid)
             if mode_all and not all(any(rx.search(t.text) for t in targets) for rx in rxs):
                 continue
             for t in targets:
-                starts = sorted({t.line_start_of(h.start()) for rx in rxs for h in rx.finditer(t.text)})
+                starts = _hit_lines(t.text, rxs)
                 n += len(starts)
                 show = starts[:SHOW_LINES - len(rows)]
                 if not show:
@@ -152,13 +173,19 @@ def search_runs(store: Store, ws: Workspace, tokens: list[str], *, fixed: bool =
     note = f"{total} of {fmt_int(searched)} runs searched"
     if hit_runs > shown_runs:
         note += f" · {fmt_int(hit_runs - shown_runs)} matching runs not shown"
-    if searched < len(kept):
-        note += f" · {fmt_int(len(kept) - searched)} older runs not read"
+    if searched + unread < len(kept):
+        note += f" · {fmt_int(len(kept) - searched - unread)} older runs not read"
+    if unread:
+        note += f" · {fmt_int(unread)} runs no longer readable"
     if older:
         note += f" · only the newest {fmt_int(SCAN_MAX_RUNS)} saved runs are considered"
     if binary:
         note += f" · {fmt_int(binary)} binary outputs skipped"
     out.append(note)
+    if partial:
+        named = ", ".join(f"run:{p}" for p in partial[:3]) + (", …" if len(partial) > 3 else "")
+        out.append(f"{fmt_int(len(partial))} searched only in part, the middle of the output was over the "
+                   f"capture limit and not stored: {named}")
     if hit_runs > shown_runs:
         out.append("narrow it with cmd:TEXT, exit:fail or exit:0")
     return _emit(ws, "\n".join(out), ws.config.budgets.result_tokens)
