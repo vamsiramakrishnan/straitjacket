@@ -22,8 +22,9 @@ MIN_SECONDS = float(os.environ.pop("CTX_QUICK_TESTS_MIN_SECONDS", "30") or 30)
 #: A command left alone (too fast, or testmon failed) is looked at again after a week.
 OFF_SECONDS = 7 * 86400
 #: Written by tools, never read by a test as data. Any other folder counts, hidden or not.
-SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".hg", ".svn", ".ctx-session-reads", ".pytest_cache",
+SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".hg", ".svn", ".pytest_cache",
              ".hypothesis", ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".idea", ".vscode"}
+SKIP_DIRS.add(os.environ.pop("CTX_QUICK_TESTS_SKIP", ""))  # ctx's own notes, which change with every command
 #: Asked for by hand: the reader wants exactly those tests, or another mode.
 NARROW = ("-k", "-m", "--deselect", "--lf", "--last-failed", "--ff", "--failed-first", "--sw", "--stepwise", "--ignore",
           "--co", "--collect-only", "--testmon", "--no-testmon", "-n", "--numprocesses", "--fixtures", "--markers", "--cov")

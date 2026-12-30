@@ -16,7 +16,7 @@ from typing import Any
 PLUGIN_DIR = Path(__file__).resolve().parent / "data" / "pytest_quick"
 
 
-_NAMES = ("CTX_QUICK_TESTS", "CTX_QUICK_TESTS_MIN_SECONDS", "PYTHONPATH", "PYTEST_ADDOPTS")
+_NAMES = ("CTX_QUICK_TESTS", "CTX_QUICK_TESTS_MIN_SECONDS", "CTX_QUICK_TESTS_SKIP", "PYTHONPATH", "PYTEST_ADDOPTS")
 
 
 @contextmanager
@@ -26,6 +26,7 @@ def quick_tests(ws: Any) -> Iterator[None]:
     if not ws.config.tests.quick or env.get("CTX_QUICK_TESTS"):
         yield
         return
+    from ctx.sessiondir import LEDGER_DIR_NAME
     from ctx.store import Store
 
     store = Store(ws.workspace_id, workspace_root=ws.root)
@@ -34,6 +35,7 @@ def quick_tests(ws: Any) -> Iterator[None]:
     before = {k: env.get(k) for k in _NAMES}
     env["CTX_QUICK_TESTS"] = home
     env["CTX_QUICK_TESTS_MIN_SECONDS"] = str(ws.config.tests.quick_min_seconds)
+    env["CTX_QUICK_TESTS_SKIP"] = LEDGER_DIR_NAME
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(PLUGIN_DIR), env.get("PYTHONPATH", "")) if p)
     env["PYTEST_ADDOPTS"] = " ".join(p for p in ("-pctx_quick_tests", env.get("PYTEST_ADDOPTS", "")) if p)
     try:

@@ -124,6 +124,16 @@ def test_a_changed_data_file_in_any_folder_brings_the_full_run_back(project, fol
 
 
 @needs_testmon
+def test_ctx_s_own_notes_are_not_a_change(project):
+    from ctx.sessiondir import LEDGER_DIR_NAME
+
+    run(project)
+    (project / LEDGER_DIR_NAME).mkdir(exist_ok=True)
+    (project / LEDGER_DIR_NAME / "note").write_text("1")
+    assert "Nothing has changed" in run(project)[1]
+
+
+@needs_testmon
 def test_options_from_the_environment_or_the_configuration_count(project):
     run(project)
     assert SHOWN not in run(project, extra={"PYTEST_ADDOPTS": "-k test_a"})[1]
