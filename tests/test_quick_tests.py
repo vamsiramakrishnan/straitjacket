@@ -51,7 +51,8 @@ def test_an_edit_runs_what_it_reaches_then_the_same_command_runs_everything(proj
     rc, full = run(project)
     assert rc == 0 and "full run" in full and "Everything passed" in full
     rc, again = run(project)
-    assert rc == 0 and "Nothing has changed since the full suite passed" in again and "crashed" not in again
+    assert rc == 0 and "No change seen since the full suite passed" in again and "crashed" not in again
+    assert "full run" in run(project)[1]      # asked once more: every test, whatever was seen
 
 
 @needs_testmon
@@ -118,9 +119,24 @@ def test_a_changed_data_file_in_any_folder_brings_the_full_run_back(project, fol
         f"import pathlib\n\n\ndef test_fix():\n    assert pathlib.Path('{folder}/input.json').read_text() == '1'\n")
     assert run(project)[0] == 0               # the whole suite passed
     (project / folder / "input.json").write_text("2")
-    assert "Nothing has changed" not in run(project)[1]
+    assert "No change seen" not in run(project)[1]
     rc, full = run(project)
     assert rc != 0 and "full run" in full and "test_fix" in full
+
+
+@needs_testmon
+def test_a_change_it_cannot_see_still_gets_the_full_run(project):
+    shared = project.parent / "shared"
+    shared.mkdir()
+    (shared / "input.json").write_text("1")
+    (project / "fixtures").symlink_to(shared, target_is_directory=True)
+    (project / "tests" / "test_link.py").write_text(
+        "import pathlib\n\n\ndef test_link():\n    assert pathlib.Path('fixtures/input.json').read_text() == '1'\n")
+    assert run(project)[0] == 0
+    (shared / "input.json").write_text("2")
+    run(project)
+    rc, full = run(project)
+    assert rc != 0 and "full run" in full and "test_link" in full
 
 
 @needs_testmon
@@ -130,7 +146,7 @@ def test_ctx_s_own_notes_are_not_a_change(project):
     run(project)
     (project / LEDGER_DIR_NAME).mkdir(exist_ok=True)
     (project / LEDGER_DIR_NAME / "note").write_text("1")
-    assert "Nothing has changed" in run(project)[1]
+    assert "No change seen" in run(project)[1]
 
 
 @needs_testmon
@@ -160,8 +176,8 @@ def test_a_flag_of_the_project_has_its_own_record_and_display_options_do_not(pro
         "        pytest.skip()\n    assert False\n")
     assert run(project)[0] == 0
     rc, out = run(project, "--runslow")
-    assert rc != 0 and "Nothing has changed" not in out
-    assert "Nothing has changed" in run(project, "--tb=short", "-x", "--maxfail", "3", "-rA")[1]
+    assert rc != 0 and "No change seen" not in out
+    assert "No change seen" in run(project, "--tb=short", "-x", "--maxfail", "3", "-rA")[1]
 
 
 @needs_testmon

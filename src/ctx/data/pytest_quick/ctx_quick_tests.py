@@ -66,7 +66,7 @@ def suite_options(args):
 
 
 def fingerprint(root):
-    """Every file's path, size and time: 'nothing has changed since' must cover data files too."""
+    """Every file's path, size and time, data files too. What is behind a linked folder is not seen."""
     h = hashlib.sha256()
     for top, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS
@@ -156,10 +156,12 @@ class Quick:
             was_full = s.get("green") == "full" and s.get("tree") == self.before == after
             # A test that already failed in the last whole run must not keep the next one away.
             green = whole and (status in (0, 5) or bool(failing) and set(failing) <= set(s.get("failing", ())))
-            s["green"] = "" if not green else "full" if was_full else "quick"
+            # Never "full": a change this cannot see (behind a link, outside the project) must
+            # not cancel the whole run that the next repeat brings.
+            s["green"] = "quick" if green else ""
             say = f"ran {ran:,} of about {s['total']:,} tests, those the change can reach: {n['passed']:,} passed, {bad:,} failed" + \
                 (f", {n['skipped']:,} skipped. " if n["skipped"] else ". ")
-            say += ("Nothing has changed since the full suite passed." if was_full and green else
+            say += ("Not a full run. No change seen since the full suite passed; run the same command again for every test." if was_full and green else
                     "Not a full run: run the same command again and it runs every test." if green else
                     "Not a full run: once this is green, run the same command again and it runs every test.")
         s["tree"], s["at"] = after, time.time()
