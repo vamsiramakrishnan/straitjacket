@@ -24,6 +24,23 @@ function. The suite runs with the fault, again after the repair, and then whole.
 - Script: [`quick_tests_eval.py`](quick_tests_eval.py). It is a tidied copy of the
   one that made this table, so a seed picks other edits.
 
+## Time, with an agent
+
+gemini-4-helium was told that a change had broken tests in networkx and that the whole
+suite has to pass. It got a shell whose commands go through `ctx run`, as the hooks do.
+Six faults, twice with quick runs and twice without. They are the six from the table
+above that broke tests.
+
+| | Fixed | Total time | Median per fix | Time in commands | Input tokens |
+|---|---:|---:|---:|---:|---:|
+| Whole runs | 12 of 12 | 1,928 s | 164 s | 1,597 s | 499,974 |
+| Quick runs | 12 of 12 | 1,391 s | 103 s | 997 s | 400,973 |
+
+- 28% less time in all. Quick runs were slower in 2 of the 12 pairs, by 3 and 15 seconds.
+- All 12 quick sessions ended on a whole run without being told to, beyond the line ctx prints.
+- The recording run, about 185 s, was done beforehand and is not in the table.
+- One model and one project. Most of what is left is the final whole run itself.
+
 ## What testmon misses
 
 Measured before this was built, with testmon alone, on 53 edits to jinja2, click
