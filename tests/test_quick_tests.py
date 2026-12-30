@@ -109,6 +109,51 @@ def test_tests_asked_for_by_name_run_as_asked(project, args):
 
 
 @needs_testmon
+@pytest.mark.parametrize("folder", [".fixtures", "build", "dist"])
+def test_a_changed_data_file_in_any_folder_brings_the_full_run_back(project, folder):
+    (project / folder).mkdir()
+    (project / folder / "input.json").write_text("1")
+    (project / "tests" / "test_fix.py").write_text(
+        f"import pathlib\n\n\ndef test_fix():\n    assert pathlib.Path('{folder}/input.json').read_text() == '1'\n")
+    assert run(project)[0] == 0               # the whole suite passed
+    (project / folder / "input.json").write_text("2")
+    assert "Nothing has changed" not in run(project)[1]
+    rc, full = run(project)
+    assert rc != 0 and "full run" in full and "test_fix" in full
+
+
+@needs_testmon
+def test_options_from_the_environment_or_the_configuration_count(project):
+    run(project)
+    assert SAID not in run(project, extra={"PYTEST_ADDOPTS": "-k test_a"})[1]
+    (project / "pytest.ini").write_text("[pytest]\npythonpath = .\naddopts = -k test_a\n")
+    assert SAID not in run(project)[1]
+
+
+@needs_testmon
+def test_a_marker_in_the_configuration_defines_the_suite(project):
+    (project / "pytest.ini").write_text("[pytest]\npythonpath = .\nmarkers = slow\naddopts = -m 'not slow'\n")
+    (project / "tests" / "test_slow.py").write_text("import pytest\n\n\n@pytest.mark.slow\ndef test_slow():\n    assert False\n")
+    assert run(project)[0] == 0
+    (project / "app.py").write_text((project / "app.py").read_text().replace("return 1", "return 3"))
+    assert "ran 1 of about 3" in run(project)[1]
+    rc, full = run(project)
+    assert rc == 0 and "full run, 3 tests. Everything passed" in full
+
+
+@needs_testmon
+def test_a_flag_of_the_project_has_its_own_record_and_display_options_do_not(project):
+    (project / "conftest.py").write_text("def pytest_addoption(parser):\n    parser.addoption('--runslow', action='store_true')\n")
+    (project / "tests" / "test_slow.py").write_text(
+        "import pytest\n\n\ndef test_slow(request):\n    if not request.config.getoption('--runslow'):\n"
+        "        pytest.skip()\n    assert False\n")
+    assert run(project)[0] == 0
+    rc, out = run(project, "--runslow")
+    assert rc != 0 and "Nothing has changed" not in out
+    assert "Nothing has changed" in run(project, "--tb=short", "-x", "--maxfail", "3", "-rA")[1]
+
+
+@needs_testmon
 def test_a_fast_suite_is_left_alone(project):
     (project / "ctx.toml").write_text("version = 1\n[tests]\nquick = true\n")
     run(project)

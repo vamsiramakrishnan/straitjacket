@@ -10,6 +10,8 @@ last line it prints.
 import hashlib
 import json
 import os
+import re
+import shlex
 import sys
 import time
 
@@ -19,10 +21,19 @@ HOME = os.environ.pop("CTX_QUICK_TESTS", "")
 MIN_SECONDS = float(os.environ.pop("CTX_QUICK_TESTS_MIN_SECONDS", "30") or 30)
 #: A command left alone (too fast, or testmon failed) is looked at again after a week.
 OFF_SECONDS = 7 * 86400
-SKIP_DIRS = {"__pycache__", "node_modules", "build", "dist", "target"}
+#: Written by tools, never read by a test as data. Any other folder counts, hidden or not.
+SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".hg", ".svn", ".ctx-session-reads", ".pytest_cache",
+             ".hypothesis", ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".idea", ".vscode"}
 #: Asked for by hand: the reader wants exactly those tests, or another mode.
 NARROW = ("-k", "-m", "--deselect", "--lf", "--last-failed", "--ff", "--failed-first", "--sw", "--stepwise", "--ignore",
           "--co", "--collect-only", "--testmon", "--no-testmon", "-n", "--numprocesses", "--fixtures", "--markers", "--cov")
+#: A project's own configuration may say this and still mean its whole suite.
+SUITE = ("-m", "--ignore")
+#: Options that change what is printed or when to stop, not which tests there are.
+DISPLAY = re.compile(r"-[qvsxl]+$|-r.+|--(tb|maxfail|durations|durations-min|color|capture|show-capture|verbosity|basetemp)=.*"
+                     r"|--(quiet|verbose|exitfirst|showlocals|no-header|no-summary|full-trace)$")
+DISPLAY_VALUE = {"-r", "--tb", "--maxfail", "--durations", "--durations-min", "--color", "--capture", "--show-capture",
+                 "--verbosity", "--basetemp"}
 
 
 def _undo_environment():
@@ -37,16 +48,30 @@ def _undo_environment():
 
 
 _undo_environment()
+ENV_ARGS = shlex.split(os.environ.get("PYTEST_ADDOPTS", ""))
+
+
+def suite_options(args):
+    """The options that can change which tests there are, or their results: each set keeps its own record."""
+    out, skip = [], False
+    for a in map(str, args):
+        if skip:
+            skip = False
+        elif a in DISPLAY_VALUE:
+            skip = True
+        elif not DISPLAY.match(a):
+            out.append(a)
+    return out
 
 
 def fingerprint(root):
     """Every file's path, size and time: 'nothing has changed since' must cover data files too."""
     h = hashlib.sha256()
     for top, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d[0] != "." and d not in SKIP_DIRS and not d.endswith(".egg-info")
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS
                          and not os.path.exists(os.path.join(top, d, "pyvenv.cfg")))
         for f in sorted(files):
-            if f.startswith(".coverage") or f.endswith((".pyc", ".log")):
+            if f.startswith((".coverage", ".DS_Store")) or f.endswith(".pyc"):
                 continue
             try:
                 s = os.stat(os.path.join(top, f))
@@ -56,16 +81,17 @@ def fingerprint(root):
     return h.hexdigest()
 
 
-def narrowed(args):
+def narrowed(args, allow=()):
     return any("::" in a or any(a == n or a.startswith(n + "=") or (len(n) == 2 and a.startswith(n) and a[1] != "-")
-                                for n in NARROW) or a.startswith("--cov") for a in map(str, args))
+                                for n in NARROW if n not in allow) or a.startswith("--cov") for a in map(str, args))
 
 
 class Quick:
     def __init__(self, config):
         self.config, self.start, self.crashed = config, time.time(), False
         root = str(config.rootpath)
-        key = hashlib.sha256(json.dumps([root, sys.version, list(map(str, config.args))]).encode()).hexdigest()[:16]
+        key = hashlib.sha256(json.dumps([root, sys.version, list(map(str, config.args)), suite_options(
+            [*config.getini("addopts"), *ENV_ARGS, *config.invocation_params.args])]).encode()).hexdigest()[:16]
         self.root, self.path, self.db = root, os.path.join(HOME, key + ".json"), os.path.join(HOME, key + ".testmon")
         try:
             with open(self.path, encoding="utf-8") as h:
@@ -156,7 +182,8 @@ class Quick:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
-    if not HOME or hasattr(config, "workerinput") or narrowed(config.invocation_params.args):
+    if (not HOME or hasattr(config, "workerinput") or narrowed([*config.invocation_params.args, *ENV_ARGS])
+            or narrowed(config.getini("addopts"), allow=SUITE)):
         return
     if not hasattr(config.option, "testmon"):
         config.add_cleanup(lambda: print("ctx quick tests: off, pytest-testmon is not installed in this Python.", flush=True))
