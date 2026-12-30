@@ -124,7 +124,7 @@ def gemini(model: str, base: Path, package: str, claims: list[str], diff: str) -
             req = urllib.request.Request(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                                          json.dumps(body).encode(),
                                          {"content-type": "application/json", "x-goog-api-key": os.environ["GEMINI_API_KEY"]})
-            doc = json.load(urllib.request.urlopen(req, timeout=60))
+            doc = json.load(urllib.request.urlopen(req, timeout=240))
             reply = json.loads("".join(p.get("text", "") for p in doc["candidates"][0]["content"]["parts"]))
             reply = reply[0] if isinstance(reply, list) else reply
             return set(claims) - set(map(str, reply["rerun"]))

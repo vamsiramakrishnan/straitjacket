@@ -27,7 +27,8 @@ Three packages, 28 random edits, 784 results: 73 broke and 711 still held.
 | `functions`: dropped if the test entered the edited function | **0** | **615 (86%)** |
 | `files`: dropped if the test opened the edited file | 0 | 112 (16%) |
 | `tree`: any edit drops everything | 0 | 0 |
-| gemini-3.6-flash, shown the diff and the test names | 28 | 611 (86%) |
+| gemini-4-helium, shown the diff and the test names | 26 | 675 (95%) |
+| gemini-3.6-flash, the same | 28 | 611 (86%) |
 | gemini-3.5-flash-lite, the same | 37 | 672 (95%) |
 | `trust`: nothing is ever dropped | 73 | 711 |
 
@@ -45,7 +46,8 @@ to the same packages (seeds 1 to 4), where `functions` also kept nothing wrongly
   regression test selection; pytest-testmon does it for Python. What is measured
   here is whether an agent's earlier claims survive its later edits.
 - The models saw the diff and test names, not the source, and could not use
-  tools. An agent with tools may do better. Two small models are not "models".
+  tools. An agent with tools may do better. Three models from one
+  vendor, asked once each, do not stand for models in general.
 - The edits are synthetic: a returned value becomes `None`, or a condition flips.
 - 0 of 73 is a small sample, and results of one edit are not independent.
 
