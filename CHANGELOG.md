@@ -6,6 +6,8 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+- **Opt-in: fewer tests between edits.** With `[tests] quick = true`, a pytest command under `ctx run` runs only the tests the last edit can reach, and once those pass, the same command runs the whole suite. It uses pytest-testmon, which has to be installed in the project, and leaves suites under 30 seconds alone. A quick run can miss a failure, so it always says it was not a full run ([how](docs/CONFIGURATION.md#tests-fewer-tests-between-edits), [what it saved and missed](evals/quick-tests-2026-12-30.md)).
+
 ## [1.12.0] - 2026-12-28
 
 - **Plugins for Claude Code, Codex and Antigravity.** Each installs ctx's hooks, skill and search tool from this repository, for every project at once ([how](docs/GETTING-STARTED.md#or-install-a-plugin)). ctx itself still has to be installed. A plugin's hook steps aside where the project's own settings already run the same one, and without ctx the plugin changes nothing and says so. They are generated from what `ctx setup` uses (`scripts/build_plugins.py`), and a test keeps them equal.

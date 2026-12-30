@@ -524,6 +524,30 @@ a long session, and the model pays for them again on every request.
 
 See the [measurements](../evals/session-switch-2026-12-27.md#what-ctx-carries).
 
+## `[tests]`: fewer tests between edits
+
+```toml
+[tests]
+quick = true
+```
+
+Off by default. When it is on, a plain pytest command under `ctx run` (which is what the hooks turn an agent's test command into) goes through three steps:
+
+1. The first run is the whole suite, and [pytest-testmon](https://testmon.org) records which code each test reaches. This run is slower than usual.
+2. After an edit, only the tests that reach the edited code run. The last line says how many ran, and that it was not a full run.
+3. Once that is green, **the same command runs the whole suite.** That is the result to trust.
+
+pytest-testmon has to be installed in the project's own Python (`pip install pytest-testmon`). Without it the run is normal and says so. Nothing is written to your repository.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `quick` | `false` | Turns it on. |
+| `quick_min_seconds` | `30` | A suite faster than this on its first run is left alone for a week, because choosing tests costs more than it saves. |
+
+A command that names tests or uses `-k`, `-m`, `--lf`, `--cov`, `-n` or testmon's own options runs exactly as written. If testmon itself crashes, ctx says so and the command runs normally from then on, for a week.
+
+**A quick run can miss a failure.** testmon follows Python code, so it does not see a change in a data file or in what a child process runs, and an object that one test builds and others reuse is credited to the first test only. That is why step 3 exists. If you never run the command a second time, you have not run the whole suite. [What it saved and what it missed](../evals/quick-tests-2026-12-30.md).
+
 ## `[surface]` — the input side (MCP tool schemas)
 
 Governs the discretionary-context budget, the pre-flight gate, and the plan

@@ -106,6 +106,13 @@ def _short_nodeid(nid: str) -> str:
     return path + "::" + rest
 
 
+def quick_tests_line(lines) -> list[str]:
+    """What ctx's own plugin said about a partial run (ctx.quicktests): a digest
+    that dropped it would pass off a few tests as the whole suite."""
+    said = [x for x in lines[-5:] if x.startswith("ctx quick tests: ")]
+    return ["  " + clip_redacting(said[-1][4:], 400)] if said else []
+
+
 # ---------------------------------------------------------------- parsing
 # Module-level, shared by extract_pytest (layer 1) and the legacy pass
 # renderer — one parse, one truth.
@@ -407,7 +414,8 @@ def extract_pytest(ctx: DigestContext) -> EvidenceGraph:
         artifacts=artifacts,
         parser_warnings=(),
         coverage=coverage,
-        volatile={"duration": duration} if duration else {},
+        volatile={**({"duration": duration} if duration else {}),
+                  **({"quick_tests": quick[0]} if (quick := quick_tests_line(out_lines)) else {})},
     )
 
 
@@ -553,6 +561,7 @@ class PytestProfile(Profile):
             summary.append(f"  tests: {fmt_int(total)} · " + " · ".join(parts))
         else:
             summary.append("  tests: summary line not found (session may have crashed)")
+        summary += quick_tests_line(out_lines)
 
         shown = 0
         budgets = ctx.ws.config.budgets

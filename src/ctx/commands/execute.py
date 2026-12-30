@@ -36,6 +36,15 @@ def _caller_cwd(ws, ns) -> str | None:
 
 
 def cmd_run(ws, ns) -> int:
+    if not ws.config.tests.quick:
+        return _cmd_run(ws, ns)
+    from ctx.quicktests import quick_tests
+
+    with quick_tests(ws):
+        return _cmd_run(ws, ns)
+
+
+def _cmd_run(ws, ns) -> int:
     from ctx.execution import ExecutionError, run_capture
     from ctx.store import Store
 

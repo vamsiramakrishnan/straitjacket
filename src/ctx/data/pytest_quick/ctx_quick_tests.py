@@ -1,0 +1,168 @@
+"""pytest plugin behind ``[tests] quick`` (ctx.quicktests). It runs in the
+project's own interpreter, so it imports nothing from ctx.
+
+After an edit, pytest-testmon runs only the tests that reach the edited code.
+That can miss failures (a cached object, a child process, a data file), so it
+never has the last word: once a quick pass is green and nothing has changed
+since, the same command runs the full suite. Every quick pass says so in the
+last line it prints.
+"""
+import hashlib
+import json
+import os
+import sys
+import time
+
+import pytest
+
+HOME = os.environ.pop("CTX_QUICK_TESTS", "")
+MIN_SECONDS = float(os.environ.pop("CTX_QUICK_TESTS_MIN_SECONDS", "30") or 30)
+#: A command left alone (too fast, or testmon failed) is looked at again after a week.
+OFF_SECONDS = 7 * 86400
+SKIP_DIRS = {"__pycache__", "node_modules", "build", "dist", "target"}
+#: Asked for by hand: the reader wants exactly those tests, or another mode.
+NARROW = ("-k", "-m", "--deselect", "--lf", "--last-failed", "--ff", "--failed-first", "--sw", "--stepwise", "--ignore",
+          "--co", "--collect-only", "--testmon", "--no-testmon", "-n", "--numprocesses", "--fixtures", "--markers", "--cov")
+
+
+def _undo_environment():
+    """A pytest that a test starts must not inherit this plugin."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name, sep, ours in (("PYTHONPATH", os.pathsep, here), ("PYTEST_ADDOPTS", " ", "-pctx_quick_tests")):
+        left = [p for p in os.environ.get(name, "").split(sep) if p != ours]
+        if any(left):
+            os.environ[name] = sep.join(left)
+        else:
+            os.environ.pop(name, None)
+
+
+_undo_environment()
+
+
+def fingerprint(root):
+    """Every file's path, size and time: 'nothing has changed since' must cover data files too."""
+    h = hashlib.sha256()
+    for top, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d[0] != "." and d not in SKIP_DIRS and not d.endswith(".egg-info")
+                         and not os.path.exists(os.path.join(top, d, "pyvenv.cfg")))
+        for f in sorted(files):
+            if f.startswith(".coverage") or f.endswith((".pyc", ".log")):
+                continue
+            try:
+                s = os.stat(os.path.join(top, f))
+            except OSError:
+                continue
+            h.update(f"{os.path.join(top, f)}\0{s.st_size}\0{s.st_mtime_ns}\n".encode("utf-8", "surrogateescape"))
+    return h.hexdigest()
+
+
+def narrowed(args):
+    return any("::" in a or any(a == n or a.startswith(n + "=") or (len(n) == 2 and a.startswith(n) and a[1] != "-")
+                                for n in NARROW) or a.startswith("--cov") for a in map(str, args))
+
+
+class Quick:
+    def __init__(self, config):
+        self.config, self.start, self.crashed = config, time.time(), False
+        root = str(config.rootpath)
+        key = hashlib.sha256(json.dumps([root, sys.version, list(map(str, config.args))]).encode()).hexdigest()[:16]
+        self.root, self.path, self.db = root, os.path.join(HOME, key + ".json"), os.path.join(HOME, key + ".testmon")
+        try:
+            with open(self.path, encoding="utf-8") as h:
+                self.state = json.load(h)
+        except (OSError, ValueError):
+            self.state = {}
+        s = self.state
+        self.before = fingerprint(root)
+        if s.get("off") and time.time() - s.get("at", 0) < OFF_SECONDS:
+            self.mode = "plain"
+        elif not (s.get("total") and os.path.exists(self.db)):
+            self.mode = "learn"
+        elif s.get("green") == "quick" and s.get("tree") == self.before:
+            self.mode = "full"
+        else:
+            self.mode = "quick"
+        if self.mode in ("learn", "quick"):
+            if self.mode == "learn":
+                for end in ("", "-shm", "-wal"):
+                    try:
+                        os.unlink(self.db + end)
+                    except OSError:
+                        pass
+            os.environ["TESTMON_DATAFILE"] = self.db
+            config.option.testmon = config.option.testmon_forceselect = True
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_sessionstart(self):  # testmon has opened its data by now
+        os.environ.pop("TESTMON_DATAFILE", None)
+
+    def pytest_internalerror(self):
+        self.crashed = True
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_unconfigure(self, config):
+        if self.mode == "plain":
+            return
+        stats = getattr(config.pluginmanager.get_plugin("terminalreporter"), "stats", {})
+        n = {k: len(stats.get(k, ())) for k in ("passed", "failed", "error", "skipped", "xfailed", "xpassed")}
+        ran, bad, s = sum(n.values()), n["failed"] + n["error"], self.state
+        failing = sorted({r.nodeid for k in ("failed", "error") for r in stats.get(k, ()) if hasattr(r, "nodeid")})
+        status = getattr(self, "status", 1)
+        whole = not self.crashed and status in (0, 1, 5)
+        say, after = "", fingerprint(self.root)
+        # A file changed while the suite ran: it passed, but not as the files are now.
+        passed = "full" if whole and not bad and status == 0 and self.before == after else ""
+        if self.crashed and self.mode != "full":
+            s = {"off": "testmon failed"}
+            say = "off for this command: testmon failed. Run it again for a normal full run."
+        elif self.mode == "learn" and whole and ran:
+            seconds = time.time() - self.start
+            # Stopped early (-x): not every test is known yet, so learn again.
+            s = {"total": 0 if self.stopped() else ran, "green": passed, "failing": failing}
+            if seconds < MIN_SECONDS and not self.stopped():
+                s = {"off": f"the whole suite takes {seconds:.0f} s"}
+        elif self.mode == "full":
+            s["green"], s["failing"] = passed, failing
+            whole_pass = whole and not bad and status == 0
+            say = f"full run, {ran:,} tests. " + ("Everything passed." if whole_pass else "This is the complete result.")
+        elif self.mode == "quick":
+            was_full = s.get("green") == "full" and s.get("tree") == self.before == after
+            # A test that already failed in the last whole run must not keep the next one away.
+            green = whole and (status in (0, 5) or bool(failing) and set(failing) <= set(s.get("failing", ())))
+            s["green"] = "" if not green else "full" if was_full else "quick"
+            say = f"ran {ran:,} of about {s['total']:,} tests, those the change can reach: {n['passed']:,} passed, {bad:,} failed" + \
+                (f", {n['skipped']:,} skipped. " if n["skipped"] else ". ")
+            say += ("Nothing has changed since the full suite passed." if was_full and green else
+                    "Not a full run: run the same command again and it runs every test." if green else
+                    "Not a full run: once this is green, run the same command again and it runs every test.")
+        s["tree"], s["at"] = after, time.time()
+        try:
+            tmp = f"{self.path}.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as h:
+                json.dump(s, h)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+        if say:
+            print(f"ctx quick tests: {say}", flush=True)
+
+    def stopped(self):
+        return bool(getattr(self, "session", None) and (self.session.shouldstop or self.session.shouldfail))
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_sessionfinish(self, session, exitstatus):
+        self.session, self.status = session, int(exitstatus)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config):
+    if not HOME or hasattr(config, "workerinput") or narrowed(config.invocation_params.args):
+        return
+    if not hasattr(config.option, "testmon"):
+        config.add_cleanup(lambda: print("ctx quick tests: off, pytest-testmon is not installed in this Python.", flush=True))
+        return
+    try:
+        os.makedirs(HOME, exist_ok=True)
+        config.pluginmanager.register(Quick(config), "ctx-quick-tests-run")
+    except OSError:
+        pass
