@@ -559,7 +559,7 @@ class PytestProfile(Profile):
                 if counts.get(key):
                     parts.append(f"{key} {fmt_int(counts[key])}")
             summary.append(f"  tests: {fmt_int(total)} · " + " · ".join(parts))
-        else:
+        elif not quick_tests_line(out_lines):  # a quick run may have nothing to run
             summary.append("  tests: summary line not found (session may have crashed)")
         summary += quick_tests_line(out_lines)
 

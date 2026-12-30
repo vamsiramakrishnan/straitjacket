@@ -13,6 +13,7 @@ from ctx.quicktests import PLUGIN_DIR
 HAS_TESTMON = importlib.util.find_spec("testmon") is not None
 needs_testmon = pytest.mark.skipif(not HAS_TESTMON, reason="pytest-testmon is an optional tool of the project under test")
 SAID = "ctx quick tests: "
+SHOWN = "quick tests: "  # a digest drops the "ctx"
 
 
 @pytest.fixture()
@@ -43,14 +44,14 @@ def run(root, *args, tail=None, shell=None, extra=None):
 @needs_testmon
 def test_an_edit_runs_what_it_reaches_then_the_same_command_runs_everything(project):
     rc, first = run(project)
-    assert rc == 0 and "3 passed" in first and SAID not in first
+    assert rc == 0 and "3 passed" in first and SHOWN not in first
     (project / "app.py").write_text((project / "app.py").read_text().replace("return 1", "return 3"))
     rc, quick = run(project)
     assert rc == 0 and "ran 1 of about 3 tests" in quick and "Not a full run" in quick
     rc, full = run(project)
     assert rc == 0 and "full run" in full and "Everything passed" in full
     rc, again = run(project)
-    assert rc == 0 and "Nothing has changed since the full suite passed" in again
+    assert rc == 0 and "Nothing has changed since the full suite passed" in again and "crashed" not in again
 
 
 @needs_testmon
@@ -105,7 +106,7 @@ def test_the_warning_survives_a_pipe(project):
 @pytest.mark.parametrize("args", [["tests/test_a.py::test_a"], ["-k", "test_a"], ["-ktest_a"], ["--collect-only"]])
 def test_tests_asked_for_by_name_run_as_asked(project, args):
     run(project)
-    assert SAID not in run(project, *args)[1]
+    assert SHOWN not in run(project, *args)[1]
 
 
 @needs_testmon
@@ -125,9 +126,9 @@ def test_a_changed_data_file_in_any_folder_brings_the_full_run_back(project, fol
 @needs_testmon
 def test_options_from_the_environment_or_the_configuration_count(project):
     run(project)
-    assert SAID not in run(project, extra={"PYTEST_ADDOPTS": "-k test_a"})[1]
+    assert SHOWN not in run(project, extra={"PYTEST_ADDOPTS": "-k test_a"})[1]
     (project / "pytest.ini").write_text("[pytest]\npythonpath = .\naddopts = -k test_a\n")
-    assert SAID not in run(project)[1]
+    assert SHOWN not in run(project)[1]
 
 
 @needs_testmon
@@ -159,7 +160,7 @@ def test_a_fast_suite_is_left_alone(project):
     run(project)
     (project / "app.py").write_text((project / "app.py").read_text().replace("return 1", "return 3"))
     out = run(project)[1]
-    assert SAID not in out and "3" in out
+    assert SHOWN not in out and "3" in out
 
 
 @needs_testmon
@@ -169,7 +170,7 @@ def test_a_testmon_crash_turns_it_off(project):
         "import os\n\n\ndef test_c():\n    exec(compile('x = 1', os.path.abspath('template'), 'exec'))\n")
     outs = [run(project)[1] for _ in range(2)]
     if "testmon failed" in outs[0]:           # a later testmon may not crash
-        assert SAID not in outs[1]
+        assert SHOWN not in outs[1]
 
 
 @needs_testmon

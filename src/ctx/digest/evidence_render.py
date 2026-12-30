@@ -187,7 +187,7 @@ def _summary_lines(graph: EvidenceGraph) -> list[str]:
             if counts.get(key):
                 parts.append(f"{key} {fmt_int(counts[key])}")
         lines.append(f"  tests: {fmt_int(total)} · " + " · ".join(parts))
-    else:
+    elif not graph.volatile.get("quick_tests"):  # a quick run may have nothing to run
         lines.append("  tests: summary line not found (session may have crashed)")
     if graph.volatile.get("quick_tests"):
         lines.append(str(graph.volatile["quick_tests"]))
