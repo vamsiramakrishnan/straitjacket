@@ -94,7 +94,7 @@ def build(source: Path, package: str, edits: int, seed: int, out: Path) -> None:
         cases = []
         for n, key in enumerate(rng.sample(sorted(sites), edits)):
             after = out / f"edit{n}"
-            shutil.copytree(base, after, ignore=shutil.ignore_patterns("docs"))
+            shutil.copytree(base, after)
             apply(after / key[0], *rng.choice(sites[key]))
             diff = subprocess.run(["diff", "-u", base / key[0], after / key[0]], capture_output=True, text=True, check=False).stdout
             truth = dict(zip(claims, pool.map(lambda t, root=after: passes(root, t), claims)))
