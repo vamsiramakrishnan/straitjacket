@@ -25,6 +25,10 @@ HERE = Path(__file__).resolve().parent
 FAULTS = json.loads((HERE / "faults.json").read_text())
 SDIST = "networkx==3.5"
 LIMIT = 1500
+# Each run gets an empty /tmp of its own (Linux, as root): tools leave logs there that the next run could read.
+# $1 is the one folder that stays visible, for a WORK under /tmp.
+OWN_TMP = 'mount --bind "$1" /mnt && mount -t tmpfs t /tmp && mkdir -p "$1" && mount --bind /mnt "$1" && umount /mnt; ' \
+          'shift; cd "$1"; shift; exec "$@"'
 ASK = {
     # What people type. Nothing about how to test.
     "open": "Some tests in this project fail since a recent change. Find the bug and fix it in networkx/. "
@@ -125,7 +129,7 @@ class Lane:
             s = self.home / ".gemini/antigravity-cli/settings.json"
             s.parent.mkdir(parents=True)
             s.write_text(json.dumps({"modelProvider": "gemini", "permissions": {"allow": [
-                "command(*)", "read_file(*)", "write_file(*)"]}}))
+                "command(*)", "command(ctx)", "read_file(*)", "write_file(*)"]}}))
         env = self.env(arm)
         git(self.ws, "init", "-q")
         (self.ws / ".git/info/exclude").write_text(".venv\n")
@@ -169,7 +173,8 @@ class Lane:
         env = self.lay(arm, None if situation == "change" else FAULTS[int(i)])
         if arm == "quick":
             shutil.copytree(self.gold, self.state)
-        cmd = self.command(ASK[situation])
+        cmd = ["unshare", "-m", "sh", "-c", OWN_TMP, "sh", os.environ.get("STUDY_KEEP", str(self.work)), str(self.ws),
+               *self.command(ASK[situation])]
         start, events = time.time(), []
         with open(self.top / "stderr", "w") as err:
             p = subprocess.Popen(cmd, cwd=self.ws, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

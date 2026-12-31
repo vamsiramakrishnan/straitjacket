@@ -1,18 +1,16 @@
 """pytest plugin behind ``[tests] quick`` (ctx.quicktests). It runs in the
 project's own interpreter, so it imports nothing from ctx.
 
-After an edit, pytest-testmon runs only the tests that reach the edited code.
-That can miss failures (a cached object, a child process, a data file), so it
-never has the last word: once a quick pass is green and nothing has changed
-since, the same command runs the full suite. Every quick pass says so in the
-last line it prints.
+pytest-testmon knows which tests reach the code that changed. Those run first.
+If one fails, the run stops there and says so; if they all pass, the rest of
+the suite follows in the same run. So a green result is always the whole
+suite's, and testmon missing a test costs time, never a failure.
 """
+import copy
 import hashlib
 import json
 import os
-import re
 import shlex
-import stat
 import sys
 import time
 
@@ -20,22 +18,13 @@ import pytest
 
 HOME = os.environ.pop("CTX_QUICK_TESTS", "")
 MIN_SECONDS = float(os.environ.pop("CTX_QUICK_TESTS_MIN_SECONDS", "30") or 30)
-#: A command left alone (too fast, or testmon failed) is looked at again after a week.
-OFF_SECONDS = 7 * 86400
-#: Written by tools, never read by a test as data. Any other folder counts, hidden or not.
-SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".hg", ".svn", ".pytest_cache",
-             ".hypothesis", ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".idea", ".vscode"}
-SKIP_DIRS.add(os.environ.pop("CTX_QUICK_TESTS_SKIP", ""))  # ctx's own notes, which change with every command
+#: A suite left alone (too fast, or testmon failed) is looked at again after a week, and a recording is renewed.
+WEEK = 7 * 86400
 #: Asked for by hand: the reader wants exactly those tests, or another mode.
 NARROW = ("-k", "-m", "--deselect", "--lf", "--last-failed", "--ff", "--failed-first", "--sw", "--stepwise", "--ignore",
           "--co", "--collect-only", "--testmon", "--no-testmon", "-n", "--numprocesses", "--fixtures", "--markers", "--cov")
 #: A project's own configuration may say this and still mean its whole suite.
 SUITE = ("-m", "--ignore")
-#: Options that change what is printed or when to stop, not which tests there are.
-DISPLAY = re.compile(r"-[qvsxl]+$|-r.+|--(tb|maxfail|durations|durations-min|color|capture|show-capture|verbosity|basetemp)=.*"
-                     r"|--(quiet|verbose|exitfirst|showlocals|no-header|no-summary|full-trace)$")
-DISPLAY_VALUE = {"-r", "--tb", "--maxfail", "--durations", "--durations-min", "--color", "--capture", "--show-capture",
-                 "--verbosity", "--basetemp"}
 
 
 def _undo_environment():
@@ -53,71 +42,49 @@ _undo_environment()
 ENV_ARGS = shlex.split(os.environ.get("PYTEST_ADDOPTS", ""))
 
 
-def suite_options(args):
-    """The options that can change which tests there are, or their results: each set keeps its own record."""
-    out, skip = [], False
-    for a in map(str, args):
-        if skip:
-            skip = False
-        elif a in DISPLAY_VALUE:
-            skip = True
-        elif not DISPLAY.match(a):
-            out.append(a)
-    return out
-
-
-def fingerprint(root):
-    """(every file by path, size and time, the Python files by content). What is behind a linked folder is not seen."""
-    h, code = hashlib.sha256(), hashlib.sha256()
-    for top, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS
-                         and not os.path.exists(os.path.join(top, d, "pyvenv.cfg")))
-        for f in sorted(files):
-            if f.startswith((".coverage", ".DS_Store")) or f.endswith(".pyc"):
-                continue
-            try:
-                s = os.stat(os.path.join(top, f))
-                name = os.path.join(top, f).encode("utf-8", "surrogateescape")
-                if f.endswith(".py") and stat.S_ISREG(s.st_mode):
-                    with open(name, "rb") as p:
-                        code.update(name + b"\0" + hashlib.sha256(p.read()).digest())
-            except OSError:
-                continue
-            h.update(name + f"\0{s.st_size}\0{s.st_mtime_ns}\n".encode())
-    return h.hexdigest(), code.hexdigest()
-
-
 def narrowed(args, allow=()):
     return any("::" in a or any(a == n or a.startswith(n + "=") or (len(n) == 2 and a.startswith(n) and a[1] != "-")
                                 for n in NARROW if n not in allow) or a.startswith("--cov") for a in map(str, args))
 
 
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
+
+
 class Quick:
     def __init__(self, config):
-        self.config, self.start, self.crashed = config, time.time(), False
-        root = str(config.rootpath)
-        key = hashlib.sha256(json.dumps([root, sys.version, list(map(str, config.args)), suite_options(
-            [*config.getini("addopts"), *ENV_ARGS, *config.invocation_params.args])]).encode()).hexdigest()[:16]
-        self.root, self.path, self.db = root, os.path.join(HOME, key + ".json"), os.path.join(HOME, key + ".testmon")
+        self.config, self.start, self.crashed, self.said = config, time.time(), False, ""
+        key = hashlib.sha256(json.dumps([str(config.rootpath), sys.version]).encode()).hexdigest()[:16]
+        self.path, self.db = os.path.join(HOME, key + ".json"), os.path.join(HOME, key + ".testmon")
         try:
             with open(self.path, encoding="utf-8") as h:
                 self.state = json.load(h)
         except (OSError, ValueError):
             self.state = {}
         s = self.state
-        self.before, code = fingerprint(root)
-        if s.get("off") and time.time() - s.get("at", 0) < OFF_SECONDS:
+        recent = time.time() - s.get("at", 0) < WEEK
+        self.first, self.done, self.total, self.failing = 0, 0, 0, set()
+        if s.get("off") and recent:
             self.mode = "plain"
-        elif not (s.get("total") and os.path.exists(self.db)):
-            self.mode = "learn"
-        # Only a change to Python code earns another quick run: testmon follows nothing else. So a
-        # data file, or a log written on every run, never stands between a green one and the whole suite.
-        elif s.get("green") == "quick" and s.get("code") == code:
-            self.mode = "full"
+        elif s.get("recording"):
+            # Another run is recording now, or one was killed (a tool's time limit): never try that again and again.
+            self.mode = "plain"
+            if not alive(s["recording"]):
+                self.save(off="the recording run was cut short")
+                self.said = "off for a week: the slower recording run did not finish. This was a normal run."
+        elif s.get("total") and time.time() - s.get("recorded", 0) < WEEK and os.path.exists(self.db):
+            self.mode = "first"
+        elif top_level(config):
+            self.mode = "record"
         else:
-            self.mode = "quick"
-        if self.mode in ("learn", "quick"):
-            if self.mode == "learn":
+            self.mode = "plain"
+        if self.mode in ("first", "record"):
+            if self.mode == "record":
+                self.save(recording=os.getpid())
                 for end in ("", "-shm", "-wal"):
                     try:
                         os.unlink(self.db + end)
@@ -125,81 +92,104 @@ class Quick:
                         pass
             os.environ["TESTMON_DATAFILE"] = self.db
             config.option.testmon = config.option.testmon_forceselect = True
+            config.option.testmon_nocollect = self.mode == "first"
+
+    def save(self, **state):
+        self.state = dict(state, at=time.time())
+        try:
+            tmp = f"{self.path}.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as h:
+                json.dump(self.state, h)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
 
     @pytest.hookimpl(trylast=True)
-    def pytest_sessionstart(self):  # testmon has opened its data by now
+    def pytest_sessionstart(self, session):  # testmon has opened its data by now
+        self.session = session
         os.environ.pop("TESTMON_DATAFILE", None)
+        if self.mode == "first":  # it may choose, but not leave anything out
+            asked = self.config.testmon_config = copy.copy(self.config.testmon_config)
+            object.__setattr__(asked, "select", False)
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_collection_modifyitems(self, items):
+        before = list(items)
+        yield
+        self.total = len(items)
+        if self.mode != "first":
+            return
+        rest = getattr(self.config.pluginmanager.get_plugin("TestmonSelect"), "_deselected", 0)
+        cut = len(items) - rest
+        rank = {id(item): n >= cut for n, item in enumerate(items)}
+        # testmon sorts by duration; the project's own order is kept within each part.
+        order = [item for item in before if id(item) in rank]
+        if 0 < cut < len(items) and len(order) == len(items):
+            items[:] = sorted(order, key=lambda item: rank[id(item)])
+            self.first = cut
+
+    def pytest_runtest_logreport(self, report):
+        if report.failed:
+            self.failing.add(report.nodeid)
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_runtest_logfinish(self):
+        self.done += 1
+        # A test that already failed in the last whole run must not keep the others from running.
+        if self.done == self.first and self.failing - set(self.state.get("failing", ())) and not self.stopped():
+            self.session.shouldfail = "the tests this change can reach"
+            self.said = (f"{len(self.failing):,} of the {self.first:,} tests this change can reach failed, so the other "
+                         f"{self.total - self.first:,} were not run. They follow by themselves once these pass.")
 
     def pytest_internalerror(self):
         self.crashed = True
 
-    @pytest.hookimpl(trylast=True)
-    def pytest_unconfigure(self, config):
-        if self.mode == "plain":
-            return
-        stats = getattr(config.pluginmanager.get_plugin("terminalreporter"), "stats", {})
-        n = {k: len(stats.get(k, ())) for k in ("passed", "failed", "error", "skipped", "xfailed", "xpassed")}
-        ran, bad, s = sum(n.values()), n["failed"] + n["error"], self.state
-        failing = sorted({r.nodeid for k in ("failed", "error") for r in stats.get(k, ()) if hasattr(r, "nodeid")})
-        status = getattr(self, "status", 1)
-        whole = not self.crashed and status in (0, 1, 5)
-        say, (after, code) = "", fingerprint(self.root)
-        # A file changed while the suite ran: it passed, but not as the files are now.
-        passed = "full" if whole and not bad and status == 0 and self.before == after else ""
-        if self.crashed and self.mode != "full":
-            s = {"off": "testmon failed"}
-            say = "off for this command: testmon failed. Run it again for a normal full run."
-        elif self.mode == "learn" and whole and ran:
-            seconds = time.time() - self.start
-            # Stopped early (-x): not every test is known yet, so learn again.
-            s = {"total": 0 if self.stopped() else ran, "green": passed, "failing": failing}
-            if seconds < MIN_SECONDS and not self.stopped():
-                s = {"off": f"the whole suite takes {seconds:.0f} s"}
-        elif self.mode == "full":
-            s["green"], s["failing"] = passed, failing
-            whole_pass = whole and not bad and status == 0
-            say = f"full run, {ran:,} tests. " + ("Everything passed." if whole_pass else "This is the complete result.")
-        elif self.mode == "quick":
-            was_full = s.get("green") == "full" and s.get("tree") == self.before == after
-            # A test that already failed in the last whole run must not keep the next one away.
-            green = whole and (status in (0, 5) or bool(failing) and set(failing) <= set(s.get("failing", ())))
-            # Never "full": a change this cannot see (behind a link, outside the project) must
-            # not cancel the whole run that the next repeat brings.
-            s["green"] = "quick" if green else ""
-            say = f"ran {ran:,} of about {s['total']:,} tests, those the change can reach: {n['passed']:,} passed, {bad:,} failed" + \
-                (f", {n['skipped']:,} skipped. " if n["skipped"] else ". ")
-            say += ("Not a full run. No change seen since the full suite passed; run the same command again for every test." if was_full and green else
-                    "Not a full run: run the same command again and it runs every test." if green else
-                    "Not a full run: once this is green, run the same command again and it runs every test.")
-        s["tree"], s["code"], s["at"] = after, code, time.time()
-        try:
-            tmp = f"{self.path}.{os.getpid()}"
-            with open(tmp, "w", encoding="utf-8") as h:
-                json.dump(s, h)
-            os.replace(tmp, self.path)
-        except OSError:
-            pass
-        if say:
-            print(f"ctx quick tests: {say}", flush=True)
-
     def stopped(self):
-        return bool(getattr(self, "session", None) and (self.session.shouldstop or self.session.shouldfail))
+        return bool(self.session.shouldstop or self.session.shouldfail)
 
     @pytest.hookimpl(trylast=True)
-    def pytest_sessionfinish(self, session, exitstatus):
-        self.session, self.status = session, int(exitstatus)
+    def pytest_unconfigure(self):
+        whole = hasattr(self, "session") and not self.crashed and not self.stopped() and self.done == self.total > 0
+        if self.crashed and self.mode != "plain":
+            self.save(off="testmon failed")
+            self.said = "off for a week: testmon failed. Run the command again for a normal run."
+        elif self.mode == "record":
+            seconds = time.time() - self.start
+            if not whole:  # stopped early (-x) or by hand: record another time
+                self.save()
+            elif seconds < MIN_SECONDS:
+                self.save(off=f"the whole suite takes {seconds:.0f} s")
+            else:
+                self.save(total=self.total, failing=sorted(self.failing), recorded=time.time())
+                self.said = "this run recorded which code each test reaches, which made it slower. The next ones are not."
+        elif self.mode == "first" and whole:
+            self.save(total=self.total, failing=sorted(self.failing), recorded=self.state.get("recorded"))
+            if self.first:
+                self.said = f"all {self.total:,} tests ran, the {self.first:,} this change can reach first."
+        if self.said:
+            print(f"ctx quick tests: {self.said}", flush=True)
+
+
+def top_level(config):
+    """Started for the whole project or a folder right under it: worth recording."""
+    root = os.path.realpath(str(config.rootpath))
+    paths = [os.path.realpath(os.path.join(str(config.invocation_params.dir), str(a))) for a in config.args]
+    return all(os.path.isdir(p) and (p == root or os.path.dirname(p) == root) for p in paths)
 
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
     if (not HOME or hasattr(config, "workerinput") or narrowed([*config.invocation_params.args, *ENV_ARGS])
-            or narrowed(config.getini("addopts"), allow=SUITE)):
+            or narrowed(config.getini("addopts"), allow=SUITE)
+            or any(os.path.isfile(os.path.join(str(config.invocation_params.dir), str(a))) for a in config.args)):
         return
     if not hasattr(config.option, "testmon"):
         config.add_cleanup(lambda: print("ctx quick tests: off, pytest-testmon is not installed in this Python.", flush=True))
         return
     try:
         os.makedirs(HOME, exist_ok=True)
+        if not os.access(HOME, os.W_OK):  # a sandbox: testmon could not open its record
+            return
         config.pluginmanager.register(Quick(config), "ctx-quick-tests-run")
     except OSError:
         pass

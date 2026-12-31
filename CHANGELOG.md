@@ -6,7 +6,7 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
-- **Opt-in: fewer tests between edits.** With `[tests] quick = true`, a pytest command under `ctx run` runs only the tests the last edit can reach, and once those pass, the same command runs the whole suite. It uses pytest-testmon, which has to be installed in the project, and leaves suites under 30 seconds alone. A quick run can miss a failure, so it always says it was not a full run ([how](docs/CONFIGURATION.md#tests-fewer-tests-between-edits), [what it saved and missed](evals/quick-tests-2026-12-30.md)).
+- **Opt-in: a broken test run ends sooner.** With `[tests] quick = true`, a pytest command for the whole suite runs the tests the last edit can reach first. If one fails, the run ends there; if they pass, the rest follows, so a green result is always the whole suite's. It uses pytest-testmon, which has to be installed in the project, and leaves suites under 30 seconds alone. It works on Claude Code and Antigravity, and on Codex for commands it runs through `ctx run` ([how](docs/CONFIGURATION.md#tests-fewer-tests-between-edits)).
 
 ## [1.12.0] - 2026-12-28
 

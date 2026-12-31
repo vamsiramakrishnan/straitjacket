@@ -13596,6 +13596,27 @@ def _run_session_start(
     return json.dumps(emitted, sort_keys=True) + "\n"
 
 
+def _claude_env(raw: str, env_file: str) -> None:
+    """``[tests] quick`` on Claude Code: its commands run as typed (R2 of
+    :func:`_claude_permission_gate`), so what ``ctx run`` would add to their
+    environment goes into the file the host reads before each command."""
+    payload = _normalize_payload(json.loads(raw) if raw.strip() else {})
+    root = _resolve_workspace_root(payload)
+    if not root:
+        return
+    from pathlib import Path
+
+    from ctx.config import load_config
+
+    if not load_config(Path(root)).tests.quick:
+        return
+    from ctx.quicktests import shell_exports
+    from ctx.workspace import resolve_workspace
+
+    with open(env_file, "a", encoding="utf-8") as h:
+        h.write(shell_exports(resolve_workspace(Path(root))))
+
+
 def main_session_start(flavor: str = "antigravity") -> int:
     """Entry point for ``ctx hook <flavor> session-start`` (and, on
     Antigravity, ``pre-invocation``). Runs the capability surface pre-flight
@@ -13612,7 +13633,13 @@ def main_session_start(flavor: str = "antigravity") -> int:
     an ephemeral message. A payload without ``hookEventName`` comes from an
     agy older than 1.5.4, which may have no SessionStart; there PreInvocation
     keeps doing both, as before."""
-    sys.stdout.write(_run_session_start(flavor, _read_stdin_safe()))
+    raw = _read_stdin_safe()
+    if flavor == "claude-code" and os.environ.get("CLAUDE_ENV_FILE"):
+        try:
+            _claude_env(raw, os.environ["CLAUDE_ENV_FILE"])
+        except Exception:  # fail-open: without it the test runs are the ordinary ones
+            pass
+    sys.stdout.write(_run_session_start(flavor, raw))
     sys.stdout.flush()
     return 0
 
