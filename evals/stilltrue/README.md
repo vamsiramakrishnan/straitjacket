@@ -63,7 +63,7 @@ python evals/stilltrue/stilltrue.py score /tmp/st functions trust "cmd:./my-entr
 `{"before": DIR, "after": DIR, "diff": TEXT, "claims": [...]}` on stdin and
 prints `{"stands": [...]}`. It may run tests; the time it took is reported.
 Do not read `cases.json`, which holds the truth. `build` runs the package's own
-tests, so use code you trust.
+tests, so use code you trust. It needs Python 3.12 or later, on Linux or macOS.
 
 ## Before it can be called a standard
 

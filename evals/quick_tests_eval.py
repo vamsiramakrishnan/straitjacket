@@ -58,7 +58,7 @@ def run(ws: Path, out: Path, python: str, tests: str, config: str) -> dict:
     env = {k: v for k, v in os.environ.items() if not k.endswith(("_KEY", "_TOKEN"))}
     env |= {"CTX_STATE_HOME": str(out / "state"), "PYTHONDONTWRITEBYTECODE": "1"}
     command = (f"{shlex.quote(python)} -m pytest -q --tb=no -rfE -p no:cacheprovider "
-               f"--basetemp={shlex.quote(str(out / 'tmp'))} {tests} > {shlex.quote(str(out / 'out.txt'))}")
+               f"--basetemp={shlex.quote(str(out / 'tmp'))} {tests} > {shlex.quote(str(out / 'out.txt'))} 2>&1")
     t = time.time()
     subprocess.run([sys.executable, "-m", "ctx", "run", "--passthrough", "--shell", "--", command],
                    cwd=ws, env=env, capture_output=True, check=False)
@@ -88,11 +88,20 @@ def main() -> None:
     def go(config: str) -> dict:
         return run(ws, out, python, a.tests, config)
 
-    whole, first = go(PLAIN), go(QUICK)
+    places = sites(ws, a.source)
+    if len(places) < a.edits:
+        raise SystemExit(f"{len(places)} places for a fault under {a.source}, {a.edits} asked for")
+    whole = go(PLAIN)
+    printed = (out / "out.txt").read_text(errors="replace")
+    if " passed" not in printed:
+        raise SystemExit(f"the suite did not run:\n{printed[-1500:]}")
+    first = go(QUICK)
+    if "pytest-testmon is not installed" in first["said"]:
+        raise SystemExit(f"{python} has no pytest-testmon")
     before = set(whole["failed"])
     print(f"whole suite {whole['seconds']} s · first, recording run {first['seconds']} s", flush=True)
     total: dict[str, float] = {}
-    for path, name, node, form in random.Random(a.seed).sample(sites(ws, a.source), a.edits):
+    for path, name, node, form in random.Random(a.seed).sample(places, a.edits):
         old = path.read_bytes()
         plant(path, node, form)
         try:

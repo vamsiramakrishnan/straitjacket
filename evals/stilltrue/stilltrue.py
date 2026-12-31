@@ -14,7 +14,8 @@ runs every claim again on each copy. That rerun is the truth; no model judges.
 the diff and the claims. It never holds the truth.
 
 The code under test is run: use packages you trust, in an environment that has
-pytest and the package's own test dependencies.
+pytest and the package's own test dependencies. ``build`` needs Python 3.12 or
+later, on Linux or macOS.
 """
 from __future__ import annotations
 
@@ -82,6 +83,12 @@ def apply(path: Path, node: ast.expr, form: str) -> None:
 
 
 def build(source: Path, package: str, edits: int, seed: int, out: Path) -> None:
+    if sys.version_info < (3, 12):
+        raise SystemExit("build needs Python 3.12 or later: it records which functions a test enters with sys.monitoring")
+    possible = len(edit_sites(source, package))
+    if possible < edits:
+        raise SystemExit(f"{source / 'src' / package} has {possible} functions that can be edited, {edits} asked for; "
+                         "IMPORT_NAME is the folder's name under src")
     base = out / "base"
     shutil.copytree(source, base)
     (out / "trace").mkdir()
@@ -89,6 +96,9 @@ def build(source: Path, package: str, edits: int, seed: int, out: Path) -> None:
     with cf.ThreadPoolExecutor(WORKERS) as pool:
         ok = list(pool.map(lambda it: passes(base, it[1], out / "trace" / str(it[0])), enumerate(tests)))
         claims = {t: i for i, t in enumerate(tests) if ok[i]}
+        if not claims:
+            raise SystemExit(f"none of the {len(tests)} test files pass, so there is nothing to score. Run one with "
+                             f"{sys.executable} -m pytest in {base} to see why")
         sites = edit_sites(base, package)
         rng = random.Random(seed)
         cases = []
