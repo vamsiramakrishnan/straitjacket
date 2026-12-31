@@ -129,7 +129,7 @@ class Lane:
             s = self.home / ".gemini/antigravity-cli/settings.json"
             s.parent.mkdir(parents=True)
             s.write_text(json.dumps({"modelProvider": "gemini", "permissions": {"allow": [
-                "command(*)", "command(ctx)", "read_file(*)", "write_file(*)"]}}))
+                "command(*)", "command(ctx)", "mcp(*)", "read_file(*)", "write_file(*)"]}}))
         env = self.env(arm)
         git(self.ws, "init", "-q")
         (self.ws / ".git/info/exclude").write_text(".venv\n")
