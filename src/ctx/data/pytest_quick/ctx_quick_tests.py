@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import sys
 import time
 
@@ -66,8 +67,8 @@ def suite_options(args):
 
 
 def fingerprint(root):
-    """Every file's path, size and time, data files too. What is behind a linked folder is not seen."""
-    h = hashlib.sha256()
+    """(every file by path, size and time, the Python files by content). What is behind a linked folder is not seen."""
+    h, code = hashlib.sha256(), hashlib.sha256()
     for top, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS
                          and not os.path.exists(os.path.join(top, d, "pyvenv.cfg")))
@@ -76,10 +77,14 @@ def fingerprint(root):
                 continue
             try:
                 s = os.stat(os.path.join(top, f))
+                name = os.path.join(top, f).encode("utf-8", "surrogateescape")
+                if f.endswith(".py") and stat.S_ISREG(s.st_mode):
+                    with open(name, "rb") as p:
+                        code.update(name + b"\0" + hashlib.sha256(p.read()).digest())
             except OSError:
                 continue
-            h.update(f"{os.path.join(top, f)}\0{s.st_size}\0{s.st_mtime_ns}\n".encode("utf-8", "surrogateescape"))
-    return h.hexdigest()
+            h.update(name + f"\0{s.st_size}\0{s.st_mtime_ns}\n".encode())
+    return h.hexdigest(), code.hexdigest()
 
 
 def narrowed(args, allow=()):
@@ -100,12 +105,14 @@ class Quick:
         except (OSError, ValueError):
             self.state = {}
         s = self.state
-        self.before = fingerprint(root)
+        self.before, code = fingerprint(root)
         if s.get("off") and time.time() - s.get("at", 0) < OFF_SECONDS:
             self.mode = "plain"
         elif not (s.get("total") and os.path.exists(self.db)):
             self.mode = "learn"
-        elif s.get("green") == "quick" and s.get("tree") == self.before:
+        # Only a change to Python code earns another quick run: testmon follows nothing else. So a
+        # data file, or a log written on every run, never stands between a green one and the whole suite.
+        elif s.get("green") == "quick" and s.get("code") == code:
             self.mode = "full"
         else:
             self.mode = "quick"
@@ -136,7 +143,7 @@ class Quick:
         failing = sorted({r.nodeid for k in ("failed", "error") for r in stats.get(k, ()) if hasattr(r, "nodeid")})
         status = getattr(self, "status", 1)
         whole = not self.crashed and status in (0, 1, 5)
-        say, after = "", fingerprint(self.root)
+        say, (after, code) = "", fingerprint(self.root)
         # A file changed while the suite ran: it passed, but not as the files are now.
         passed = "full" if whole and not bad and status == 0 and self.before == after else ""
         if self.crashed and self.mode != "full":
@@ -164,7 +171,7 @@ class Quick:
             say += ("Not a full run. No change seen since the full suite passed; run the same command again for every test." if was_full and green else
                     "Not a full run: run the same command again and it runs every test." if green else
                     "Not a full run: once this is green, run the same command again and it runs every test.")
-        s["tree"], s["at"] = after, time.time()
+        s["tree"], s["code"], s["at"] = after, code, time.time()
         try:
             tmp = f"{self.path}.{os.getpid()}"
             with open(tmp, "w", encoding="utf-8") as h:

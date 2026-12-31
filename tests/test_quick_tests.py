@@ -140,6 +140,25 @@ def test_a_change_it_cannot_see_still_gets_the_full_run(project):
 
 
 @needs_testmon
+def test_output_written_into_the_project_does_not_keep_the_full_run_away(project):
+    line = f"{sys.executable} -m pytest -q -p no:cacheprovider > pytest.log; tail -1 pytest.log"
+    run(project, shell=line)
+    (project / "app.py").write_text((project / "app.py").read_text().replace("return 1", "return 3"))
+    assert "ran 1 of about 3" in run(project, shell=line)[1]
+    assert "full run" in run(project, shell=line)[1]
+
+
+@needs_testmon
+def test_a_data_file_edited_after_a_quick_run_goes_straight_to_the_full_run(project):
+    run(project)
+    (project / "app.py").write_text((project / "app.py").read_text().replace("return 1", "return 3"))
+    assert "ran 1 of about 3" in run(project)[1]
+    (project / "data.txt").write_text("broken")
+    rc, full = run(project)
+    assert rc != 0 and "full run" in full and "test_data" in full
+
+
+@needs_testmon
 def test_ctx_s_own_notes_are_not_a_change(project):
     from ctx.sessiondir import LEDGER_DIR_NAME
 

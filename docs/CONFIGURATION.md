@@ -535,7 +535,7 @@ Off by default. When it is on, a plain pytest command under `ctx run` (which is 
 
 1. The first run is the whole suite, and [pytest-testmon](https://testmon.org) records which code each test reaches. This run is slower than usual.
 2. After an edit, only the tests that reach the edited code run. The last line says how many ran, and that it was not a full run.
-3. Once that is green, **the same command runs the whole suite**, even if nothing seems to have changed. That is the result to trust.
+3. Once that is green, **the same command runs the whole suite**, unless you changed Python code in between. That is the result to trust.
 
 pytest-testmon has to be installed in the project's own Python (`pip install pytest-testmon`). Without it the run is normal and says so. Nothing is written to your repository.
 
