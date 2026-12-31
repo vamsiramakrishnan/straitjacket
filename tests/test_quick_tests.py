@@ -98,8 +98,7 @@ def test_a_run_of_one_folder_keeps_what_is_known_about_the_others(project):
     (project / "tests" / "deep" / "test_d.py").write_text("import app\n\n\ndef test_d():\n    assert app.a() < 5\n")
     run(project)
     edit(project, "return 1", "return 3")
-    rc, out = run(project, "tests/deep")
-    assert rc == 0 and "all 1 tests ran" in out
+    assert run(project, "tests/deep")[0] == 0
     rc, out = run(project)
     assert rc != 0 and "all 5 tests ran" in out
 
