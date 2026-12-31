@@ -85,12 +85,29 @@ ALLOW_SETS = [
 def test_constructs_never_allow_without_a_full_line_rule(tmp_path):
     n = 0
     for i, allow in enumerate(ALLOW_SETS):
-        home = _home(tmp_path / str(i), allow=allow)
+        # command(*) with no deny or ask rule at all is the one exception, tested below.
+        home = _home(tmp_path / str(i), allow=allow, deny=["command(unrelated)"] if "command(*)" in allow else [])
         for cmd in set(_construct_cases()):
             verdict, _ = agyperm.rewrite_verdict(cmd, _rewritten(cmd), home)
             assert verdict != "allow", (allow, cmd)
             n += 1
     assert n > 1400
+
+
+def test_allow_every_command_allows_every_command(tmp_path):
+    """agy 1.6.7 ran each of these unasked under command(*) (observed live 2026-12-31).
+    Asking about them ended every unattended session at its first pipe."""
+    seen = ["ls -la | head -3", "git status -s && git diff --stat", "grep -c 'x y' a.txt; echo 'a b'",
+            "cat a.txt 2>/dev/null | sort | uniq -c", "echo $(date)", "echo `date`", "git -c core.pager=cat log -1",
+            "echo hi > out.txt", "bash -c 'echo hi'", "echo {a,b}"]
+    cases = {"free": ({"allow": ["command(*)"]}, "allow"),
+             "deny": ({"allow": ["command(*)", "command(ctx)"], "deny": ["command(rm)"]}, "force_ask"),
+             "ask": ({"allow": ["command(*)", "command(ctx)"], "ask": ["command(rm)"]}, "force_ask"),
+             "project": ({"allow": ["command(ctx)"], "project_allow": ["command(*)"]}, "force_ask")}
+    for name, (rules, wanted) in cases.items():
+        home = _home(tmp_path / name, **rules)
+        for cmd in seen:
+            assert agyperm.rewrite_verdict(cmd, _rewritten(cmd), home)[0] == wanted, (name, cmd)
 
 
 def test_a_full_line_literal_rule_does_allow_a_construct(tmp_path):

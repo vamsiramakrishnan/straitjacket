@@ -1,0 +1,38 @@
+[
+ {
+  "file": "networkx/readwrite/gexf.py",
+  "name": "add_nodes",
+  "old": "            node_data = self.add_parents(node_element, node_data)\n            if self.VERSION == \"1.1\":\n",
+  "new": "            node_data = self.add_parents(node_element, node_data)\n            if (not (self.VERSION == \"1.1\")):\n"
+ },
+ {
+  "file": "networkx/classes/coreviews.py",
+  "name": "__len__",
+  "old": "        self.EDGE_OK = EDGE_OK\n\n    def __len__(self):\n        # check whether NODE_OK stores the number of nodes as `length`\n        # or the nodes themselves as a set `nodes`. If not, count the nodes.\n        if hasattr(self.NODE_OK, \"length\"):\n            return self.NODE_OK.length\n        if hasattr(self.NODE_OK, \"nodes\"):\n            return len(self.NODE_OK.nodes & self._atlas.keys())\n        return sum(1 for n in self._atlas if self.NODE_OK(n))\n",
+  "new": "        self.EDGE_OK = EDGE_OK\n\n    def __len__(self):\n        # check whether NODE_OK stores the number of nodes as `length`\n        # or the nodes themselves as a set `nodes`. If not, count the nodes.\n        if hasattr(self.NODE_OK, \"length\"):\n            return self.NODE_OK.length\n        if hasattr(self.NODE_OK, \"nodes\"):\n            return len(self.NODE_OK.nodes & self._atlas.keys())\n        return None\n"
+ },
+ {
+  "file": "networkx/algorithms/sparsifiers.py",
+  "name": "_lightest_edge_dicts",
+  "old": "    return lightest_edge_neighbor, lightest_edge_weight\n",
+  "new": "    return None\n"
+ },
+ {
+  "file": "networkx/algorithms/flow/preflowpush.py",
+  "name": "preflow_push_impl",
+  "old": "    if global_relabel_freq < 0:\n",
+  "new": "    if (not (global_relabel_freq < 0)):\n"
+ },
+ {
+  "file": "networkx/classes/reportviews.py",
+  "name": "__getstate__",
+  "old": "        return {\n            \"viewer\": self._viewer,\n            \"nbunch\": self._nbunch,\n            \"data\": self._data,\n            \"default\": self._default,\n        }\n",
+  "new": "        return None\n"
+ },
+ {
+  "file": "networkx/algorithms/tree/mst.py",
+  "name": "maximum_spanning_edges",
+  "old": "    return algo(\n        G, minimum=False, weight=weight, keys=keys, data=data, ignore_nan=ignore_nan\n    )\n",
+  "new": "    return None\n"
+ }
+]

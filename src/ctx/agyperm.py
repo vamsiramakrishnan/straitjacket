@@ -43,6 +43,10 @@ transparent wrappers whose inner command is evaluated on its own.
    no wrapper or shell as the program, no assignment), ``command(*)``, a
    literal rule whose words are a prefix of the command's, or a regex rule
    with exactly as many tokens as the command, each fully matching.
+   ``command(*)`` proves any command, plain or not, when no deny or ask rule
+   exists in any source: agy 1.6.7, observed live 2026-12-31, runs pipes,
+   ``&&``, options, quotes, substitution, braces, redirections and
+   ``bash -c`` under it unasked.
 6. ``force_ask`` otherwise.
 
 Enterprise-managed rules are not visible to this module. They can only add
@@ -276,6 +280,8 @@ def rewrite_verdict(original: str, rewritten: str, home: str | None = None) -> t
         return "force_ask", ASK_REASON
     if not any(_could_match(b, rewritten) for b in every["allow"]):
         return "allow", ""  # nothing pre-approves the rewrite: agy asks itself
+    if "*" in rules["global"]["allow"] and not every["deny"] and not every["ask"]:
+        return "allow", ""  # agy runs every shape of command unasked under this rule
     if any(_proves_allowed(b, line) for b in rules["global"]["allow"]):
         return "allow", ""
     return "force_ask", ASK_REASON

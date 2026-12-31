@@ -215,6 +215,22 @@ def test_an_interrupt_queued_before_launch_stops_the_worker_at_once(agent):
     assert relay.pending(agent.parent, "codex", kinds=("interrupt",)) == []
 
 
+def test_closing_survives_an_unsent_message_to_a_worker_that_is_gone():
+    import subprocess
+    import threading
+
+    from ctx.acp import Client
+
+    client = Client.__new__(Client)
+    client.proc = subprocess.Popen([sys.executable, "-c", ""], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, start_new_session=True)
+    client.session, client.stop, client.threads = None, threading.Event(), []
+    client.proc.wait()
+    client.proc.stdin.write(b"x")  # stays in the buffer until close
+    client.close()
+    assert all(p.closed for p in (client.proc.stdin, client.proc.stdout, client.proc.stderr))
+
+
 def test_a_relay_interrupt_stops_an_acp_worker_mid_turn(agent):
     """The one transport where a real mid-turn stop is honest.
 
