@@ -92,6 +92,19 @@ def test_a_test_that_always_failed_does_not_keep_the_rest_from_running(project):
 
 
 @needs_testmon
+def test_a_run_of_one_folder_keeps_what_is_known_about_the_others(project):
+    (project / "tests" / "test_old.py").write_text("def test_old():\n    assert False\n")
+    (project / "tests" / "deep").mkdir()
+    (project / "tests" / "deep" / "test_d.py").write_text("import app\n\n\ndef test_d():\n    assert app.a() < 5\n")
+    run(project)
+    edit(project, "return 1", "return 3")
+    rc, out = run(project, "tests/deep")
+    assert rc == 0 and "all 1 tests ran" in out
+    rc, out = run(project)
+    assert rc != 0 and "all 5 tests ran" in out
+
+
+@needs_testmon
 def test_one_recording_serves_every_way_of_asking_for_the_suite(project):
     run(project)
     edit(project, "return 2", "return 9")

@@ -116,7 +116,7 @@ class Quick:
     def pytest_collection_modifyitems(self, items):
         before = list(items)
         yield
-        self.total = len(items)
+        self.total, self.ids = len(items), {item.nodeid for item in items}
         if self.mode != "first":
             return
         rest = getattr(self.config.pluginmanager.get_plugin("TestmonSelect"), "_deselected", 0)
@@ -163,7 +163,9 @@ class Quick:
                 self.save(total=self.total, failing=sorted(self.failing), recorded=time.time())
                 self.said = "this run recorded which code each test reaches, which made it slower. The next ones are not."
         elif self.mode == "first" and whole:
-            self.save(total=self.total, failing=sorted(self.failing), recorded=self.state.get("recorded"))
+            # A run of one folder says nothing about the tests outside it that were failing before.
+            outside = set(self.state.get("failing", ())) - self.ids
+            self.save(total=self.total, failing=sorted(self.failing | outside), recorded=self.state.get("recorded"))
             if self.first:
                 self.said = f"all {self.total:,} tests ran, the {self.first:,} this change can reach first."
         if self.said:
