@@ -213,10 +213,63 @@ class Lane:
               [(" ".join(r["args"])[:70], r["ran"], r["secs"]) for r in rows], flush=True)
 
 
+def kind(row: dict) -> str:
+    """whole: started for the whole suite. stopped: for the whole suite, ended early. part: some tests by name or folder."""
+    named = any("::" in a or a.startswith("networkx/") or "/networkx/" in a or a.startswith("-k") for a in row["args"])
+    return "part" if named else "whole" if row["ran"] >= 5700 else "stopped"
+
+
+def used(d: dict) -> tuple[int, int]:
+    """(input tokens, cached ones included; output tokens), as the tool reports them."""
+    for _, line in reversed(d["events"]):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        u = e.get("usage") or (e.get("result") or {}).get("usage") if isinstance(e.get("result") or {}, dict) else e.get("usage")
+        if e.get("type") in ("result", "turn.completed") or e.get("event") == "result":
+            cached = u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_tokens", 0)
+            return u["input_tokens"] + cached, u["output_tokens"]
+    return 0, 0
+
+
+def table(work: Path) -> None:
+    """One line per run, then sums per tool, situation and arm. Only complete sets of three arms are summed."""
+    rows = []
+    for f in sorted((work / "out").glob("*.json")):
+        d = json.loads(f.read_text())
+        real = [r for r in d["tests"] if r["ran"] or r["secs"] is None]  # a mistyped option runs nothing
+        kinds = [kind(r) for r in real]
+        rows.append({"tool": d["tool"], "situation": d["situation"], "fault": d["fault"], "arm": d["arm"], "rep": d["rep"],
+                     "secs": d["secs"], "ok": d["ok"], "test_secs": round(sum(r["secs"] or 0 for r in real), 1),
+                     **{k: kinds.count(k) for k in ("whole", "stopped", "part")}, "killed": sum(r["secs"] is None for r in real),
+                     "ends_whole": bool(kinds) and "whole" in kinds and not real[max(i for i, k in enumerate(kinds) if k == "whole")]["bad"],
+                     "tokens_in": used(d)[0], "tokens_out": used(d)[1], "left_running": d["left_running"],
+                     "seq": " ".join(f"{k[0].upper()}{r['secs'] or 0:.0f}{'!' if r['bad'] else ''}" for k, r in zip(kinds, real))})
+        r = rows[-1]
+        print(f"{f.stem:28} {'ok ' if r['ok'] else 'BAD'} {r['secs']:6.0f} s  {r['tokens_in']:>8,}  {r['seq']}")
+    (work / "table.json").write_text(json.dumps(rows, indent=1))
+    cells: dict = {}
+    for r in rows:
+        cells.setdefault((r["tool"], r["situation"], r["fault"], r["rep"]), {})[r["arm"]] = r
+    sums: dict = {}
+    for (tool, situation, *_), arms in cells.items():
+        if {"bare", "ctx", "quick"} <= set(arms):
+            for arm in ("bare", "ctx", "quick"):
+                sums.setdefault((tool, situation, arm), []).append(arms[arm])
+    print()
+    for (tool, situation, arm), rs in sorted(sums.items()):
+        n = {k: sum(r[k] for r in rs) for k in ("secs", "test_secs", "whole", "stopped", "part", "ok", "ends_whole", "tokens_in")}
+        print(f"{tool:7}{situation:8}{arm:6} n={len(rs)} ok={n['ok']} total={n['secs']:.0f}s tests={n['test_secs']:.0f}s whole={n['whole']} "
+              f"stopped={n['stopped']} part={n['part']} green whole run={n['ends_whole']} in={n['tokens_in']:,}")
+
+
 if __name__ == "__main__":
     what, work = sys.argv[1], Path(sys.argv[2]).resolve()
     if what == "prepare":
         prepare(work)
+    elif what == "table":
+        table(work)
     elif what == "run":
         lane = Lane(work, Path(sys.argv[3]).resolve(), sys.argv[4])
         lane.record()
