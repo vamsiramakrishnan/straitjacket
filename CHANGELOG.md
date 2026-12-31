@@ -6,6 +6,7 @@ with a minor bump per mechanism wave (see CONTRIBUTING.md).
 
 ## [Unreleased]
 
+- **Antigravity: "allow every command" now means it.** With `command(*)` in the global settings and no deny or ask rule, ctx still asked about most commands it rewrites (anything with an option, a pipe or `&&`), which ended an unattended session. It no longer does. With any deny or ask rule nothing changes.
 - **Opt-in: a broken test run ends sooner.** With `[tests] quick = true`, a pytest command for the whole suite runs the tests the last edit can reach first. If one fails, the run ends there; if they pass, the rest follows, so a green result is always the whole suite's. It uses pytest-testmon, which has to be installed in the project, and leaves suites under 30 seconds alone. It works on Claude Code and Antigravity, and on Codex for commands it runs through `ctx run` ([how](docs/CONFIGURATION.md#tests-fewer-tests-between-edits)).
 
 ## [1.12.0] - 2026-12-28
