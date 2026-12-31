@@ -10,6 +10,9 @@ single leaderboard can referee a system that changes the agent's information
 channel, and the standing principle that **external corpora are teachers, never
 referees**.
 
+[StillTrue](stilltrue/README.md) scores which earlier test results still hold
+after an edit. It needs no ctx, and any tool can enter.
+
 The [paired edit matrix](EDIT-MATRIX.md) covers native/anchored/structural edits
 and frontier/prewalk strategies with independent acceptance checks. It includes
 a model-free fixture and a live CLI-adapter contract; fixture success does not

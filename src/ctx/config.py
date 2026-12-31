@@ -252,6 +252,18 @@ class SessionPolicy:
 
 
 @dataclass(frozen=True)
+class TestsPolicy:
+    """``quick`` (OFF by default): a pytest command under ``ctx run`` runs
+    only the tests an edit can reach, then the whole suite once that is green
+    (:mod:`ctx.quicktests`). ``quick_min_seconds``: a suite faster than this
+    is left alone, because selecting tests would cost more than it saves."""
+
+    __test__ = False  # not a test class, whatever its name says to pytest
+    quick: bool = False
+    quick_min_seconds: float = 30.0
+
+
+@dataclass(frozen=True)
 class SurfacePolicy:
     """Capability-surface containment (the input side). A SessionStart
     pre-flight gate audits the discretionary surface before any work begins —
@@ -922,6 +934,7 @@ class Config:
     redaction: Redaction = field(default_factory=Redaction)
     surface: SurfacePolicy = field(default_factory=SurfacePolicy)
     session: SessionPolicy = field(default_factory=SessionPolicy)
+    tests: TestsPolicy = field(default_factory=TestsPolicy)
     media: MediaPolicy = field(default_factory=MediaPolicy)
     intake: IntakePolicy = field(default_factory=IntakePolicy)
     picker: PickerPolicy = field(default_factory=PickerPolicy)
@@ -1076,6 +1089,8 @@ def load_config(
     session_raw = raw.get("session")
     carry = session_raw.get("carry", "on") if isinstance(session_raw, dict) else "on"
     session = SessionPolicy(carry="on" if carry is True or _mode_word(carry) == "on" else "off")
+    tests_raw = raw.get("tests")
+    tests = _pick(tests_raw if isinstance(tests_raw, dict) else {}, TestsPolicy)
     intake_raw = raw.get("intake")
     intake = _pick(intake_raw if isinstance(intake_raw, dict) else {}, IntakePolicy)
     # The mode is a privacy control: trimmed and case-folded, and anything
@@ -1149,6 +1164,7 @@ def load_config(
         redaction=redaction,
         surface=surface,
         session=session,
+        tests=tests,
         media=_media_policy(raw.get("media")),
         intake=intake,
         picker=picker,
