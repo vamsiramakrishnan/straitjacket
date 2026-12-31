@@ -320,7 +320,10 @@ class Client:
         for thread in self.threads:
             thread.join(timeout=.5)
         for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
-            pipe.close()
+            try:
+                pipe.close()
+            except OSError:  # stdin may hold an unsent message for a worker that is gone
+                pass
 
 
 def relay_prompt(root: Path, subscriber: str, prompt: str) -> str:
