@@ -49,7 +49,7 @@ def argv_invokes_pytest(argv) -> bool:
 
 _SESSION_RE = re.compile(r"=+ test session starts =+")
 _SUMMARY_RE = re.compile(
-    r"=+ (?P<body>[^=]*?(?:passed|failed|error|skipped|xfailed|xpassed|deselected|warnings?)[^=]*?) =+"
+    r"=+ (?P<body>[^=\n]*?(?:passed|failed|error|skipped|xfailed|xpassed|deselected|warnings?)[^=\n]*?) =+"
 )
 # pytest -q (and piped/quiet output) ends with a BARE summary line — no `=`
 # banner: "8 failed, 1 passed in 0.05s". The spec3 re-run loop hit exactly

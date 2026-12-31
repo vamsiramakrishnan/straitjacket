@@ -554,7 +554,7 @@ Where it reaches a test command:
 
 A command that names test files or uses `-k`, `-m`, `--lf`, `--cov`, `-n` or testmon's own options runs exactly as written, and so does one that gets such an option from `PYTEST_ADDOPTS`. The same goes for `addopts` in the project's pytest configuration, except `-m` and `--ignore`: there they define the project's suite. If testmon crashes, or a recording run is cut short, ctx says so and runs are normal for a week.
 
-[What it saved, and how three coding tools behaved](../evals/quick-tests-2026-12-30.md).
+On eight bug fixes per tool in a project with a 50-second suite, it took 37% off the time on Claude Code and 21% on Codex, not counting the recording run, which took 2 and 6 fixes to earn back. On Antigravity it saved no clear time, but every fix ended on a whole run instead of 3 of 8. It does nothing for small features, where these tools run only a few tests anyway ([the study](../evals/harness_tests/RESULTS.md)).
 
 ## `[surface]` — the input side (MCP tool schemas)
 

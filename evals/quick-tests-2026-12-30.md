@@ -3,8 +3,11 @@
 Question: does [`[tests] quick`](../docs/CONFIGURATION.md#tests-fewer-tests-between-edits)
 save time on a slow suite, and does it hide failures?
 
-It runs only the tests an edit can reach, chosen by pytest-testmon 2.4.2, and
-once those pass the same command runs the whole suite.
+**Superseded in part, 2026-12-31.** This measured the first design: a run held only the
+tests an edit can reach, chosen by pytest-testmon 2.4.2, and the same command, given
+again, ran the whole suite. In real tools that caused whole runs nobody had planned,
+so now the rest follows in the same run. How Claude Code, Antigravity and Codex do with
+the present design is in [the study of three tools](harness_tests/RESULTS.md).
 
 ## Time, with planted faults
 
@@ -27,7 +30,9 @@ function. The suite runs with the fault, again after the repair, and then whole.
 ## Time, with an agent
 
 gemini-4-helium was told that a change had broken tests in networkx and that the whole
-suite has to pass. It got a shell whose commands go through `ctx run`, as the hooks do.
+suite has to pass. It was a small stand-in agent, and this script sent its commands through
+`ctx run`. An earlier version said "as the hooks do"; that is true of Antigravity only. On
+Claude Code the feature did not switch on at all then, so this table says nothing about it.
 Six faults, twice with quick runs and twice without. They are the six from the table
 above that broke tests.
 

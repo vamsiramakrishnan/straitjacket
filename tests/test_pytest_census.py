@@ -330,3 +330,15 @@ def test_dense_render_is_deterministic(tmp_path, real_outputs):
     a = PytestProfile().render(_ctx_for(tmp_path, real_outputs["fail_q"], dense=True))
     b = PytestProfile().render(_ctx_for(tmp_path, real_outputs["fail_q"], dense=True))
     assert a == b
+
+
+def test_a_source_line_among_the_warnings_is_not_the_summary():
+    """pytest quotes the source line of a warning; an ``=`` there once paired with
+    the next one and hid the real counts of a quiet run ("tests: 0 · passed 0")."""
+    from ctx.digest.pytestprof import _parse_counts
+
+    lines = ["=============== warnings summary ===============",
+             "app.py:4: UserWarning: old", "    labels = make(a)", "",
+             "tests/test_app.py: 10 warnings", "app.py:9: UserWarning: old", "    more = make(b)", "",
+             "5446 passed, 335 skipped, 24 warnings in 48.11s"]
+    assert _parse_counts("\n".join(lines), lines) == {"passed": 5446, "skipped": 335, "warnings": 24}
